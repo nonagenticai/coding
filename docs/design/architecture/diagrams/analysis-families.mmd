@@ -1,0 +1,46 @@
+%% Analyze pipeline with the four new clean-code families — docs/plans/clean-code/ARCHITECTURE.md §3.2, §3.3
+%% One analyze job returns analysis[]; the clean_code summary is derived at read time, never stored.
+flowchart LR
+  SUB["POST /api/jobs { kind: analyze, families:[...], scope, changed?, options }"]:::v1
+  SUB --> DISP["runner/analysis.rs dispatch<br/>(AnalyzeFamily, ecosystem applicability)"]:::v1
+  INP["caller-supplied inputs:<br/>changed lines/base, coverage report,<br/>applied manifest, flaky list"]:::v2
+  INP --> DISP
+  subgraph EXIST["Existing families"]
+    F1["structure"]:::v1
+    F2["complexity"]:::v1
+    F3["duplication - coding.duplication/6<br/>gate + artifact"]:::v1
+    F4["dependency"]:::v1
+    F5["quality"]:::v1
+    F6["hunts - security rules"]:::v1
+  end
+  subgraph NEW["New clean-code families"]
+    N1["documentation - coding.documentation/1<br/>doc coverage, TODOs, heuristic stale refs<br/>docs-sync needs changed"]:::v2
+    N2["design - coding.design/1<br/>size, nesting, params, typing,<br/>graph facts recomputed in Pod"]:::v2
+    N3["tests - coding.tests/1<br/>coverage gate, patch coverage, test quality<br/>needs coverage/changed/flaky inputs"]:::v2
+    N4["data_architecture - coding.data_architecture/1<br/>schema/migration rules, destructive,<br/>immutability vs manifest/base, drift (Pod PG 19)"]:::v2
+  end
+  DISP --> F1
+  DISP --> F2
+  DISP --> F3
+  DISP --> F4
+  DISP --> F5
+  DISP --> F6
+  DISP --> N1
+  DISP --> N2
+  DISP --> N3
+  DISP --> N4
+  F1 --> OUT["job result analysis[]<br/>findings, metrics, coverage partition, checks[], gate"]:::v1
+  F2 --> OUT
+  F3 --> OUT
+  F4 --> OUT
+  F5 --> OUT
+  F6 --> OUT
+  N1 --> OUT
+  N2 --> OUT
+  N3 --> OUT
+  N4 --> OUT
+  OUT --> SUM["coding.clean_code/1 summary (derived, not stored)<br/>per aspect: counts, metrics, gate, file:line<br/>not_run / degraded / artifact pointer"]:::v3
+  SUM --> UI["web console insights<br/>clean-code section + snippet-check view (server action)"]:::v3
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#ffffff,stroke:#8aa596,stroke-dasharray:5 3,color:#1f2a24
+  classDef v3 fill:#f7f4ea,stroke:#b9a77a,color:#1f2a24

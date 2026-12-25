@@ -717,6 +717,15 @@ pub enum AnalyzeFamily {
     Quality,
     /// Security rules (clippy, ruff `S`, semgrep community rules).
     Hunts,
+    /// Public-symbol doc coverage, missing docs, TODO/commented-code inventories, stale
+    /// references, broken relative links and docs-sync (`coding.documentation/1`).
+    Documentation,
+    /// Design and typing rules plus recomputed graph facts (`coding.design/1`).
+    Design,
+    /// Coverage gate, patch coverage and test-quality rules (`coding.tests/1`).
+    Tests,
+    /// Schema and migration rules, immutability and replay drift (`coding.data_architecture/1`).
+    DataArchitecture,
 }
 
 impl AnalyzeFamily {
@@ -730,6 +739,10 @@ impl AnalyzeFamily {
             Self::Dependency => "dependency",
             Self::Quality => "quality",
             Self::Hunts => "hunts",
+            Self::Documentation => "documentation",
+            Self::Design => "design",
+            Self::Tests => "tests",
+            Self::DataArchitecture => "data_architecture",
         }
     }
 }
@@ -744,6 +757,34 @@ pub const MAX_ANALYZE_SCOPE_LANGUAGES: usize = 32;
 pub const MAX_DUPLICATION_MIN_TOKENS: u32 = 100_000;
 /// The largest accepted `duplication.min_lines`.
 pub const MAX_DUPLICATION_MIN_LINES: u32 = 10_000;
+/// The largest accepted `documentation.max_files`.
+pub const MAX_DOCUMENTATION_MAX_FILES: u32 = 5_000;
+/// The largest accepted `design.max_function_length`.
+pub const MAX_DESIGN_MAX_FUNCTION_LENGTH: u32 = 10_000;
+/// The largest accepted `design.max_parameters`.
+pub const MAX_DESIGN_MAX_PARAMETERS: u32 = 255;
+/// The largest accepted `design.max_nesting_depth`.
+pub const MAX_DESIGN_MAX_NESTING_DEPTH: u32 = 64;
+/// The largest accepted `design.max_fan_out`.
+pub const MAX_DESIGN_MAX_FAN_OUT: u32 = 1_000;
+/// The most rule ids `design.enabled_rules` may list.
+pub const MAX_DESIGN_ENABLED_RULES: usize = 32;
+/// The largest coverage report text the `tests` family accepts, in bytes.
+pub const MAX_TESTS_COVERAGE_BYTES: usize = 32 * 1024 * 1024;
+/// The most flaky test names `tests.flaky_tests` may list.
+pub const MAX_TESTS_FLAKY_TESTS: usize = 1_000;
+/// The longest accepted flaky test name, in bytes.
+pub const MAX_TESTS_FLAKY_NAME_BYTES: usize = 256;
+/// The most applied-migration manifest entries `data_architecture.applied` may carry.
+pub const MAX_DATA_ARCHITECTURE_APPLIED: usize = 10_000;
+/// The longest accepted applied-migration checksum, in bytes.
+pub const MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES: usize = 128;
+/// The most changed line ranges `changed.changed_lines` may carry.
+pub const MAX_CHANGED_LINE_RANGES: usize = 5_000;
+/// The most distinct files `changed.changed_lines` may name.
+pub const MAX_CHANGED_FILES: usize = 500;
+/// The longest accepted `changed.base_revision`, in bytes.
+pub const MAX_CHANGED_BASE_REVISION_BYTES: usize = 256;
 
 /// The path and language scope an analyze request applies to file-walking families
 /// (`structure`, `complexity`, `duplication`). Omitted/empty means no scope restriction.
@@ -1021,20 +1062,360 @@ impl DuplicationOptions {
     }
 }
 
-/// The `analyze` family selection, scope and duplication options.
+/// One inclusive changed-line range in a workspace file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedLineRange {
+    /// Workspace-relative path of the changed file.
+    pub path: String,
+    /// First changed line (1-based, inclusive).
+    pub start_line: u32,
+    /// Last changed line (1-based, inclusive).
+    pub end_line: u32,
+}
+
+/// A diff basis for checks that need one (docs-sync, new suppressions, patch coverage).
+/// `changed` is valid for any analyze request; checks that need it report `not_computed`
+/// with a reason when it is absent and never report clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedSpec {
+    /// Workspace revision or git ref the change is relative to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    /// Explicit changed line ranges (at most [`MAX_CHANGED_FILES`] distinct files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_lines: Vec<ChangedLineRange>,
+}
+
+impl ChangedSpec {
+    /// Whether neither a base revision nor any changed line range is supplied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.base_revision.is_none() && self.changed_lines.is_empty()
+    }
+}
+
+/// Request options for the `documentation` family. Closed and bounded; valid only when the
+/// family is selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentationOptions {
+    /// Maximum eligible files read before the scan is marked incomplete (1..=5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<u32>,
+}
+
+impl DocumentationOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One design rule the `design` family can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignRule {
+    /// Functions longer than `max_function_length` lines.
+    LongFunction,
+    /// Functions with more than `max_parameters` parameters.
+    ParameterCount,
+    /// Functions nested deeper than `max_nesting_depth`.
+    NestingDepth,
+    /// Boolean-typed or flag-named parameters.
+    BooleanFlagParameter,
+    /// Wildcard imports.
+    WildcardImport,
+    /// Circular import cycles from the recomputed graph.
+    CircularImport,
+    /// Weak types (`Any`, `any`, `unknown`, `interface{}`) and missing Python annotations.
+    TypingHygiene,
+    /// Suppression inventory and new suppressions on changed lines.
+    Suppressions,
+    /// Dead-code candidates from the recomputed graph.
+    DeadCode,
+    /// `.coding/architecture.json` rule violations from the recomputed graph.
+    ArchitectureRules,
+    /// Modules over `max_fan_out` outbound imports from the recomputed graph.
+    FanOut,
+}
+
+impl DesignRule {
+    /// The wire/result spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LongFunction => "long_function",
+            Self::ParameterCount => "parameter_count",
+            Self::NestingDepth => "nesting_depth",
+            Self::BooleanFlagParameter => "boolean_flag_parameter",
+            Self::WildcardImport => "wildcard_import",
+            Self::CircularImport => "circular_import",
+            Self::TypingHygiene => "typing_hygiene",
+            Self::Suppressions => "suppressions",
+            Self::DeadCode => "dead_code",
+            Self::ArchitectureRules => "architecture_rules",
+            Self::FanOut => "fan_out",
+        }
+    }
+
+    /// Parse a wire spelling; unknown names are `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "long_function" => Self::LongFunction,
+            "parameter_count" => Self::ParameterCount,
+            "nesting_depth" => Self::NestingDepth,
+            "boolean_flag_parameter" => Self::BooleanFlagParameter,
+            "wildcard_import" => Self::WildcardImport,
+            "circular_import" => Self::CircularImport,
+            "typing_hygiene" => Self::TypingHygiene,
+            "suppressions" => Self::Suppressions,
+            "dead_code" => Self::DeadCode,
+            "architecture_rules" => Self::ArchitectureRules,
+            "fan_out" => Self::FanOut,
+            _ => return None,
+        })
+    }
+}
+
+/// Request options for the `design` family. Closed and bounded; valid only when the family is
+/// selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignOptions {
+    /// Maximum function length in lines before `long_function` fires (1..=10000; default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_function_length: Option<u32>,
+    /// Maximum parameter count before `parameter_count` fires (1..=255; default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parameters: Option<u32>,
+    /// Maximum nesting depth before `nesting_depth` fires (1..=64; default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nesting_depth: Option<u32>,
+    /// Maximum outbound imports per module before `high_fan_out` fires (1..=1000; default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fan_out: Option<u32>,
+    /// Enabled rule ids; empty means every rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_rules: Vec<DesignRule>,
+}
+
+impl DesignOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether `rule` is enabled (an empty `enabled_rules` enables every rule).
+    #[must_use]
+    pub fn rule_enabled(&self, rule: DesignRule) -> bool {
+        self.enabled_rules.is_empty() || self.enabled_rules.contains(&rule)
+    }
+}
+
+/// One applied-migration manifest entry: the migration path and the checksum that was applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedMigration {
+    /// Workspace-relative migration path.
+    pub path: String,
+    /// Applied content checksum (sha256 hex, optionally prefixed `sha256:`).
+    pub checksum: String,
+}
+
+/// Request options for the `data_architecture` family. Closed and bounded; valid only when the
+/// family is selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DataArchitectureOptions {
+    /// Caller-supplied applied migration manifest for the immutability check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied: Vec<AppliedMigration>,
+}
+
+impl DataArchitectureOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A coverage report format the `tests` family parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageFormat {
+    /// LCOV trace file.
+    Lcov,
+    /// coverage.py JSON (`pytest-cov`).
+    PytestJson,
+    /// llvm-cov JSON export.
+    LlvmCovJson,
+    /// Go cover profile (`go test -coverprofile`).
+    GoCoverprofile,
+    /// Istanbul JSON (`coverage-final.json` or `coverage-summary.json`).
+    IstanbulJson,
+    /// `JaCoCo` XML.
+    Jacoco,
+    /// Cobertura XML.
+    Cobertura,
+    /// gcovr XML (Cobertura shape).
+    Gcovr,
+}
+
+impl CoverageFormat {
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lcov => "lcov",
+            Self::PytestJson => "pytest_json",
+            Self::LlvmCovJson => "llvm_cov_json",
+            Self::GoCoverprofile => "go_coverprofile",
+            Self::IstanbulJson => "istanbul_json",
+            Self::Jacoco => "jacoco",
+            Self::Cobertura => "cobertura",
+            Self::Gcovr => "gcovr",
+        }
+    }
+}
+
+/// Pre-summarised covered and total line counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageLineCounts {
+    /// Lines covered at least once.
+    pub covered: u64,
+    /// Total executable lines.
+    pub total: u64,
+}
+
+/// Caller-supplied coverage input: report text in one supported format, or a pre-summarised
+/// line count/percentage. The runner Pod has no service database, so coverage travels here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageInput {
+    /// Report format, required when `report` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<CoverageFormat>,
+    /// Coverage report text (at most 32 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// Pre-summarised covered and total line counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_lines: Option<CoverageLineCounts>,
+    /// Pre-summarised line coverage percentage (0..=100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_pct: Option<u32>,
+    /// Pre-summarised function coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions_bp: Option<u32>,
+    /// Pre-summarised branch coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_bp: Option<u32>,
+}
+
+impl CoverageInput {
+    /// Whether the input carries no coverage information at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.report.is_none()
+            && self.coverage_lines.is_none()
+            && self.coverage_pct.is_none()
+            && self.functions_bp.is_none()
+            && self.branches_bp.is_none()
+    }
+}
+
+/// Coverage thresholds in basis points (0..=10000); unset means the metric is not gated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestsThresholds {
+    /// Minimum line coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_bp: Option<u32>,
+    /// Minimum function coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions_bp: Option<u32>,
+    /// Minimum branch coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_bp: Option<u32>,
+}
+
+impl TestsThresholds {
+    /// Whether every threshold is unset.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Request options for the `tests` family. Closed and bounded; valid only when the family is
+/// selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestsOptions {
+    /// Caller-supplied coverage report text or pre-summarised metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageInput>,
+    /// Coverage thresholds; unset metrics are not gated.
+    #[serde(default, skip_serializing_if = "TestsThresholds::is_default")]
+    pub thresholds: TestsThresholds,
+    /// Whether a failing coverage gate fails the family check (default false, advisory).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enforced: bool,
+    /// Optional caller-supplied flaky test names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky_tests: Vec<String>,
+    /// Optional base coverage report for a read-time delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_coverage: Option<CoverageInput>,
+}
+
+impl TestsOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `analyze` family selection, scope, shared diff basis and family option blocks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeSpec {
     /// The families to run; empty/omitted means all applicable ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub families: Vec<AnalyzeFamily>,
-    /// Path/language scope for `structure`, `complexity` and `duplication`.
+    /// Path/language scope for `structure`, `complexity`, `duplication` and `documentation`.
     #[serde(default, skip_serializing_if = "AnalyzeScope::is_empty")]
     pub scope: AnalyzeScope,
     /// Duplication-family options (valid only when `families` is empty or includes
     /// `duplication`).
     #[serde(default, skip_serializing_if = "DuplicationOptions::is_default")]
     pub duplication: DuplicationOptions,
+    /// Shared diff basis for checks that need one (docs-sync, new suppressions, patch
+    /// coverage). Absent means those checks are `not_computed`, never clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<ChangedSpec>,
+    /// Documentation-family options (valid only when `families` is empty or includes
+    /// `documentation`).
+    #[serde(default, skip_serializing_if = "DocumentationOptions::is_default")]
+    pub documentation: DocumentationOptions,
+    /// Design-family options (valid only when `families` is empty or includes `design`).
+    #[serde(default, skip_serializing_if = "DesignOptions::is_default")]
+    pub design: DesignOptions,
+    /// Data-architecture-family options (valid only when `families` is empty or includes
+    /// `data_architecture`).
+    #[serde(default, skip_serializing_if = "DataArchitectureOptions::is_default")]
+    pub data_architecture: DataArchitectureOptions,
+    /// Tests-family options (valid only when `families` is empty or includes `tests`).
+    #[serde(default, skip_serializing_if = "TestsOptions::is_default")]
+    pub tests: TestsOptions,
 }
 
 /// Canonical analyze language name for a caller-supplied alias, or `None` when unknown.
@@ -3739,6 +4120,238 @@ impl JobInput {
                 }
             }
         }
+        let documentation = &analyze.documentation;
+        let uses_documentation =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Documentation);
+        if !uses_documentation && !documentation.is_default() {
+            return Err(InputError::new(
+                "input.analyze.documentation is only valid when input.analyze.families is empty \
+                 or includes documentation",
+            ));
+        }
+        if let Some(max_files) = documentation.max_files
+            && !(1..=MAX_DOCUMENTATION_MAX_FILES).contains(&max_files)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.documentation.max_files must be between 1 and \
+                 {MAX_DOCUMENTATION_MAX_FILES}"
+            )));
+        }
+        let design = &analyze.design;
+        let uses_design =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Design);
+        if !uses_design && !design.is_default() {
+            return Err(InputError::new(
+                "input.analyze.design is only valid when input.analyze.families is empty or \
+                 includes design",
+            ));
+        }
+        if let Some(max) = design.max_function_length
+            && !(1..=MAX_DESIGN_MAX_FUNCTION_LENGTH).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_function_length must be between 1 and \
+                 {MAX_DESIGN_MAX_FUNCTION_LENGTH}"
+            )));
+        }
+        if let Some(max) = design.max_parameters
+            && !(1..=MAX_DESIGN_MAX_PARAMETERS).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_parameters must be between 1 and \
+                 {MAX_DESIGN_MAX_PARAMETERS}"
+            )));
+        }
+        if let Some(max) = design.max_nesting_depth
+            && !(1..=MAX_DESIGN_MAX_NESTING_DEPTH).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_nesting_depth must be between 1 and \
+                 {MAX_DESIGN_MAX_NESTING_DEPTH}"
+            )));
+        }
+        if let Some(max) = design.max_fan_out
+            && !(1..=MAX_DESIGN_MAX_FAN_OUT).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_fan_out must be between 1 and \
+                 {MAX_DESIGN_MAX_FAN_OUT}"
+            )));
+        }
+        if design.enabled_rules.len() > MAX_DESIGN_ENABLED_RULES {
+            return Err(InputError::new(format!(
+                "input.analyze.design.enabled_rules carries {} entries, over the \
+                 {MAX_DESIGN_ENABLED_RULES}-rule cap",
+                design.enabled_rules.len()
+            )));
+        }
+        let mut seen_design_rules = std::collections::HashSet::new();
+        for rule in &design.enabled_rules {
+            if !seen_design_rules.insert(*rule) {
+                return Err(InputError::new(format!(
+                    "input.analyze.design.enabled_rules repeats {:?}",
+                    rule.as_str()
+                )));
+            }
+        }
+        let tests = &analyze.tests;
+        let uses_tests =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Tests);
+        if !uses_tests && !tests.is_default() {
+            return Err(InputError::new(
+                "input.analyze.tests is only valid when input.analyze.families is empty or \
+                 includes tests",
+            ));
+        }
+        if let Some(coverage) = &tests.coverage {
+            validate_coverage_input("coverage", coverage)?;
+        }
+        if let Some(base) = &tests.base_coverage {
+            validate_coverage_input("base_coverage", base)?;
+        }
+        for (name, value) in [
+            ("lines_bp", tests.thresholds.lines_bp),
+            ("functions_bp", tests.thresholds.functions_bp),
+            ("branches_bp", tests.thresholds.branches_bp),
+        ] {
+            if let Some(value) = value
+                && value > 10_000
+            {
+                return Err(InputError::new(format!(
+                    "input.analyze.tests.thresholds.{name} must be between 0 and 10000"
+                )));
+            }
+        }
+        if tests.flaky_tests.len() > MAX_TESTS_FLAKY_TESTS {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.flaky_tests carries {} entries, over the \
+                 {MAX_TESTS_FLAKY_TESTS}-entry cap",
+                tests.flaky_tests.len()
+            )));
+        }
+        for name in &tests.flaky_tests {
+            if name.trim().is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.tests.flaky_tests must not contain empty names",
+                ));
+            }
+            if name.len() > MAX_TESTS_FLAKY_NAME_BYTES {
+                return Err(InputError::new(format!(
+                    "input.analyze.tests.flaky_tests contains a name over \
+                     {MAX_TESTS_FLAKY_NAME_BYTES} bytes"
+                )));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(InputError::new(
+                    "input.analyze.tests.flaky_tests must not contain control characters",
+                ));
+            }
+        }
+        let data_architecture = &analyze.data_architecture;
+        let uses_data_architecture = analyze.families.is_empty()
+            || analyze.families.contains(&AnalyzeFamily::DataArchitecture);
+        if !uses_data_architecture && !data_architecture.is_default() {
+            return Err(InputError::new(
+                "input.analyze.data_architecture is only valid when input.analyze.families is \
+                 empty or includes data_architecture",
+            ));
+        }
+        if data_architecture.applied.len() > MAX_DATA_ARCHITECTURE_APPLIED {
+            return Err(InputError::new(format!(
+                "input.analyze.data_architecture.applied carries {} entries, over the \
+                 {MAX_DATA_ARCHITECTURE_APPLIED}-entry cap",
+                data_architecture.applied.len()
+            )));
+        }
+        let mut seen_applied = std::collections::HashSet::new();
+        for entry in &data_architecture.applied {
+            crate::workspace::validate_path(&entry.path).map_err(|error| {
+                InputError::new(format!(
+                    "input.analyze.data_architecture.applied.path: {error}"
+                ))
+            })?;
+            if !seen_applied.insert(entry.path.as_str()) {
+                return Err(InputError::new(format!(
+                    "input.analyze.data_architecture.applied repeats {:?}",
+                    entry.path
+                )));
+            }
+            let checksum = entry.checksum.trim();
+            if checksum.is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.data_architecture.applied.checksum must not be empty",
+                ));
+            }
+            if checksum.len() > MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES {
+                return Err(InputError::new(format!(
+                    "input.analyze.data_architecture.applied.checksum is over \
+                     {MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES} bytes"
+                )));
+            }
+            if checksum.chars().any(char::is_control) {
+                return Err(InputError::new(
+                    "input.analyze.data_architecture.applied.checksum must not contain control \
+                     characters",
+                ));
+            }
+        }
+        if let Some(changed) = &analyze.changed {
+            if changed.is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.changed must set base_revision or changed_lines",
+                ));
+            }
+            if let Some(base) = &changed.base_revision {
+                if base.trim().is_empty() {
+                    return Err(InputError::new(
+                        "input.analyze.changed.base_revision must not be empty",
+                    ));
+                }
+                if base.len() > MAX_CHANGED_BASE_REVISION_BYTES {
+                    return Err(InputError::new(format!(
+                        "input.analyze.changed.base_revision is over \
+                         {MAX_CHANGED_BASE_REVISION_BYTES} bytes"
+                    )));
+                }
+                if base.chars().any(char::is_control) {
+                    return Err(InputError::new(
+                        "input.analyze.changed.base_revision must not contain control characters",
+                    ));
+                }
+            }
+            if changed.changed_lines.len() > MAX_CHANGED_LINE_RANGES {
+                return Err(InputError::new(format!(
+                    "input.analyze.changed.changed_lines carries {} entries, over the \
+                     {MAX_CHANGED_LINE_RANGES}-range cap",
+                    changed.changed_lines.len()
+                )));
+            }
+            let mut changed_files = std::collections::HashSet::new();
+            for range in &changed.changed_lines {
+                crate::workspace::validate_path(&range.path).map_err(|error| {
+                    InputError::new(format!("input.analyze.changed.changed_lines: {error}"))
+                })?;
+                if range.start_line == 0 {
+                    return Err(InputError::new(
+                        "input.analyze.changed.changed_lines.start_line must be at least 1",
+                    ));
+                }
+                if range.end_line < range.start_line {
+                    return Err(InputError::new(
+                        "input.analyze.changed.changed_lines.end_line must be at least \
+                         start_line",
+                    ));
+                }
+                changed_files.insert(range.path.as_str());
+            }
+            if changed_files.len() > MAX_CHANGED_FILES {
+                return Err(InputError::new(format!(
+                    "input.analyze.changed.changed_lines names {} files, over the \
+                     {MAX_CHANGED_FILES}-file cap",
+                    changed_files.len()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -3877,6 +4490,60 @@ const MAX_IMAGE_REF_BYTES: usize = 512;
 /// The first byte must be alphanumeric, so the reference can never start with `-` and be read as
 /// a flag; the rest is the image grammar (`registry:port/org/name:tag@sha256:…`). This is a bound
 /// on the shape only: whether the image exists is the scan's answer, not the API's.
+/// Validate one caller-supplied coverage input block (`tests.coverage` or
+/// `tests.base_coverage`).
+fn validate_coverage_input(field: &str, input: &CoverageInput) -> Result<(), InputError> {
+    if let Some(report) = &input.report {
+        if input.format.is_none() {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.format is required when report is set"
+            )));
+        }
+        if report.len() > MAX_TESTS_COVERAGE_BYTES {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.report is {} bytes, over the \
+                 {MAX_TESTS_COVERAGE_BYTES}-byte cap",
+                report.len()
+            )));
+        }
+    } else if input.coverage_lines.is_none()
+        && input.coverage_pct.is_none()
+        && input.functions_bp.is_none()
+        && input.branches_bp.is_none()
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field} must set report or coverage_lines/coverage_pct"
+        )));
+    }
+    if let Some(lines) = &input.coverage_lines
+        && lines.covered > lines.total
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field}.coverage_lines.covered must not exceed total"
+        )));
+    }
+    if let Some(pct) = input.coverage_pct
+        && pct > 100
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field}.coverage_pct must be between 0 and 100"
+        )));
+    }
+    for (name, value) in [
+        ("functions_bp", input.functions_bp),
+        ("branches_bp", input.branches_bp),
+    ] {
+        if let Some(value) = value
+            && value > 10_000
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.{name} must be between 0 and 10000"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Bounded relative glob list for one analyze scope field.
 fn validate_analyze_globs(field: &str, globs: &[String]) -> Result<(), InputError> {
     if globs.len() > MAX_ANALYZE_SCOPE_GLOBS {
@@ -6503,6 +7170,7 @@ mod tests {
                     use_default_excludes: Some(false),
                     ..DuplicationOptions::default()
                 },
+                ..AnalyzeSpec::default()
             }),
             ..JobInput::default()
         };
@@ -6700,6 +7368,7 @@ mod tests {
                     min_tokens: Some(50),
                     ..DuplicationOptions::default()
                 },
+                ..AnalyzeSpec::default()
             }),
             ..JobInput::default()
         };

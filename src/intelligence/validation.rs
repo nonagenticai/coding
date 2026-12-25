@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
+use utoipa::ToSchema;
 
 use crate::symbols::{self, Outline};
 use crate::workspace::Tree;
@@ -34,9 +35,9 @@ pub use super::claim_references::{
 /// Schema identifier of a workspace syntax report.
 pub const SYNTAX_SCHEMA: &str = "coding.syntax_validation/1";
 /// Schema identifier of a single snippet report.
-pub const SNIPPET_SCHEMA: &str = "coding.snippet_validation/1";
+pub const SNIPPET_SCHEMA: &str = "coding.snippet_check/1";
 /// Schema identifier of a multi-snippet report.
-pub const SNIPPETS_SCHEMA: &str = "coding.snippet_validation_batch/1";
+pub const SNIPPETS_SCHEMA: &str = "coding.snippet_check_batch/1";
 /// Schema identifier of a reference report.
 pub const REFERENCES_SCHEMA: &str = "coding.references/1";
 /// Schema identifier of a consistency report.
@@ -71,12 +72,40 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "csharp",
 ];
 
-/// One tree-sitter syntax problem with a 1-based line and column.
+/// How a snippet request is checked: an isolated `snippet` (default) or a proposed `file`
+/// replacement for `path` (requires `path` and a workspace `id`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetMode {
+    /// The code is a fragment posted with optional file context (default).
+    #[default]
+    Snippet,
+    /// The code is a proposed replacement for the workspace file at `path`.
+    File,
+}
+
+/// One tri-state check reported in a snippet response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetCheck {
+    /// Stable check id (`syntax`, `import_binding`).
+    pub id: String,
+    /// `computed`, `unverified` or `not_computed`.
+    pub status: String,
+    /// Why a check abstained or was not computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One validation issue: a tree-sitter syntax problem or a check-level finding.
+///
+/// Syntax issues carry `kind` (`error`/`missing`), `node_kind`, `end_line`, `end_column` and
+/// `message`; check issues fill them as severity/rule/position/message and add `rule`,
+/// `severity`, `path`, `name` and the rule-specific fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxIssue {
-    /// `error` or `missing`.
+    /// `error` or `missing` for a syntax issue.
     pub kind: String,
-    /// The tree-sitter node kind that is erroneous or missing.
+    /// The tree-sitter node kind that is erroneous or missing; the rule id for a check issue.
     pub node_kind: String,
     /// 1-based start line.
     pub line: u32,
@@ -88,6 +117,115 @@ pub struct SyntaxIssue {
     pub end_column: u32,
     /// Bounded human-readable description.
     pub message: String,
+    /// Stable check rule id (e.g. `unresolved_import`) for a check issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// `error` or `warning` for a check issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Workspace-relative file the issue belongs to, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Referenced name or import label for a check issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Reference kind for a reference issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_kind: Option<String>,
+    /// Imported module for an import issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// Nearest-name suggestion for an unresolved reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    /// Ranked nearest-name suggestions for an unresolved reference (at most 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    /// Symbol name of a breaking-call-site issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Why a symbol breaks callers: `removed` or `signature_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Graph edge confidence for a breaking call site (`resolved`/`syntactic`/`candidate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+}
+
+/// One symbol listed in a snippet file-mode diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolSummary {
+    /// Symbol name.
+    pub name: String,
+    /// Outline symbol kind.
+    pub kind: String,
+    /// Enclosing class/module, when the symbol is nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Workspace-relative path.
+    pub path: String,
+    /// 1-based definition line.
+    pub start_line: u32,
+    /// One-line signature from the outline (truncated at 200 bytes).
+    pub signature: String,
+}
+
+/// One symbol present in both the current file and the snippet but changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedSymbol {
+    /// Symbol name.
+    pub name: String,
+    /// Outline symbol kind.
+    pub kind: String,
+    /// Enclosing class/module, when nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Workspace-relative path.
+    pub path: String,
+    /// 1-based definition line in the current file.
+    pub before_line: u32,
+    /// 1-based definition line in the snippet.
+    pub after_line: u32,
+    /// True when the parsed parameter/return tokens differ.
+    pub signature_changed: bool,
+    /// `changed`, `unchanged` or `unverified`.
+    pub signature_status: String,
+    /// True when the body lines differ (a flag, not an issue).
+    pub body_changed: bool,
+    /// Full current signature line (bounded), not the truncated outline signature.
+    pub before_signature: String,
+    /// Full snippet signature line (bounded).
+    pub after_signature: String,
+}
+
+/// Symbol diff between the current workspace file and a `mode: "file"` snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolDiff {
+    /// Target workspace-relative path.
+    pub path: String,
+    /// Symbols only in the snippet.
+    pub added: Vec<SymbolSummary>,
+    /// Symbols only in the current file.
+    pub removed: Vec<SymbolSummary>,
+    /// Symbols in both whose signature or body differs (or signature is unverified).
+    pub changed: Vec<ChangedSymbol>,
+    /// Symbols present in both with unchanged signature and body.
+    pub unchanged: u64,
+}
+
+/// Pointer from the read-only file-mode check to the job path that runs tests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestExecutionHint {
+    /// Job kind to submit: `evaluate`.
+    pub job_kind: String,
+    /// Route that submits the job.
+    pub route: String,
+    /// Field carrying the proposed file edit: `evaluate.changes`.
+    pub changes: String,
+    /// Evaluation kind that runs tests: `test`.
+    pub kind: String,
+    /// Human-readable statement of the execution boundary.
+    pub note: String,
 }
 
 /// The result of validating one file, symbol span or snippet.
@@ -139,12 +277,22 @@ pub struct SyntaxReport {
     /// Why import binding or execution was not computed (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_computed_reason: Option<String>,
-    /// Combined tri-state verdict for a snippet: `valid`, `invalid` or `not_computed` (additive).
+    /// Combined tri-state verdict for a snippet: `valid`, `issues`, `unverified` or `not_computed`
+    /// (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
+    /// Per-check tri-state statuses for a snippet report (additive; empty for syntax reports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<SnippetCheck>,
     /// Execution is Pod-only; static validation reports it as `not_computed` (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionStatus>,
+    /// Symbol diff for `mode: "file"` checks (additive; absent in snippet mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_diff: Option<SymbolDiff>,
+    /// Test-execution path for `mode: "file"` checks (additive; absent in snippet mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_execution: Option<TestExecutionHint>,
     /// Content digest of the report without this field.
     pub digest: String,
 }
@@ -193,7 +341,10 @@ pub fn validate_workspace_path(
         import_resolution: None,
         not_computed_reason: None,
         verdict: None,
+        checks: Vec::new(),
         execution: None,
+        symbol_diff: None,
+        test_execution: None,
         digest: String::new(),
     };
     let Some(file) = tree.get(path) else {
@@ -304,7 +455,7 @@ pub fn validate_workspace_path(
 /// with `valid: false` and its own status, never as a pass.
 #[must_use]
 pub fn validate_snippet(language: &str, code: &str) -> SyntaxReport {
-    validate_snippet_with_tree(language, code, None)
+    validate_snippet_with_context(Some(language), code, None, None)
 }
 
 /// Validate one snippet and, when a workspace tree is supplied, classify its Python imports
@@ -312,75 +463,363 @@ pub fn validate_snippet(language: &str, code: &str) -> SyntaxReport {
 /// reported `not_computed`.
 #[must_use]
 pub fn validate_snippet_with_tree(language: &str, code: &str, tree: Option<&Tree>) -> SyntaxReport {
+    validate_snippet_with_context(Some(language), code, tree, None)
+}
+
+/// Validate one snippet in the context of the workspace file it is for.
+///
+/// When `language` is omitted it is inferred from the `path` extension. `path` also gives
+/// relative Python imports their package context. Execution is never run here and is reported
+/// `not_computed`.
+#[must_use]
+pub fn validate_snippet_with_context(
+    language: Option<&str>,
+    code: &str,
+    tree: Option<&Tree>,
+    path: Option<&str>,
+) -> SyntaxReport {
+    let resolved = language
+        .map(str::to_owned)
+        .or_else(|| path.and_then(path_language))
+        .unwrap_or_default();
+    validate_snippet_with_mode(&resolved, code, tree, path, SnippetMode::Snippet)
+}
+
+/// Validate one snippet with an explicit check mode (`snippet` or `file`).
+///
+/// `mode` selects the severity of unresolved references (`warning` in `snippet` mode, `error`
+/// in `file` mode) and enables the file comparison checks in `file` mode.
+#[must_use]
+pub fn validate_snippet_with_mode(
+    language: &str,
+    code: &str,
+    tree: Option<&Tree>,
+    path: Option<&str>,
+    mode: SnippetMode,
+) -> SyntaxReport {
     let mut report = validate_snippet_syntax(language, code);
-    apply_snippet_binding(&mut report, language, code, tree);
+    report.file = path.map(str::to_owned);
+    apply_snippet_checks(&mut report, language, code, tree, path, mode);
     if let Ok(digest) = digest_value(&report) {
         report.digest = digest;
     }
     report
 }
 
-fn apply_snippet_binding(
+/// Resolve the language for a snippet request: an explicit language wins; otherwise the path
+/// extension decides.
+///
+/// # Errors
+///
+/// A message naming the missing or uninferable language; the route renders it as a typed `400`.
+pub fn resolve_snippet_language(
+    language: Option<&str>,
+    path: Option<&str>,
+) -> Result<String, String> {
+    if let Some(language) = language {
+        return Ok(language.to_owned());
+    }
+    if let Some(path) = path {
+        return path_language(path).ok_or_else(|| {
+            format!("cannot infer snippet language from path {path:?}; pass language explicitly")
+        });
+    }
+    Err("language is required when path is not set".to_owned())
+}
+
+#[allow(clippy::too_many_lines, clippy::if_not_else)] // reason: one snippet check pipeline with explicit statuses.
+fn apply_snippet_checks(
     report: &mut SyntaxReport,
     language: &str,
     code: &str,
     tree: Option<&Tree>,
+    path: Option<&str>,
+    mode: SnippetMode,
 ) {
+    let syntax_computed = report.parsed;
+    if syntax_computed {
+        report.checks.push(SnippetCheck {
+            id: "syntax".to_owned(),
+            status: "computed".to_owned(),
+            reason: None,
+        });
+    } else {
+        let reason = match report.status.as_str() {
+            "input_too_large" => "snippet exceeds the size cap; nothing was checked",
+            "empty" => "empty snippet; nothing was checked",
+            _ => "language has no parser",
+        }
+        .to_owned();
+        report.checks.push(SnippetCheck {
+            id: "syntax".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
+        });
+    }
     let python = snippet_binding::is_python_language(language)
         || report.language.as_deref() == Some("python");
     if !python {
-        report.import_resolution = Some("not_computed".to_owned());
-        report.not_computed_reason = Some(format!(
+        let reason = format!(
             "import classification is implemented for Python only; {language} was not checked"
-        ));
-        report.verdict = Some(match report.status.as_str() {
-            "parse_error" | "empty" | "input_too_large" => "invalid".to_owned(),
-            _ => "not_computed".to_owned(),
+        );
+        report.import_resolution = Some("not_computed".to_owned());
+        report.not_computed_reason = Some(reason.clone());
+        report.checks.push(SnippetCheck {
+            id: "import_binding".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
+        });
+    } else {
+        report.execution = Some(ExecutionStatus {
+            status: "not_computed".to_owned(),
+            reason: "execution is Pod-only and is not run by static validation".to_owned(),
+            executed: false,
+        });
+        let not_computed_reason = match report.status.as_str() {
+            "parse_error" => Some(
+                "syntax error: imports cannot be read from code that does not parse".to_owned(),
+            ),
+            "empty" => Some("empty snippet; nothing was checked".to_owned()),
+            "input_too_large" => {
+                Some("snippet exceeds the size cap; nothing was checked".to_owned())
+            }
+            "unsupported_language" => {
+                Some("language has no parser; imports were not checked".to_owned())
+            }
+            _ => None,
+        };
+        if let Some(reason) = not_computed_reason {
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason = Some(reason.clone());
+            report.checks.push(SnippetCheck {
+                id: "import_binding".to_owned(),
+                status: "not_computed".to_owned(),
+                reason: Some(reason),
+            });
+        } else if report.status == "valid" {
+            let analysis = snippet_binding::analyze_python_imports(code, tree, path);
+            for check in &analysis.imports {
+                if check.guarded {
+                    continue;
+                }
+                let failed = check.status == "unresolved"
+                    || check.symbol_status.as_deref() == Some("missing");
+                if failed {
+                    let label = match &check.name {
+                        Some(name) => format!("{}.{name}", check.module),
+                        None => check.module.clone(),
+                    };
+                    report.issues.push(SyntaxIssue {
+                        kind: "error".to_owned(),
+                        node_kind: "unresolved_import".to_owned(),
+                        line: check.line,
+                        column: 1,
+                        end_line: check.line,
+                        end_column: 1,
+                        message: format!("import {label} is unresolved in the workspace"),
+                        rule: Some("unresolved_import".to_owned()),
+                        severity: Some("error".to_owned()),
+                        path: path.map(str::to_owned),
+                        name: Some(label),
+                        reference_kind: None,
+                        module: Some(check.module.clone()),
+                        suggestion: None,
+                        suggestions: Vec::new(),
+                        symbol: None,
+                        reason: None,
+                        confidence: None,
+                    });
+                }
+            }
+            report.imports = analysis.imports;
+            report.unresolved_imports = analysis.unresolved_imports;
+            report.import_resolution = Some(analysis.import_resolution.clone());
+            report.not_computed_reason = analysis.not_computed_reason.clone();
+            let import_check = if analysis.import_resolution == "workspace" {
+                if analysis.verdict == "not_computed" {
+                    SnippetCheck {
+                        id: "import_binding".to_owned(),
+                        status: "unverified".to_owned(),
+                        reason: analysis
+                            .not_computed_reason
+                            .clone()
+                            .or_else(|| Some("some imports could not be checked".to_owned())),
+                    }
+                } else {
+                    SnippetCheck {
+                        id: "import_binding".to_owned(),
+                        status: "computed".to_owned(),
+                        reason: None,
+                    }
+                }
+            } else {
+                SnippetCheck {
+                    id: "import_binding".to_owned(),
+                    status: "not_computed".to_owned(),
+                    reason: analysis.not_computed_reason.clone(),
+                }
+            };
+            report.checks.push(import_check);
+        } else {
+            let status = report.status.clone();
+            let reason =
+                format!("syntax status {status} was not recognised; imports were not checked");
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason = Some(reason.clone());
+            report.checks.push(SnippetCheck {
+                id: "import_binding".to_owned(),
+                status: "not_computed".to_owned(),
+                reason: Some(reason),
+            });
+        }
+    }
+    apply_reference_check(report, language, code, tree, path, mode);
+    if mode == SnippetMode::File {
+        apply_file_checks(report, language, code, tree, path);
+    }
+    let verdict = snippet_verdict(&report.issues, &report.checks);
+    report.verdict = Some(verdict);
+}
+
+fn apply_file_checks(
+    report: &mut SyntaxReport,
+    language: &str,
+    code: &str,
+    tree: Option<&Tree>,
+    path: Option<&str>,
+) {
+    let (Some(tree), Some(path)) = (tree, path) else {
+        let reason = "file mode requires a workspace and path".to_owned();
+        report.checks.push(SnippetCheck {
+            id: "symbol_diff".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason.clone()),
+        });
+        report.checks.push(SnippetCheck {
+            id: "breaking_call_sites".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
+        });
+        return;
+    };
+    if report.status != "valid" {
+        let reason = format!(
+            "snippet status {} was not valid; file comparison was not computed",
+            report.status
+        );
+        report.checks.push(SnippetCheck {
+            id: "symbol_diff".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason.clone()),
+        });
+        report.checks.push(SnippetCheck {
+            id: "breaking_call_sites".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
         });
         return;
     }
-    report.execution = Some(ExecutionStatus {
-        status: "not_computed".to_owned(),
-        reason: "execution is Pod-only and is not run by static validation".to_owned(),
-        executed: false,
-    });
-    match report.status.as_str() {
-        "parse_error" => {
-            report.import_resolution = Some("not_computed".to_owned());
-            report.not_computed_reason = Some(
-                "syntax error: imports cannot be read from code that does not parse".to_owned(),
-            );
-            report.verdict = Some("invalid".to_owned());
-        }
-        "empty" => {
-            report.import_resolution = Some("not_computed".to_owned());
-            report.not_computed_reason = Some("empty snippet; nothing was checked".to_owned());
-            report.verdict = Some("invalid".to_owned());
-        }
-        "input_too_large" => {
-            report.import_resolution = Some("not_computed".to_owned());
-            report.not_computed_reason =
-                Some("snippet exceeds the size cap; nothing was checked".to_owned());
-            report.verdict = Some("not_computed".to_owned());
-        }
-        "unsupported_language" => {
-            report.import_resolution = Some("not_computed".to_owned());
-            report.not_computed_reason =
-                Some("language has no parser; imports were not checked".to_owned());
-            report.verdict = Some("not_computed".to_owned());
-        }
-        "valid" => {
-            let analysis = snippet_binding::analyze_python_imports(code, tree, None);
-            report.imports = analysis.imports;
-            report.unresolved_imports = analysis.unresolved_imports;
-            report.import_resolution = Some(analysis.import_resolution);
-            report.not_computed_reason = analysis.not_computed_reason;
-            report.verdict = Some(analysis.verdict);
-        }
-        _ => {
-            report.verdict = Some("not_computed".to_owned());
-        }
+    let outcome = super::snippet_file::check_file_mode(language, code, tree, path);
+    report.symbol_diff = Some(outcome.symbol_diff);
+    report.test_execution = Some(outcome.test_execution);
+    report.issues.extend(outcome.issues);
+    if outcome.truncated {
+        report.truncated = true;
+        report.issues_truncated = true;
     }
+    report.checks.push(SnippetCheck {
+        id: "symbol_diff".to_owned(),
+        status: outcome.symbol_diff_status,
+        reason: outcome.symbol_diff_reason,
+    });
+    report.checks.push(SnippetCheck {
+        id: "breaking_call_sites".to_owned(),
+        status: outcome.breaking_status,
+        reason: outcome.breaking_reason,
+    });
+}
+
+fn apply_reference_check(
+    report: &mut SyntaxReport,
+    language: &str,
+    code: &str,
+    tree: Option<&Tree>,
+    path: Option<&str>,
+    mode: SnippetMode,
+) {
+    let canonical = report
+        .language
+        .clone()
+        .unwrap_or_else(|| language.trim().to_ascii_lowercase());
+    let python = snippet_binding::is_python_language(language) || canonical == "python";
+    if !python {
+        report.checks.push(SnippetCheck {
+            id: "references".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(format!("no reference resolver for {canonical}")),
+        });
+        return;
+    }
+    let not_computed_reason = match report.status.as_str() {
+        "parse_error" => {
+            Some("syntax error: references cannot be read from code that does not parse")
+        }
+        "empty" => Some("empty snippet; nothing was checked"),
+        "input_too_large" => Some("snippet exceeds the size cap; nothing was checked"),
+        "unsupported_language" => Some("language has no parser; references were not checked"),
+        _ => None,
+    };
+    if let Some(reason) = not_computed_reason {
+        report.checks.push(SnippetCheck {
+            id: "references".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason.to_owned()),
+        });
+        return;
+    }
+    if report.status != "valid" {
+        let status = report.status.clone();
+        report.checks.push(SnippetCheck {
+            id: "references".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(format!(
+                "syntax status {status} was not recognised; references were not checked"
+            )),
+        });
+        return;
+    }
+    let Some(tree) = tree else {
+        report.checks.push(SnippetCheck {
+            id: "references".to_owned(),
+            status: "unverified".to_owned(),
+            reason: Some("no workspace supplied; workspace references were not checked".to_owned()),
+        });
+        return;
+    };
+    let outcome = super::snippet_references::check_python_references(code, tree, path, mode);
+    report.issues.extend(outcome.issues);
+    if outcome.truncated {
+        report.truncated = true;
+        report.issues_truncated = true;
+    }
+    report.checks.push(SnippetCheck {
+        id: "references".to_owned(),
+        status: outcome.status,
+        reason: outcome.reason,
+    });
+}
+
+fn snippet_verdict(issues: &[SyntaxIssue], checks: &[SnippetCheck]) -> String {
+    if !issues.is_empty() {
+        return "issues".to_owned();
+    }
+    if checks.iter().all(|check| check.status == "computed") {
+        return "valid".to_owned();
+    }
+    if checks.iter().any(|check| check.status == "computed") {
+        return "unverified".to_owned();
+    }
+    "not_computed".to_owned()
 }
 
 fn validate_snippet_syntax(language: &str, code: &str) -> SyntaxReport {
@@ -406,7 +845,10 @@ fn validate_snippet_syntax(language: &str, code: &str) -> SyntaxReport {
         import_resolution: None,
         not_computed_reason: None,
         verdict: None,
+        checks: Vec::new(),
         execution: None,
+        symbol_diff: None,
+        test_execution: None,
         digest: String::new(),
     };
     if code.len() > MAX_SNIPPET_BYTES {
@@ -446,10 +888,18 @@ pub struct SnippetItem {
     /// Optional label echoed in the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Language name (one of [`SUPPORTED_LANGUAGES`] or an alias).
-    pub language: String,
+    /// Language name (one of [`SUPPORTED_LANGUAGES`] or an alias); inferred from `path` when
+    /// omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Source text to parse; bounded by [`MAX_SNIPPET_BYTES`].
     pub code: String,
+    /// Optional workspace-relative path of the file the snippet is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional check mode (`snippet` or `file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SnippetMode>,
 }
 
 /// One named snippet validation result.
@@ -500,23 +950,39 @@ pub fn validate_snippets_with_tree(
     }
     if items.len() > MAX_SNIPPETS {
         return Err(format!(
-            "snippets carries {} items; at most {MAX_SNIPPETS} are accepted",
+            "snippets carries {} items; the cap is {MAX_SNIPPETS} items",
             items.len()
         ));
     }
     let total: usize = items.iter().map(|item| item.code.len()).sum();
     if total > MAX_SNIPPET_BATCH_BYTES {
         return Err(format!(
-            "snippets carry {total} bytes; at most {MAX_SNIPPET_BATCH_BYTES} are accepted"
+            "snippets carry {total} bytes; the cap is {MAX_SNIPPET_BATCH_BYTES} bytes (512 KiB)"
         ));
     }
-    let results: Vec<NamedSnippetReport> = items
+    if let Some(over) = items
         .iter()
-        .map(|item| NamedSnippetReport {
+        .find(|item| item.code.len() > MAX_SNIPPET_BYTES)
+    {
+        return Err(format!(
+            "snippet is {} bytes; the cap is {MAX_SNIPPET_BYTES} bytes (256 KiB)",
+            over.code.len()
+        ));
+    }
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let language = resolve_snippet_language(item.language.as_deref(), item.path.as_deref())?;
+        results.push(NamedSnippetReport {
             name: item.name.clone(),
-            report: validate_snippet_with_tree(&item.language, &item.code, tree),
-        })
-        .collect();
+            report: validate_snippet_with_mode(
+                &language,
+                &item.code,
+                tree,
+                item.path.as_deref(),
+                item.mode.unwrap_or_default(),
+            ),
+        });
+    }
     let all_valid = results.iter().all(|item| item.report.valid);
     let truncated = results.iter().any(|item| item.report.truncated);
     let mut report = SnippetsReport {
@@ -1187,6 +1653,17 @@ fn parse_issues(
                         .unwrap_or(u32::MAX)
                         .saturating_add(1),
                     message,
+                    rule: None,
+                    severity: None,
+                    path: None,
+                    name: None,
+                    reference_kind: None,
+                    module: None,
+                    suggestion: None,
+                    suggestions: Vec::new(),
+                    symbol: None,
+                    reason: None,
+                    confidence: None,
                 });
             } else {
                 truncated = true;
@@ -1212,6 +1689,17 @@ fn parse_issues(
             end_line: 1u32.saturating_add(line_offset),
             end_column: 1,
             message: "syntax error".to_owned(),
+            rule: None,
+            severity: None,
+            path: None,
+            name: None,
+            reference_kind: None,
+            module: None,
+            suggestion: None,
+            suggestions: Vec::new(),
+            symbol: None,
+            reason: None,
+            confidence: None,
         });
         truncated = false;
     }
@@ -1460,13 +1948,17 @@ mod tests {
         let items = vec![
             SnippetItem {
                 name: Some("good".to_owned()),
-                language: "go".to_owned(),
+                language: Some("go".to_owned()),
                 code: "package main\n\nfunc main() {}\n".to_owned(),
+                path: None,
+                mode: None,
             },
             SnippetItem {
                 name: Some("bad".to_owned()),
-                language: "go".to_owned(),
+                language: Some("go".to_owned()),
                 code: "package main\n\nfunc main( {\n".to_owned(),
+                path: None,
+                mode: None,
             },
         ];
         let report = validate_snippets(&items).expect("batch");
@@ -1478,8 +1970,10 @@ mod tests {
         let too_many: Vec<SnippetItem> = (0..=MAX_SNIPPETS)
             .map(|_| SnippetItem {
                 name: None,
-                language: "rust".to_owned(),
+                language: Some("rust".to_owned()),
                 code: "fn f() {}".to_owned(),
+                path: None,
+                mode: None,
             })
             .collect();
         assert!(validate_snippets(&too_many).is_err());

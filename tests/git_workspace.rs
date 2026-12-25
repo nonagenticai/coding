@@ -772,7 +772,8 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "protected: {protected}");
-    assert_eq!(protected["error"]["code"], "github_permission_denied");
+    assert_eq!(protected["error"]["code"], "protected_branch");
+    assert_eq!(protected["error"]["details"]["reason"], "protected_branch");
     let before = requests.lock().expect("requests").len();
     let (status, not_allowed) = post_json_at(
         &state,

@@ -6,6 +6,12 @@ import { apiErrorFrom } from '$lib/api/errors';
 import { pageUpstream } from '$lib/server/proxy';
 import type { CookieJar } from '$lib/server/session';
 import {
+	deriveCleanCodeSummary,
+	type CleanCodeInsightsData,
+	type CleanCodeJobInfo,
+	type CleanCodeRow,
+} from './clean-code';
+import {
 	CONTRACT_JOB_PAGE_LIMIT,
 	MAX_CONTRACT_JOB_PAGES,
 	countUnattachedContractJobs,
@@ -252,5 +258,211 @@ export async function loadProjectInsights(
 			}
 			return contractsInfo ? { ...core, contracts, contractsInfo } : { ...core, contracts };
 		}),
+	};
+}
+
+// ── Clean-code insights (analyze job results → coding.clean_code/1 summary) ───────────────────
+
+interface AnalyzeJobScan {
+	jobs: Record<string, unknown>[];
+	error: string | null;
+	truncated: boolean;
+	pages: number;
+	scanned: number;
+}
+
+const ANALYZE_JOB_PAGE_LIMIT = 200;
+
+function keepWorkspaceJob(job: unknown, workspaceIds: ReadonlySet<string>): job is Record<string, unknown> {
+	if (!isRecord(job)) return false;
+	const workspaceId = typeof job.workspace_id === 'string' ? job.workspace_id.trim() : '';
+	return workspaceId !== '' && workspaceIds.has(workspaceId);
+}
+
+/**
+ * Walk the tenant's analyze jobs (oldest-first keyset cursor) to the tail, bounded by the same
+ * page cap as the contract scan. Hitting the cap with a cursor pending is reported as `truncated`.
+ */
+async function loadAnalyzeJobs(
+	gate: Gate,
+	cookies: CookieJar,
+	url: URL,
+	workspaceIds: ReadonlySet<string>,
+): Promise<AnalyzeJobScan> {
+	const jobs: Record<string, unknown>[] = [];
+	const seenCursors = new Set<string>();
+	let after: string | undefined;
+	let pages = 0;
+	let scanned = 0;
+	for (let page = 0; page < MAX_CONTRACT_JOB_PAGES; page += 1) {
+		const body: Record<string, unknown> = { kind: 'analyze', limit: ANALYZE_JOB_PAGE_LIMIT };
+		if (after) body.after = after;
+		const res = await gate(() =>
+			pageUpstream<{ jobs?: unknown[]; next?: unknown }>(cookies, url, '/api/jobs/list', {
+				json: body,
+			}),
+		);
+		if (!res.ok) {
+			return { jobs, error: apiErrorFrom(res.status, res.data).message, truncated: false, pages, scanned };
+		}
+		const data = res.data;
+		if (data === null || data === undefined) {
+			return {
+				jobs,
+				error: 'The service returned an empty response.',
+				truncated: false,
+				pages,
+				scanned,
+			};
+		}
+		pages += 1;
+		if (Array.isArray(data.jobs)) {
+			scanned += data.jobs.length;
+			for (const job of data.jobs) if (keepWorkspaceJob(job, workspaceIds)) jobs.push(job);
+		}
+		const next = typeof data.next === 'string' && data.next.length > 0 ? data.next : null;
+		if (!next) return { jobs, error: null, truncated: false, pages, scanned };
+		if (seenCursors.has(next)) return { jobs, error: null, truncated: true, pages, scanned };
+		seenCursors.add(next);
+		after = next;
+	}
+	return { jobs, error: null, truncated: true, pages, scanned };
+}
+
+function jobTime(job: Record<string, unknown>): number {
+	const timings = isRecord(job.timings) ? job.timings : null;
+	for (const key of ['finished_at', 'started_at', 'queued_at']) {
+		const value = timings && typeof timings[key] === 'string' ? (timings[key] as string) : '';
+		const parsed = Date.parse(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return Number.NEGATIVE_INFINITY;
+}
+
+/** Pick the latest analyze job for one workspace: timestamp first, then id (list is id-ascending). */
+function selectLatestAnalyzeJob(
+	jobs: Record<string, unknown>[],
+	workspaceId: string,
+): Record<string, unknown> | null {
+	let best: Record<string, unknown> | null = null;
+	for (const job of jobs) {
+		if (typeof job.workspace_id !== 'string' || job.workspace_id.trim() !== workspaceId) continue;
+		if (!best) {
+			best = job;
+			continue;
+		}
+		const nextTime = jobTime(job);
+		const bestTime = jobTime(best);
+		if (nextTime > bestTime) {
+			best = job;
+			continue;
+		}
+		if (nextTime === bestTime) {
+			const nextId = typeof job.id === 'string' ? job.id : '';
+			const bestId = typeof best.id === 'string' ? best.id : '';
+			if (nextId > bestId) best = job;
+		}
+	}
+	return best;
+}
+
+function jobInfoFrom(raw: Record<string, unknown>): CleanCodeJobInfo | null {
+	const id = typeof raw.id === 'string' ? raw.id : '';
+	if (!id) return null;
+	const error = isRecord(raw.error) ? raw.error : null;
+	const timings = isRecord(raw.timings) ? raw.timings : null;
+	return {
+		id,
+		status: typeof raw.status === 'string' ? raw.status : 'unknown',
+		error: error && typeof error.message === 'string' ? error.message : null,
+		error_code: error && typeof error.code === 'string' ? error.code : null,
+		queued_at: timings && typeof timings.queued_at === 'string' ? timings.queued_at : null,
+		finished_at: timings && typeof timings.finished_at === 'string' ? timings.finished_at : null,
+	};
+}
+
+async function loadCleanCodeRow(
+	gate: Gate,
+	cookies: CookieJar,
+	url: URL,
+	repo: RepoRef,
+	jobs: Record<string, unknown>[],
+): Promise<CleanCodeRow> {
+	const latest = selectLatestAnalyzeJob(jobs, repo.workspace_id.trim());
+	const listed = latest ? jobInfoFrom(latest) : null;
+	if (!listed) {
+		return {
+			repo: repo.name,
+			workspace_id: repo.workspace_id,
+			job: null,
+			error: null,
+			summary: null,
+		};
+	}
+	const detailRes = await gate(() =>
+		pageUpstream<unknown>(cookies, url, `/api/jobs/${encodeURIComponent(listed.id)}`, {}),
+	);
+	if (!detailRes.ok || !isRecord(detailRes.data)) {
+		const error = detailRes.ok
+			? 'The service returned an empty job response.'
+			: apiErrorFrom(detailRes.status, detailRes.data).message;
+		return { repo: repo.name, workspace_id: repo.workspace_id, job: listed, error, summary: null };
+	}
+	const detail = detailRes.data;
+	const job = jobInfoFrom(detail) ?? listed;
+	const result = isRecord(detail.result) ? detail.result : null;
+	const summary = result ? deriveCleanCodeSummary(result) : null;
+	let error: string | null = null;
+	if (!summary) {
+		if (job.status === 'failed') {
+			error = job.error ?? 'The analyze job failed without an error message.';
+		} else if (job.status === 'succeeded') {
+			error = 'The analyze job completed without an analysis result.';
+		}
+	}
+	return { repo: repo.name, workspace_id: repo.workspace_id, job, error, summary };
+}
+
+/**
+ * Load the consolidated clean-code summary for each repository from its latest analyze job result.
+ * The job list omits results, so the selected job for each workspace is read by id; no state is
+ * stored and an absent aspect is rendered not-run by the summary itself.
+ */
+export async function loadCleanCodeInsights(
+	cookies: CookieJar,
+	url: URL,
+	repos: RepoRef[],
+	concurrency = 8,
+): Promise<CleanCodeInsightsData> {
+	if (repos.length === 0) return { rows: [] };
+	const gate = createGate(Math.max(1, concurrency));
+	const workspaceIds = new Set(repos.map((repo) => repo.workspace_id.trim()));
+	const scan = await loadAnalyzeJobs(gate, cookies, url, workspaceIds);
+	if (scan.error) {
+		return {
+			rows: repos.map((repo) => ({
+				repo: repo.name,
+				workspace_id: repo.workspace_id,
+				job: null,
+				error: scan.error,
+				summary: null,
+			})),
+			scan: {
+				truncated: scan.truncated,
+				pages: scan.pages,
+				scanned: scan.scanned,
+				max_pages: MAX_CONTRACT_JOB_PAGES,
+			},
+		};
+	}
+	const rows = await Promise.all(repos.map((repo) => loadCleanCodeRow(gate, cookies, url, repo, scan.jobs)));
+	return {
+		rows,
+		scan: {
+			truncated: scan.truncated,
+			pages: scan.pages,
+			scanned: scan.scanned,
+			max_pages: MAX_CONTRACT_JOB_PAGES,
+		},
 	};
 }

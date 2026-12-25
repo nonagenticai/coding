@@ -1,0 +1,37 @@
+%% coding system context — docs/plans/clean-code/ARCHITECTURE.md §1, §3.1
+%% Callers reach one tenant-scoped coding service through REST, MCP, CLI, the web console and
+%% conveyor/CI. The service runs deterministic analysis in a worker-side Pod; nothing in the
+%% snippet validation route executes submitted code. Analysis inputs the Pod cannot fetch
+%% (changed lines, coverage report, applied manifest, flaky list) are supplied in the job request.
+flowchart LR
+  subgraph CH["Callers (same licence token, shared workspace)"]
+    REST["REST API clients"]:::v1
+    MCP["MCP - stdio coding-mcp / HTTP /mcp"]:::v1
+    WEB["Web console - coding.nonagentic.ai"]:::v1
+    CONV["conveyor / CI - coding actions"]:::v1
+  end
+  subgraph COD["coding - one Rust crate"]
+    SERVE["coding serve - REST + MCP + action catalog"]:::v1
+    VAL["validation routes - snippet / references / analysis"]:::v2
+    WORKER["coding worker - queue consumer"]:::v1
+    RUNNER["coding-runner - in-Pod executor"]:::v2
+  end
+  subgraph DATA["State"]
+    PG["PostgreSQL - tenant-scoped workspaces, jobs, MCP pointers"]:::ext
+    GH["GitHub - gateway, PRs, branches, CI"]:::ext
+    K8S["Kata Job per job"]:::ext
+  end
+  REST --> SERVE
+  MCP --> SERVE
+  WEB --> SERVE
+  CONV --> SERVE
+  SERVE --> VAL
+  SERVE --> PG
+  SERVE --> WORKER
+  WORKER --> K8S
+  K8S --> RUNNER
+  RUNNER --> GH
+  SERVE --> GH
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#ffffff,stroke:#8aa596,stroke-dasharray:5 3,color:#1f2a24
+  classDef ext fill:#f4f1f8,stroke:#b9acce,color:#1f2a24

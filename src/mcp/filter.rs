@@ -9,8 +9,8 @@
 //! * `fixed` — only the fixed tools from `tools::definitions()`;
 //! * a comma-separated list of `fixed` and/or action-group names (`execution`, `analysis`,
 //!   `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`,
-//!   `packages`, `annotations`, `projects`) — the fixed tools when `fixed` is named, plus the
-//!   generated tools of the named groups.
+//!   `packages`, `annotations`, `projects`, `dev_env`) — the fixed tools when `fixed` is named,
+//!   plus the generated tools of the named groups.
 //!
 //! An unknown token is an error, never silently ignored: `coding serve` refuses to start on a
 //! bad `CODING_MCP_TOOLS`, the stdio adapter refuses the connection, and an HTTP request with a

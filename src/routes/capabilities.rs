@@ -472,6 +472,10 @@ const SCHEMAS: &[&str] = &[
     "coding.diagram/1",
     "coding.traceability/1",
     "coding.impact/1",
+    "coding.documentation/1",
+    "coding.design/1",
+    "coding.tests/1",
+    "coding.data_architecture/1",
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
@@ -479,8 +483,8 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/6",
     "coding.contracts/1",
     "coding.syntax_validation/1",
-    "coding.snippet_validation/1",
-    "coding.snippet_validation_batch/1",
+    "coding.snippet_check/1",
+    "coding.snippet_check_batch/1",
     "coding.references/1",
     "coding.consistency/1",
     "coding.file_reference/1",
@@ -718,6 +722,114 @@ const FINDINGS_CAPS: &[LimitCapability] = &[
     },
 ];
 
+const DOCUMENTATION_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_file_metrics",
+        value: 100,
+        unit: "files",
+        description: "Maximum per-file coverage rows returned.",
+    },
+];
+
+const DESIGN_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_suppression_rows",
+        value: 200,
+        unit: "rows",
+        description: "Maximum per-file suppression inventory rows returned.",
+    },
+];
+
+const TESTS_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_coverage_report_bytes",
+        value: 33_554_432,
+        unit: "bytes",
+        description: "Maximum caller-supplied coverage report text (32 MiB).",
+    },
+];
+
+const DATA_ARCHITECTURE_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_applied_entries",
+        value: 10_000,
+        unit: "entries",
+        description: "Maximum applied-migration manifest entries accepted.",
+    },
+];
+
 const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "structure",
@@ -772,6 +884,46 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
         supported_ecosystems: HUNTS_ECOSYSTEMS,
         thresholds: &[],
         caps: FINDINGS_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "documentation",
+        description: "Public-symbol doc coverage, missing docs, TODO/commented-code inventories, \
+                      heuristic stale references, broken relative links and docs-sync when a \
+                      changed basis is supplied.",
+        result_key: "documentation",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DOCUMENTATION_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "design",
+        description: "Function length, parameter count, nesting depth, boolean-flag parameters, \
+                      wildcard imports, typing hygiene, suppression inventory and recomputed \
+                      graph facts (cycles, dead code, architecture rules, fan-out).",
+        result_key: "design",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DESIGN_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "tests",
+        description: "Tri-state coverage threshold gate, patch coverage on changed lines, \
+                      coverage delta against a base report and test-quality rules (skipped, \
+                      assertion-free, untested change, flaky).",
+        result_key: "tests",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: TESTS_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "data_architecture",
+        description: "Schema and migration rules (missing primary key, unindexed foreign key, \
+                      naming, nullability, orphan tables, numbering gaps), destructive-migration \
+                      detection, migration immutability and replayed schema drift.",
+        result_key: "data_architecture",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DATA_ARCHITECTURE_CAPS,
     },
 ];
 
@@ -1098,7 +1250,11 @@ mod tests {
                 "duplication",
                 "dependency",
                 "quality",
-                "hunts"
+                "hunts",
+                "documentation",
+                "design",
+                "tests",
+                "data_architecture"
             ]
         );
         assert!(
@@ -1111,6 +1267,55 @@ mod tests {
         assert_eq!(family(&doc, "dependency").result_key, "dependencies");
         assert_eq!(family(&doc, "quality").result_key, "findings");
         assert_eq!(family(&doc, "hunts").result_key, "findings");
+        let documentation = family(&doc, "documentation");
+        assert_eq!(documentation.result_key, "documentation");
+        assert!(documentation.supported_ecosystems.contains(&"rust"));
+        assert!(documentation.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(documentation.caps, "max_files").value,
+            u64::try_from(crate::runner::documentation::MAX_DOCUMENTATION_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(documentation.caps, "max_finding_items").value,
+            u64::try_from(crate::runner::documentation::MAX_DOCUMENTATION_FINDINGS).expect("fits")
+        );
+        let design = family(&doc, "design");
+        assert_eq!(design.result_key, "design");
+        assert!(design.supported_ecosystems.contains(&"rust"));
+        assert!(design.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(design.caps, "max_files").value,
+            u64::try_from(crate::runner::design::MAX_DESIGN_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(design.caps, "max_suppression_rows").value,
+            u64::try_from(crate::runner::design::MAX_DESIGN_SUPPRESSION_ROWS).expect("fits")
+        );
+        let tests = family(&doc, "tests");
+        assert_eq!(tests.result_key, "tests");
+        assert!(tests.supported_ecosystems.contains(&"rust"));
+        assert!(tests.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(tests.caps, "max_files").value,
+            u64::try_from(crate::runner::tests::MAX_TESTS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(tests.caps, "max_coverage_report_bytes").value,
+            u64::try_from(crate::domain::MAX_TESTS_COVERAGE_BYTES).expect("fits")
+        );
+        let data_architecture = family(&doc, "data_architecture");
+        assert_eq!(data_architecture.result_key, "data_architecture");
+        assert!(data_architecture.supported_ecosystems.contains(&"rust"));
+        assert!(data_architecture.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(data_architecture.caps, "max_files").value,
+            u64::try_from(crate::runner::data_architecture::MAX_DATA_ARCHITECTURE_FILES)
+                .expect("fits")
+        );
+        assert_eq!(
+            limit(data_architecture.caps, "max_applied_entries").value,
+            u64::try_from(crate::domain::MAX_DATA_ARCHITECTURE_APPLIED).expect("fits")
+        );
 
         let duplication = family(&doc, "duplication");
         assert_eq!(duplication.result_key, "duplication");

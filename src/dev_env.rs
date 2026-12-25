@@ -1,0 +1,1812 @@
+//! Dev-environment definition and resolution (`coding.dev_env_spec/1`, U9).
+//!
+//! A workspace resolves one closed, bounded dev-environment spec from the first source that
+//! exists, recording where it came from:
+//!
+//! 1. the repository manifest `.coding/dev-env.json` in the workspace tree at the resolved
+//!    revision (closed, `deny_unknown_fields`, at most 32 KiB);
+//! 2. a caller-supplied definition of the same shape (conveyor or Claude session), accepted when
+//!    the repository has no manifest, or replacing a manifest only with `override: true` and a
+//!    non-empty reason;
+//! 3. ecosystem detection from root markers (`Cargo.toml` + `Cargo.lock`, `pyproject.toml` +
+//!    `uv.lock`, `package.json`/`tsconfig.json`, `go.mod`, `CMakeLists.txt`/`Makefile`,
+//!    `pom.xml`/`build.gradle(.kts)`, root `*.csproj`/`*.sln`), resolving the matching built-in
+//!    profile; a repository that matches nothing is a typed 400 `dev_env_not_defined`.
+//!
+//! Validation runs before any record, builder Pod or dev container exists: malformed JSON,
+//! unknown fields, over-cap values, escaping paths, disallowed ports, secret-shaped env names
+//! and images outside the registry allowlist are typed 400s. The resolved spec and its
+//! provenance are recorded in `workspace_dev_envs`; a Containerfile build is content-addressed by
+//! hash and cached in `dev_env_image_builds`, so the same content resolves to the same pinned
+//! digest without rebuilding.
+
+#![allow(clippy::module_name_repetitions)] // reason: the wire contract names these types after the dev-env surface (coding.dev_env_spec/1).
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::PgPool;
+use utoipa::ToSchema;
+
+use crate::domain::Profile;
+use crate::error::AppError;
+use crate::workspace::{self, Tree, TreeFile, path_under_root, sha256_hex};
+use crate::workspace_store;
+
+/// Schema id of the resolved dev-environment spec document.
+pub const SPEC_CONTRACT: &str = "coding.dev_env_spec/1";
+/// The repository manifest path inside the workspace tree.
+pub const MANIFEST_PATH: &str = ".coding/dev-env.json";
+/// Largest accepted manifest or caller definition, in bytes.
+pub const MAX_MANIFEST_BYTES: usize = 32 * 1024;
+/// Most setup commands one spec may carry.
+pub const MAX_SETUP_COMMANDS: usize = 20;
+/// Most fast-gate recipes one spec may declare (`gates.fast[]`).
+pub const MAX_FAST_GATES: usize = 16;
+/// Longest fast-gate recipe name, in bytes.
+pub const MAX_GATE_NAME_BYTES: usize = 64;
+/// Default timeout in seconds for a fast-gate recipe that omits `timeout`.
+pub const DEFAULT_GATE_TIMEOUT_SECONDS: u32 = 300;
+/// Largest accepted fast-gate timeout, in seconds.
+pub const MAX_GATE_TIMEOUT_SECONDS: u32 = 3600;
+/// Most services one spec may carry.
+pub const MAX_SERVICES: usize = 8;
+/// Most non-secret environment entries one spec may carry.
+pub const MAX_ENV_ENTRIES: usize = 32;
+/// Longest non-secret env value, in bytes.
+pub const MAX_ENV_VALUE_BYTES: usize = 4096;
+/// Longest env name, in bytes.
+pub const MAX_ENV_NAME_BYTES: usize = 128;
+/// Most ports one spec may declare.
+pub const MAX_PORTS: usize = 8;
+/// Most toolchain names one spec may declare.
+pub const MAX_TOOLCHAINS: usize = 16;
+/// Longest toolchain name, in bytes.
+pub const MAX_TOOLCHAIN_BYTES: usize = 64;
+/// Most `build.args` entries one manifest may carry.
+pub const MAX_BUILD_ARGS: usize = 32;
+/// Longest `build.args` value, in bytes.
+pub const MAX_BUILD_ARG_VALUE_BYTES: usize = 1024;
+/// Most items one argv may carry.
+pub const MAX_ARGV_ITEMS: usize = 64;
+/// Longest single argv item, in bytes.
+pub const MAX_ARGV_ITEM_BYTES: usize = 1024;
+/// Longest service name, in bytes.
+pub const MAX_SERVICE_NAME_BYTES: usize = 64;
+/// Longest readiness path, in bytes.
+pub const MAX_READY_PATH_BYTES: usize = 512;
+/// Longest override reason, in bytes.
+pub const MAX_OVERRIDE_REASON_BYTES: usize = 1000;
+/// Longest image reference, in bytes.
+pub const MAX_IMAGE_BYTES: usize = 512;
+/// Default CPU request when a definition omits `resources.cpu`.
+pub const DEFAULT_CPU: u32 = 2;
+/// Default memory request (MiB) when a definition omits `resources.memory_mi`.
+pub const DEFAULT_MEMORY_MI: u32 = 4096;
+/// Default disk request (GiB) when a definition omits `resources.disk_gi`.
+pub const DEFAULT_DISK_GI: u32 = 20;
+/// Smallest accepted `resources.cpu`.
+pub const MIN_CPU: u32 = 1;
+/// Largest accepted `resources.cpu`.
+pub const MAX_CPU: u32 = 64;
+/// Smallest accepted `resources.memory_mi`.
+pub const MIN_MEMORY_MI: u32 = 256;
+/// Largest accepted `resources.memory_mi`.
+pub const MAX_MEMORY_MI: u32 = 262_144;
+/// Smallest accepted `resources.disk_gi`.
+pub const MIN_DISK_GI: u32 = 1;
+/// Largest accepted `resources.disk_gi`.
+pub const MAX_DISK_GI: u32 = 1024;
+/// Smallest accepted service or declared port.
+pub const MIN_PORT: u16 = 1024;
+/// Largest accepted service or declared port.
+pub const MAX_PORT: u16 = 65_535;
+/// Port reserved for the coding service itself; never allowed in a dev-env spec.
+pub const FORBIDDEN_PORT: u16 = 8000;
+/// `CODING_DEV_ENV_REGISTRIES`: comma- or space-separated registry allowlist. Unset uses
+/// [`DEFAULT_ALLOWED_REGISTRIES`].
+pub const REGISTRIES_ENV: &str = "CODING_DEV_ENV_REGISTRIES";
+/// Registries a dev-environment image may be pulled from when the allowlist env is unset.
+pub const DEFAULT_ALLOWED_REGISTRIES: &[&str] = &[
+    "ghcr.io",
+    "docker.io",
+    "index.docker.io",
+    "registry-1.docker.io",
+    "public.ecr.aws",
+    "mcr.microsoft.com",
+    "quay.io",
+];
+/// Repository prefix of a content-addressed Containerfile build image.
+pub const BUILT_IMAGE_REPO: &str = "ghcr.io/nonagenticai/coding-dev-env";
+
+const DEFINITION_FIELDS: &[&str] = &[
+    "image",
+    "build",
+    "toolchains",
+    "setup",
+    "services",
+    "env",
+    "resources",
+    "workdir",
+    "ports",
+    "gates",
+];
+const GATES_FIELDS: &[&str] = &["fast"];
+const GATE_FIELDS: &[&str] = &["name", "argv", "cwd", "timeout"];
+const BUILD_FIELDS: &[&str] = &["containerfile", "context", "args"];
+const BUILD_ARG_FIELDS: &[&str] = &["name", "value"];
+const SETUP_FIELDS: &[&str] = &["argv", "cwd", "timeout"];
+const SERVICE_FIELDS: &[&str] = &[
+    "name",
+    "argv",
+    "port",
+    "ready_path",
+    "env_names",
+    "max_lifetime",
+];
+const ENV_FIELDS: &[&str] = &["name", "value"];
+const RESOURCE_FIELDS: &[&str] = &["cpu", "memory_mi", "disk_gi"];
+
+/// Where a resolved dev-environment spec came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// The repository's `.coding/dev-env.json` manifest.
+    Repository,
+    /// A caller-supplied definition (conveyor or Claude session), possibly overriding the
+    /// repository manifest with a reason.
+    Caller,
+    /// The built-in profile selected from the repository's root markers.
+    Detected,
+}
+
+impl Provenance {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repository => "repository",
+            Self::Caller => "caller",
+            Self::Detected => "detected",
+        }
+    }
+
+    /// Parse the stored wire spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "repository" => Some(Self::Repository),
+            "caller" => Some(Self::Caller),
+            "detected" => Some(Self::Detected),
+            _ => None,
+        }
+    }
+}
+
+/// A Containerfile build request inside a dev-environment definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDefinition {
+    /// Workspace-relative path of the Containerfile.
+    pub containerfile: String,
+    /// Workspace-relative build context directory; omitted or `.` means the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Build arguments; never secrets (env-name validation applies).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<BuildArg>,
+}
+
+/// One `build.args` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildArg {
+    /// Argument name (`[A-Za-z_][A-Za-z0-9_]*`).
+    pub name: String,
+    /// Argument value (at most 1024 bytes).
+    pub value: String,
+}
+
+/// One `setup` command run once at first container start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupCommand {
+    /// Program and arguments; never a shell string.
+    pub argv: Vec<String>,
+    /// Workspace-relative directory; omitted means the workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Timeout in seconds; omitted means the default (120, at most 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
+
+/// One repository-declared fast-gate recipe (`gates.fast[]`, U13).
+///
+/// Recipes are advisory feedback run inside the workspace dev container as `coding.gate_run/1`;
+/// they are never the GitHub CI verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateRecipe {
+    /// Gate label (`[A-Za-z0-9._-]`, at most 64 characters); unique within `gates.fast`.
+    pub name: String,
+    /// Program and arguments; never a shell string.
+    pub argv: Vec<String>,
+    /// Workspace-relative directory; omitted uses the spec `workdir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Timeout in seconds; omitted means the default (300, at most 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
+
+/// The repository-declared gate recipes carried by a dev-environment spec.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatesDefinition {
+    /// Fast-gate recipes run interactively in the dev container (at most 16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast: Vec<GateRecipe>,
+}
+
+impl GatesDefinition {
+    /// True when no fast-gate recipe is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fast.is_empty()
+    }
+}
+
+/// One loopback service declared in a dev-environment definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceDefinition {
+    /// Service label (`[A-Za-z0-9._-]`, at most 64 characters).
+    pub name: String,
+    /// Program and arguments; never a shell string.
+    pub argv: Vec<String>,
+    /// Loopback port (`1024..=65535`, never 8000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// HTTP path used for the readiness probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_path: Option<String>,
+    /// Names of non-secret env entries forwarded to the service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_names: Vec<String>,
+    /// Lifetime ceiling in seconds (`1..=14400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime: Option<u32>,
+}
+
+/// One non-secret environment entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    /// Variable name (`[A-Za-z_][A-Za-z0-9_]*`); secret-shaped names are refused.
+    pub name: String,
+    /// Variable value (at most 4096 bytes).
+    pub value: String,
+}
+
+/// Resource inputs as a definition declares them; omitted fields take the defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesDefinition {
+    /// CPU request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<u32>,
+    /// Memory request in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mi: Option<u32>,
+    /// Disk request in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gi: Option<u32>,
+}
+
+/// Resolved resource bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Resources {
+    /// CPU request.
+    pub cpu: u32,
+    /// Memory request in MiB.
+    pub memory_mi: u32,
+    /// Disk request in GiB.
+    pub disk_gi: u32,
+}
+
+/// The closed, bounded dev-environment definition: the shape of both `.coding/dev-env.json` and
+/// a caller-supplied spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DevEnvDefinition {
+    /// Allowlisted image reference pinned by digest (`name@sha256:<64 hex>`); with `build`, the
+    /// allowlisted base image.
+    pub image: String,
+    /// Optional Containerfile build producing the environment image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildDefinition>,
+    /// Toolchain names for display and `doctor`; the image is the source of truth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<String>,
+    /// Setup commands run once at first container start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
+    /// Loopback services started with the container or on request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceDefinition>,
+    /// Non-secret environment entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
+    /// Resource bounds; omitted fields take the defaults.
+    #[serde(default)]
+    pub resources: ResourcesDefinition,
+    /// Workspace-relative working directory; omitted or `.` means the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// Exposed loopback ports (`1024..=65535`, never 8000).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+}
+
+/// One content-addressed Containerfile build recorded on the resolved spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BuildRecord {
+    /// Workspace-relative Containerfile path.
+    pub containerfile: String,
+    /// Workspace-relative build context (`"."` for the root).
+    pub context: String,
+    /// Build arguments carried from the definition.
+    pub args: Vec<BuildArg>,
+    /// Content hash of the base image, Containerfile, context and arguments.
+    pub content_hash: String,
+}
+
+/// The resolved `coding.dev_env_spec/1` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DevEnvSpec {
+    /// Contract version.
+    pub contract: String,
+    /// Effective image reference, digest-pinned.
+    pub image: String,
+    /// Effective pinned image digest (`sha256:<64 hex>`).
+    pub image_digest: String,
+    /// Base image of a Containerfile build, when the spec builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<String>,
+    /// Content-addressed build record, when the spec builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildRecord>,
+    /// Detected ecosystem profile (`rust`, `python`, `js`, `go`, `c`, `java`, `csharp`), when the
+    /// spec came from ecosystem detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Declared toolchain names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<String>,
+    /// Setup commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
+    /// Loopback services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceDefinition>,
+    /// Non-secret environment entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
+    /// Resolved resource bounds.
+    pub resources: Resources,
+    /// Working directory inside the workspace.
+    pub workdir: String,
+    /// Declared exposed ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+}
+
+/// The recorded dev-environment record returned by resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DevEnvRecord {
+    /// Stored record id.
+    pub id: String,
+    /// Resolved spec contract version.
+    pub contract: String,
+    /// Workspace the spec resolved for.
+    pub workspace_id: String,
+    /// Workspace revision the spec resolved at.
+    pub revision: i64,
+    /// Where the spec came from.
+    pub provenance: Provenance,
+    /// Repository manifest path, when a manifest participated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+    /// Repository manifest hash (`sha256:<64 hex>`), when a manifest participated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_hash: Option<String>,
+    /// Why a caller definition replaced the repository manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_reason: Option<String>,
+    /// Effective image reference, digest-pinned.
+    pub image: String,
+    /// Effective pinned image digest.
+    pub image_digest: String,
+    /// Base image of a Containerfile build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<String>,
+    /// Content-addressed build record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildRecord>,
+    /// Detected ecosystem profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Declared toolchain names.
+    pub toolchains: Vec<String>,
+    /// Setup commands.
+    pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
+    /// Loopback services.
+    pub services: Vec<ServiceDefinition>,
+    /// Non-secret environment entries.
+    pub env: Vec<EnvVar>,
+    /// Resolved resource bounds.
+    pub resources: Resources,
+    /// Working directory inside the workspace.
+    pub workdir: String,
+    /// Declared exposed ports.
+    pub ports: Vec<u16>,
+    /// Lifecycle state (`stopped` after U9 resolution).
+    pub state: String,
+    /// Creation timestamp (UTC ISO-8601).
+    pub created_at: String,
+    /// Last update timestamp (UTC ISO-8601).
+    pub updated_at: String,
+}
+
+/// The registry allowlist and policies a resolution runs under.
+#[derive(Debug, Clone)]
+pub struct DevEnvPolicy {
+    allowed_registries: Vec<String>,
+}
+
+impl DevEnvPolicy {
+    /// Build a policy from explicit allowed registry hosts.
+    #[must_use]
+    pub fn new(allowed_registries: Vec<String>) -> Self {
+        Self { allowed_registries }
+    }
+
+    /// The built-in registry allowlist ([`DEFAULT_ALLOWED_REGISTRIES`]).
+    #[must_use]
+    pub fn default_policy() -> Self {
+        Self::new(
+            DEFAULT_ALLOWED_REGISTRIES
+                .iter()
+                .map(|registry| (*registry).to_owned())
+                .collect(),
+        )
+    }
+
+    /// Read the allowlist from [`REGISTRIES_ENV`], falling back to the built-in list.
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var(REGISTRIES_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Self::new(parse_registries(&raw)),
+            _ => Self::default_policy(),
+        }
+    }
+
+    /// Whether `registry` is on the allowlist (case-insensitive).
+    #[must_use]
+    pub fn allows(&self, registry: &str) -> bool {
+        self.allowed_registries
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(registry))
+    }
+}
+
+/// One resolution request, independent of the HTTP envelope.
+pub struct ResolveInput<'a> {
+    /// Tenant-owned workspace id.
+    pub workspace_id: &'a str,
+    /// Optional workspace revision pin; omitted reads the current revision.
+    pub revision: Option<i64>,
+    /// Caller-supplied definition object, when the request carries any spec field.
+    pub definition: Option<Value>,
+    /// Whether a caller definition may replace a repository manifest.
+    pub override_enabled: bool,
+    /// Why the caller definition replaces a repository manifest.
+    pub reason: Option<&'a str>,
+}
+
+/// Resolve and record the dev environment for one workspace.
+///
+/// # Errors
+///
+/// `workspace_not_found`/`revision_not_found` (404); `dev_env_invalid`,
+/// `dev_env_not_defined`, `dev_env_ambiguous`, `dev_env_image_not_allowed` or
+/// `dev_env_override_required` (400); and database failures.
+#[allow(clippy::too_many_lines)] // reason: one linear resolution order over manifest, caller and detection paths.
+pub async fn resolve(
+    pool: &PgPool,
+    tenant: &str,
+    input: ResolveInput<'_>,
+    policy: &DevEnvPolicy,
+) -> Result<DevEnvRecord, AppError> {
+    let ResolveInput {
+        workspace_id,
+        revision,
+        definition,
+        override_enabled,
+        reason,
+    } = input;
+    let (resolved_revision, tree) =
+        load_workspace_tree(pool, tenant, workspace_id, revision).await?;
+    let reason = normalize_reason(reason)?;
+    if let Some(file) = tree.get(MANIFEST_PATH) {
+        let manifest_hash = format!("sha256:{}", sha256_hex(&file.data));
+        let manifest = parse_manifest_bytes(&file.data, file.symlink)?;
+        let Some(definition_value) = definition else {
+            return record_definition(
+                pool,
+                tenant,
+                &tree,
+                policy,
+                PreparedRecord {
+                    workspace_id,
+                    revision: resolved_revision,
+                    definition: manifest,
+                    provenance: Provenance::Repository,
+                    manifest_path: Some(MANIFEST_PATH.to_owned()),
+                    manifest_hash: Some(manifest_hash),
+                    override_reason: None,
+                },
+            )
+            .await;
+        };
+        if !override_enabled {
+            return Err(override_required(
+                "the repository declares .coding/dev-env.json; pass override: true with a reason to replace it",
+            ));
+        }
+        let Some(reason_text) = reason else {
+            return Err(override_required(
+                "override: true requires a non-empty reason",
+            ));
+        };
+        let caller = parse_definition_value(definition_value, "definition")?;
+        return record_definition(
+            pool,
+            tenant,
+            &tree,
+            policy,
+            PreparedRecord {
+                workspace_id,
+                revision: resolved_revision,
+                definition: caller,
+                provenance: Provenance::Caller,
+                manifest_path: Some(MANIFEST_PATH.to_owned()),
+                manifest_hash: Some(manifest_hash),
+                override_reason: Some(reason_text),
+            },
+        )
+        .await;
+    }
+    if let Some(definition_value) = definition {
+        let caller = parse_definition_value(definition_value, "definition")?;
+        let override_reason = if override_enabled { reason } else { None };
+        return record_definition(
+            pool,
+            tenant,
+            &tree,
+            policy,
+            PreparedRecord {
+                workspace_id,
+                revision: resolved_revision,
+                definition: caller,
+                provenance: Provenance::Caller,
+                manifest_path: None,
+                manifest_hash: None,
+                override_reason,
+            },
+        )
+        .await;
+    }
+    let profiles = detect_profiles(&tree);
+    let [profile] = profiles.as_slice() else {
+        if profiles.is_empty() {
+            return Err(not_defined());
+        }
+        let names = profiles
+            .iter()
+            .map(|profile| profile.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "dev_env_ambiguous",
+            format!("multiple ecosystems matched: {names}; declare .coding/dev-env.json"),
+        ));
+    };
+    let spec = detected_spec(*profile, policy)?;
+    store_record(
+        pool,
+        tenant,
+        workspace_id,
+        NewDevEnvRecord {
+            revision: resolved_revision,
+            spec,
+            provenance: Provenance::Detected,
+            manifest_path: None,
+            manifest_hash: None,
+            override_reason: None,
+        },
+    )
+    .await
+}
+
+struct PreparedRecord<'a> {
+    workspace_id: &'a str,
+    revision: i64,
+    definition: DevEnvDefinition,
+    provenance: Provenance,
+    manifest_path: Option<String>,
+    manifest_hash: Option<String>,
+    override_reason: Option<String>,
+}
+
+async fn record_definition(
+    pool: &PgPool,
+    tenant: &str,
+    tree: &Tree,
+    policy: &DevEnvPolicy,
+    prepared: PreparedRecord<'_>,
+) -> Result<DevEnvRecord, AppError> {
+    let PreparedSpec { spec, build } = prepare_definition(&prepared.definition, tree, policy)?;
+    if let Some(cache) = &build {
+        record_build(pool, tenant, cache).await?;
+    }
+    store_record(
+        pool,
+        tenant,
+        prepared.workspace_id,
+        NewDevEnvRecord {
+            revision: prepared.revision,
+            spec,
+            provenance: prepared.provenance,
+            manifest_path: prepared.manifest_path,
+            manifest_hash: prepared.manifest_hash,
+            override_reason: prepared.override_reason,
+        },
+    )
+    .await
+}
+
+struct PreparedSpec {
+    spec: DevEnvSpec,
+    build: Option<BuildCacheEntry>,
+}
+
+struct BuildCacheEntry {
+    content_hash: String,
+    image_digest: String,
+    base_image: String,
+    containerfile: String,
+}
+
+struct ResolvedImage {
+    image: String,
+    image_digest: String,
+    base_image: Option<String>,
+    build: Option<BuildRecord>,
+    cache: Option<BuildCacheEntry>,
+}
+
+struct ImageRef {
+    reference: String,
+    digest: String,
+}
+
+fn invalid(field: impl Into<String>, reason: impl Into<String>) -> AppError {
+    let field = field.into();
+    let reason = reason.into();
+    AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "dev_env_invalid",
+        format!("dev_env field {field}: {reason}"),
+    )
+    .with_details(serde_json::json!({ "field": field }))
+}
+
+fn override_required(message: &str) -> AppError {
+    AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "dev_env_override_required",
+        message.to_owned(),
+    )
+}
+
+fn not_defined() -> AppError {
+    AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "dev_env_not_defined",
+        "no .coding/dev-env.json manifest, caller definition or recognized ecosystem root marker \
+         resolved a dev environment",
+    )
+}
+
+fn parse_registries(raw: &str) -> Vec<String> {
+    raw.split([',', ' '])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn normalize_reason(reason: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(raw) = reason else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_OVERRIDE_REASON_BYTES {
+        return Err(invalid(
+            "reason",
+            format!("must be at most {MAX_OVERRIDE_REASON_BYTES} bytes"),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(invalid("reason", "must not contain control characters"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+async fn load_workspace_tree(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    revision: Option<i64>,
+) -> Result<(i64, Tree), AppError> {
+    if let Some(value) = revision
+        && value < 0
+    {
+        return Err(AppError::BadRequest(
+            "revision must be non-negative".to_owned(),
+        ));
+    }
+    let (meta, current_tree) = workspace_store::load_snapshot(pool, tenant, workspace_id).await?;
+    match revision {
+        None => Ok((meta.revision, current_tree)),
+        Some(value) if value == meta.revision => Ok((value, current_tree)),
+        Some(value) => {
+            let files =
+                workspace_store::list_revision_files(pool, tenant, workspace_id, value).await?;
+            let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
+            let mut blobs = workspace_store::load_blobs(pool, tenant, &shas).await?;
+            let mut tree = Tree::new();
+            for file in files {
+                let data = blobs.remove(&file.sha256).ok_or_else(|| {
+                    AppError::Unavailable(format!(
+                        "workspace {workspace_id}: blob {} for {} is missing",
+                        file.sha256, file.path
+                    ))
+                })?;
+                tree.insert(
+                    file.path.clone(),
+                    TreeFile {
+                        data,
+                        executable: file.executable(),
+                        symlink: file.is_symlink(),
+                    },
+                );
+            }
+            Ok((value, tree))
+        }
+    }
+}
+
+fn parse_manifest_bytes(data: &[u8], symlink: bool) -> Result<DevEnvDefinition, AppError> {
+    if symlink {
+        return Err(invalid(
+            MANIFEST_PATH,
+            "manifest must be a regular file, not a symlink",
+        ));
+    }
+    if data.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid(
+            MANIFEST_PATH,
+            format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let text = std::str::from_utf8(data)
+        .map_err(|_| invalid(MANIFEST_PATH, "manifest is not valid UTF-8"))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| invalid(MANIFEST_PATH, format!("malformed JSON: {error}")))?;
+    parse_definition_value(value, MANIFEST_PATH)
+}
+
+fn parse_definition_value(value: Value, root_field: &str) -> Result<DevEnvDefinition, AppError> {
+    let serialized = serde_json::to_vec(&value).map_err(|error| {
+        invalid(
+            root_field,
+            format!("could not serialise definition: {error}"),
+        )
+    })?;
+    if serialized.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid(
+            root_field,
+            format!("definition exceeds {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let Value::Object(object) = &value else {
+        return Err(invalid(root_field, "definition must be a JSON object"));
+    };
+    check_object_keys(object, DEFINITION_FIELDS, "")?;
+    let Some(image) = object.get("image") else {
+        return Err(invalid("image", "missing required field"));
+    };
+    if !image.is_string() {
+        return Err(invalid("image", "must be a string"));
+    }
+    validate_definition_shape(object)?;
+    serde_json::from_value::<DevEnvDefinition>(value)
+        .map_err(|error| invalid(root_field, format!("invalid definition: {error}")))
+}
+
+fn check_object_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    prefix: &str,
+) -> Result<(), AppError> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let field = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            return Err(invalid(field, "unknown field"));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat shape check over the closed definition keys.
+fn validate_definition_shape(object: &Map<String, Value>) -> Result<(), AppError> {
+    if let Some(build) = object.get("build") {
+        let Some(build_object) = build.as_object() else {
+            return Err(invalid("build", "must be an object"));
+        };
+        check_object_keys(build_object, BUILD_FIELDS, "build")?;
+        if let Some(args) = build_object.get("args") {
+            let Some(items) = args.as_array() else {
+                return Err(invalid("build.args", "must be a list"));
+            };
+            for (index, item) in items.iter().enumerate() {
+                let field = format!("build.args[{index}]");
+                let Some(arg) = item.as_object() else {
+                    return Err(invalid(field, "must be an object"));
+                };
+                check_object_keys(arg, BUILD_ARG_FIELDS, &field)?;
+            }
+        }
+        if let Some(context) = build_object.get("context")
+            && !context.is_string()
+        {
+            return Err(invalid("build.context", "must be a string"));
+        }
+        if let Some(containerfile) = build_object.get("containerfile")
+            && !containerfile.is_string()
+        {
+            return Err(invalid("build.containerfile", "must be a string"));
+        }
+    }
+    if let Some(toolchains) = object.get("toolchains")
+        && !toolchains.is_array()
+    {
+        return Err(invalid("toolchains", "must be a list"));
+    }
+    if let Some(setup) = object.get("setup") {
+        let Some(items) = setup.as_array() else {
+            return Err(invalid("setup", "must be a list"));
+        };
+        for (index, item) in items.iter().enumerate() {
+            let field = format!("setup[{index}]");
+            let Some(command) = item.as_object() else {
+                return Err(invalid(field, "must be an object"));
+            };
+            check_object_keys(command, SETUP_FIELDS, &field)?;
+        }
+    }
+    if let Some(services) = object.get("services") {
+        let Some(items) = services.as_array() else {
+            return Err(invalid("services", "must be a list"));
+        };
+        for (index, item) in items.iter().enumerate() {
+            let field = format!("services[{index}]");
+            let Some(service) = item.as_object() else {
+                return Err(invalid(field, "must be an object"));
+            };
+            check_object_keys(service, SERVICE_FIELDS, &field)?;
+        }
+    }
+    if let Some(gates) = object.get("gates") {
+        let Some(gates_object) = gates.as_object() else {
+            return Err(invalid("gates", "must be an object"));
+        };
+        check_object_keys(gates_object, GATES_FIELDS, "gates")?;
+        if let Some(fast) = gates_object.get("fast") {
+            let Some(items) = fast.as_array() else {
+                return Err(invalid("gates.fast", "must be a list"));
+            };
+            for (index, item) in items.iter().enumerate() {
+                let field = format!("gates.fast[{index}]");
+                let Some(gate) = item.as_object() else {
+                    return Err(invalid(field, "must be an object"));
+                };
+                check_object_keys(gate, GATE_FIELDS, &field)?;
+            }
+        }
+    }
+    if let Some(env) = object.get("env") {
+        let Some(items) = env.as_array() else {
+            return Err(invalid("env", "must be a list"));
+        };
+        for (index, item) in items.iter().enumerate() {
+            let field = format!("env[{index}]");
+            let Some(entry) = item.as_object() else {
+                return Err(invalid(field, "must be an object"));
+            };
+            check_object_keys(entry, ENV_FIELDS, &field)?;
+        }
+    }
+    if let Some(resources) = object.get("resources") {
+        let Some(resource_object) = resources.as_object() else {
+            return Err(invalid("resources", "must be an object"));
+        };
+        check_object_keys(resource_object, RESOURCE_FIELDS, "resources")?;
+    }
+    if let Some(workdir) = object.get("workdir")
+        && !workdir.is_string()
+    {
+        return Err(invalid("workdir", "must be a string"));
+    }
+    if let Some(ports) = object.get("ports")
+        && !ports.is_array()
+    {
+        return Err(invalid("ports", "must be a list"));
+    }
+    Ok(())
+}
+
+fn prepare_definition(
+    definition: &DevEnvDefinition,
+    tree: &Tree,
+    policy: &DevEnvPolicy,
+) -> Result<PreparedSpec, AppError> {
+    validate_toolchains(&definition.toolchains)?;
+    validate_setup(&definition.setup)?;
+    validate_gates(&definition.gates)?;
+    validate_services(&definition.services)?;
+    validate_env(&definition.env)?;
+    let resources = validate_resources(&definition.resources)?;
+    let ports = validate_ports(&definition.ports)?;
+    let workdir = match &definition.workdir {
+        None => ".".to_owned(),
+        Some(raw) => validate_relative_dir(raw, "workdir")?,
+    };
+    let base = check_image_ref(&definition.image, policy)?;
+    let resolved = match &definition.build {
+        Some(build) => prepare_build(build, base, tree)?,
+        None => ResolvedImage {
+            image_digest: base.digest.clone(),
+            image: base.reference,
+            base_image: None,
+            build: None,
+            cache: None,
+        },
+    };
+    Ok(PreparedSpec {
+        spec: DevEnvSpec {
+            contract: SPEC_CONTRACT.to_owned(),
+            image: resolved.image,
+            image_digest: resolved.image_digest,
+            base_image: resolved.base_image,
+            build: resolved.build,
+            profile: None,
+            toolchains: definition.toolchains.clone(),
+            setup: definition.setup.clone(),
+            gates: definition.gates.clone(),
+            services: definition.services.clone(),
+            env: definition.env.clone(),
+            resources,
+            workdir,
+            ports,
+        },
+        build: resolved.cache,
+    })
+}
+
+fn prepare_build(
+    build: &BuildDefinition,
+    base: ImageRef,
+    tree: &Tree,
+) -> Result<ResolvedImage, AppError> {
+    workspace::validate_path(&build.containerfile)
+        .map_err(|error| invalid("build.containerfile", error.to_string()))?;
+    let Some(containerfile) = tree.get(&build.containerfile) else {
+        return Err(invalid(
+            "build.containerfile",
+            "Containerfile is not present in the workspace tree",
+        ));
+    };
+    if containerfile.symlink {
+        return Err(invalid(
+            "build.containerfile",
+            "Containerfile must be a regular file",
+        ));
+    }
+    if std::str::from_utf8(&containerfile.data).is_err() {
+        return Err(invalid(
+            "build.containerfile",
+            "Containerfile must be UTF-8 text",
+        ));
+    }
+    let context = match &build.context {
+        None => ".".to_owned(),
+        Some(raw) => validate_relative_dir(raw, "build.context")?,
+    };
+    if context != "." {
+        let prefix = format!("{context}/");
+        if !tree.keys().any(|path| path.starts_with(&prefix)) {
+            return Err(invalid(
+                "build.context",
+                "context directory does not exist in the workspace tree",
+            ));
+        }
+    }
+    validate_build_args(&build.args)?;
+    let content_hash = build_content_hash(
+        &base.reference,
+        &build.containerfile,
+        &containerfile.data,
+        &context,
+        tree,
+        &build.args,
+    );
+    let image_digest = format!("sha256:{content_hash}");
+    let image = format!("{BUILT_IMAGE_REPO}@{image_digest}");
+    let record = BuildRecord {
+        containerfile: build.containerfile.clone(),
+        context: context.clone(),
+        args: build.args.clone(),
+        content_hash: content_hash.clone(),
+    };
+    let cache = BuildCacheEntry {
+        content_hash,
+        image_digest: image_digest.clone(),
+        base_image: base.reference.clone(),
+        containerfile: build.containerfile.clone(),
+    };
+    Ok(ResolvedImage {
+        image,
+        image_digest,
+        base_image: Some(base.reference),
+        build: Some(record),
+        cache: Some(cache),
+    })
+}
+
+fn build_content_hash(
+    base_image: &str,
+    containerfile_path: &str,
+    containerfile_data: &[u8],
+    context: &str,
+    tree: &Tree,
+    args: &[BuildArg],
+) -> String {
+    let mut material: Vec<u8> = Vec::new();
+    material.extend_from_slice(b"coding.dev_env.build/1\n");
+    for part in [base_image, containerfile_path, context] {
+        material.extend_from_slice(part.as_bytes());
+        material.push(b'\n');
+    }
+    material.extend_from_slice(sha256_hex(containerfile_data).as_bytes());
+    material.push(b'\n');
+    for (path, file) in tree {
+        if context == "." || path_under_root(path, context) {
+            material.extend_from_slice(path.as_bytes());
+            material.push(0);
+            material.extend_from_slice(sha256_hex(&file.data).as_bytes());
+            material.push(b'\n');
+        }
+    }
+    for arg in args {
+        material.extend_from_slice(arg.name.as_bytes());
+        material.push(b'=');
+        material.extend_from_slice(arg.value.as_bytes());
+        material.push(b'\n');
+    }
+    sha256_hex(&material)
+}
+
+fn validate_build_args(args: &[BuildArg]) -> Result<(), AppError> {
+    if args.len() > MAX_BUILD_ARGS {
+        return Err(invalid(
+            "build.args",
+            format!("at most {MAX_BUILD_ARGS} args"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, arg) in args.iter().enumerate() {
+        let name_field = format!("build.args[{index}].name");
+        validate_env_name_syntax(&arg.name, &name_field)?;
+        if !names.insert(arg.name.as_str()) {
+            return Err(invalid(name_field, "duplicate build arg name"));
+        }
+        let value_field = format!("build.args[{index}].value");
+        if arg.value.len() > MAX_BUILD_ARG_VALUE_BYTES || arg.value.contains('\0') {
+            return Err(invalid(
+                value_field,
+                format!("must be at most {MAX_BUILD_ARG_VALUE_BYTES} bytes without NUL"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_toolchains(toolchains: &[String]) -> Result<(), AppError> {
+    if toolchains.len() > MAX_TOOLCHAINS {
+        return Err(invalid(
+            "toolchains",
+            format!("at most {MAX_TOOLCHAINS} toolchains"),
+        ));
+    }
+    for (index, name) in toolchains.iter().enumerate() {
+        let valid = !name.is_empty()
+            && name.len() <= MAX_TOOLCHAIN_BYTES
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'#' | b'-')
+            });
+        if !valid {
+            return Err(invalid(
+                format!("toolchains[{index}]"),
+                format!(
+                    "toolchain name must be 1..={MAX_TOOLCHAIN_BYTES} bytes of [A-Za-z0-9.+_#-]"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_setup(setup: &[SetupCommand]) -> Result<(), AppError> {
+    if setup.len() > MAX_SETUP_COMMANDS {
+        return Err(invalid(
+            "setup",
+            format!("at most {MAX_SETUP_COMMANDS} setup commands"),
+        ));
+    }
+    for (index, command) in setup.iter().enumerate() {
+        let base = format!("setup[{index}]");
+        validate_argv(&command.argv, &format!("{base}.argv"))?;
+        if let Some(cwd) = &command.cwd {
+            validate_relative_dir(cwd, &format!("{base}.cwd"))?;
+        }
+        if let Some(timeout) = command.timeout
+            && (timeout == 0 || timeout > 3600)
+        {
+            return Err(invalid(
+                format!("{base}.timeout"),
+                "must be between 1 and 3600 seconds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gates(gates: &GatesDefinition) -> Result<(), AppError> {
+    if gates.fast.len() > MAX_FAST_GATES {
+        return Err(invalid(
+            "gates.fast",
+            format!("at most {MAX_FAST_GATES} fast gates"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, gate) in gates.fast.iter().enumerate() {
+        let base = format!("gates.fast[{index}]");
+        validate_service_name(&gate.name, &format!("{base}.name"))?;
+        if !names.insert(gate.name.as_str()) {
+            return Err(invalid(format!("{base}.name"), "duplicate gate name"));
+        }
+        validate_argv(&gate.argv, &format!("{base}.argv"))?;
+        if let Some(cwd) = &gate.cwd {
+            validate_relative_dir(cwd, &format!("{base}.cwd"))?;
+        }
+        if let Some(timeout) = gate.timeout
+            && (timeout == 0 || timeout > MAX_GATE_TIMEOUT_SECONDS)
+        {
+            return Err(invalid(
+                format!("{base}.timeout"),
+                format!("must be between 1 and {MAX_GATE_TIMEOUT_SECONDS} seconds"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_services(services: &[ServiceDefinition]) -> Result<(), AppError> {
+    if services.len() > MAX_SERVICES {
+        return Err(invalid(
+            "services",
+            format!("at most {MAX_SERVICES} services"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, service) in services.iter().enumerate() {
+        let base = format!("services[{index}]");
+        validate_service_name(&service.name, &format!("{base}.name"))?;
+        if !names.insert(service.name.as_str()) {
+            return Err(invalid(format!("{base}.name"), "duplicate service name"));
+        }
+        validate_argv(&service.argv, &format!("{base}.argv"))?;
+        if let Some(port) = service.port {
+            validate_port(port, &format!("{base}.port"))?;
+        }
+        if let Some(path) = &service.ready_path {
+            validate_ready_path(path, &format!("{base}.ready_path"))?;
+        }
+        if service.env_names.len() > MAX_ENV_ENTRIES {
+            return Err(invalid(
+                format!("{base}.env_names"),
+                format!("at most {MAX_ENV_ENTRIES} env names"),
+            ));
+        }
+        for (env_index, name) in service.env_names.iter().enumerate() {
+            validate_env_name_syntax(name, &format!("{base}.env_names[{env_index}]"))?;
+        }
+        if let Some(max_lifetime) = service.max_lifetime
+            && (max_lifetime == 0 || max_lifetime > 14_400)
+        {
+            return Err(invalid(
+                format!("{base}.max_lifetime"),
+                "must be between 1 and 14400 seconds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_env(env: &[EnvVar]) -> Result<(), AppError> {
+    if env.len() > MAX_ENV_ENTRIES {
+        return Err(invalid(
+            "env",
+            format!("at most {MAX_ENV_ENTRIES} env entries"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, entry) in env.iter().enumerate() {
+        let base = format!("env[{index}]");
+        let name_field = format!("{base}.name");
+        validate_env_name_syntax(&entry.name, &name_field)?;
+        if is_secret_env_name(&entry.name) {
+            return Err(invalid(
+                name_field,
+                "env name matches a secret pattern; secrets are never allowed in a dev-env spec",
+            ));
+        }
+        if !names.insert(entry.name.as_str()) {
+            return Err(invalid(name_field, "duplicate env name"));
+        }
+        if entry.value.len() > MAX_ENV_VALUE_BYTES || entry.value.contains('\0') {
+            return Err(invalid(
+                format!("{base}.value"),
+                format!("must be at most {MAX_ENV_VALUE_BYTES} bytes without NUL"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_resources(resources: &ResourcesDefinition) -> Result<Resources, AppError> {
+    let cpu = resources.cpu.unwrap_or(DEFAULT_CPU);
+    if !(MIN_CPU..=MAX_CPU).contains(&cpu) {
+        return Err(invalid(
+            "resources.cpu",
+            format!("must be between {MIN_CPU} and {MAX_CPU}"),
+        ));
+    }
+    let memory_mi = resources.memory_mi.unwrap_or(DEFAULT_MEMORY_MI);
+    if !(MIN_MEMORY_MI..=MAX_MEMORY_MI).contains(&memory_mi) {
+        return Err(invalid(
+            "resources.memory_mi",
+            format!("must be between {MIN_MEMORY_MI} and {MAX_MEMORY_MI}"),
+        ));
+    }
+    let disk_gi = resources.disk_gi.unwrap_or(DEFAULT_DISK_GI);
+    if !(MIN_DISK_GI..=MAX_DISK_GI).contains(&disk_gi) {
+        return Err(invalid(
+            "resources.disk_gi",
+            format!("must be between {MIN_DISK_GI} and {MAX_DISK_GI}"),
+        ));
+    }
+    Ok(Resources {
+        cpu,
+        memory_mi,
+        disk_gi,
+    })
+}
+
+fn validate_ports(ports: &[u16]) -> Result<Vec<u16>, AppError> {
+    if ports.len() > MAX_PORTS {
+        return Err(invalid("ports", format!("at most {MAX_PORTS} ports")));
+    }
+    let mut seen = BTreeSet::new();
+    for (index, port) in ports.iter().enumerate() {
+        let field = format!("ports[{index}]");
+        validate_port(*port, &field)?;
+        if !seen.insert(*port) {
+            return Err(invalid(field, "duplicate port"));
+        }
+    }
+    Ok(ports.to_vec())
+}
+
+fn validate_port(port: u16, field: &str) -> Result<(), AppError> {
+    if !(MIN_PORT..=MAX_PORT).contains(&port) {
+        return Err(invalid(
+            field,
+            format!("port must be between {MIN_PORT} and {MAX_PORT}"),
+        ));
+    }
+    if port == FORBIDDEN_PORT {
+        return Err(invalid(
+            field,
+            format!("port {FORBIDDEN_PORT} is reserved and never allowed"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_argv(argv: &[String], field: &str) -> Result<(), AppError> {
+    if argv.is_empty() {
+        return Err(invalid(field, "argv must contain at least one program"));
+    }
+    if argv.len() > MAX_ARGV_ITEMS {
+        return Err(invalid(
+            field,
+            format!("argv must have at most {MAX_ARGV_ITEMS} items"),
+        ));
+    }
+    for (index, item) in argv.iter().enumerate() {
+        if item.is_empty() || item.len() > MAX_ARGV_ITEM_BYTES || item.contains('\0') {
+            return Err(invalid(
+                format!("{field}[{index}]"),
+                format!("argv item must be 1..={MAX_ARGV_ITEM_BYTES} bytes without NUL"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_name(name: &str, field: &str) -> Result<(), AppError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_SERVICE_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(invalid(
+            field,
+            format!("service name must be 1..={MAX_SERVICE_NAME_BYTES} bytes of [A-Za-z0-9._-]"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ready_path(path: &str, field: &str) -> Result<(), AppError> {
+    let valid = path.starts_with('/')
+        && path.len() <= MAX_READY_PATH_BYTES
+        && !path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
+    if !valid {
+        return Err(invalid(
+            field,
+            format!(
+                "ready_path must start with / and be at most {MAX_READY_PATH_BYTES} bytes without whitespace"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_dir(value: &str, field: &str) -> Result<String, AppError> {
+    if value == "." {
+        return Ok(".".to_owned());
+    }
+    if value.is_empty() {
+        return Err(invalid(
+            field,
+            "must not be empty; use \".\" for the workspace root",
+        ));
+    }
+    workspace::validate_path(value).map_err(|error| invalid(field, error.to_string()))?;
+    Ok(value.to_owned())
+}
+
+fn validate_env_name_syntax(name: &str, field: &str) -> Result<(), AppError> {
+    if name.is_empty() || name.len() > MAX_ENV_NAME_BYTES {
+        return Err(invalid(
+            field,
+            format!("env name must be 1..={MAX_ENV_NAME_BYTES} characters"),
+        ));
+    }
+    let mut bytes = name.bytes();
+    let first = bytes.next().unwrap_or(0);
+    let valid = (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if !valid {
+        return Err(invalid(field, "env name must match [A-Za-z_][A-Za-z0-9_]*"));
+    }
+    Ok(())
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("TOKEN")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("PASSPHRASE")
+    {
+        return true;
+    }
+    upper.split('_').any(|segment| {
+        matches!(
+            segment,
+            "KEY" | "APIKEY" | "PRIVATE" | "AUTH" | "AUTHORIZATION" | "COOKIE"
+        )
+    })
+}
+
+fn check_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ImageRef, AppError> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_BYTES {
+        return Err(invalid(
+            "image",
+            format!("must be 1..={MAX_IMAGE_BYTES} bytes"),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid(
+            "image",
+            "must not contain whitespace or control characters",
+        ));
+    }
+    let alphabet_ok = trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'+')
+    });
+    if !alphabet_ok {
+        return Err(invalid(
+            "image",
+            "contains characters outside the image-reference alphabet",
+        ));
+    }
+    if trimmed.matches('@').count() > 1 {
+        return Err(invalid("image", "must carry at most one @digest"));
+    }
+    let (name_part, digest_part) = match trimmed.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (trimmed, None),
+    };
+    let registry = registry_of(strip_tag(name_part));
+    if !policy.allows(&registry) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "dev_env_image_not_allowed",
+            format!(
+                "dev_env field image: registry {registry:?} is not on the dev-env image allowlist"
+            ),
+        )
+        .with_details(serde_json::json!({ "field": "image", "registry": registry })));
+    }
+    let Some(digest_part) = digest_part else {
+        return Err(invalid(
+            "image",
+            "must be pinned by digest as name@sha256:<64 lowercase hex>",
+        ));
+    };
+    let Some(hex) = digest_part.strip_prefix("sha256:") else {
+        return Err(invalid("image", "digest must be sha256:<64 lowercase hex>"));
+    };
+    let digest_ok = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !digest_ok {
+        return Err(invalid("image", "digest must be sha256:<64 lowercase hex>"));
+    }
+    if name_part.is_empty()
+        || name_part.ends_with('/')
+        || name_part.contains("//")
+        || name_part.contains("..")
+    {
+        return Err(invalid("image", "image name is malformed"));
+    }
+    Ok(ImageRef {
+        reference: trimmed.to_owned(),
+        digest: format!("sha256:{hex}"),
+    })
+}
+
+fn strip_tag(name: &str) -> &str {
+    let segment_start = name.rfind('/').map_or(0, |index| index + 1);
+    match name[segment_start..].rfind(':') {
+        Some(offset) => &name[..segment_start + offset],
+        None => name,
+    }
+}
+
+fn registry_of(name: &str) -> String {
+    match name.split_once('/') {
+        Some((first, rest))
+            if !rest.is_empty()
+                && (first.contains('.') || first.contains(':') || first == "localhost") =>
+        {
+            first.to_ascii_lowercase()
+        }
+        _ => "docker.io".to_owned(),
+    }
+}
+
+fn detect_profiles(tree: &Tree) -> Vec<Profile> {
+    let has_root_file = |name: &str| tree.get(name).is_some_and(|file| !file.symlink);
+    let has_rust = has_root_file("Cargo.toml") && has_root_file("Cargo.lock");
+    let has_python = has_root_file("pyproject.toml") && has_root_file("uv.lock");
+    let has_js = has_root_file("package.json") || has_root_file("tsconfig.json");
+    let has_go = has_root_file("go.mod");
+    let has_c = has_root_file("CMakeLists.txt") || has_root_file("Makefile");
+    let has_java = has_root_file("pom.xml")
+        || has_root_file("build.gradle")
+        || has_root_file("build.gradle.kts");
+    let has_csharp = tree.iter().any(|(path, file)| {
+        !file.symlink
+            && !path.contains('/')
+            && Path::new(path).extension().is_some_and(|extension| {
+                let extension = extension.to_string_lossy();
+                extension.eq_ignore_ascii_case("csproj") || extension.eq_ignore_ascii_case("sln")
+            })
+    });
+    [
+        (Profile::Rust, has_rust),
+        (Profile::Python, has_python),
+        (Profile::Js, has_js),
+        (Profile::Go, has_go),
+        (Profile::C, has_c),
+        (Profile::Java, has_java),
+        (Profile::CSharp, has_csharp),
+    ]
+    .into_iter()
+    .filter_map(|(profile, present)| present.then_some(profile))
+    .collect()
+}
+
+fn default_resources() -> Resources {
+    Resources {
+        cpu: DEFAULT_CPU,
+        memory_mi: DEFAULT_MEMORY_MI,
+        disk_gi: DEFAULT_DISK_GI,
+    }
+}
+
+fn builtin_profile_reference(profile: Profile) -> String {
+    let material = format!("coding.dev_env.builtin_profile.{}.v1", profile.as_str());
+    let hex = sha256_hex(material.as_bytes());
+    format!(
+        "ghcr.io/nonagenticai/coding-profile-{}@sha256:{hex}",
+        profile.as_str()
+    )
+}
+
+fn detected_spec(profile: Profile, policy: &DevEnvPolicy) -> Result<DevEnvSpec, AppError> {
+    let reference = builtin_profile_reference(profile);
+    let image = check_image_ref(&reference, policy)?;
+    Ok(DevEnvSpec {
+        contract: SPEC_CONTRACT.to_owned(),
+        image: image.reference,
+        image_digest: image.digest,
+        base_image: None,
+        build: None,
+        profile: Some(profile.as_str().to_owned()),
+        toolchains: vec![profile.as_str().to_owned()],
+        setup: Vec::new(),
+        gates: GatesDefinition::default(),
+        services: Vec::new(),
+        env: Vec::new(),
+        resources: default_resources(),
+        workdir: ".".to_owned(),
+        ports: Vec::new(),
+    })
+}
+
+struct NewDevEnvRecord {
+    revision: i64,
+    spec: DevEnvSpec,
+    provenance: Provenance,
+    manifest_path: Option<String>,
+    manifest_hash: Option<String>,
+    override_reason: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct DevEnvRow {
+    id: String,
+    revision: i64,
+    spec: Value,
+    provenance: String,
+    manifest_path: Option<String>,
+    manifest_hash: Option<String>,
+    override_reason: Option<String>,
+    state: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl DevEnvRow {
+    fn into_record(self, workspace_id: &str) -> Result<DevEnvRecord, AppError> {
+        let spec: DevEnvSpec = serde_json::from_value(self.spec).map_err(|error| {
+            AppError::Unavailable(format!("stored dev-env spec is corrupt: {error}"))
+        })?;
+        let provenance = Provenance::parse(&self.provenance).ok_or_else(|| {
+            AppError::Unavailable(format!(
+                "stored dev-env provenance {:?} is unknown",
+                self.provenance
+            ))
+        })?;
+        Ok(DevEnvRecord {
+            id: self.id,
+            contract: spec.contract,
+            workspace_id: workspace_id.to_owned(),
+            revision: self.revision,
+            provenance,
+            manifest_path: self.manifest_path,
+            manifest_hash: self.manifest_hash,
+            override_reason: self.override_reason,
+            image: spec.image,
+            image_digest: spec.image_digest,
+            base_image: spec.base_image,
+            build: spec.build,
+            profile: spec.profile,
+            toolchains: spec.toolchains,
+            setup: spec.setup,
+            gates: spec.gates,
+            services: spec.services,
+            env: spec.env,
+            resources: spec.resources,
+            workdir: spec.workdir,
+            ports: spec.ports,
+            state: self.state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+fn map_uuid(error: sqlx::Error, workspace_id: &str) -> AppError {
+    match error {
+        sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22P02") => {
+            AppError::BadRequest(format!("invalid workspace id: {workspace_id}"))
+        }
+        other => AppError::Database(other),
+    }
+}
+
+async fn record_build(
+    pool: &PgPool,
+    tenant: &str,
+    entry: &BuildCacheEntry,
+) -> Result<(), AppError> {
+    let row: (String,) = sqlx::query_as(
+        r"
+        INSERT INTO dev_env_image_builds
+            (tenant_id, content_hash, image_digest, base_image, containerfile, builds)
+        VALUES ($1, $2, $3, $4, $5, 1)
+        ON CONFLICT (tenant_id, content_hash) DO UPDATE SET last_used_at = now()
+        RETURNING image_digest
+        ",
+    )
+    .bind(tenant)
+    .bind(&entry.content_hash)
+    .bind(&entry.image_digest)
+    .bind(&entry.base_image)
+    .bind(&entry.containerfile)
+    .fetch_one(pool)
+    .await?;
+    if row.0 != entry.image_digest {
+        return Err(AppError::Unavailable(
+            "cached dev-env image digest disagrees with its content hash".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn store_record(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    record: NewDevEnvRecord,
+) -> Result<DevEnvRecord, AppError> {
+    let spec_json = serde_json::to_value(&record.spec).map_err(|error| {
+        AppError::Unavailable(format!("dev-env spec could not be serialised: {error}"))
+    })?;
+    let resource_profile = serde_json::to_value(record.spec.resources).map_err(|error| {
+        AppError::Unavailable(format!(
+            "dev-env resources could not be serialised: {error}"
+        ))
+    })?;
+    let row: DevEnvRow = sqlx::query_as(
+        r#"
+        INSERT INTO workspace_dev_envs
+            (tenant_id, workspace_id, revision, spec, provenance, manifest_path, manifest_hash,
+             override_reason, image, image_digest, resource_profile, state)
+        VALUES ($1, $2::uuid, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11::jsonb, 'stopped')
+        ON CONFLICT (tenant_id, workspace_id) DO UPDATE SET
+            revision = EXCLUDED.revision,
+            spec = EXCLUDED.spec,
+            provenance = EXCLUDED.provenance,
+            manifest_path = EXCLUDED.manifest_path,
+            manifest_hash = EXCLUDED.manifest_hash,
+            override_reason = EXCLUDED.override_reason,
+            image = EXCLUDED.image,
+            image_digest = EXCLUDED.image_digest,
+            resource_profile = EXCLUDED.resource_profile,
+            state = CASE
+                WHEN workspace_dev_envs.state IN ('running', 'starting') THEN workspace_dev_envs.state
+                ELSE 'stopped'
+            END,
+            last_error = NULL,
+            updated_at = now()
+        RETURNING id::text AS id,
+                  revision,
+                  spec,
+                  provenance,
+                  manifest_path,
+                  manifest_hash,
+                  override_reason,
+                  state,
+                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        "#,
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(record.revision)
+    .bind(spec_json)
+    .bind(record.provenance.as_str())
+    .bind(record.manifest_path.as_deref())
+    .bind(record.manifest_hash.as_deref())
+    .bind(record.override_reason.as_deref())
+    .bind(&record.spec.image)
+    .bind(&record.spec.image_digest)
+    .bind(resource_profile)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| map_uuid(error, workspace_id))?;
+    row.into_record(workspace_id)
+}

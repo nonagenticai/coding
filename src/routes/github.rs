@@ -50,6 +50,7 @@ use crate::tenant_github::{self, AuditOutcome};
         (status = 503, description = "GitHub App not configured or visibility unknown"),
     )
 )]
+#[allow(clippy::too_many_lines)] // reason: one handler assembling tenant resolution, the gateway call and audit outcomes.
 pub async fn execute(
     State(state): State<AppState>,
     tenant: TenantId,
@@ -77,6 +78,7 @@ pub async fn execute(
         } else {
             req.repo.clone()
         };
+        let number = req.pull_number.or(req.issue_number);
         let legacy = tenant_github::legacy_defaults_for_state(&state);
         let resolved = match tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await {
             Ok(resolved) => resolved,
@@ -84,6 +86,14 @@ pub async fn execute(
                 let (outcome, code) = tenant_github::classify_error(&error);
                 tenant_github::record_audit(&state.pool, tenant.as_str(), op, &repo, outcome, code)
                     .await;
+                audit_call(
+                    op,
+                    &repo,
+                    number,
+                    tenant.as_str(),
+                    "error",
+                    Some(error_code(&error)),
+                );
                 return Err(error);
             }
         };
@@ -98,6 +108,14 @@ pub async fn execute(
                 Some(tenant_github::APP_NOT_INSTALLED_CODE),
             )
             .await;
+            audit_call(
+                op,
+                &repo,
+                number,
+                tenant.as_str(),
+                "error",
+                Some(error_code(&error)),
+            );
             return Err(error);
         }
         let lists = GithubAllowlists {
@@ -116,19 +134,65 @@ pub async fn execute(
                     None,
                 )
                 .await;
-                Ok(Json(body))
+                audit_call(op, &repo, number, tenant.as_str(), "ok", None);
+                Ok(body)
             }
             Err(error) => {
                 let (outcome, code) = tenant_github::classify_error(&error);
                 tenant_github::record_audit(&state.pool, tenant.as_str(), op, &repo, outcome, code)
                     .await;
+                audit_call(
+                    op,
+                    &repo,
+                    number,
+                    tenant.as_str(),
+                    "error",
+                    Some(error_code(&error)),
+                );
                 Err(error)
             }
         }
     }
     .await;
     match result {
-        Ok(body) => body.into_response(),
+        Ok(body) => Json(body).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+fn error_code(error: &AppError) -> &'static str {
+    match error {
+        AppError::Coded { code, .. } => code,
+        AppError::BadRequest(_) => "invalid_request",
+        AppError::Unauthorized(_) => "unauthorized",
+        AppError::NotFound(_) => "not_found",
+        AppError::Conflict(_) => "conflict",
+        AppError::Unavailable(_) => "unavailable",
+        AppError::PayloadTooLarge(_) => "payload_too_large",
+        AppError::RequestTimeout(_) => "request_timeout",
+        AppError::Database(_) => "internal",
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one structured audit record with its own fields.
+fn audit_call(
+    op: &str,
+    repo: &str,
+    number: Option<u32>,
+    tenant: &str,
+    outcome: &str,
+    error_code: Option<&str>,
+) {
+    let number_value = number.map_or(0u64, u64::from);
+    let error_code = error_code.unwrap_or("");
+    tracing::info!(
+        target: "github_audit",
+        op = op,
+        repo = repo,
+        number = number_value,
+        tenant = tenant,
+        outcome = outcome,
+        error_code = error_code,
+        "github gateway call"
+    );
 }

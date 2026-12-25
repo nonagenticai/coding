@@ -244,6 +244,8 @@ pub const MAX_STRUCTURE_LANGUAGES: usize = 32;
 pub enum FamilyStatus {
     /// The family ran to completion (findings are data, not a failure).
     Ran,
+    /// The family ran partially: a cap or incomplete scan degraded it; never reported clean.
+    Degraded,
     /// The tool started but failed or produced an unreadable report.
     Failed,
     /// The family cannot run for this ecosystem or the tool is absent; see `reason`.
@@ -1306,16 +1308,600 @@ pub struct DependencyInventory {
     pub items: Vec<DependencyItem>,
 }
 
+/// The documentation family's stable engine identity.
+pub const DOCUMENTATION_ENGINE_NAME: &str = "coding-documentation";
+/// The documentation family's engine implementation version.
+pub const DOCUMENTATION_ENGINE_VERSION: &str = "1.0.0";
+/// The documentation family's report contract version.
+pub const DOCUMENTATION_CONTRACT: &str = "coding.documentation/1";
+
+/// Identity of the documentation engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentationEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DocumentationEngine {
+    fn default() -> Self {
+        Self {
+            name: DOCUMENTATION_ENGINE_NAME,
+            version: DOCUMENTATION_ENGINE_VERSION,
+            contract: DOCUMENTATION_CONTRACT,
+        }
+    }
+}
+
+/// Per-file public-symbol documentation coverage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentationFileMetric {
+    pub path: String,
+    pub documented_symbols: u64,
+    pub total_symbols: u64,
+    /// `documented_symbols / total_symbols` in basis points (half-up, `0..=10_000`).
+    pub doc_coverage_bp: u32,
+}
+
+/// The documentation family's metrics: public-symbol doc coverage repo-wide and per file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentationMetrics {
+    /// Public symbols with a doc comment or docstring.
+    pub documented_symbols: u64,
+    /// Public symbols found in the analyzed source files.
+    pub total_symbols: u64,
+    /// `documented_symbols / total_symbols` in basis points (half-up, `0..=10_000`; `10_000`
+    /// when there are no public symbols).
+    pub doc_coverage_bp: u32,
+    /// The same coverage rounded down to a whole percentage (`0..=100`).
+    pub doc_coverage_percent: u32,
+    /// Source and markdown files analyzed.
+    pub files_analyzed: u64,
+    /// Per-file coverage rows for files with at least one public symbol (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DocumentationFileMetric>,
+}
+
+/// One documentation-family finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentationFinding {
+    /// Stable rule id: `missing_doc`, `todo_comment`, `commented_code`, `stale_reference`,
+    /// `broken_relative_link` or `docs_out_of_sync`.
+    pub rule: String,
+    /// `warning` or `low`.
+    pub severity: String,
+    /// A short human statement naming the symbol, token or missing target.
+    pub message: String,
+    /// File the finding is in, relative to the tree root.
+    pub path: String,
+    /// 1-based first line.
+    pub start_line: u32,
+    /// 1-based last line.
+    pub end_line: u32,
+    /// Bounded evidence snippet (comment text, token or symbol).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// `true` for heuristic findings (stale references); absent/false for exact findings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub heuristic: bool,
+    /// Deterministic fix hint; never a generated patch.
+    pub hint: String,
+}
+
+/// Coverage skip counts over eligible documentation-family files (mutually exclusive).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DocumentationSkipCounts {
+    /// Files whose extension the documentation family does not inspect.
+    pub unsupported_language: u64,
+    /// Files larger than the analyze per-file read cap.
+    pub too_large: u64,
+    /// Files that could not be read as UTF-8.
+    pub unreadable: u64,
+    /// Files skipped because the file-count or byte read cap was reached.
+    pub cap: u64,
+}
+
+impl DocumentationSkipCounts {
+    /// Total skipped eligible files across every exclusive reason.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.unsupported_language
+            .saturating_add(self.too_large)
+            .saturating_add(self.unreadable)
+            .saturating_add(self.cap)
+    }
+}
+
+/// File-coverage partition of one documentation scan.
+#[allow(clippy::struct_field_names)] // reason: mirrors the duplication coverage partition field names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DocumentationCoveragePartition {
+    /// Files seen by the raw walk (bounded by the walk cap).
+    pub files_walked: u64,
+    /// Files inside the request scope.
+    pub files_eligible: u64,
+    /// Files rejected by the request scope.
+    pub files_outside_scope: u64,
+    /// Files the family analyzed.
+    pub files_analyzed: u64,
+    /// Mutually exclusive skip counts over eligible files.
+    pub files_skipped: DocumentationSkipCounts,
+}
+
+impl DocumentationCoveragePartition {
+    /// Whether the partition balances:
+    /// `files_walked == files_eligible + files_outside_scope` and
+    /// `files_eligible == files_analyzed + files_skipped.total()`.
+    #[must_use]
+    pub fn partition_valid(&self) -> bool {
+        self.files_walked == self.files_eligible.saturating_add(self.files_outside_scope)
+            && self.files_eligible
+                == self
+                    .files_analyzed
+                    .saturating_add(self.files_skipped.total())
+    }
+}
+
+/// Coverage completeness and balancing partition of one documentation scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DocumentationCoverage {
+    /// `true` only when every eligible in-scope file was analyzed with no cap or read gap.
+    pub complete: bool,
+    /// The balancing file partition.
+    pub partition: DocumentationCoveragePartition,
+}
+
+/// Tri-state status of one documentation-family check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FamilyCheckStatus {
+    /// The check ran to completion.
+    Computed,
+    /// The check ran but part of its input was unavailable or truncated.
+    Unverified,
+    /// The check did not run because an optional input was absent.
+    NotComputed,
+}
+
+impl FamilyCheckStatus {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Computed => "computed",
+            Self::Unverified => "unverified",
+            Self::NotComputed => "not_computed",
+        }
+    }
+}
+
+/// One named check in a family's check list with its tri-state status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyCheck {
+    pub name: String,
+    pub status: FamilyCheckStatus,
+    /// Why the check was unverified or not computed; never empty for those states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The `documentation` family's report (`coding.documentation/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentationReport {
+    pub engine: DocumentationEngine,
+    /// Public-symbol documentation coverage.
+    pub metrics: DocumentationMetrics,
+    /// Bounded findings, deterministic order.
+    pub findings: Vec<DocumentationFinding>,
+    /// True finding total before the inline bound.
+    pub findings_total: usize,
+    /// Whether `findings` is shorter than `findings_total`.
+    pub findings_truncated: bool,
+    /// Coverage completeness and the balancing file partition.
+    pub coverage: DocumentationCoverage,
+    /// Per-check tri-state (`doc_coverage`, `inventories`, `stale_references`,
+    /// `broken_links`, `docs_sync`).
+    pub checks: Vec<FamilyCheck>,
+}
+
+/// One finding from a clean-code family (`design`, `tests`, `data_architecture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyFinding {
+    /// Stable rule id.
+    pub rule: String,
+    /// `warning`, `low` or `error`.
+    pub severity: String,
+    /// A short human statement naming the symbol, token or defect.
+    pub message: String,
+    /// File the finding is in, relative to the tree root.
+    pub path: String,
+    /// 1-based first line.
+    pub start_line: u32,
+    /// 1-based last line.
+    pub end_line: u32,
+    /// Bounded evidence snippet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// `true` for heuristic findings; absent/false for exact findings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub heuristic: bool,
+    /// Deterministic fix hint; never a generated patch.
+    pub hint: String,
+}
+
+/// Coverage skip counts over eligible family files (mutually exclusive).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilySkipCounts {
+    /// Files whose extension the family does not inspect.
+    pub unsupported_language: u64,
+    /// Files larger than the analyze per-file read cap.
+    pub too_large: u64,
+    /// Files that could not be read as UTF-8.
+    pub unreadable: u64,
+    /// Files skipped because the file-count or byte read cap was reached.
+    pub cap: u64,
+}
+
+impl FamilySkipCounts {
+    /// Total skipped eligible files across every exclusive reason.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.unsupported_language
+            .saturating_add(self.too_large)
+            .saturating_add(self.unreadable)
+            .saturating_add(self.cap)
+    }
+}
+
+/// File-coverage partition of one clean-code family scan.
+#[allow(clippy::struct_field_names)] // reason: mirrors the duplication coverage partition field names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilyCoveragePartition {
+    /// Files seen by the raw walk (bounded by the walk cap).
+    pub files_walked: u64,
+    /// Files inside the request scope.
+    pub files_eligible: u64,
+    /// Files rejected by the request scope.
+    pub files_outside_scope: u64,
+    /// Files the family analyzed.
+    pub files_analyzed: u64,
+    /// Mutually exclusive skip counts over eligible files.
+    pub files_skipped: FamilySkipCounts,
+}
+
+impl FamilyCoveragePartition {
+    /// Whether the partition balances:
+    /// `files_walked == files_eligible + files_outside_scope` and
+    /// `files_eligible == files_analyzed + files_skipped.total()`.
+    #[must_use]
+    pub fn partition_valid(&self) -> bool {
+        self.files_walked == self.files_eligible.saturating_add(self.files_outside_scope)
+            && self.files_eligible
+                == self
+                    .files_analyzed
+                    .saturating_add(self.files_skipped.total())
+    }
+}
+
+/// Coverage completeness and balancing partition of one clean-code family scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilyCoverage {
+    /// `true` only when every eligible in-scope file was analyzed with no cap or read gap.
+    pub complete: bool,
+    /// The balancing file partition.
+    pub partition: FamilyCoveragePartition,
+}
+
+// ── design family ───────────────────────────────────────────────────────────────────────────
+
+/// The design family's stable engine identity.
+pub const DESIGN_ENGINE_NAME: &str = "coding-design";
+/// The design family's engine implementation version.
+pub const DESIGN_ENGINE_VERSION: &str = "1.0.0";
+/// The design family's report contract version.
+pub const DESIGN_CONTRACT: &str = "coding.design/1";
+
+/// Identity of the design engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DesignEngine {
+    fn default() -> Self {
+        Self {
+            name: DESIGN_ENGINE_NAME,
+            version: DESIGN_ENGINE_VERSION,
+            contract: DESIGN_CONTRACT,
+        }
+    }
+}
+
+/// Suppression occurrences of one rule in one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignSuppressionCount {
+    pub path: String,
+    /// `type_ignore`, `ts_ignore`, `as_any` or `allow_attribute`.
+    pub rule: String,
+    pub count: u64,
+}
+
+/// The design family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DesignMetrics {
+    pub functions_analyzed: u64,
+    pub functions_over_length: u64,
+    pub functions_over_parameters: u64,
+    pub functions_over_nesting: u64,
+    pub boolean_flag_parameters: u64,
+    pub wildcard_imports: u64,
+    pub typing_hygiene_issues: u64,
+    pub missing_annotations: u64,
+    /// Total suppression occurrences inventoried.
+    pub suppressions_total: u64,
+    /// Suppression occurrences by rule id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppressions_by_rule: BTreeMap<String, u64>,
+    /// Per-file and per-rule suppression counts (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressions: Vec<DesignSuppressionCount>,
+    pub suppressions_truncated: bool,
+    /// Module import cycles found in the recomputed graph.
+    pub cycles: u64,
+    /// Dead-code candidates reported by the recomputed graph.
+    pub dead_code_candidates: u64,
+    /// Architecture-rule offending edges found by the recomputed graph.
+    pub architecture_violations: u64,
+    /// Modules over the fan-out bound.
+    pub high_fan_out_modules: u64,
+    pub graph_nodes: u64,
+    pub graph_edges: u64,
+    pub graph_truncated: bool,
+    pub files_analyzed: u64,
+}
+
+/// The `design` family's report (`coding.design/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignReport {
+    pub engine: DesignEngine,
+    pub metrics: DesignMetrics,
+    /// Bounded findings, deterministic order.
+    pub findings: Vec<FamilyFinding>,
+    /// True finding total before the inline bound.
+    pub findings_total: usize,
+    /// Whether `findings` is shorter than `findings_total`.
+    pub findings_truncated: bool,
+    /// Coverage completeness and the balancing file partition.
+    pub coverage: FamilyCoverage,
+    /// Per-check tri-state (`structure_rules`, `suppressions`, `new_suppressions`,
+    /// `circular_import`, `dead_code`, `architecture_rules`, `fan_out`).
+    pub checks: Vec<FamilyCheck>,
+}
+
+// ── tests family ────────────────────────────────────────────────────────────────────────────
+
+/// The tests family's stable engine identity.
+pub const TESTS_ENGINE_NAME: &str = "coding-tests";
+/// The tests family's engine implementation version.
+pub const TESTS_ENGINE_VERSION: &str = "1.0.0";
+/// The tests family's report contract version.
+pub const TESTS_CONTRACT: &str = "coding.tests/1";
+
+/// Identity of the tests engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for TestsEngine {
+    fn default() -> Self {
+        Self {
+            name: TESTS_ENGINE_NAME,
+            version: TESTS_ENGINE_VERSION,
+            contract: TESTS_CONTRACT,
+        }
+    }
+}
+
+/// One threshold metric evaluated by the coverage gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsGateMetric {
+    /// `lines`, `functions` or `branches`.
+    pub metric: String,
+    /// Observed coverage in basis points, when the metric is present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_bp: Option<u32>,
+    /// Configured threshold in basis points.
+    pub threshold_bp: u32,
+    /// Whether the observed value met the threshold (`None` when indeterminate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+}
+
+/// The tri-state coverage gate. Advisory by default; a failing verdict fails the family check
+/// only when `enforced` is true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsGate {
+    pub enforced: bool,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+    /// Why the gate is indeterminate; never empty for `indeterminate`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<TestsGateMetric>,
+}
+
+/// Patch-coverage result over the shared `changed.changed_lines` ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsPatchCoverage {
+    /// `computed`, `indeterminate` or `not_computed`.
+    pub status: String,
+    /// Why patch coverage is indeterminate or not computed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub covered_lines: u64,
+    pub total_lines: u64,
+    /// Uncovered changed-line findings emitted.
+    pub findings: u64,
+}
+
+impl TestsPatchCoverage {
+    #[must_use]
+    pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
+        Self {
+            status: "not_computed".to_owned(),
+            reason: Some(reason.into()),
+            covered_lines: 0,
+            total_lines: 0,
+            findings: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn indeterminate(reason: impl Into<String>) -> Self {
+        Self {
+            status: "indeterminate".to_owned(),
+            reason: Some(reason.into()),
+            covered_lines: 0,
+            total_lines: 0,
+            findings: 0,
+        }
+    }
+}
+
+/// Coverage delta against the caller-supplied base report (`None` when not computed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsCoverageDelta {
+    /// `computed` or `not_computed`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines_delta_bp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions_delta_bp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches_delta_bp: Option<i64>,
+}
+
+impl TestsCoverageDelta {
+    #[must_use]
+    pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
+        Self {
+            status: "not_computed".to_owned(),
+            reason: Some(reason.into()),
+            lines_delta_bp: None,
+            functions_delta_bp: None,
+            branches_delta_bp: None,
+        }
+    }
+}
+
+/// The tests family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TestsMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_lines_bp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_functions_bp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_branches_bp: Option<u32>,
+    pub files_analyzed: u64,
+    pub skipped_tests: u64,
+    pub assertion_free_tests: u64,
+    pub flaky_tests: u64,
+    pub patch_covered_lines: u64,
+    pub patch_total_lines: u64,
+}
+
+/// The `tests` family's report (`coding.tests/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsReport {
+    pub engine: TestsEngine,
+    pub metrics: TestsMetrics,
+    pub findings: Vec<FamilyFinding>,
+    pub findings_total: usize,
+    pub findings_truncated: bool,
+    pub coverage: FamilyCoverage,
+    pub checks: Vec<FamilyCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<TestsGate>,
+    pub patch_coverage: TestsPatchCoverage,
+    pub coverage_delta: TestsCoverageDelta,
+}
+
+// ── data_architecture family ────────────────────────────────────────────────────────────────
+
+/// The data-architecture family's stable engine identity.
+pub const DATA_ARCHITECTURE_ENGINE_NAME: &str = "coding-data-architecture";
+/// The data-architecture family's engine implementation version.
+pub const DATA_ARCHITECTURE_ENGINE_VERSION: &str = "1.0.0";
+/// The data-architecture family's report contract version.
+pub const DATA_ARCHITECTURE_CONTRACT: &str = "coding.data_architecture/1";
+
+/// Identity of the data-architecture engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DataArchitectureEngine {
+    fn default() -> Self {
+        Self {
+            name: DATA_ARCHITECTURE_ENGINE_NAME,
+            version: DATA_ARCHITECTURE_ENGINE_VERSION,
+            contract: DATA_ARCHITECTURE_CONTRACT,
+        }
+    }
+}
+
+/// The data-architecture family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureMetrics {
+    pub migrations: u64,
+    pub tables: u64,
+    pub models: u64,
+    pub foreign_keys: u64,
+    pub migrations_replayed: u64,
+    pub immutability_compared: u64,
+    pub files_analyzed: u64,
+}
+
+/// The `data_architecture` family's report (`coding.data_architecture/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureReport {
+    pub engine: DataArchitectureEngine,
+    pub metrics: DataArchitectureMetrics,
+    pub findings: Vec<FamilyFinding>,
+    pub findings_total: usize,
+    pub findings_truncated: bool,
+    pub coverage: FamilyCoverage,
+    /// Per-check tri-state (`missing_primary_key`, `fk_without_index`, `naming_convention`,
+    /// `nullability`, `orphan_table`, `migration_gap`, `destructive_migration`,
+    /// `migration_immutability`, `schema_drift`).
+    pub checks: Vec<FamilyCheck>,
+}
+
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
-    /// `structure`, `complexity`, `duplication`, `dependency`, `quality` or `hunts`.
+    /// `structure`, `complexity`, `duplication`, `dependency`, `quality`, `hunts` or
+    /// `documentation`.
     pub family: String,
     pub status: FamilyStatus,
-    /// Why the family failed or is unsupported; never a silent status.
+    /// Why the family failed, degraded or is unsupported; never a silent status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Bounded findings for `quality`, `hunts` and `dependency`.
+    /// Bounded findings for `quality`, `hunts`, `dependency` and `documentation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub findings: Option<Findings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1326,6 +1912,18 @@ pub struct FamilyReport {
     pub duplication: Option<DuplicationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<DependencyInventory>,
+    /// The `documentation` family's typed report (`coding.documentation/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<DocumentationReport>,
+    /// The `design` family's typed report (`coding.design/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design: Option<DesignReport>,
+    /// The `tests` family's typed report (`coding.tests/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestsReport>,
+    /// The `data_architecture` family's typed report (`coding.data_architecture/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_architecture: Option<DataArchitectureReport>,
     /// Whether the request's analyze scope was applied: `Some(true)` for file-walking families
     /// with a scope, `Some(false)` for tool-driven families when a scope was requested, absent
     /// for legacy requests with no scope.
@@ -2001,6 +2599,21 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                     complexity.truncated = true;
                     trimmed = true;
                 }
+                if let Some(design) = family.design.as_mut() {
+                    if design.findings.len() > 1 {
+                        design.findings.truncate(design.findings.len() / 2);
+                        design.findings_truncated = true;
+                        trimmed = true;
+                    }
+                    if design.metrics.suppressions.len() > 1 {
+                        design
+                            .metrics
+                            .suppressions
+                            .truncate(design.metrics.suppressions.len() / 2);
+                        design.metrics.suppressions_truncated = true;
+                        trimmed = true;
+                    }
+                }
             }
         }
         if !trimmed {
@@ -2459,6 +3072,10 @@ mod tests {
                 complexity: None,
                 duplication: Some(report),
                 dependencies: None,
+                documentation: None,
+                design: None,
+                tests: None,
+                data_architecture: None,
                 scope_applied: None,
                 scope_note: None,
                 duration_ms: 1,

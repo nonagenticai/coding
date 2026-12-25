@@ -295,6 +295,10 @@ pub struct ExecOutcome {
 pub struct SessionKube {
     config: SessionKubeConfig,
     client: Client,
+    /// Client for WebSocket exec calls: no total request timeout, because the exec helper
+    /// enforces its own deadline per step and dev-container commands may legitimately run for
+    /// minutes (up to the 86 400 s dev-container ceiling).
+    exec_client: Client,
 }
 
 fn capped_body(body: String) -> String {
@@ -331,15 +335,24 @@ impl SessionKube {
     /// [`SessionKubeError::Transport`] when the HTTP client cannot be built.
     pub fn new(config: SessionKubeConfig) -> Result<Self, SessionKubeError> {
         let mut builder = Client::builder().timeout(sandbox::REQUEST_TIMEOUT);
+        let mut exec_builder = Client::builder();
         if let Some(pem) = config.ca_pem.as_deref() {
             let certificate = reqwest::Certificate::from_pem(pem)
                 .map_err(|error| SessionKubeError::Config(format!("CA PEM: {error}")))?;
-            builder = builder.tls_certs_only([certificate]);
+            builder = builder.tls_certs_only([certificate.clone()]);
+            exec_builder = exec_builder.tls_certs_only([certificate]);
         }
         let client = builder
             .build()
             .map_err(|error| SessionKubeError::Transport(error.to_string()))?;
-        Ok(Self { config, client })
+        let exec_client = exec_builder
+            .build()
+            .map_err(|error| SessionKubeError::Transport(error.to_string()))?;
+        Ok(Self {
+            config,
+            client,
+            exec_client,
+        })
     }
 
     /// Build from the process environment.
@@ -355,6 +368,18 @@ impl SessionKube {
     #[must_use]
     pub fn namespace(&self) -> &str {
         &self.config.namespace
+    }
+
+    /// The kata `RuntimeClass` Pods are created with.
+    #[must_use]
+    pub fn runtime_class(&self) -> &str {
+        &self.config.runtime_class
+    }
+
+    /// The image pull secret placed on Pods, when configured.
+    #[must_use]
+    pub fn pull_secret(&self) -> Option<&str> {
+        self.config.pull_secret.as_deref()
     }
 
     /// Deterministic Pod name for one session id (`coding-session-<id>`), at most 63 characters.
@@ -521,6 +546,68 @@ impl SessionKube {
         Ok(expected)
     }
 
+    /// Create a Pod identified by an arbitrary label key/value (the dev container uses
+    /// `coding.io/dev-env`). A `409 AlreadyExists` is accepted only when the existing Pod
+    /// carries the same label value; anything else is refused as [`SessionKubeError::ForeignPod`].
+    ///
+    /// # Errors
+    ///
+    /// [`SessionKubeError::Transport`], [`SessionKubeError::Api`],
+    /// [`SessionKubeError::ForeignPod`] or [`SessionKubeError::Manifest`].
+    pub async fn create_labelled_pod(
+        &self,
+        label_key: &str,
+        label_value: &str,
+        manifest: &Value,
+    ) -> Result<String, SessionKubeError> {
+        let expected = manifest["metadata"]["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                SessionKubeError::Manifest("pod manifest carries no metadata.name".to_owned())
+            })?
+            .to_owned();
+        let path = format!("/api/v1/namespaces/{}/pods", self.config.namespace);
+        let response = self
+            .client
+            .post(self.url(&path))
+            .bearer_auth(&self.config.token)
+            .json(manifest)
+            .send()
+            .await
+            .map_err(|error| SessionKubeError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT {
+            let pod = self.get_pod(&expected).await?;
+            let found = pod["metadata"]["labels"][label_key]
+                .as_str()
+                .map(str::to_owned);
+            if found.as_deref() != Some(label_value) {
+                return Err(SessionKubeError::ForeignPod {
+                    name: expected,
+                    expected: label_value.to_owned(),
+                    found,
+                });
+            }
+            return Ok(expected);
+        }
+        if !status.is_success() {
+            return Err(SessionKubeError::Api {
+                status: status.as_u16(),
+                body: capped_body(response.text().await.unwrap_or_default()),
+            });
+        }
+        if let Ok(body) = response.json::<Value>().await
+            && let Some(returned) = body["metadata"]["name"].as_str()
+            && returned != expected
+        {
+            return Err(SessionKubeError::Manifest(format!(
+                "API returned pod {returned:?}, not {expected:?}"
+            )));
+        }
+        Ok(expected)
+    }
+
     async fn reattach(&self, session_id: &str, name: &str) -> Result<String, SessionKubeError> {
         let pod = self.get_pod(name).await?;
         let found = pod["metadata"]["labels"][SESSION_LABEL]
@@ -661,13 +748,47 @@ impl SessionKube {
     /// [`SessionKubeError::NotFound`] when the Pod is gone, [`SessionKubeError::Api`] for a
     /// refused upgrade, and [`SessionKubeError::Transport`]/[`SessionKubeError::Protocol`] when
     /// the stream cannot be established or read.
-    #[allow(clippy::too_many_lines)] // reason: handshake, optional stdin, bounded frame loop, status parse.
+    /// Execute one fixed argv inside a running Pod, bounded by `timeout` and the session
+    /// stdout/stderr caps.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::exec_with_cap`].
     pub async fn exec(
         &self,
         pod_name: &str,
         argv: &[String],
         stdin: Option<&[u8]>,
         timeout: Duration,
+    ) -> Result<ExecOutcome, SessionKubeError> {
+        self.exec_with_cap(
+            pod_name,
+            argv,
+            stdin,
+            timeout,
+            super::model::MAX_EXEC_STDOUT_BYTES,
+            super::model::MAX_EXEC_STDERR_BYTES,
+        )
+        .await
+    }
+
+    /// Execute one fixed argv inside a running Pod over the Kubernetes WebSocket exec protocol
+    /// with explicit stdout/stderr byte caps, bounded by `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionKubeError::NotFound`] when the Pod is gone, [`SessionKubeError::Api`] for a
+    /// refused upgrade, and [`SessionKubeError::Transport`]/[`SessionKubeError::Protocol`] when
+    /// the stream cannot be established or read.
+    #[allow(clippy::too_many_lines)] // reason: handshake, optional stdin, bounded frame loop, status parse.
+    pub async fn exec_with_cap(
+        &self,
+        pod_name: &str,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        stdout_cap: usize,
+        stderr_cap: usize,
     ) -> Result<ExecOutcome, SessionKubeError> {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -683,7 +804,7 @@ impl SessionKube {
         // while GET reaches the connect handler and is authorised by the `get` verb on
         // `pods/exec`.
         let request = self
-            .client
+            .exec_client
             .get(self.url(&path))
             .bearer_auth(&self.config.token)
             .header("connection", "upgrade")
@@ -815,6 +936,8 @@ impl SessionKube {
                                 &mut stdout_truncated,
                                 &mut stderr_truncated,
                                 &mut status_json,
+                                stdout_cap,
+                                stderr_cap,
                             );
                         }
                     }
@@ -828,6 +951,8 @@ impl SessionKube {
                             &mut stdout_truncated,
                             &mut stderr_truncated,
                             &mut status_json,
+                            stdout_cap,
+                            stderr_cap,
                         );
                     } else {
                         fragment = Some(frame.payload);
@@ -908,6 +1033,7 @@ fn timeout_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one channel-stream accumulator plus its two caps.
 fn process_channel_payload(
     payload: &[u8],
     stdout: &mut Vec<u8>,
@@ -915,23 +1041,15 @@ fn process_channel_payload(
     stdout_truncated: &mut bool,
     stderr_truncated: &mut bool,
     status_json: &mut Option<String>,
+    stdout_cap: usize,
+    stderr_cap: usize,
 ) {
     let Some((channel, data)) = payload.split_first() else {
         return;
     };
     match channel {
-        1 => append_capped(
-            stdout,
-            data,
-            super::model::MAX_EXEC_STDOUT_BYTES,
-            stdout_truncated,
-        ),
-        2 => append_capped(
-            stderr,
-            data,
-            super::model::MAX_EXEC_STDERR_BYTES,
-            stderr_truncated,
-        ),
+        1 => append_capped(stdout, data, stdout_cap, stdout_truncated),
+        2 => append_capped(stderr, data, stderr_cap, stderr_truncated),
         3 => {
             let text = String::from_utf8_lossy(data).into_owned();
             if !text.trim().is_empty() {

@@ -117,7 +117,11 @@ export type ChipTone = 'ok' | 'warn' | 'err' | 'muted' | 'accent' | 'work' | 'to
 
 export function statusTone(status: string | null | undefined): ChipTone {
 	const value = (status ?? '').trim().toLowerCase();
-	if (['pass', 'passed', 'ok', 'success', 'succeeded', 'complete', 'ran', 'available'].includes(value)) {
+	if (
+		['pass', 'passed', 'ok', 'success', 'succeeded', 'complete', 'ran', 'available', 'computed'].includes(
+			value,
+		)
+	) {
 		return 'ok';
 	}
 	if (['fail', 'failed', 'error', 'unavailable', 'dead'].includes(value)) return 'err';
@@ -134,6 +138,7 @@ export function statusTone(status: string | null | undefined): ChipTone {
 			'unsupported',
 			'partial',
 			'insufficient_data',
+			'unverified',
 		].includes(value)
 	) {
 		return 'warn';

@@ -8,7 +8,10 @@
 pub mod analyze;
 pub mod annotations;
 pub mod build;
+pub mod ci_bridge;
 pub mod contracts;
+pub mod dev_container;
+pub mod dev_env;
 pub mod gateway;
 pub mod git;
 pub mod github;
@@ -56,11 +59,13 @@ pub enum ActionGroup {
     Annotations,
     /// Tenant-scoped project groups of workspace repositories.
     Projects,
+    /// Dev-environment definition and resolution.
+    DevEnv,
 }
 
 impl ActionGroup {
     /// Every action group, in declaration order (the closed set `CODING_MCP_TOOLS` accepts).
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Execution,
         Self::Analysis,
         Self::Security,
@@ -73,6 +78,7 @@ impl ActionGroup {
         Self::Packages,
         Self::Annotations,
         Self::Projects,
+        Self::DevEnv,
     ];
 
     /// Stable wire spelling.
@@ -91,6 +97,7 @@ impl ActionGroup {
             Self::Packages => "packages",
             Self::Annotations => "annotations",
             Self::Projects => "projects",
+            Self::DevEnv => "dev_env",
         }
     }
 }
@@ -721,6 +728,9 @@ pub fn catalog() -> ActionCatalog {
     actions.extend(packages::entries());
     actions.extend(annotations::entries());
     actions.extend(projects::entries());
+    actions.extend(dev_env::entries());
+    actions.extend(dev_container::entries());
+    actions.extend(ci_bridge::entries());
     ActionCatalog {
         version: CATALOG_VERSION,
         actions,
@@ -789,6 +799,53 @@ mod tests {
                 "AnalyzeFamily::{family:?} has no catalog entry"
             );
         }
+    }
+
+    #[test]
+    fn clean_code_action_builds_the_five_clean_code_families() {
+        let entry = find("analyze.clean_code").expect("analyze.clean_code action");
+        let built = entry
+            .build_request(&object(json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "path_prefix": "src",
+                "report": "artifact",
+                "max_files": 50,
+                "max_parameters": 6,
+                "coverage_pct": 80,
+                "threshold_lines_bp": 8000,
+                "applied": "[{\"path\":\"migrations/0001.sql\",\"checksum\":\"abc\"}]"
+            })))
+            .expect("clean-code action builds");
+        assert_eq!(built.path, "/api/jobs");
+        let parsed: crate::domain::CreateJobRequest =
+            serde_json::from_value(built.body).expect("job body");
+        assert_eq!(parsed.kind, JobKind::Analyze);
+        let analyze = parsed.input.analyze.expect("analyze spec");
+        assert_eq!(
+            analyze.families,
+            vec![
+                AnalyzeFamily::Duplication,
+                AnalyzeFamily::Design,
+                AnalyzeFamily::Documentation,
+                AnalyzeFamily::DataArchitecture,
+                AnalyzeFamily::Tests,
+            ]
+        );
+        assert_eq!(analyze.scope.path_prefix.as_deref(), Some("src"));
+        assert_eq!(
+            analyze.duplication.report,
+            crate::domain::DuplicationReportMode::Artifact
+        );
+        assert_eq!(analyze.documentation.max_files, Some(50));
+        assert_eq!(analyze.design.max_parameters, Some(6));
+        let coverage = analyze.tests.coverage.expect("tests coverage input");
+        assert_eq!(coverage.coverage_pct, Some(80));
+        assert_eq!(analyze.tests.thresholds.lines_bp, Some(8000));
+        assert_eq!(analyze.data_architecture.applied.len(), 1);
+        assert_eq!(
+            analyze.data_architecture.applied[0].path,
+            "migrations/0001.sql"
+        );
     }
 
     #[test]
@@ -1032,6 +1089,9 @@ mod tests {
         if entry.id == "job.ci_wait" {
             values.insert("pr".to_owned(), json!(1));
         }
+        if entry.id == "validation.snippet" {
+            values.insert("language".to_owned(), json!("rust"));
+        }
         values
     }
 
@@ -1129,6 +1189,10 @@ mod tests {
             AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
+            AnalyzeFamily::Documentation,
+            AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ]
     }
 

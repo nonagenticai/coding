@@ -28,6 +28,10 @@ const ANALYZE_FAMILIES: &[&str] = &[
     "dependency",
     "quality",
     "hunts",
+    "documentation",
+    "design",
+    "tests",
+    "data_architecture",
 ];
 const GITHUB_OPERATIONS: &[&str] = &[
     "pr_state",
@@ -256,6 +260,7 @@ fn build_analyze(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
                 languages: build::string_list(values, "languages"),
             },
             duplication: crate::domain::DuplicationOptions::default(),
+            ..AnalyzeSpec::default()
         });
         Ok(())
     })

@@ -1405,6 +1405,94 @@ pub fn resolved_relative_module(file_path: &str, raw_module: &str) -> Option<Str
     absolute_relative_module(file_path, raw_module)
 }
 
+/// Resolve a raw Python module name (possibly relative) to an absolute dotted module name for
+/// `importer_path`; `None` when a relative import has no usable package context.
+#[must_use]
+pub fn resolve_python_module_name(importer_path: Option<&str>, raw_module: &str) -> Option<String> {
+    if raw_module.starts_with('.') {
+        importer_path.and_then(|path| absolute_relative_module(path, raw_module))
+    } else {
+        Some(raw_module.to_owned())
+    }
+}
+
+/// Classify one absolute Python module name (and optional imported symbol) against `tree`.
+///
+/// Returns the same `(status, symbol_status)` vocabulary as [`ImportCheck`]: status is one of
+/// [`IMPORT_STATUSES`]; symbol status is `found`, `missing`, `unverifiable` or `None`.
+#[must_use]
+pub fn classify_python_import(
+    tree: &Tree,
+    module: &str,
+    symbol: Option<&str>,
+) -> (String, Option<String>) {
+    let context = WorkspaceContext::new(tree);
+    classify_import(&context, module, symbol)
+}
+
+/// The concrete workspace file a dotted Python module resolves to, when it is a repo file.
+#[must_use]
+pub fn python_module_file(tree: &Tree, module: &str) -> Option<String> {
+    let parts: Vec<&str> = module.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let context = WorkspaceContext::new(tree);
+    match context.repo_state(&parts) {
+        RepoState::InRepo { source, .. } => source,
+        RepoState::MissingSubmodule | RepoState::NotInRepo => None,
+    }
+}
+
+/// Workspace files a single Python import check resolves to (module, submodule and
+/// `from . import` submodule candidates), bounded to concrete repo files.
+#[must_use]
+pub fn python_import_check_files(
+    tree: &Tree,
+    file_path: &str,
+    module: &str,
+    name: Option<&str>,
+) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let only_dots = !module.is_empty() && module.chars().all(|ch| ch == '.');
+    let mut raws: Vec<String> = Vec::new();
+    if only_dots {
+        if let Some(name) = name {
+            raws.push(format!("{module}{name}"));
+        }
+        raws.push(module.to_owned());
+    } else {
+        raws.push(module.to_owned());
+        if let Some(name) = name {
+            raws.push(format!("{module}.{name}"));
+        }
+    }
+    for raw in raws {
+        if let Some(resolved) = resolve_python_module_name(Some(file_path), &raw)
+            && let Some(file) = python_module_file(tree, &resolved)
+        {
+            files.insert(file);
+        }
+    }
+    files
+}
+
+/// Workspace files the import statements of one Python source file resolve to.
+#[must_use]
+pub fn python_import_files(tree: &Tree, file_path: &str, code: &str) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let analysis = analyze_python_imports(code, Some(tree), Some(file_path));
+    for check in &analysis.imports {
+        files.extend(python_import_check_files(
+            tree,
+            file_path,
+            &check.module,
+            check.name.as_deref(),
+        ));
+    }
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

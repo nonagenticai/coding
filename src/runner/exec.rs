@@ -2336,6 +2336,7 @@ fn finish_security(mut result: RunnerResult) -> RunnerResult {
 fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
     let mut ran = 0usize;
     let mut failed = 0usize;
+    let mut degraded = 0usize;
     let mut unsupported = 0usize;
     let mut findings = 0usize;
     let mut truncated = false;
@@ -2344,6 +2345,12 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
         for family in &report.families {
             match family.status {
                 crate::runner::result::FamilyStatus::Ran => ran += 1,
+                crate::runner::result::FamilyStatus::Degraded => {
+                    degraded += 1;
+                    if first_reason.is_none() {
+                        first_reason.clone_from(&family.reason);
+                    }
+                }
                 crate::runner::result::FamilyStatus::Failed => {
                     failed += 1;
                     if first_reason.is_none() {
@@ -2376,21 +2383,30 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
             }
         }
     }
-    let total = ran + failed + unsupported;
+    let total = ran + failed + degraded + unsupported;
     let extra = if truncated { ", list truncated" } else { "" };
     if ran > 0 {
         result.status = Status::Succeeded;
-        result.summary = if failed == 0 {
+        result.summary = if failed == 0 && degraded == 0 {
             format!(
                 "{ran} of {total} analysis families ran ({findings} findings{extra}); \
                  {unsupported} unsupported"
             )
+        } else if failed == 0 {
+            format!(
+                "{ran} of {total} analysis families ran ({findings} findings{extra}); \
+                 {degraded} degraded, {unsupported} unsupported"
+            )
         } else {
             format!(
                 "{ran} of {total} analysis families ran ({findings} findings{extra}); \
-                 {failed} failed, {unsupported} unsupported"
+                 {failed} failed, {degraded} degraded, {unsupported} unsupported"
             )
         };
+    } else if degraded > 0 {
+        result.status = Status::Failed;
+        let detail = first_reason.map_or_else(String::new, |reason| format!(": {reason}"));
+        result.summary = format!("{degraded} of {total} analysis families degraded{detail}");
     } else if failed > 0 {
         result.status = Status::Failed;
         let detail = first_reason.map_or_else(String::new, |reason| format!(": {reason}"));
@@ -4043,6 +4059,10 @@ mod tests {
             complexity: None,
             duplication: None,
             dependencies: None,
+            documentation: None,
+            design: None,
+            tests: None,
+            data_architecture: None,
             scope_applied: None,
             scope_note: None,
             duration_ms: 1,
@@ -4070,6 +4090,10 @@ mod tests {
                     ..DuplicationReport::default()
                 }),
                 dependencies: None,
+                documentation: None,
+                design: None,
+                tests: None,
+                data_architecture: None,
                 scope_applied: None,
                 scope_note: None,
                 duration_ms: 1,

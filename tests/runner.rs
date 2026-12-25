@@ -4294,12 +4294,21 @@ async fn analyze_families_select_and_default() {
             "duplication",
             "dependency",
             "quality",
-            "hunts"
+            "hunts",
+            "documentation",
+            "design",
+            "tests",
+            "data_architecture"
         ],
         "default is every applicable family for the detected ecosystem"
     );
     for family in &report.families {
-        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        if family.family == "tests" || family.family == "data_architecture" {
+            // No caller inputs: the gate/drift checks abstain and the family is never clean.
+            assert_eq!(family.status, FamilyStatus::Degraded, "{family:?}");
+        } else {
+            assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        }
     }
 
     // A requested subset runs only those families.
@@ -4942,7 +4951,16 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
         .collect();
     assert_eq!(
         names,
-        vec!["structure", "complexity", "duplication", "hunts"],
+        vec![
+            "structure",
+            "complexity",
+            "duplication",
+            "hunts",
+            "documentation",
+            "design",
+            "tests",
+            "data_architecture"
+        ],
         "{names:?}"
     );
     let mut cancel = Cancellation::new().expect("signal handler");

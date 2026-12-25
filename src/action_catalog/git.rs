@@ -371,6 +371,7 @@ fn build_ci_wait(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
             repo: build::required_string(values, "repo")?,
             pr,
             commit,
+            branch: build::string(values, "branch"),
             timeout_seconds: build::u64_field(values, "timeout_seconds")?,
         });
         Ok(())
@@ -400,6 +401,12 @@ fn ci_wait_fields() -> Vec<FieldDescriptor> {
             FieldKind::Ref,
         )
         .limits(build::string_limits(40)),
+        FieldDescriptor::string(
+            "branch",
+            "Branch",
+            "Branch name carried into the inline evidence record (PR waits use the PR head ref when omitted).",
+        )
+        .limits(build::string_limits(255)),
         FieldDescriptor::integer(
             "timeout_seconds",
             "Timeout (seconds)",

@@ -40,6 +40,10 @@ pub struct CiWaitSpec {
     /// Commit SHA whose checks/runs are watched. Mutually exclusive with `pr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Branch name carried into the inline evidence record (for a PR wait, the snapshot's PR
+    /// head ref is used when this is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Maximum seconds to wait before answering `timed_out`; default 900, 1..=86400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
@@ -78,6 +82,7 @@ struct ValidatedSpec {
     repo: String,
     pr: Option<u32>,
     commit: Option<String>,
+    branch: Option<String>,
     timeout_seconds: u64,
 }
 
@@ -169,6 +174,24 @@ fn resolve_spec(spec: &CiWaitSpec) -> Result<ValidatedSpec, JobError> {
         }
         None => None,
     };
+    let branch = match &spec.branch {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 255
+                && !trimmed
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
+            if !valid {
+                return Err(invalid(
+                    "input.ci_wait.branch must be 1..=255 bytes without whitespace or control \
+                     characters",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
     let timeout_seconds = spec
         .timeout_seconds
         .unwrap_or(DEFAULT_CI_WAIT_TIMEOUT_SECONDS);
@@ -181,6 +204,7 @@ fn resolve_spec(spec: &CiWaitSpec) -> Result<ValidatedSpec, JobError> {
         repo: spec.repo.trim().to_owned(),
         pr,
         commit,
+        branch,
         timeout_seconds,
     })
 }
@@ -335,6 +359,7 @@ fn build_result(
     snapshot: Option<&Value>,
     spec: &ValidatedSpec,
     waited_seconds: u64,
+    waited_ms: u64,
     polls: u32,
     last_error: Option<&str>,
     spec_timeout: u64,
@@ -347,6 +372,17 @@ fn build_result(
         CiState::Cancelled => ("failed", "cancelled", true),
         CiState::Pending => ("timeout", "timed_out", false),
     };
+    let check_verdict = crate::ci_bridge::check_verdict_for_state(state.as_str());
+    let evidence = crate::ci_bridge::evidence_for_snapshot(
+        &spec.repo,
+        snapshot,
+        spec.pr,
+        spec.commit.as_deref(),
+        spec.branch.as_deref(),
+        check_verdict,
+        waited_ms,
+    );
+    let evidence_value = serde_json::to_value(&evidence).unwrap_or(Value::Null);
     let conclusions = check_conclusions(snapshot);
     let check_names: Vec<Value> = conclusions
         .iter()
@@ -405,9 +441,12 @@ fn build_result(
         "job_timeout_seconds": job_timeout,
         "capped_by_job_deadline": capped_by_job_deadline,
         "waited_seconds": waited_seconds,
+        "waited_ms": waited_ms,
         "polls": polls,
         "last_error": last_error,
         "missing_checks_are_not_success": true,
+        "check_verdict": check_verdict,
+        "evidence": evidence_value,
     })
 }
 
@@ -566,12 +605,15 @@ pub async fn execute_with_allowlist_and_pacing(
                 last_snapshot = Some(snapshot);
                 last_error = None;
                 if state != CiState::Pending {
-                    let waited = started.elapsed().as_secs();
+                    let elapsed = started.elapsed();
+                    let waited = elapsed.as_secs();
+                    let waited_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                     return Ok(build_result(
                         state,
                         last_snapshot.as_ref(),
                         &spec,
                         waited,
+                        waited_ms,
                         polls,
                         None,
                         spec.timeout_seconds,
@@ -602,12 +644,15 @@ pub async fn execute_with_allowlist_and_pacing(
             .unwrap_or(pacing.max)
             .min(pacing.max.max(Duration::from_millis(1)));
     }
-    let waited = started.elapsed().as_secs();
+    let elapsed = started.elapsed();
+    let waited = elapsed.as_secs();
+    let waited_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     Ok(build_result(
         CiState::Pending,
         last_snapshot.as_ref(),
         &spec,
         waited,
+        waited_ms,
         polls,
         last_error.as_deref(),
         spec.timeout_seconds,
@@ -750,6 +795,7 @@ mod tests {
                 repo: "o/r".to_owned(),
                 pr: Some(7),
                 commit: None,
+                branch: None,
                 timeout_seconds: None,
             })
             .is_ok()
@@ -759,6 +805,7 @@ mod tests {
                 repo: "o/r".to_owned(),
                 pr: None,
                 commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                branch: None,
                 timeout_seconds: Some(60),
             })
             .is_ok()
@@ -768,42 +815,49 @@ mod tests {
                 repo: "o".to_owned(),
                 pr: Some(1),
                 commit: None,
+                branch: None,
                 timeout_seconds: None,
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: Some(1),
                 commit: Some("abc".to_owned()),
+                branch: None,
                 timeout_seconds: None,
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: None,
                 commit: None,
+                branch: None,
                 timeout_seconds: None,
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: Some(0),
                 commit: None,
+                branch: None,
                 timeout_seconds: None,
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: None,
                 commit: Some("xyz".to_owned()),
+                branch: None,
                 timeout_seconds: None,
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: Some(1),
                 commit: None,
+                branch: None,
                 timeout_seconds: Some(0),
             },
             CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: Some(1),
                 commit: None,
+                branch: None,
                 timeout_seconds: Some(MAX_CI_WAIT_TIMEOUT_SECONDS + 1),
             },
         ] {
@@ -819,6 +873,7 @@ mod tests {
             repo: "o/r".to_owned(),
             pr: Some(1),
             commit: None,
+            branch: None,
             timeout_seconds: Some(600),
         })
         .expect("valid");
@@ -827,6 +882,7 @@ mod tests {
             None,
             &spec,
             10,
+            10_000,
             3,
             Some("timeout"),
             600,
@@ -846,6 +902,7 @@ mod tests {
             repo: "o/r".to_owned(),
             pr: None,
             commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            branch: None,
             timeout_seconds: Some(60),
         })
         .expect("valid");
@@ -861,6 +918,7 @@ mod tests {
             Some(&snap),
             &spec,
             4,
+            4_000,
             2,
             None,
             60,

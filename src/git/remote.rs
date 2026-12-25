@@ -23,9 +23,10 @@ use crate::workspace::TreeFile;
 use crate::workspace_store::{self, ImportBase};
 
 use super::state::{
-    self, BranchRow, GitFetchRequest, GitPushRequest, TreeSource, branch_not_found, check_expected,
-    ensure_state, get_branch, get_commit, local_commit_id, validate_author, validate_branch_name,
-    validate_commit_message, validate_ref_name, validate_repo,
+    self, BranchRow, GitFetchRequest, GitPushRequest, NewCommit, SnapshotBase, TreeSource,
+    branch_not_found, check_expected, ensure_state, get_branch, get_commit, insert_commit_tx,
+    local_commit_id_v2, validate_author, validate_branch_name, validate_commit_message,
+    validate_ref_name, validate_repo,
 };
 
 /// Largest remote tree listing accepted while preparing a push.
@@ -72,6 +73,26 @@ fn base64_encode(data: &[u8]) -> String {
 
 fn permission_denied(message: impl Into<String>) -> AppError {
     AppError::coded(StatusCode::FORBIDDEN, "github_permission_denied", message)
+}
+
+fn protected_branch_refused(repo: &str, branch: &str, default_branch: Option<&str>) -> AppError {
+    let message = match default_branch {
+        Some(default) => format!(
+            "refusing to push to protected/default branch {branch:?} on {repo} (default branch: \
+             {default}); push a feature branch instead"
+        ),
+        None => format!(
+            "refusing to push to protected branch {branch:?} on {repo}; push a feature branch \
+             instead"
+        ),
+    };
+    AppError::coded(StatusCode::FORBIDDEN, "protected_branch", message).with_details(json!({
+        "reason": "protected_branch",
+        "branch": branch,
+        "repo": repo,
+        "default_branch": default_branch,
+        "recovery": "push a non-protected feature branch; main, master and the default branch are refused",
+    }))
 }
 
 struct Rest<'a> {
@@ -195,7 +216,7 @@ pub async fn fetch(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     validate_branch_name(&branch_name)?;
 
     let fetched =
@@ -208,16 +229,43 @@ pub async fn fetch(
         root: "",
         entries: &entries,
     };
-    let outcome = workspace_store::import(
-        pool,
-        tenant,
-        &meta.id,
-        req.expected_revision,
-        &fetched.tree,
-        true,
-        Some(&base),
-    )
-    .await?;
+    let update_working = req.switch || branch_name == current_branch;
+    let (outcome_revision, imported, replaced, existing_skipped, files, bytes) = if update_working {
+        let outcome = workspace_store::import(
+            pool,
+            tenant,
+            &meta.id,
+            req.expected_revision,
+            &fetched.tree,
+            true,
+            Some(&base),
+        )
+        .await?;
+        (
+            outcome.revision,
+            outcome.imported,
+            outcome.replaced,
+            outcome.existing_skipped,
+            outcome.files,
+            outcome.bytes,
+        )
+    } else {
+        let revision = state::snapshot_tree(
+            pool,
+            tenant,
+            &meta.id,
+            req.expected_revision,
+            &fetched.tree,
+            SnapshotBase {
+                repo: &req.repo,
+                git_ref: Some(&req.git_ref),
+                commit: &fetched.commit,
+                entries: &entries,
+            },
+        )
+        .await?;
+        (revision, fetched.tree.len(), 0, 0, meta.files, meta.bytes)
+    };
 
     let message = format!("fetch {}@{}", req.repo, req.git_ref);
     validate_commit_message(&message)?;
@@ -261,35 +309,37 @@ pub async fn fetch(
         }
         None => None,
     };
-    let new_head = if old_head.is_some() && old_head_revision == Some(outcome.revision) {
+    let new_head = if old_head.is_some() && old_head_revision == Some(outcome_revision) {
         old_head.clone()
     } else {
-        let commit_id = local_commit_id(
+        let parents: Vec<String> = old_head.clone().into_iter().collect();
+        let commit_id = local_commit_id_v2(
             tenant,
             &meta.id,
             &branch_name,
-            old_head.as_deref(),
-            outcome.revision,
+            &parents,
+            outcome_revision,
             &message,
             Some("coding-git"),
+            Some("coding-git"),
+            &[],
         );
-        sqlx::query(
-            r"
-            INSERT INTO workspace_git_commits
-                (tenant_id, workspace_id, commit_id, branch, parent_commit, revision, message, author)
-            VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (workspace_id, commit_id) DO NOTHING
-            ",
+        insert_commit_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            NewCommit {
+                commit_id: &commit_id,
+                branch: &branch_name,
+                parent_commit: old_head.as_deref(),
+                parents: &parents,
+                revision: outcome_revision,
+                message: &message,
+                author: Some("coding-git"),
+                committer: Some("coding-git"),
+                trailers: &[],
+            },
         )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&commit_id)
-        .bind(&branch_name)
-        .bind(old_head.as_deref())
-        .bind(outcome.revision)
-        .bind(&message)
-        .bind("coding-git")
-        .execute(&mut *tx)
         .await?;
         let label = format!(
             "git:{branch_name}:fetch:{}",
@@ -302,7 +352,7 @@ pub async fn fetch(
         )
         .bind(tenant)
         .bind(&meta.id)
-        .bind(outcome.revision)
+        .bind(outcome_revision)
         .bind(&label)
         .execute(&mut *tx)
         .await?;
@@ -374,12 +424,12 @@ pub async fn fetch(
         "fetched_commit": fetched.commit,
         "branch": branch_name,
         "switched": req.switch,
-        "revision": outcome.revision,
-        "imported": outcome.imported,
-        "replaced": outcome.replaced,
-        "existing_skipped": outcome.existing_skipped,
-        "files": outcome.files,
-        "bytes": outcome.bytes,
+        "revision": outcome_revision,
+        "imported": imported,
+        "replaced": replaced,
+        "existing_skipped": existing_skipped,
+        "files": files,
+        "bytes": bytes,
         "skipped": skipped,
         "status": status_value,
     }))
@@ -389,11 +439,13 @@ pub async fn fetch(
 ///
 /// # Errors
 ///
-/// `github_permission_denied` (403) for an allowlisted/public/default-branch refusal,
-/// `workspace_git_dirty` (409) when the working tree has uncommitted changes,
-/// `workspace_base_stale` (409) when the remote head moved, `workspace_not_found` (404),
-/// `branch_not_found` (404), `github_not_configured` (503), `github_api_error` (retryable on
-/// upstream failure) or a database error.
+/// `github_permission_denied` (403) for an off-allowlist target, `protected_branch` (403) for a
+/// protected/default branch refusal before any GitHub call when the name is main/master or the
+/// repository default branch, `workspace_git_dirty` (409) when the working tree has uncommitted
+/// changes, `non_fast_forward` (409) when the remote head moved (naming fetch + merge/rebase as
+/// the recovery), `workspace_not_found` (404), `branch_not_found` (404),
+/// `github_not_configured` (503), `github_api_error` (retryable on upstream failure) or a
+/// database error.
 #[allow(clippy::too_many_lines)] // reason: guards, remote tree diff, blob/commit/ref writes, metadata.
 pub async fn push(
     pool: &sqlx::PgPool,
@@ -421,12 +473,15 @@ pub async fn push(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     let branch = get_branch(pool, tenant, &meta.id, &branch_name)
         .await?
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let remote_branch = req.remote_branch.clone().unwrap_or(branch_name.clone());
     validate_branch_name(&remote_branch)?;
+    if is_protected_branch(&remote_branch, None) {
+        return Err(protected_branch_refused(&req.repo, &remote_branch, None));
+    }
     let head_commit = match branch.head_commit.as_deref() {
         Some(commit_id) => get_commit(pool, tenant, &meta.id, commit_id)
             .await?
@@ -511,11 +566,11 @@ pub async fn push(
         })?
         .to_owned();
     if is_protected_branch(&remote_branch, Some(&default_branch)) {
-        return Err(permission_denied(format!(
-            "refusing to push to protected/default branch {remote_branch:?} on {} (default \
-             branch: {default_branch})",
-            req.repo
-        )));
+        return Err(protected_branch_refused(
+            &req.repo,
+            &remote_branch,
+            Some(&default_branch),
+        ));
     }
 
     let ref_path = format!(
@@ -542,17 +597,21 @@ pub async fn push(
     {
         return Err(AppError::coded(
             StatusCode::CONFLICT,
-            "workspace_base_stale",
+            "non_fast_forward",
             format!(
-                "remote branch {remote_branch:?} on {} is at {remote}, not the recorded base \
-                 {expected}; refusing a non-fast-forward push",
+                "non-fast-forward push refused: remote branch {remote_branch:?} on {} is at \
+                 {remote}, not the recorded base {expected}; fetch the remote branch, merge or \
+                 rebase it into your branch, then push again",
                 req.repo
             ),
         )
         .with_details(json!({
+            "reason": "non_fast_forward",
             "recorded_base": expected,
             "remote_head": remote,
             "branch": remote_branch,
+            "recovery": ["fetch", "merge", "rebase", "push"],
+            "recovery_hint": "fetch the remote branch (POST /api/git/fetch), merge or rebase it into your branch (POST /api/git/merge or POST /api/git/rebase), then push again",
         })));
     }
     let base_commit_sha = if let Some(remote) = remote_head.clone() {

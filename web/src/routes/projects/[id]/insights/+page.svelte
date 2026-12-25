@@ -12,6 +12,10 @@
 	import type { ProjectInsightsData } from '$lib/insights/model';
 	import ArchitecturePanel from '$lib/projects/architecture-panel.svelte';
 	import AnalysesSection from '$lib/insights/analyses-section.svelte';
+	import CleanCodeSection from '$lib/insights/clean-code-section.svelte';
+	import SnippetCheck from '$lib/insights/snippet-check.svelte';
+	import type { CleanCodeInsightsData } from '$lib/insights/clean-code';
+	import type { SnippetCheckActionData } from '$lib/insights/snippet-check';
 	import ValidationSection from '$lib/insights/validation-section.svelte';
 	import SecuritySection from '$lib/insights/security-section.svelte';
 	import ContractsSection from '$lib/insights/contracts-section.svelte';
@@ -36,8 +40,15 @@
 		architecture: NormalizedArchitecture | null;
 		architectureError: string | null;
 		insights?: ProjectInsightsData | null;
+		cleanCode?: CleanCodeInsightsData | null;
 	}
-	let { data }: { data: Data } = $props();
+	let {
+		data,
+		form,
+	}: {
+		data: Data;
+		form?: { snippetCheck?: SnippetCheckActionData | null } | null;
+	} = $props();
 
 	let refreshing = $state(false);
 	let refreshError = $state<string | null>(null);
@@ -50,6 +61,8 @@
 	const graphHref = $derived(projectPath(data.project.id, 'graph'));
 	const actionsHref = $derived(projectPath(data.project.id, 'actions'));
 	const insightRows = $derived(data.insights?.rows ?? []);
+	const cleanCodeRows = $derived(data.cleanCode?.rows ?? []);
+	const cleanCodeScan = $derived(data.cleanCode?.scan ?? null);
 	const combined = $derived(stats?.combined ?? null);
 	const errors = $derived(projectErrors(stats));
 	const languages = $derived(languageRows(combined));
@@ -374,11 +387,13 @@
 {/if}
 
 <AnalysesSection rows={insightRows} {actionsHref} />
+<CleanCodeSection rows={cleanCodeRows} {actionsHref} scan={cleanCodeScan} />
 <ValidationSection rows={insightRows} {actionsHref} />
 <SecuritySection rows={insightRows} {actionsHref} />
 <ContractsSection rows={insightRows} {actionsHref} />
 <TestingSection rows={insightRows} {actionsHref} />
 <AnnotationsSection rows={insightRows} {actionsHref} />
+<SnippetCheck {repos} form={form?.snippetCheck ?? null} />
 
 <style>
 	.tools-row {

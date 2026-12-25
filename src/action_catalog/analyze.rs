@@ -11,12 +11,17 @@ use crate::action_catalog::{
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationBudget, DuplicationConfigMode,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, AppliedMigration, ChangedLineRange, ChangedSpec,
+    CoverageFormat, CoverageInput, CoverageLineCounts, DataArchitectureOptions, DesignOptions,
+    DesignRule, DocumentationOptions, DuplicationBudget, DuplicationConfigMode,
     DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
-    DuplicationReportMode, JobKind,
+    DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES, MAX_DESIGN_MAX_FAN_OUT,
+    MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH, MAX_DESIGN_MAX_PARAMETERS,
+    MAX_DOCUMENTATION_MAX_FILES, MAX_TESTS_FLAKY_TESTS, TestsOptions, TestsThresholds,
 };
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
+use crate::intelligence::validation::SnippetMode;
 
 const JOB_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
@@ -272,6 +277,499 @@ fn build_family_with(
                 languages: build::string_list(values, "languages"),
             },
             duplication: duplication.clone(),
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn documentation_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::integer(
+            "max_files",
+            "Maximum files",
+            "Maximum eligible files read before the scan is marked incomplete (1..=5000).",
+            1,
+            i64::from(MAX_DOCUMENTATION_MAX_FILES),
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).",
+        ),
+    ]
+}
+
+fn changed_from_values(values: &Map<String, Value>) -> Result<Option<ChangedSpec>, ActionError> {
+    let changed_lines: Vec<ChangedLineRange> = match build::string(values, "changed_lines") {
+        Some(raw) => serde_json::from_str(&raw).map_err(|error| {
+            ActionError::field("changed_lines", format!("invalid JSON: {error}"))
+        })?,
+        None => Vec::new(),
+    };
+    let base_revision = build::string(values, "changed_base_revision");
+    Ok(if base_revision.is_some() || !changed_lines.is_empty() {
+        Some(ChangedSpec {
+            base_revision,
+            changed_lines,
+        })
+    } else {
+        None
+    })
+}
+
+fn analyze_scope(values: &Map<String, Value>) -> AnalyzeScope {
+    AnalyzeScope {
+        path_prefix: build::string(values, "path_prefix"),
+        include: build::string_list(values, "include"),
+        exclude: build::string_list(values, "exclude"),
+        languages: build::string_list(values, "languages"),
+    }
+}
+
+fn documentation_options(values: &Map<String, Value>) -> Result<DocumentationOptions, ActionError> {
+    Ok(DocumentationOptions {
+        max_files: build::u32_field(values, "max_files")?,
+    })
+}
+
+fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let documentation = documentation_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Documentation],
+            scope: scope.clone(),
+            changed,
+            documentation,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn design_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::integer(
+            "max_function_length",
+            "Maximum function length",
+            "Maximum function length in lines before long_function fires (1..=10000; default 50).",
+            1,
+            i64::from(MAX_DESIGN_MAX_FUNCTION_LENGTH),
+        ),
+        FieldDescriptor::integer(
+            "max_parameters",
+            "Maximum parameters",
+            "Maximum parameter count before parameter_count fires (1..=255; default 5).",
+            1,
+            i64::from(MAX_DESIGN_MAX_PARAMETERS),
+        ),
+        FieldDescriptor::integer(
+            "max_nesting_depth",
+            "Maximum nesting depth",
+            "Maximum nesting depth before nesting_depth fires (1..=64; default 4).",
+            1,
+            i64::from(MAX_DESIGN_MAX_NESTING_DEPTH),
+        ),
+        FieldDescriptor::integer(
+            "max_fan_out",
+            "Maximum fan-out",
+            "Maximum outbound imports per module before high_fan_out fires (1..=1000; default 10).",
+            1,
+            i64::from(MAX_DESIGN_MAX_FAN_OUT),
+        ),
+        FieldDescriptor::list(
+            "enabled_rules",
+            "Enabled rules",
+            "Rule ids to run: long_function, parameter_count, nesting_depth, \
+             boolean_flag_parameter, wildcard_import, circular_import, typing_hygiene, \
+             suppressions, dead_code, architecture_rules, fan_out; empty means every rule.",
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_DESIGN_ENABLED_RULES),
+            ..FieldLimits::default()
+        }),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to.",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for new-suppression checks (at most 500 files).",
+        ),
+    ]
+}
+
+fn design_options(values: &Map<String, Value>) -> Result<DesignOptions, ActionError> {
+    let mut enabled_rules = Vec::new();
+    for raw in build::string_list(values, "enabled_rules") {
+        let rule = DesignRule::parse(raw.trim()).ok_or_else(|| {
+            ActionError::field("enabled_rules", format!("unknown design rule {raw:?}"))
+        })?;
+        enabled_rules.push(rule);
+    }
+    Ok(DesignOptions {
+        max_function_length: build::u32_field(values, "max_function_length")?,
+        max_parameters: build::u32_field(values, "max_parameters")?,
+        max_nesting_depth: build::u32_field(values, "max_nesting_depth")?,
+        max_fan_out: build::u32_field(values, "max_fan_out")?,
+        enabled_rules,
+    })
+}
+
+fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let design = design_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Design],
+            scope: scope.clone(),
+            changed,
+            design,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn coverage_format_field(
+    value: Option<String>,
+    key: &str,
+) -> Result<Option<CoverageFormat>, ActionError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let format = match raw.trim() {
+        "lcov" => CoverageFormat::Lcov,
+        "pytest_json" => CoverageFormat::PytestJson,
+        "llvm_cov_json" => CoverageFormat::LlvmCovJson,
+        "go_coverprofile" => CoverageFormat::GoCoverprofile,
+        "istanbul_json" => CoverageFormat::IstanbulJson,
+        "jacoco" => CoverageFormat::Jacoco,
+        "cobertura" => CoverageFormat::Cobertura,
+        "gcovr" => CoverageFormat::Gcovr,
+        other => {
+            return Err(ActionError::field(
+                key,
+                format!("unknown coverage format {other:?}"),
+            ));
+        }
+    };
+    Ok(Some(format))
+}
+
+fn coverage_lines_field(
+    raw: Option<String>,
+    key: &str,
+) -> Result<Option<CoverageLineCounts>, ActionError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let counts: CoverageLineCounts = serde_json::from_str(&raw)
+        .map_err(|error| ActionError::field(key, format!("invalid JSON: {error}")))?;
+    Ok(Some(counts))
+}
+
+#[allow(clippy::too_many_lines)] // reason: one closed field list mirrors TestsOptions.
+fn tests_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::choice(
+            "coverage_format",
+            "Coverage format",
+            "Format of coverage_report: lcov, pytest_json, llvm_cov_json, go_coverprofile,              istanbul_json, jacoco, cobertura or gcovr.",
+            &[
+                "lcov",
+                "pytest_json",
+                "llvm_cov_json",
+                "go_coverprofile",
+                "istanbul_json",
+                "jacoco",
+                "cobertura",
+                "gcovr",
+            ],
+        ),
+        FieldDescriptor::text(
+            "coverage_report",
+            "Coverage report",
+            "Coverage report text in the chosen format (at most 32 MiB).",
+        ),
+        FieldDescriptor::text(
+            "coverage_lines",
+            "Coverage lines JSON",
+            "Pre-summarised line counts as JSON {covered, total}.",
+        ),
+        FieldDescriptor::integer(
+            "coverage_pct",
+            "Coverage percent",
+            "Pre-summarised line coverage percentage (0..=100).",
+            0,
+            100,
+        ),
+        FieldDescriptor::integer(
+            "coverage_functions_bp",
+            "Function coverage bp",
+            "Pre-summarised function coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "coverage_branches_bp",
+            "Branch coverage bp",
+            "Pre-summarised branch coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_lines_bp",
+            "Line threshold bp",
+            "Minimum line coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_functions_bp",
+            "Function threshold bp",
+            "Minimum function coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_branches_bp",
+            "Branch threshold bp",
+            "Minimum branch coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::boolean(
+            "enforced",
+            "Enforced",
+            "Whether a failing coverage gate fails the family check (default false, advisory).",
+        ),
+        FieldDescriptor::list(
+            "flaky_tests",
+            "Flaky tests",
+            "Caller-supplied flaky test names (at most 1000).",
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_TESTS_FLAKY_TESTS),
+            ..FieldLimits::default()
+        }),
+        FieldDescriptor::choice(
+            "base_coverage_format",
+            "Base coverage format",
+            "Format of base_coverage_report (same choices as coverage_format).",
+            &[
+                "lcov",
+                "pytest_json",
+                "llvm_cov_json",
+                "go_coverprofile",
+                "istanbul_json",
+                "jacoco",
+                "cobertura",
+                "gcovr",
+            ],
+        ),
+        FieldDescriptor::text(
+            "base_coverage_report",
+            "Base coverage report",
+            "Optional base coverage report text for a read-time delta (at most 32 MiB).",
+        ),
+        FieldDescriptor::integer(
+            "base_coverage_pct",
+            "Base coverage percent",
+            "Optional pre-summarised base line coverage percentage (0..=100).",
+            0,
+            100,
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to.",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for patch coverage and              untested-change checks (at most 500 files).",
+        ),
+    ]
+}
+
+fn tests_options(values: &Map<String, Value>) -> Result<TestsOptions, ActionError> {
+    let has_coverage = [
+        "coverage_format",
+        "coverage_report",
+        "coverage_lines",
+        "coverage_pct",
+        "coverage_functions_bp",
+        "coverage_branches_bp",
+    ]
+    .iter()
+    .any(|key| values.contains_key(*key));
+    let coverage = if has_coverage {
+        Some(CoverageInput {
+            format: coverage_format_field(
+                build::string(values, "coverage_format"),
+                "coverage_format",
+            )?,
+            report: build::string(values, "coverage_report"),
+            coverage_lines: coverage_lines_field(
+                build::string(values, "coverage_lines"),
+                "coverage_lines",
+            )?,
+            coverage_pct: build::u32_field(values, "coverage_pct")?,
+            functions_bp: build::u32_field(values, "coverage_functions_bp")?,
+            branches_bp: build::u32_field(values, "coverage_branches_bp")?,
+        })
+    } else {
+        None
+    };
+    let has_base = [
+        "base_coverage_format",
+        "base_coverage_report",
+        "base_coverage_pct",
+    ]
+    .iter()
+    .any(|key| values.contains_key(*key));
+    let base_coverage = if has_base {
+        Some(CoverageInput {
+            format: coverage_format_field(
+                build::string(values, "base_coverage_format"),
+                "base_coverage_format",
+            )?,
+            report: build::string(values, "base_coverage_report"),
+            coverage_lines: None,
+            coverage_pct: build::u32_field(values, "base_coverage_pct")?,
+            functions_bp: None,
+            branches_bp: None,
+        })
+    } else {
+        None
+    };
+    Ok(TestsOptions {
+        coverage,
+        thresholds: TestsThresholds {
+            lines_bp: build::u32_field(values, "threshold_lines_bp")?,
+            functions_bp: build::u32_field(values, "threshold_functions_bp")?,
+            branches_bp: build::u32_field(values, "threshold_branches_bp")?,
+        },
+        enforced: build::boolean(values, "enforced").unwrap_or(false),
+        flaky_tests: build::string_list(values, "flaky_tests"),
+        base_coverage,
+    })
+}
+
+fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let tests = tests_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Tests],
+            scope: scope.clone(),
+            changed,
+            tests,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn data_architecture_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::text(
+            "applied",
+            "Applied manifest JSON",
+            "JSON array of {path, checksum} applied-migration manifest entries (at most 10000).",
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to (immutability needs a git tree).",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges (at most 500 files).",
+        ),
+    ]
+}
+
+fn data_architecture_options(
+    values: &Map<String, Value>,
+) -> Result<DataArchitectureOptions, ActionError> {
+    let applied: Vec<AppliedMigration> = match build::string(values, "applied") {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|error| ActionError::field("applied", format!("invalid JSON: {error}")))?,
+        None => Vec::new(),
+    };
+    Ok(DataArchitectureOptions { applied })
+}
+
+fn build_data_architecture(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let data_architecture = data_architecture_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::DataArchitecture],
+            scope: scope.clone(),
+            changed,
+            data_architecture,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn clean_code_fields() -> Vec<FieldDescriptor> {
+    let mut merged: Vec<FieldDescriptor> = Vec::new();
+    for field in duplication_fields()
+        .into_iter()
+        .chain(documentation_fields())
+        .chain(design_fields())
+        .chain(tests_fields())
+        .chain(data_architecture_fields())
+    {
+        if !merged.iter().any(|existing| existing.name == field.name) {
+            merged.push(field);
+        }
+    }
+    merged
+}
+
+fn build_clean_code(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let duplication = duplication_options(values)?;
+    let documentation = documentation_options(values)?;
+    let design = design_options(values)?;
+    let tests = tests_options(values)?;
+    let data_architecture = data_architecture_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![
+                AnalyzeFamily::Duplication,
+                AnalyzeFamily::Design,
+                AnalyzeFamily::Documentation,
+                AnalyzeFamily::DataArchitecture,
+                AnalyzeFamily::Tests,
+            ],
+            scope: scope.clone(),
+            duplication,
+            changed,
+            documentation,
+            design,
+            data_architecture,
+            tests,
         });
         Ok(())
     })
@@ -314,6 +812,18 @@ fn entry(
     let mut fields = fields();
     if family == AnalyzeFamily::Duplication {
         fields.extend(duplication_fields());
+    }
+    if family == AnalyzeFamily::Documentation {
+        fields.extend(documentation_fields());
+    }
+    if family == AnalyzeFamily::Design {
+        fields.extend(design_fields());
+    }
+    if family == AnalyzeFamily::Tests {
+        fields.extend(tests_fields());
+    }
+    if family == AnalyzeFamily::DataArchitecture {
+        fields.extend(data_architecture_fields());
     }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
@@ -719,16 +1229,37 @@ fn build_validation_syntax(values: &Map<String, Value>) -> Result<ActionRequest,
 
 fn build_validation_snippet(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut map = Map::new();
-    map.insert(
-        "language".to_owned(),
-        json!(build::required_string(values, "language")?),
-    );
+    if let Some(language) = build::string(values, "language") {
+        map.insert("language".to_owned(), json!(language));
+    }
     map.insert(
         "code".to_owned(),
         json!(build::required_string(values, "code")?),
     );
     if let Some(id) = build::string(values, "id") {
         map.insert("id".to_owned(), json!(id));
+    }
+    if let Some(path) = build::string(values, "path") {
+        map.insert("path".to_owned(), json!(path));
+    }
+    let has_language = map.contains_key("language");
+    let has_path = map.contains_key("path");
+    if !has_language && !has_path {
+        return Err(ActionError::field(
+            "language",
+            "is required when path is not set",
+        ));
+    }
+    if let Some(mode) = build::string(values, "mode") {
+        if mode == "file" {
+            if !has_path {
+                return Err(ActionError::field("path", "is required for mode file"));
+            }
+            if !map.contains_key("id") {
+                return Err(ActionError::field("id", "is required for mode file"));
+            }
+        }
+        map.insert("mode".to_owned(), json!(mode));
     }
     Ok(ActionRequest {
         method: "POST",
@@ -748,9 +1279,32 @@ fn build_validation_snippets(values: &Map<String, Value>) -> Result<ActionReques
             "must name at least one snippet",
         ));
     }
+    let id = build::string(values, "id");
+    for (index, item) in snippets.iter().enumerate() {
+        if item.language.is_none() && item.path.is_none() {
+            return Err(ActionError::field(
+                "snippets",
+                format!("item {index}: language is required when path is not set"),
+            ));
+        }
+        if item.mode == Some(SnippetMode::File) {
+            if item.path.is_none() {
+                return Err(ActionError::field(
+                    "snippets",
+                    format!("item {index}: mode file requires path"),
+                ));
+            }
+            if id.is_none() {
+                return Err(ActionError::field(
+                    "id",
+                    "is required when an item sets mode file",
+                ));
+            }
+        }
+    }
     let mut map = Map::new();
     map.insert("snippets".to_owned(), json!(snippets));
-    if let Some(id) = build::string(values, "id") {
+    if let Some(id) = id {
         map.insert("id".to_owned(), json!(id));
     }
     Ok(ActionRequest {
@@ -1035,6 +1589,55 @@ pub fn entries() -> Vec<ActionEntry> {
             "Security rules from clippy, ruff S rules and semgrep community rules.",
             build_hunts,
         ),
+        entry(
+            AnalyzeFamily::Documentation,
+            "Documentation analysis",
+            "Public-symbol doc coverage, missing docs, TODO/commented-code inventories, \
+             heuristic stale references, broken relative links and docs-sync with changed lines.",
+            build_documentation,
+        ),
+        entry(
+            AnalyzeFamily::Design,
+            "Design analysis",
+            "Function length, parameter count, nesting depth, boolean-flag parameters, \
+             wildcard imports, typing hygiene, suppression inventory and recomputed graph facts \
+             (cycles, dead code, architecture rules, fan-out).",
+            build_design,
+        ),
+        entry(
+            AnalyzeFamily::Tests,
+            "Tests and coverage analysis",
+            "Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta \
+             against a base report and test-quality rules (skipped, assertion-free, untested \
+             change, flaky).",
+            build_tests,
+        ),
+        entry(
+            AnalyzeFamily::DataArchitecture,
+            "Data architecture analysis",
+            "Schema and migration rules (missing primary key, unindexed foreign key, naming, \
+             nullability, orphan tables, numbering gaps), destructive-migration detection, \
+             migration immutability and replayed schema drift.",
+            build_data_architecture,
+        ),
+        ActionEntry::new(
+            "analyze.clean_code",
+            ActionGroup::Analysis,
+            "Clean-code analysis",
+            "Run all five clean-code aspects (duplication, design, documentation, \
+             data_architecture, tests) in one analyze job; derive the consolidated \
+             coding.clean_code/1 summary from its analysis[].",
+            ExecutionTarget::Job,
+            ActionBinding::Job(JobKind::Analyze),
+            JOB_ENDPOINT,
+            build_clean_code,
+        )
+        .fields({
+            let mut combined = fields();
+            combined.extend(clean_code_fields());
+            combined
+        })
+        .requires_source(),
         ActionEntry::new(
             "job.hunt",
             ActionGroup::Analysis,
@@ -1118,16 +1721,15 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "validation.snippet",
             "Snippet validation",
-            "Validate one code snippet (including multi-line code) with tree-sitter under an explicit language.",
+            "Validate one code snippet in the context of an optional workspace file path; language is inferred from path when omitted.",
             "/api/validation/snippet",
             vec![
                 FieldDescriptor::choice(
                     "language",
                     "Language",
-                    "Snippet language.",
+                    "Snippet language; optional when path is set and inferred from its extension.",
                     crate::intelligence::validation::SUPPORTED_LANGUAGES,
-                )
-                .required(),
+                ),
                 FieldDescriptor::new(
                     "code",
                     "Code",
@@ -1140,19 +1742,30 @@ pub fn entries() -> Vec<ActionEntry> {
                     "Workspace",
                     "Optional workspace id used to classify and bind Python imports against its tree.",
                 ),
+                FieldDescriptor::path(
+                    "path",
+                    "File",
+                    "Optional workspace-relative path of the file the snippet is for.",
+                ),
+                FieldDescriptor::choice(
+                    "mode",
+                    "Mode",
+                    "snippet (default) or file (proposed replacement for path; requires path and id).",
+                    &["snippet", "file"],
+                ),
             ],
             build_validation_snippet,
         ),
         route_entry(
             "validation.snippets",
             "Batch snippet validation",
-            "Validate up to 32 snippets in one request (512 KiB combined), returning per-snippet parse status.",
+            "Validate up to 32 snippets in one request (512 KiB combined), each item carrying its own path and mode.",
             "/api/validation/snippets",
             vec![
                 FieldDescriptor::text(
                     "snippets",
                     "Snippets JSON",
-                    "JSON array of {name?, language, code} objects (at least one).",
+                    "JSON array of {name?, language?, code, path?, mode?} objects (at least one).",
                 )
                 .required()
                 .limits(FieldLimits {

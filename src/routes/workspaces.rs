@@ -1511,6 +1511,12 @@ pub async fn workspace_delete(
             &value,
             StatusCode::OK,
             async {
+                crate::dev_container::runtime::teardown_for_workspace(
+                    &state,
+                    tenant.as_str(),
+                    &req.id,
+                )
+                .await;
                 if workspace_store::delete(&state.pool, tenant.as_str(), &req.id).await? {
                     serde_json::to_value(DeleteWorkspaceResponse {
                         id: req.id,

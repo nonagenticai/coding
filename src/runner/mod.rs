@@ -15,11 +15,15 @@
 //!   and still produce a result, so a cancelled job is data rather than a missing log.
 
 pub mod analysis;
+pub mod clean_code;
 pub mod command;
 pub mod contracts;
 pub mod coverage;
 pub mod crate_map;
+pub mod data_architecture;
+pub mod design;
 pub mod discovery;
+pub mod documentation;
 pub mod duplication;
 pub(crate) mod duplication_config;
 pub mod exec;
@@ -31,6 +35,7 @@ pub mod reports;
 pub mod result;
 pub mod security;
 pub mod spec;
+pub mod tests;
 pub mod upgrade;
 
 use std::path::Path;
@@ -1638,7 +1643,7 @@ pub fn plan_with_toolchains(
 }
 
 #[cfg(test)]
-mod tests {
+mod runner_plan_tests {
     use super::*;
 
     #[test]

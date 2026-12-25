@@ -19,7 +19,7 @@ use crate::error::AppError;
 use crate::intelligence::analysis_ext::{self, DocsFormat};
 use crate::intelligence::rules::{self, RuleSpec};
 use crate::intelligence::stats;
-use crate::intelligence::validation::{self, SnippetItem};
+use crate::intelligence::validation::{self, SnippetItem, SnippetMode};
 use crate::intelligence::{Scope, build_graph};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::validate_path;
@@ -74,6 +74,47 @@ fn require_file(tree: &crate::workspace::Tree, id: &str, path: &str) -> Result<(
     Ok(())
 }
 
+fn check_snippet_context(
+    id: Option<&str>,
+    path: Option<&str>,
+    mode: SnippetMode,
+) -> Result<(), AppError> {
+    if mode == SnippetMode::File {
+        if path.is_none() {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "mode \"file\" requires path",
+            ));
+        }
+        if id.is_none() {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "mode \"file\" requires id (a workspace)",
+            ));
+        }
+    }
+    if let Some(path) = path {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    Ok(())
+}
+
+fn check_snippet_cap(len: usize) -> Result<(), AppError> {
+    if len > validation::MAX_SNIPPET_BYTES {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "snippet_cap_exceeded",
+            format!(
+                "snippet is {len} bytes; the cap is {} bytes (256 KiB)",
+                validation::MAX_SNIPPET_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Request types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -99,14 +140,23 @@ pub struct SyntaxRequest {
 #[serde(deny_unknown_fields)]
 pub struct SnippetRequest {
     /// Language name (`rust`, `python`, `javascript`, `typescript`, `tsx`, `go`, `c`, `cpp`,
-    /// `java`, `csharp` or an alias).
-    pub language: String,
+    /// `java`, `csharp` or an alias); optional when `path` is set and inferred from its
+    /// extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Code text to parse; at most 256 KiB.
     pub code: String,
     /// Optional workspace id: when supplied, Python imports are classified and bound against
     /// the workspace tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Optional workspace-relative path of the file the snippet is for; gives relative Python
+    /// imports their package context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `snippet` (default) or `file` (proposed replacement for `path`; requires `path` and `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SnippetMode>,
 }
 
 /// One snippet in a batch validation request.
@@ -116,10 +166,17 @@ pub struct SnippetItemRequest {
     /// Optional label echoed in the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Language name.
-    pub language: String,
+    /// Language name; optional when `path` is set and inferred from its extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Code text to parse.
     pub code: String,
+    /// Optional workspace-relative path of the file the snippet is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `snippet` (default) or `file` (requires `path` and the batch `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SnippetMode>,
 }
 
 /// Validate a bounded batch of snippets.
@@ -336,11 +393,17 @@ pub async fn validation_syntax(
     )))
 }
 
-/// Validate one code snippet under an explicit language with tree-sitter.
+/// Validate one code snippet, optionally in the context of a workspace file path.
+///
+/// With `mode: "file"` the snippet is compared read-only against the workspace file at `path`
+/// (symbol diff and breaking call sites); nothing is applied and tests of the proposed edit are
+/// run through a `JobKind::Evaluate` job (`evaluate.changes`, `evaluate.kind: "test"`).
 ///
 /// # Errors
 ///
-/// A malformed body only; an unsupported language or parse failure is a typed non-valid report.
+/// `400` for a malformed body, an invalid or missing `path`, `mode: "file"` without `path` or
+/// `id`, an unavailable language, or a snippet over the 256 KiB cap; an unsupported language or
+/// parse failure is a typed non-valid report.
 #[utoipa::path(
     post,
     path = "/api/validation/snippet",
@@ -348,8 +411,8 @@ pub async fn validation_syntax(
     params(TenantHeader),
     request_body = SnippetRequest,
     responses(
-        (status = 200, description = "Snippet syntax report (coding.snippet_validation/1)"),
-        (status = 400, description = "Malformed request body"),
+        (status = 200, description = "Snippet check report (coding.snippet_check/1)"),
+        (status = 400, description = "Malformed request body, invalid path or over a cap"),
     )
 )]
 pub async fn validation_snippet(
@@ -358,22 +421,33 @@ pub async fn validation_snippet(
     payload: Result<Json<SnippetRequest>, JsonRejection>,
 ) -> Result<Json<validation::SyntaxReport>, AppError> {
     let req = parse_body(payload)?;
+    let mode = req.mode.unwrap_or_default();
+    check_snippet_context(req.id.as_deref(), req.path.as_deref(), mode)?;
+    let language =
+        validation::resolve_snippet_language(req.language.as_deref(), req.path.as_deref())
+            .map_err(|message| {
+                AppError::coded(StatusCode::BAD_REQUEST, "invalid_request", message)
+            })?;
+    check_snippet_cap(req.code.len())?;
     let tree = match &req.id {
         Some(id) => Some(load_tree(&state, &tenant, id).await?),
         None => None,
     };
-    Ok(Json(validation::validate_snippet_with_tree(
-        &req.language,
+    Ok(Json(validation::validate_snippet_with_mode(
+        &language,
         &req.code,
         tree.as_ref(),
+        req.path.as_deref(),
+        mode,
     )))
 }
 
-/// Validate a bounded batch of snippets.
+/// Validate a bounded batch of snippets; each item carries its own `path` and `mode`.
 ///
 /// # Errors
 ///
-/// `400` for a malformed body or a batch over the item/byte caps.
+/// `400` for a malformed body, an invalid or missing item `path`, `mode: "file"` without a
+/// path or the batch `id`, an unavailable language, or a batch over the item/byte caps.
 #[utoipa::path(
     post,
     path = "/api/validation/snippets",
@@ -381,7 +455,7 @@ pub async fn validation_snippet(
     params(TenantHeader),
     request_body = SnippetsRequest,
     responses(
-        (status = 200, description = "Batch snippet report (coding.snippet_validation_batch/1)"),
+        (status = 200, description = "Batch snippet report (coding.snippet_check_batch/1)"),
         (status = 400, description = "Malformed request body or batch over caps"),
     )
 )]
@@ -391,19 +465,58 @@ pub async fn validation_snippets(
     payload: Result<Json<SnippetsRequest>, JsonRejection>,
 ) -> Result<Json<validation::SnippetsReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = match &req.id {
+    let SnippetsRequest { snippets, id } = req;
+    if snippets.is_empty() {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "snippets must name at least one snippet",
+        ));
+    }
+    if snippets.len() > validation::MAX_SNIPPETS {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "snippet_cap_exceeded",
+            format!(
+                "snippets carries {} items; the cap is {} items",
+                snippets.len(),
+                validation::MAX_SNIPPETS
+            ),
+        ));
+    }
+    let total: usize = snippets.iter().map(|item| item.code.len()).sum();
+    if total > validation::MAX_SNIPPET_BATCH_BYTES {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "snippet_cap_exceeded",
+            format!(
+                "snippets carry {total} bytes; the cap is {} bytes (512 KiB)",
+                validation::MAX_SNIPPET_BATCH_BYTES
+            ),
+        ));
+    }
+    let mut items = Vec::new();
+    for item in snippets {
+        let mode = item.mode.unwrap_or_default();
+        check_snippet_context(id.as_deref(), item.path.as_deref(), mode)?;
+        let language =
+            validation::resolve_snippet_language(item.language.as_deref(), item.path.as_deref())
+                .map_err(|message| {
+                    AppError::coded(StatusCode::BAD_REQUEST, "invalid_request", message)
+                })?;
+        check_snippet_cap(item.code.len())?;
+        items.push(SnippetItem {
+            name: item.name,
+            language: Some(language),
+            code: item.code,
+            path: item.path,
+            mode: Some(mode),
+        });
+    }
+    let tree = match &id {
         Some(id) => Some(load_tree(&state, &tenant, id).await?),
         None => None,
     };
-    let items: Vec<SnippetItem> = req
-        .snippets
-        .into_iter()
-        .map(|item| SnippetItem {
-            name: item.name,
-            language: item.language,
-            code: item.code,
-        })
-        .collect();
     let report = validation::validate_snippets_with_tree(&items, tree.as_ref())
         .map_err(AppError::BadRequest)?;
     Ok(Json(report))

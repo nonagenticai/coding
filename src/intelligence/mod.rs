@@ -23,6 +23,8 @@ pub mod imports;
 pub mod redundancy;
 pub mod rules;
 pub mod snippet_binding;
+pub mod snippet_file;
+pub mod snippet_references;
 pub mod stats;
 pub mod traceability;
 pub mod validation;
@@ -136,6 +138,18 @@ pub enum Confidence {
     Syntactic,
     /// Several targets could satisfy the reference; all are linked as candidates.
     Candidate,
+}
+
+impl Confidence {
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Syntactic => "syntactic",
+            Self::Candidate => "candidate",
+        }
+    }
 }
 
 /// One node of the code graph.
