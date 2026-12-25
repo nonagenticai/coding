@@ -20,6 +20,7 @@ use sqlx::PgPool;
 
 use crate::AppState;
 use crate::dev_env::{self, DevEnvPolicy, DevEnvSpec, ResolveInput, Resources};
+use crate::dev_env_build::{self, BuildStatus};
 use crate::error::AppError;
 use crate::routes::dev_containers::{
     CloseDevContainerResponse, DevContainerRefRequest, DevContainerView, OpenDevContainerRequest,
@@ -379,8 +380,13 @@ fn build_view(
         pod_ref,
         pod_phase: phase.as_str().to_owned(),
         pod_error,
-        image: row.image.clone(),
-        image_digest: row.image_digest.clone(),
+        build_state: spec.build.as_ref().and_then(|build| build.state.clone()),
+        build_error: spec.build.as_ref().and_then(|build| build.error.clone()),
+        image: spec.image.clone().or_else(|| row.image.clone()),
+        image_digest: spec
+            .image_digest
+            .clone()
+            .or_else(|| row.image_digest.clone()),
         provenance: row.provenance.clone(),
         revision,
         spec_revision: row.revision,
@@ -405,6 +411,100 @@ fn build_view(
         in_memory_state_lost: flags.in_memory_state_lost,
         reused: flags.reused,
     }
+}
+
+/// How a resolved spec's Containerfile build gates starting a container.
+enum BuildGate {
+    /// No build, or the build completed and the row/spec carry the pinned digest.
+    Ready { row: DevEnvRow, spec: DevEnvSpec },
+    /// The build is queued or running; no container may start yet.
+    Building { row: DevEnvRow, spec: DevEnvSpec },
+}
+
+fn dev_env_build_failed(content_hash: &str, error: &str) -> AppError {
+    AppError::coded(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "dev_env_build_failed",
+        format!("dev-env image build for content {content_hash} failed: {error}"),
+    )
+    .with_details(json!({"content_hash": content_hash, "error": error}))
+}
+
+/// Refresh a build-backed spec from its build row before any container is started.
+async fn apply_build_gate(
+    state: &AppState,
+    tenant: &str,
+    row: DevEnvRow,
+) -> Result<BuildGate, AppError> {
+    let mut spec = row.spec()?;
+    let Some(build) = spec.build.clone() else {
+        return Ok(BuildGate::Ready { row, spec });
+    };
+    let status = dev_env_build::refresh_status(&state.pool, tenant, &build.content_hash).await?;
+    match status {
+        Some(BuildStatus::Completed {
+            image,
+            image_digest,
+        }) => {
+            let changed = row.image.as_deref() != Some(image.as_str())
+                || row.image_digest.as_deref() != Some(image_digest.as_str())
+                || spec.image.as_deref() != Some(image.as_str());
+            spec.image = Some(image.clone());
+            spec.image_digest = Some(image_digest.clone());
+            if let Some(record) = spec.build.as_mut() {
+                record.state = Some("completed".to_owned());
+                record.error = None;
+                record.job_id = None;
+            }
+            if changed {
+                dev_env_build::store_completed_spec(&state.pool, tenant, &row.workspace_id, &spec)
+                    .await?;
+                let refreshed = store::find_by_workspace(&state.pool, tenant, &row.workspace_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::Unavailable(
+                            "the dev-environment row vanished after a build completed".to_owned(),
+                        )
+                    })?;
+                return Ok(BuildGate::Ready {
+                    row: refreshed,
+                    spec,
+                });
+            }
+            Ok(BuildGate::Ready { row, spec })
+        }
+        Some(status @ (BuildStatus::Pending { .. } | BuildStatus::Building { .. })) => {
+            let state_name = status.state().to_owned();
+            if let Some(record) = spec.build.as_mut() {
+                record.state = Some(state_name);
+                record.error = None;
+            }
+            Ok(BuildGate::Building { row, spec })
+        }
+        Some(BuildStatus::Failed { error }) => {
+            if let Some(record) = spec.build.as_mut() {
+                record.state = Some("failed".to_owned());
+                record.error = Some(error.clone());
+            }
+            Err(dev_env_build_failed(&build.content_hash, &error))
+        }
+        None => {
+            let error = "no build record exists for this content".to_owned();
+            if let Some(record) = spec.build.as_mut() {
+                record.state = Some("failed".to_owned());
+                record.error = Some(error.clone());
+            }
+            Err(dev_env_build_failed(&build.content_hash, &error))
+        }
+    }
+}
+
+fn building_view(row: &DevEnvRow, spec: &DevEnvSpec) -> DevContainerView {
+    let mut view = build_view(row, spec, PodPhase::Unknown, None, ViewFlags::default());
+    view.state = "building".to_owned();
+    view.image = None;
+    view.image_digest = None;
+    view
 }
 
 fn validate_target(id: Option<&str>, workspace_id: Option<&str>) -> Result<(), AppError> {
@@ -833,12 +933,21 @@ async fn finish_open(
         return Ok(());
     }
     let settings = pod_settings(kube);
+    let Some(image) = spec.image.as_deref() else {
+        return Err((
+            "image_missing",
+            Box::new(dev_env_build_failed(
+                "unknown",
+                "dev-env image reference is not present on the resolved spec",
+            )),
+        ));
+    };
     let input = DevContainerPodInput {
         dev_env_id: row_id,
         tenant,
         workspace_id: &meta.id,
         revision: meta.revision,
-        image: &spec.image,
+        image,
         workdir: &spec.workdir,
         cpu: spec.resources.cpu,
         memory_mi: spec.resources.memory_mi,
@@ -925,7 +1034,10 @@ pub async fn open(
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
     let row = ensure_row(state, tenant, &meta.id, meta.revision).await?;
-    let spec = row.spec()?;
+    let (row, spec) = match apply_build_gate(state, tenant, row).await? {
+        BuildGate::Ready { row, spec } => (row, spec),
+        BuildGate::Building { row, spec } => return Ok(building_view(&row, &spec)),
+    };
     check_resource_ceiling(spec.resources)?;
     let active = matches!(row.state.as_str(), "starting" | "running")
         && row
@@ -1273,7 +1385,10 @@ pub async fn reopen(
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
-    let spec = row.spec()?;
+    let (row, spec) = match apply_build_gate(state, tenant, row).await? {
+        BuildGate::Ready { row, spec } => (row, spec),
+        BuildGate::Building { row, spec } => return Ok(building_view(&row, &spec)),
+    };
     check_resource_ceiling(spec.resources)?;
     let flags = ViewFlags {
         reconstructed: true,

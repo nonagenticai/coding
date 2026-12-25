@@ -27,6 +27,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 
 use crate::dev_env::EnvVar;
+use crate::dev_env_build::BUILDER_IMAGE_ENV;
 use crate::domain::{JobKind, Profile};
 
 /// `CODING_RUNS_NAMESPACE`: the namespace runner Pods are created in. Required.
@@ -379,6 +380,11 @@ pub enum SandboxError {
         "this worker's runner image does not carry the .NET SDK (set {CSHARP_ENV}=1 when it does)"
     )]
     CSharpNotEnabled,
+    /// The job asks for `dev_env_build` and no digest-pinned builder image is configured.
+    #[error(
+        "no dev-env builder image is configured (set {BUILDER_IMAGE_ENV}=image@sha256:<digest>)"
+    )]
+    BuilderNotEnabled,
 }
 
 /// The compilation-cache settings carried into every runner Pod.
@@ -430,6 +436,10 @@ pub struct SandboxConfig {
     /// The digest-pinned runner image. One image for every kind at M1; per-kind overrides can
     /// be added without changing the wire contract because a payload can never name an image.
     pub runner_image: String,
+    /// The digest-pinned builder image (`CODING_BUILDER_IMAGE`) used only for `dev_env_build`:
+    /// rootless BuildKit plus the `coding-builder` entrypoint. `None` refuses that kind before a
+    /// Pod exists.
+    pub builder_image: Option<String>,
     /// The toolchain profiles that image can execute. `rust` unless `CODING_RUNNER_PROFILES`
     /// says otherwise; a job asking for anything else is refused before a Pod exists.
     pub profiles: Vec<Profile>,
@@ -559,6 +569,18 @@ impl SandboxConfig {
             });
         }
 
+        let builder_image = match get(BUILDER_IMAGE_ENV) {
+            Some(image) => {
+                if !image.contains("@sha256:") {
+                    return Err(SandboxError::Invalid {
+                        name: BUILDER_IMAGE_ENV,
+                        reason: "must be digest-pinned as image@sha256:<digest>".to_owned(),
+                    });
+                }
+                Some(image)
+            }
+            None => None,
+        };
         let runtime_class =
             get(RUNTIME_CLASS_ENV).unwrap_or_else(|| DEFAULT_RUNTIME_CLASS.to_owned());
         let runtime_class_large = get(RUNTIME_CLASS_LARGE_ENV);
@@ -704,6 +726,7 @@ impl SandboxConfig {
         Ok(Self {
             namespace,
             runner_image,
+            builder_image,
             profiles,
             multi_source,
             nextest,
@@ -995,7 +1018,8 @@ impl Sandbox {
             | JobKind::Check
             | JobKind::Command
             | JobKind::Lint
-            | JobKind::Analyze => self
+            | JobKind::Analyze
+            | JobKind::DevEnvBuild => self
                 .config
                 .runtime_class_large
                 .as_deref()
@@ -1077,14 +1101,31 @@ impl Sandbox {
         }
 
         // The spec must stay env[0]: tests and readers of the manifest have always found it there,
-        // and the cache variables are appended after it rather than around it.
+        // and the cache variables are appended after it rather than around it. The builder Pod
+        // carries NO compilation-cache credential and no pull secret: its image is public and
+        // its only capability is the per-job spec (source download + archive upload tokens).
+        let image = if kind == JobKind::DevEnvBuild {
+            self.config
+                .builder_image
+                .as_deref()
+                .ok_or(SandboxError::BuilderNotEnabled)?
+        } else {
+            self.config.runner_image.as_str()
+        };
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
-        env.extend(self.cache_env(spec_json));
-        if let Some(jobs) = self.config.cargo_jobs {
-            env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
+        if kind != JobKind::DevEnvBuild {
+            env.extend(self.cache_env(spec_json));
+            if let Some(jobs) = self.config.cargo_jobs {
+                env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
+            }
         }
 
-        Ok(json!({
+        let container_name = if kind == JobKind::DevEnvBuild {
+            "builder"
+        } else {
+            "runner"
+        };
+        let mut manifest = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
@@ -1100,7 +1141,6 @@ impl Sandbox {
                 "terminationGracePeriodSeconds": 10,
                 "automountServiceAccountToken": false,
                 "enableServiceLinks": false,
-                "imagePullSecrets": pull_secrets_json(self.config.pull_secret.as_deref()),
                 "securityContext": {
                     "runAsNonRoot": true,
                     "runAsUser": RUN_AS_ID,
@@ -1109,8 +1149,8 @@ impl Sandbox {
                     "seccompProfile": { "type": "RuntimeDefault" },
                 },
                 "containers": [{
-                    "name": "runner",
-                    "image": self.config.runner_image,
+                    "name": container_name,
+                    "image": image,
                     "env": env,
                     "resources": resources_for(kind),
                     "securityContext": {
@@ -1129,7 +1169,12 @@ impl Sandbox {
                     "emptyDir": { "sizeLimit": SCRATCH_SIZE_LIMIT },
                 }],
             },
-        }))
+        });
+        if kind != JobKind::DevEnvBuild {
+            manifest["spec"]["imagePullSecrets"] =
+                pull_secrets_json(self.config.pull_secret.as_deref());
+        }
+        Ok(manifest)
     }
 
     /// The cache environment for one job, or nothing when the cache is disabled.
@@ -1243,7 +1288,14 @@ impl Sandbox {
         {
             return Err(SandboxError::RootsNotEnabled);
         }
-        let requested_profiles = profiles_of_spec(spec_json)?;
+        if kind == JobKind::DevEnvBuild && self.config.builder_image.is_none() {
+            return Err(SandboxError::BuilderNotEnabled);
+        }
+        let requested_profiles = if kind == JobKind::DevEnvBuild {
+            Vec::new()
+        } else {
+            profiles_of_spec(spec_json)?
+        };
         // The Rust `check` plan runs test after lint, and both `test` and `check` run
         // `cargo-nextest`, so an image without it would fail the job on
         // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it before a
@@ -1641,9 +1693,11 @@ impl Sandbox {
 #[must_use]
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
-        JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Analyze => {
-            ("1", "2Gi", "4", 10_240)
-        }
+        JobKind::Build
+        | JobKind::Test
+        | JobKind::Check
+        | JobKind::Analyze
+        | JobKind::DevEnvBuild => ("1", "2Gi", "4", 10_240),
         JobKind::Lint | JobKind::Command => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };

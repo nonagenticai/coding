@@ -34,6 +34,7 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
+use crate::dev_env_build::{self, BuildRequest, RegistryPolicy};
 use crate::domain::Profile;
 use crate::error::AppError;
 use crate::workspace::{self, Tree, TreeFile, path_under_root, sha256_hex};
@@ -127,9 +128,6 @@ pub const DEFAULT_ALLOWED_REGISTRIES: &[&str] = &[
     "mcr.microsoft.com",
     "quay.io",
 ];
-/// Repository prefix of a content-addressed Containerfile build image.
-pub const BUILT_IMAGE_REPO: &str = "ghcr.io/nonagenticai/coding-dev-env";
-
 const DEFINITION_FIELDS: &[&str] = &[
     "image",
     "build",
@@ -374,6 +372,15 @@ pub struct BuildRecord {
     pub args: Vec<BuildArg>,
     /// Content hash of the base image, Containerfile, context and arguments.
     pub content_hash: String,
+    /// Build state: `pending`, `building`, `completed` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Builder job id while the build is queued or running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// Typed failure reason when the build failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The resolved `coding.dev_env_spec/1` document.
@@ -381,10 +388,13 @@ pub struct BuildRecord {
 pub struct DevEnvSpec {
     /// Contract version.
     pub contract: String,
-    /// Effective image reference, digest-pinned.
-    pub image: String,
-    /// Effective pinned image digest (`sha256:<64 hex>`).
-    pub image_digest: String,
+    /// Effective image reference, digest-pinned; absent while a build is pending or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Effective pinned image digest (`sha256:<64 hex>`); absent while a build is pending or
+    /// failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     /// Base image of a Containerfile build, when the spec builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
@@ -441,10 +451,12 @@ pub struct DevEnvRecord {
     /// Why a caller definition replaced the repository manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_reason: Option<String>,
-    /// Effective image reference, digest-pinned.
-    pub image: String,
-    /// Effective pinned image digest.
-    pub image_digest: String,
+    /// Effective image reference, digest-pinned; absent while a build is pending or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Effective pinned image digest; absent while a build is pending or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     /// Base image of a Containerfile build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
@@ -511,10 +523,24 @@ impl DevEnvPolicy {
     /// built-in profile image from [`DEV_ENV_IMAGE_ENV`], falling back to the runner image.
     #[must_use]
     pub fn from_env() -> Self {
-        let policy = match std::env::var(REGISTRIES_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => Self::new(parse_registries(&raw)),
-            _ => Self::default_policy(),
+        let mut allowed = match std::env::var(REGISTRIES_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => parse_registries(&raw),
+            _ => DEFAULT_ALLOWED_REGISTRIES
+                .iter()
+                .map(|registry| (*registry).to_owned())
+                .collect(),
         };
+        // The deployment registry (where built dev-env images live, and where tags are resolved)
+        // is always allowed; the allowlist governs base/external images.
+        let registry_host = dev_env_build::configured_registry_host();
+        if !registry_host.is_empty()
+            && !allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&registry_host))
+        {
+            allowed.push(registry_host);
+        }
+        let policy = Self::new(allowed);
         let builtin_image = non_empty_env(DEV_ENV_IMAGE_ENV)
             .or_else(|| non_empty_env(crate::sandbox::RUNNER_IMAGE_ENV));
         policy.with_builtin_image(builtin_image)
@@ -702,9 +728,14 @@ async fn record_definition(
     policy: &DevEnvPolicy,
     prepared: PreparedRecord<'_>,
 ) -> Result<DevEnvRecord, AppError> {
-    let PreparedSpec { spec, build } = prepare_definition(&prepared.definition, tree, policy)?;
-    if let Some(cache) = &build {
-        record_build(pool, tenant, cache).await?;
+    let PreparedSpec {
+        mut spec,
+        build_request,
+    } = prepare_definition(&prepared.definition, tree, policy).await?;
+    if let Some(request) = &build_request {
+        let status =
+            dev_env_build::ensure_build(pool, tenant, prepared.workspace_id, tree, request).await?;
+        dev_env_build::apply_status(&mut spec, &status);
     }
     store_record(
         pool,
@@ -724,22 +755,15 @@ async fn record_definition(
 
 struct PreparedSpec {
     spec: DevEnvSpec,
-    build: Option<BuildCacheEntry>,
-}
-
-struct BuildCacheEntry {
-    content_hash: String,
-    image_digest: String,
-    base_image: String,
-    containerfile: String,
+    build_request: Option<BuildRequest>,
 }
 
 struct ResolvedImage {
-    image: String,
-    image_digest: String,
+    image: Option<String>,
+    image_digest: Option<String>,
     base_image: Option<String>,
     build: Option<BuildRecord>,
-    cache: Option<BuildCacheEntry>,
+    build_request: Option<BuildRequest>,
 }
 
 struct ImageRef {
@@ -1021,7 +1045,7 @@ fn validate_definition_shape(object: &Map<String, Value>) -> Result<(), AppError
     Ok(())
 }
 
-fn prepare_definition(
+async fn prepare_definition(
     definition: &DevEnvDefinition,
     tree: &Tree,
     policy: &DevEnvPolicy,
@@ -1037,15 +1061,15 @@ fn prepare_definition(
         None => ".".to_owned(),
         Some(raw) => validate_relative_dir(raw, "workdir")?,
     };
-    let base = check_image_ref(&definition.image, policy)?;
+    let base = resolve_image_ref(&definition.image, policy).await?;
     let resolved = match &definition.build {
-        Some(build) => prepare_build(build, base, tree)?,
+        Some(build) => prepare_build(build, &base, tree)?,
         None => ResolvedImage {
-            image_digest: base.digest.clone(),
-            image: base.reference,
+            image_digest: Some(base.digest.clone()),
+            image: Some(base.reference.clone()),
             base_image: None,
             build: None,
-            cache: None,
+            build_request: None,
         },
     };
     Ok(PreparedSpec {
@@ -1065,13 +1089,13 @@ fn prepare_definition(
             workdir,
             ports,
         },
-        build: resolved.cache,
+        build_request: resolved.build_request,
     })
 }
 
 fn prepare_build(
     build: &BuildDefinition,
-    base: ImageRef,
+    base: &ImageRef,
     tree: &Tree,
 ) -> Result<ResolvedImage, AppError> {
     workspace::validate_path(&build.containerfile)
@@ -1116,27 +1140,38 @@ fn prepare_build(
         tree,
         &build.args,
     );
-    let image_digest = format!("sha256:{content_hash}");
-    let image = format!("{BUILT_IMAGE_REPO}@{image_digest}");
     let record = BuildRecord {
         containerfile: build.containerfile.clone(),
         context: context.clone(),
         args: build.args.clone(),
         content_hash: content_hash.clone(),
+        state: None,
+        job_id: None,
+        error: None,
     };
-    let cache = BuildCacheEntry {
+    let request = BuildRequest {
         content_hash,
-        image_digest: image_digest.clone(),
         base_image: base.reference.clone(),
         containerfile: build.containerfile.clone(),
+        context,
+        args: build.args.clone(),
     };
     Ok(ResolvedImage {
-        image,
-        image_digest,
-        base_image: Some(base.reference),
+        image: None,
+        image_digest: None,
+        base_image: Some(base.reference.clone()),
         build: Some(record),
-        cache: Some(cache),
+        build_request: Some(request),
     })
+}
+
+/// Validate one `build.args` list from a job input (`dev_env_build`).
+///
+/// # Errors
+///
+/// A `String` naming the first broken argument rule.
+pub(crate) fn validate_build_args_for_job(args: &[BuildArg]) -> Result<(), String> {
+    validate_build_args(args).map_err(|error| error.to_string())
 }
 
 fn build_content_hash(
@@ -1513,7 +1548,25 @@ fn is_secret_env_name(name: &str) -> bool {
     })
 }
 
-fn check_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ImageRef, AppError> {
+struct ParsedImageRef {
+    reference: String,
+    name_without_tag: String,
+    registry: String,
+    repository: String,
+    tag: Option<String>,
+    digest: Option<String>,
+}
+
+fn parse_sha256_digest(value: &str) -> Option<String> {
+    let hex = value.strip_prefix("sha256:")?;
+    let ok = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    ok.then(|| format!("sha256:{hex}"))
+}
+
+fn parse_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ParsedImageRef, AppError> {
     let trimmed = reference.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_BYTES {
         return Err(invalid(
@@ -1547,7 +1600,31 @@ fn check_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ImageRef, A
         Some((name, digest)) => (name, Some(digest)),
         None => (trimmed, None),
     };
-    let registry = registry_of(strip_tag(name_part));
+    let digest = match digest_part {
+        Some(part) => Some(
+            parse_sha256_digest(part)
+                .ok_or_else(|| invalid("image", "digest must be sha256:<64 lowercase hex>"))?,
+        ),
+        None => None,
+    };
+    let segment_start = name_part.rfind('/').map_or(0, |index| index + 1);
+    let (name_without_tag, tag) = match name_part[segment_start..].rfind(':') {
+        Some(offset) => {
+            let colon = segment_start + offset;
+            let tag = &name_part[colon + 1..];
+            let tag_ok = !tag.is_empty()
+                && tag.len() <= 128
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+            if !tag_ok {
+                return Err(invalid("image", "image tag is malformed"));
+            }
+            (&name_part[..colon], Some(tag.to_owned()))
+        }
+        None => (name_part, None),
+    };
+    let registry = registry_of(name_without_tag);
     if !policy.allows(&registry) {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
@@ -1558,41 +1635,51 @@ fn check_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ImageRef, A
         )
         .with_details(serde_json::json!({ "field": "image", "registry": registry })));
     }
-    let Some(digest_part) = digest_part else {
-        return Err(invalid(
-            "image",
-            "must be pinned by digest as name@sha256:<64 lowercase hex>",
-        ));
-    };
-    let Some(hex) = digest_part.strip_prefix("sha256:") else {
-        return Err(invalid("image", "digest must be sha256:<64 lowercase hex>"));
-    };
-    let digest_ok = hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !digest_ok {
-        return Err(invalid("image", "digest must be sha256:<64 lowercase hex>"));
-    }
-    if name_part.is_empty()
-        || name_part.ends_with('/')
-        || name_part.contains("//")
-        || name_part.contains("..")
-    {
+    let repository = repository_of(name_without_tag, &registry);
+    let repository_ok = !repository.is_empty()
+        && !repository.ends_with('/')
+        && !repository.contains("//")
+        && !repository.contains("..")
+        && repository.split('/').all(|component| {
+            !component.is_empty()
+                && component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        });
+    if !repository_ok {
         return Err(invalid("image", "image name is malformed"));
     }
-    Ok(ImageRef {
+    Ok(ParsedImageRef {
         reference: trimmed.to_owned(),
-        digest: format!("sha256:{hex}"),
+        name_without_tag: name_without_tag.to_owned(),
+        registry,
+        repository,
+        tag,
+        digest,
     })
 }
 
-fn strip_tag(name: &str) -> &str {
-    let segment_start = name.rfind('/').map_or(0, |index| index + 1);
-    match name[segment_start..].rfind(':') {
-        Some(offset) => &name[..segment_start + offset],
-        None => name,
+async fn resolve_image_ref(reference: &str, policy: &DevEnvPolicy) -> Result<ImageRef, AppError> {
+    let parsed = parse_image_ref(reference, policy)?;
+    if let Some(digest) = parsed.digest {
+        return Ok(ImageRef {
+            reference: parsed.reference,
+            digest,
+        });
     }
+    let tag = parsed.tag.unwrap_or_else(|| "latest".to_owned());
+    let registry_policy = RegistryPolicy::from_env()?;
+    let digest = dev_env_build::resolve_tag_digest(
+        &registry_policy,
+        &parsed.registry,
+        &parsed.repository,
+        &tag,
+    )
+    .await?;
+    Ok(ImageRef {
+        reference: format!("{}@{digest}", parsed.name_without_tag),
+        digest,
+    })
 }
 
 fn registry_of(name: &str) -> String {
@@ -1604,6 +1691,16 @@ fn registry_of(name: &str) -> String {
             first.to_ascii_lowercase()
         }
         _ => "docker.io".to_owned(),
+    }
+}
+
+fn repository_of(name: &str, registry: &str) -> String {
+    if registry == "docker.io" {
+        return name.to_owned();
+    }
+    match name.split_once('/') {
+        Some((_, rest)) => rest.to_owned(),
+        None => String::new(),
     }
 }
 
@@ -1666,11 +1763,22 @@ fn detected_spec(profile: Profile, policy: &DevEnvPolicy) -> Result<DevEnvSpec, 
             ),
         ));
     };
-    let image = check_image_ref(reference, policy)?;
+    let image = parse_image_ref(reference, policy)?;
+    let Some(digest) = image.digest else {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "dev_env_not_defined",
+            format!(
+                "the configured built-in profile image {reference:?} is not digest-pinned; set \
+                 {DEV_ENV_IMAGE_ENV} or {} to an image@sha256:<digest> reference",
+                crate::sandbox::RUNNER_IMAGE_ENV
+            ),
+        ));
+    };
     Ok(DevEnvSpec {
         contract: SPEC_CONTRACT.to_owned(),
-        image: image.reference,
-        image_digest: image.digest,
+        image: Some(image.reference),
+        image_digest: Some(digest),
         base_image: None,
         build: None,
         profile: Some(profile.as_str().to_owned()),
@@ -1757,35 +1865,6 @@ fn map_uuid(error: sqlx::Error, workspace_id: &str) -> AppError {
     }
 }
 
-async fn record_build(
-    pool: &PgPool,
-    tenant: &str,
-    entry: &BuildCacheEntry,
-) -> Result<(), AppError> {
-    let row: (String,) = sqlx::query_as(
-        r"
-        INSERT INTO dev_env_image_builds
-            (tenant_id, content_hash, image_digest, base_image, containerfile, builds)
-        VALUES ($1, $2, $3, $4, $5, 1)
-        ON CONFLICT (tenant_id, content_hash) DO UPDATE SET last_used_at = now()
-        RETURNING image_digest
-        ",
-    )
-    .bind(tenant)
-    .bind(&entry.content_hash)
-    .bind(&entry.image_digest)
-    .bind(&entry.base_image)
-    .bind(&entry.containerfile)
-    .fetch_one(pool)
-    .await?;
-    if row.0 != entry.image_digest {
-        return Err(AppError::Unavailable(
-            "cached dev-env image digest disagrees with its content hash".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 async fn store_record(
     pool: &PgPool,
     tenant: &str,
@@ -1842,8 +1921,8 @@ async fn store_record(
     .bind(record.manifest_path.as_deref())
     .bind(record.manifest_hash.as_deref())
     .bind(record.override_reason.as_deref())
-    .bind(&record.spec.image)
-    .bind(&record.spec.image_digest)
+    .bind(record.spec.image.as_deref())
+    .bind(record.spec.image_digest.as_deref())
     .bind(resource_profile)
     .fetch_one(pool)
     .await

@@ -50,6 +50,17 @@ pub struct ArtifactUpload {
     pub token: String,
 }
 
+/// Where a `dev_env_build` Pod uploads its bounded OCI archive
+/// (`POST /api/jobs/dev-env-build/upload`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildUpload {
+    /// The API route that validates and pushes the OCI archive.
+    pub url: String,
+    /// The per-job capability token, sent as `x-build-token`.
+    pub token: String,
+}
+
 /// One job as the worker hands it to a Pod.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +93,9 @@ pub struct RunnerSpec {
     /// worker only when the request asks for the artifact mode.
     #[serde(default)]
     pub artifact_upload: Option<ArtifactUpload>,
+    /// Where a `dev_env_build` Pod uploads its OCI archive. Minted by the worker for that kind.
+    #[serde(default)]
+    pub build_upload: Option<BuildUpload>,
 }
 
 fn default_deadline() -> u64 {
@@ -135,6 +149,21 @@ impl RunnerSpec {
         }
         if let Some(upload) = &self.artifact_upload {
             validate_upload("artifact_upload", &upload.url, &upload.token)?;
+        }
+        if let Some(upload) = &self.build_upload {
+            validate_upload("build_upload", &upload.url, &upload.token)?;
+        }
+        if self.kind == JobKind::DevEnvBuild {
+            if self.build_upload.is_none() {
+                return Err(SpecError::Invalid(
+                    "kind dev_env_build requires build_upload {url, token}".to_owned(),
+                ));
+            }
+            if self.input.dev_env_build.is_none() {
+                return Err(SpecError::Invalid(
+                    "kind dev_env_build requires input.dev_env_build".to_owned(),
+                ));
+            }
         }
         if self.kind == JobKind::Command {
             if !self.input.sources.is_empty() {
@@ -313,6 +342,7 @@ impl RunnerSpec {
                 | JobKind::Analyze
                 | JobKind::Contract
                 | JobKind::Hunt
+                | JobKind::DevEnvBuild
         )
     }
 }
