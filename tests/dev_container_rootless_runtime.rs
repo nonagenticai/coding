@@ -126,5 +126,5 @@ fn dev_env_image_definitions_are_kata_compatible() {
     assert!(dockerfile.contains("--oci-worker-no-process-sandbox"));
     assert!(dockerfile.contains("test -u /usr/local/libexec/coding-proc-unmask"));
     assert!(workflow.contains("test -u /usr/local/libexec/coding-proc-unmask"));
-    assert!(workflow.contains("coding-proc-unmask --version"));
+    assert!(workflow.contains("/usr/local/libexec/coding-proc-unmask --version"));
 }
