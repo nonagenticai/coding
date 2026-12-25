@@ -1151,16 +1151,21 @@ impl Sandbox {
             "runner"
         };
         // The builder runs rootless BuildKit inside the kata VM: rootlesskit's `newuidmap` needs
-        // CAP_SETUID/CAP_SETGID (and an exec that honours the setuid bit) to map the image's
-        // subordinate ID range. A Restricted-PSS Pod has an empty bounding set, so its
-        // newuidmap cannot write a multi-ID map at all; the builder therefore runs in the
-        // dedicated dev namespace with exactly these two capabilities added, still non-root,
-        // read-only root and no privilege beyond the VM. Every other job kind keeps the
-        // Restricted profile unchanged.
+        // CAP_SETUID/CAP_SETGID to map the image's subordinate ID range, and on the kata guest
+        // kernel 6.18.28 the uid_map write additionally requires CAP_DAC_OVERRIDE (to open the
+        // mapping file) and CAP_SYS_ADMIN (measured 2026-12-25: SETUID/SETGID alone failed with
+        // `open of uid_map failed: Permission denied` / `write to uid_map failed: Operation not
+        // permitted`; adding SYS_ADMIN made the multi-ID map succeed). A Restricted-PSS Pod has
+        // an empty bounding set, so the builder runs in the dedicated dev namespace with these
+        // four capabilities added, still non-root, read-only root and no privilege beyond the
+        // VM. Every other job kind keeps the Restricted profile unchanged.
         let (allow_privilege_escalation, capabilities) = if kind == JobKind::DevEnvBuild {
             (
                 true,
-                json!({ "drop": ["ALL"], "add": ["SETUID", "SETGID"] }),
+                json!({
+                    "drop": ["ALL"],
+                    "add": ["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"]
+                }),
             )
         } else {
             (false, json!({ "drop": ["ALL"] }))

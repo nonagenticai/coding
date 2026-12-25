@@ -57,7 +57,7 @@ fn builder_pod_runs_in_dev_namespace_with_setuid_for_rootlesskit() {
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["add"],
-        json!(["SETUID", "SETGID"])
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
     );
     assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
