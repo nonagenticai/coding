@@ -676,6 +676,25 @@ pub async fn run_in_with(
     }
     attach_sources(&mut result, multi, &mut infos);
 
+    // The server-prepared base-revision snapshot (`analyze.changed.base_revision`), when the
+    // worker delivered one: materialise it beside the source tree so the analysis families can
+    // diff against it without `.git`.
+    let mut base_dir: Option<PathBuf> = None;
+    if spec.kind == JobKind::Analyze
+        && let Some(base_source) = spec
+            .input
+            .analyze
+            .as_ref()
+            .and_then(|analyze| analyze.base_snapshot.as_ref())
+    {
+        let dir = work_dir.join("base");
+        let target = target_dir_for(&dir);
+        match materialise(base_source, &dir, &target, deadline, cancel).await {
+            Ok(_) => base_dir = Some(dir),
+            Err(failure) => return failure.into_result(result, None),
+        }
+    }
+
     // `contract` runs its pure-Rust evaluator over the materialised tree(s) in-process.
     if spec.kind == JobKind::Contract {
         let Some(contract) = spec.input.contract.as_ref() else {
@@ -1005,6 +1024,7 @@ pub async fn run_in_with(
                     unit.name,
                     &target_dir,
                     spec.input.analyze.as_ref(),
+                    base_dir.as_deref(),
                     deadline,
                     cancel,
                 )

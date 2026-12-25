@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use tree_sitter::{Language, Node, Parser};
+
 use crate::domain::{AnalyzeScope, ChangedSpec, DesignOptions, DesignRule};
 use crate::intelligence::analyses::{self, AnalysisKind};
 use crate::intelligence::{EdgeKind, graph, rules};
@@ -36,6 +38,10 @@ pub const MAX_DESIGN_FINDINGS: usize = 100;
 pub const MAX_DESIGN_SUPPRESSION_ROWS: usize = 200;
 /// Maximum source bytes the family reads from one tree.
 const MAX_DESIGN_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum files the full-tree graph pass reads (independent of the scoped analysis scan).
+const MAX_DESIGN_GRAPH_FILES: usize = 10_000;
+/// Maximum source bytes the full-tree graph pass reads (independent of the scoped scan).
+const MAX_DESIGN_GRAPH_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum symbols inspected before the scan is marked incomplete.
 const MAX_DESIGN_SYMBOLS: u64 = 20_000;
 /// Maximum bytes of `.coding/architecture.json` read for rule evaluation.
@@ -114,6 +120,27 @@ fn clamp_evidence(text: &str) -> String {
     text.chars().take(MAX_EVIDENCE_CHARS).collect()
 }
 
+/// Whether a file outside the source-language set still contributes graph facts (manifests,
+/// SQL schemas, Gherkin features).
+fn is_graph_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(
+        name,
+        "Cargo.toml"
+            | "pyproject.toml"
+            | "package.json"
+            | "go.mod"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "CMakeLists.txt"
+    ) || matches!(ext.as_deref(), Some("sql" | "feature"))
+        || name.ends_with(".csproj")
+}
+
 #[allow(clippy::too_many_arguments)] // reason: one constructor for the shared finding record.
 fn finding(
     rule: &str,
@@ -154,16 +181,43 @@ pub(crate) fn analyze(
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    // Full-tree map recomputed for the graph facts: graph analyses cover the whole tree
+    // regardless of the caller's scan scope.
+    let mut tree_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut tree_bytes: u64 = 0;
+    let mut tree_truncated = false;
     let mut bytes_read: u64 = 0;
     let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
-    for relative in paths {
+    for relative in &paths {
         partition.files_walked = partition.files_walked.saturating_add(1);
-        if !filter.in_scope(&relative) {
+        let in_scope = filter.in_scope(relative);
+        if !in_scope {
             partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
+        }
+        let path = dir.join(relative);
+        let graph_relevant = source_lang(relative).is_some() || is_graph_file(relative);
+        let size = std::fs::metadata(&path).ok().map(|meta| meta.len());
+        let fits = size.is_some_and(|size| size <= file_byte_cap);
+        let within_tree_caps = tree_files.len() < MAX_DESIGN_GRAPH_FILES
+            && tree_bytes.saturating_add(size.unwrap_or(0)) <= MAX_DESIGN_GRAPH_BYTES;
+        let read = if graph_relevant && fits && within_tree_caps {
+            std::fs::read_to_string(&path).ok()
+        } else {
+            None
+        };
+        let mut text: Option<String> = None;
+        if let Some(read) = read {
+            tree_bytes = tree_bytes.saturating_add(size.unwrap_or(0));
+            tree_files.insert(relative.clone(), read.clone());
+            text = Some(read);
+        } else if graph_relevant {
+            tree_truncated = true;
+        }
+        if !in_scope {
             continue;
         }
         partition.files_eligible = partition.files_eligible.saturating_add(1);
-        if source_lang(&relative).is_none() {
+        if source_lang(relative).is_none() {
             partition.files_skipped.unsupported_language = partition
                 .files_skipped
                 .unsupported_language
@@ -174,38 +228,45 @@ pub(crate) fn analyze(
             partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
             continue;
         }
-        let path = dir.join(&relative);
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Some(size) = size else {
             partition.files_skipped.unreadable =
                 partition.files_skipped.unreadable.saturating_add(1);
             continue;
         };
-        if metadata.len() > file_byte_cap {
+        if size > file_byte_cap {
             partition.files_skipped.too_large = partition.files_skipped.too_large.saturating_add(1);
             continue;
         }
-        if bytes_read.saturating_add(metadata.len()) > MAX_DESIGN_BYTES {
+        if bytes_read.saturating_add(size) > MAX_DESIGN_BYTES {
             partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            partition.files_skipped.unreadable =
-                partition.files_skipped.unreadable.saturating_add(1);
-            continue;
+        let text = if let Some(text) = text {
+            text
+        } else {
+            match std::fs::read_to_string(&path) {
+                Ok(read) => read,
+                Err(_) => {
+                    partition.files_skipped.unreadable =
+                        partition.files_skipped.unreadable.saturating_add(1);
+                    continue;
+                }
+            }
         };
-        bytes_read = bytes_read.saturating_add(metadata.len());
+        bytes_read = bytes_read.saturating_add(size);
         partition.files_analyzed = partition.files_analyzed.saturating_add(1);
-        files.insert(relative, text);
+        files.insert(relative.clone(), text);
     }
     debug_assert!(
         partition.partition_valid(),
         "design coverage partition invariant violated: {partition:?}"
     );
     if let Some(config) = read_architecture_config(dir) {
+        tree_files.insert(".coding/architecture.json".to_owned(), config.clone());
         files.insert(".coding/architecture.json".to_owned(), config);
     }
 
-    let graph_files: BTreeMap<&str, &str> = files
+    let graph_files: BTreeMap<&str, &str> = tree_files
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
@@ -248,12 +309,20 @@ pub(crate) fn analyze(
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
+        // Lexical view: comments and string/char literal contents blanked (newlines kept), so
+        // typing-hygiene and suppression rules read parsed code, not raw text.
+        let cleaned = clean_source(lang, text);
+        let code_lines: Vec<&str> = cleaned.code.lines().collect();
         // Per-file syntax rules.
         if options.rule_enabled(DesignRule::WildcardImport) {
-            for (index, raw_line) in lines.iter().copied().enumerate() {
-                if is_wildcard_import(lang, raw_line) {
+            for (index, code_line) in code_lines.iter().copied().enumerate() {
+                if is_wildcard_import(lang, code_line) {
                     let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
                     metrics.wildcard_imports = metrics.wildcard_imports.saturating_add(1);
+                    let evidence = lines.get(index).map_or_else(
+                        || code_line.trim().to_owned(),
+                        |line| line.trim().to_owned(),
+                    );
                     findings.push(finding(
                         "wildcard_import",
                         "warning",
@@ -261,19 +330,22 @@ pub(crate) fn analyze(
                         path,
                         line_no,
                         line_no,
-                        Some(raw_line.trim().to_owned()),
+                        Some(evidence),
                         "Import the names you use explicitly instead of a wildcard.".to_owned(),
                     ));
                 }
             }
         }
         if options.rule_enabled(DesignRule::TypingHygiene) {
-            scan_typing_hygiene(path, lang, &lines, &mut findings, &mut metrics);
+            scan_typing_hygiene(path, lang, &code_lines, &lines, &mut findings, &mut metrics);
         }
         if suppressions_enabled {
             scan_suppressions(
                 path,
                 &lines,
+                &code_lines,
+                &cleaned.comment_lines,
+                lang,
                 &changed_lines,
                 &mut findings,
                 &mut suppression_counts,
@@ -293,7 +365,8 @@ pub(crate) fn analyze(
                 break;
             }
             metrics.functions_analyzed = metrics.functions_analyzed.saturating_add(1);
-            let header = function_header(&lines, symbol);
+            let raw_header = function_header(&lines, symbol);
+            let header = clean_source(lang, &raw_header).code;
             let params = parse_parameters(&header);
             if options.rule_enabled(DesignRule::LongFunction) {
                 let span = symbol
@@ -368,7 +441,7 @@ pub(crate) fn analyze(
                 ));
             }
             if options.rule_enabled(DesignRule::NestingDepth) {
-                let depth = nesting_depth(&lines, symbol, lang);
+                let depth = nesting_depth(&cleaned.code, text, symbol, lang);
                 if depth > max_nesting {
                     metrics.functions_over_nesting =
                         metrics.functions_over_nesting.saturating_add(1);
@@ -438,7 +511,8 @@ pub(crate) fn analyze(
     let graph = graph::build(&tree, &graph_files);
     metrics.graph_nodes = u64::try_from(graph.nodes.len()).unwrap_or(u64::MAX);
     metrics.graph_edges = u64::try_from(graph.edges.len()).unwrap_or(u64::MAX);
-    metrics.graph_truncated = graph.truncated;
+    let graph_truncated = graph.truncated || tree_truncated;
+    metrics.graph_truncated = graph_truncated;
     let analyses_report = analyses::analyse(
         &graph,
         &[
@@ -449,6 +523,7 @@ pub(crate) fn analyze(
         &graph_files,
     );
     let module_files = module_file_map(&graph);
+    let file_modules = file_module_map(&graph);
 
     if options.rule_enabled(DesignRule::CircularImport)
         && let Some(cycles) = &analyses_report.cycles
@@ -460,15 +535,15 @@ pub(crate) fn analyze(
                 .map(|module| module.strip_prefix("module:").unwrap_or(module))
                 .collect();
             let joined = labels.join(" -> ");
-            let first = cycle.first().map_or("", String::as_str);
-            let path = module_file_for(&module_files, first).unwrap_or_else(|| first.to_owned());
+            let targets: BTreeSet<String> = cycle.iter().cloned().collect();
+            let (path, line) = cycle_anchor(&graph, &file_modules, &module_files, &targets);
             findings.push(finding(
                 "circular_import",
                 "warning",
                 format!("Circular import cycle: {joined}"),
                 &path,
-                1,
-                1,
+                line,
+                line,
                 Some(joined.clone()),
                 "Break the cycle by extracting shared types into a lower module or inverting one \
                  dependency."
@@ -506,8 +581,14 @@ pub(crate) fn analyze(
             let efferent = u64::try_from(module.efferent).unwrap_or(u64::MAX);
             if efferent > u64::from(max_fan_out) {
                 metrics.high_fan_out_modules = metrics.high_fan_out_modules.saturating_add(1);
-                let path = module_file_for(&module_files, &module.module)
-                    .unwrap_or_else(|| module.module.clone());
+                let (path, line) = import_anchor(&graph, &file_modules, &module.module, None)
+                    .unwrap_or_else(|| {
+                        (
+                            module_file_for(&module_files, &module.module)
+                                .unwrap_or_else(|| module.module.clone()),
+                            1,
+                        )
+                    });
                 findings.push(finding(
                     "high_fan_out",
                     "warning",
@@ -517,8 +598,8 @@ pub(crate) fn analyze(
                         module.module
                     ),
                     &path,
-                    1,
-                    1,
+                    line,
+                    line,
                     Some(format!(
                         "{}: afferent {} efferent {}",
                         module.module, module.afferent, module.efferent
@@ -541,7 +622,14 @@ pub(crate) fn analyze(
             if kind == "max_fan_out" && !evaluation.violating_units.is_empty() {
                 emitted_specific = true;
                 for unit in &evaluation.violating_units {
-                    let path = module_file_for(&module_files, unit).unwrap_or_else(|| unit.clone());
+                    let (path, line) = import_anchor(&graph, &file_modules, unit, None)
+                        .unwrap_or_else(|| {
+                            (
+                                module_file_for(&module_files, unit)
+                                    .unwrap_or_else(|| unit.clone()),
+                                1,
+                            )
+                        });
                     findings.push(finding(
                         "architecture_rule",
                         "warning",
@@ -550,8 +638,8 @@ pub(crate) fn analyze(
                              configured bound"
                         ),
                         &path,
-                        1,
-                        1,
+                        line,
+                        line,
                         Some(format!("rule={name}; unit={unit}")),
                         "Reduce the unit's dependencies or update `.coding/architecture.json`."
                             .to_owned(),
@@ -565,16 +653,15 @@ pub(crate) fn analyze(
                         .map(|module| module.strip_prefix("module:").unwrap_or(module))
                         .collect();
                     let joined = labels.join(" -> ");
-                    let first = cycle.first().map_or("", String::as_str);
-                    let path =
-                        module_file_for(&module_files, first).unwrap_or_else(|| first.to_owned());
+                    let targets: BTreeSet<String> = cycle.iter().cloned().collect();
+                    let (path, line) = cycle_anchor(&graph, &file_modules, &module_files, &targets);
                     findings.push(finding(
                         "architecture_rule",
                         "warning",
                         format!("Architecture rule `{name}` ({kind}) forbids cycle: {joined}"),
                         &path,
-                        1,
-                        1,
+                        line,
+                        line,
                         Some(format!("rule={name}; cycle={joined}")),
                         "Break the forbidden cycle edge or update `.coding/architecture.json`."
                             .to_owned(),
@@ -647,11 +734,16 @@ pub(crate) fn analyze(
         && partition.files_skipped.too_large == 0
         && !walk_truncated
         && !symbols_truncated;
-    let complete = scan_complete && !graph.truncated;
+    let graph_truncated_reason = if graph.truncated {
+        "graph truncated at the node/edge cap; graph-derived checks are unverified"
+    } else {
+        "graph truncated at the full-tree scan cap; graph-derived checks are unverified"
+    };
+    let complete = scan_complete && !graph_truncated;
     let incomplete_reason = if complete {
         None
-    } else if graph.truncated {
-        Some("graph truncated at the node/edge cap; graph-derived checks are unverified".to_owned())
+    } else if graph_truncated {
+        Some(graph_truncated_reason.to_owned())
     } else if partition.files_skipped.cap > 0 {
         Some(format!(
             "coverage incomplete: {} eligible files skipped by the read cap",
@@ -733,14 +825,11 @@ pub(crate) fn analyze(
                 )),
             };
         }
-        if graph.truncated {
+        if graph_truncated {
             return FamilyCheck {
                 name: name.to_owned(),
                 status: FamilyCheckStatus::Unverified,
-                reason: Some(
-                    "graph truncated at the node/edge cap; graph-derived checks are unverified"
-                        .to_owned(),
-                ),
+                reason: Some(graph_truncated_reason.to_owned()),
             };
         }
         if !scan_complete {
@@ -848,24 +937,219 @@ fn is_wildcard_import(lang: DesignLang, line: &str) -> bool {
     }
 }
 
-fn strip_line_comment(lang: DesignLang, line: &str) -> &str {
-    let trimmed = line.trim_start();
-    if lang.is_python() {
-        if trimmed.starts_with('#') {
-            return "";
+/// A source file's lexical view: code with comments and string/char literal contents blanked,
+/// plus the comment text alone, both preserving line breaks so line numbers map 1:1.
+struct CleanSource {
+    code: String,
+    comment_lines: Vec<String>,
+}
+
+fn clean_source(lang: DesignLang, text: &str) -> CleanSource {
+    let chars: Vec<char> = text.chars().collect();
+    let mut code: Vec<char> = chars
+        .iter()
+        .map(|ch| if *ch == '\n' { '\n' } else { ' ' })
+        .collect();
+    let mut comments: Vec<char> = chars
+        .iter()
+        .map(|ch| if *ch == '\n' { '\n' } else { ' ' })
+        .collect();
+    let python = lang.is_python();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\n' {
+            index += 1;
+            continue;
         }
-        if let Some(index) = line.find(" #") {
-            return &line[..index];
+        if python && ch == '#' {
+            copy_comment_line(&chars, &mut comments, &mut index);
+            continue;
         }
-        return line;
+        if !python && ch == '/' && chars.get(index + 1) == Some(&'/') {
+            copy_comment_line(&chars, &mut comments, &mut index);
+            continue;
+        }
+        if !python && ch == '/' && chars.get(index + 1) == Some(&'*') {
+            copy_block_comment(lang, &chars, &mut comments, &mut index);
+            continue;
+        }
+        if lang == DesignLang::Rust
+            && ch == 'r'
+            && let Some((end, next)) = rust_raw_string(&chars, index)
+        {
+            blank(&mut code, index, end);
+            index = next;
+            continue;
+        }
+        let quote = match ch {
+            '"' => Some('"'),
+            '\'' => {
+                if lang == DesignLang::Rust && is_rust_lifetime(&chars, index) {
+                    None
+                } else {
+                    Some('\'')
+                }
+            }
+            '`' if matches!(
+                lang,
+                DesignLang::JavaScript | DesignLang::TypeScript | DesignLang::Tsx | DesignLang::Go
+            ) =>
+            {
+                Some('`')
+            }
+            _ => None,
+        };
+        if let Some(quote) = quote {
+            let (end, next) = string_literal_end(lang, &chars, index, quote);
+            blank(&mut code, index, end);
+            index = next;
+            continue;
+        }
+        code[index] = ch;
+        index += 1;
     }
-    if trimmed.starts_with("//") {
-        return "";
+    let code: String = code.into_iter().collect();
+    let comment_text: String = comments.into_iter().collect();
+    let comment_lines: Vec<String> = comment_text.lines().map(str::to_owned).collect();
+    CleanSource {
+        code,
+        comment_lines,
     }
-    if let Some(index) = line.find("//") {
-        return &line[..index];
+}
+
+fn blank(chars: &mut [char], start: usize, end: usize) {
+    for ch in chars.iter_mut().take(end.min(chars.len())).skip(start) {
+        if *ch != '\n' {
+            *ch = ' ';
+        }
     }
-    line
+}
+
+fn copy_comment_line(chars: &[char], comments: &mut [char], index: &mut usize) {
+    while *index < chars.len() && chars[*index] != '\n' {
+        comments[*index] = chars[*index];
+        *index += 1;
+    }
+}
+
+fn copy_block_comment(lang: DesignLang, chars: &[char], comments: &mut [char], index: &mut usize) {
+    let nested = lang == DesignLang::Rust;
+    let mut depth = 0usize;
+    while *index < chars.len() {
+        if chars[*index] == '/' && chars.get(*index + 1) == Some(&'*') {
+            depth += 1;
+            comments[*index] = '/';
+            comments[*index + 1] = '*';
+            *index += 2;
+            continue;
+        }
+        if chars[*index] == '*' && chars.get(*index + 1) == Some(&'/') {
+            comments[*index] = '*';
+            comments[*index + 1] = '/';
+            *index += 2;
+            depth = if nested { depth.saturating_sub(1) } else { 0 };
+            if depth == 0 {
+                break;
+            }
+            continue;
+        }
+        if chars[*index] != '\n' {
+            comments[*index] = chars[*index];
+        }
+        *index += 1;
+    }
+}
+
+fn rust_raw_string(chars: &[char], index: usize) -> Option<(usize, usize)> {
+    let mut probe = index + 1;
+    let mut hashes = 0usize;
+    while chars.get(probe) == Some(&'#') {
+        hashes += 1;
+        probe += 1;
+    }
+    if chars.get(probe) != Some(&'"') {
+        return None;
+    }
+    probe += 1;
+    while probe < chars.len() {
+        if chars[probe] == '"' {
+            let mut after = probe + 1;
+            let mut seen = 0usize;
+            while seen < hashes && chars.get(after) == Some(&'#') {
+                seen += 1;
+                after += 1;
+            }
+            if seen == hashes {
+                return Some((after, after));
+            }
+        }
+        probe += 1;
+    }
+    Some((chars.len(), chars.len()))
+}
+
+fn is_rust_lifetime(chars: &[char], index: usize) -> bool {
+    let Some(first) = chars.get(index + 1) else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || *first == '_') {
+        return false;
+    }
+    chars.get(index + 2) != Some(&'\'')
+}
+
+fn string_literal_end(
+    lang: DesignLang,
+    chars: &[char],
+    index: usize,
+    quote: char,
+) -> (usize, usize) {
+    if lang.is_python()
+        && quote != '`'
+        && chars.get(index + 1) == Some(&quote)
+        && chars.get(index + 2) == Some(&quote)
+    {
+        let mut probe = index + 3;
+        while probe < chars.len() {
+            if chars[probe] == '\\' {
+                probe += 2;
+                continue;
+            }
+            if chars[probe] == quote
+                && chars.get(probe + 1) == Some(&quote)
+                && chars.get(probe + 2) == Some(&quote)
+            {
+                let end = (probe + 3).min(chars.len());
+                return (end, end);
+            }
+            probe += 1;
+        }
+        return (chars.len(), chars.len());
+    }
+    let raw_backtick = quote == '`' && lang == DesignLang::Go;
+    let multiline = quote == '`'
+        && matches!(
+            lang,
+            DesignLang::JavaScript | DesignLang::TypeScript | DesignLang::Tsx | DesignLang::Go
+        );
+    let mut probe = index + 1;
+    while probe < chars.len() {
+        let ch = chars[probe];
+        if !raw_backtick && ch == '\\' {
+            probe += 2;
+            continue;
+        }
+        if ch == quote {
+            let end = probe + 1;
+            return (end, end);
+        }
+        if ch == '\n' && !multiline {
+            return (probe, probe);
+        }
+        probe += 1;
+    }
+    (chars.len(), chars.len())
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -889,12 +1173,12 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 fn scan_typing_hygiene(
     path: &str,
     lang: DesignLang,
-    lines: &[&str],
+    code_lines: &[&str],
+    raw_lines: &[&str],
     findings: &mut Vec<FamilyFinding>,
     metrics: &mut DesignMetrics,
 ) {
-    for (index, raw) in lines.iter().copied().enumerate() {
-        let code = strip_line_comment(lang, raw);
+    for (index, code) in code_lines.iter().copied().enumerate() {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -920,6 +1204,9 @@ fn scan_typing_hygiene(
         if matched {
             let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
             metrics.typing_hygiene_issues = metrics.typing_hygiene_issues.saturating_add(1);
+            let evidence = raw_lines
+                .get(index)
+                .map_or_else(|| trimmed.to_owned(), |line| line.trim().to_owned());
             findings.push(finding(
                 "typing_hygiene",
                 "warning",
@@ -927,36 +1214,49 @@ fn scan_typing_hygiene(
                 path,
                 line_no,
                 line_no,
-                Some(trimmed.to_owned()),
+                Some(evidence),
                 "Replace `Any`/`any`/`unknown`/`interface{}` with a concrete type.".to_owned(),
             ));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)] // reason: parallel raw/code/comment views plus the three outputs.
 fn scan_suppressions(
     path: &str,
-    lines: &[&str],
+    raw_lines: &[&str],
+    code_lines: &[&str],
+    comment_lines: &[String],
+    lang: DesignLang,
     changed_lines: &BTreeMap<String, Vec<(u32, u32)>>,
     findings: &mut Vec<FamilyFinding>,
     counts: &mut BTreeMap<(String, String), u64>,
     by_rule: &mut BTreeMap<String, u64>,
 ) {
-    for (index, raw) in lines.iter().copied().enumerate() {
+    let js_family = matches!(
+        lang,
+        DesignLang::JavaScript | DesignLang::TypeScript | DesignLang::Tsx
+    );
+    for (index, raw) in raw_lines.iter().copied().enumerate() {
         let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
-        let lower = raw.to_ascii_lowercase();
-        let trimmed = raw.trim_start();
-        let kind = if lower.contains("# type: ignore")
-            || lower.contains("# type:ignore")
-            || lower.contains("# pyright: ignore")
+        let code = code_lines.get(index).copied().unwrap_or("");
+        let comment = comment_lines.get(index).map_or("", String::as_str);
+        let comment_lower = comment.to_ascii_lowercase();
+        let trimmed = code.trim_start();
+        let kind = if lang.is_python()
+            && (comment_lower.contains("# type: ignore")
+                || comment_lower.contains("# type:ignore")
+                || comment_lower.contains("# pyright: ignore"))
         {
             Some("type_ignore")
-        } else if raw.contains("@ts-ignore") || raw.contains("@ts-expect-error") {
+        } else if js_family
+            && (comment.contains("@ts-ignore") || comment.contains("@ts-expect-error"))
+        {
             Some("ts_ignore")
-        } else if raw.contains("as any") {
+        } else if js_family && contains_word(code, "as any") {
             Some("as_any")
         } else if (trimmed.starts_with("#[") || trimmed.starts_with("#!["))
-            && raw.contains("allow(")
+            && code.contains("allow(")
         {
             Some("allow_attribute")
         } else {
@@ -1050,24 +1350,44 @@ fn parse_parameters(header: &str) -> Vec<ParameterInfo> {
         if name.is_empty() || matches!(name.as_str(), "self" | "cls") {
             continue;
         }
-        let lower = raw.to_ascii_lowercase();
-        let typed_bool = lower.contains(": bool")
-            || lower.contains(": boolean")
-            || lower.ends_with("= true")
-            || lower.ends_with("= false")
-            || lower.ends_with("=true")
-            || lower.ends_with("=false");
+        let (declaration, default) = split_parameter_default(raw);
+        let decl_lower = declaration.to_ascii_lowercase();
+        let typed_bool = decl_lower.contains(": bool") || decl_lower.contains(": boolean");
+        let default_bool = default.is_some_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "false")
+        });
         let flag_name =
             name.starts_with("flag") || name.starts_with("is_") || name.starts_with("has_");
-        let annotated = raw.contains(':');
+        // An annotation colon lives in the declaration before any `=`; a dict/list default's
+        // colon is value syntax, not an annotation.
+        let annotated = declaration.contains(':');
         params.push(ParameterInfo {
             name,
             raw: raw.to_owned(),
             annotated,
-            boolean_like: typed_bool || flag_name,
+            boolean_like: typed_bool || default_bool || flag_name,
         });
     }
     params
+}
+
+/// Split a parameter at its first top-level `=` into (declaration, default value).
+fn split_parameter_default(raw: &str) -> (&str, Option<&str>) {
+    let mut depth = 0i32;
+    for (index, ch) in raw.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            '=' if depth == 0 => {
+                if raw[index + 1..].starts_with('=') {
+                    continue;
+                }
+                return (raw[..index].trim(), Some(raw[index + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    (raw.trim(), None)
 }
 
 struct ParameterInfo {
@@ -1105,11 +1425,12 @@ fn has_return_annotation(header: &str, name: &str) -> bool {
     false
 }
 
-fn nesting_depth(lines: &[&str], symbol: &Symbol, lang: DesignLang) -> u32 {
+fn nesting_depth(cleaned_code: &str, text: &str, symbol: &Symbol, lang: DesignLang) -> u32 {
     let start = usize::try_from(symbol.start_line)
         .ok()
         .and_then(|line| line.checked_sub(1))
         .unwrap_or(0);
+    let lines: Vec<&str> = cleaned_code.lines().collect();
     let end = usize::try_from(symbol.end_line)
         .unwrap_or(lines.len())
         .min(lines.len());
@@ -1117,39 +1438,106 @@ fn nesting_depth(lines: &[&str], symbol: &Symbol, lang: DesignLang) -> u32 {
         return 0;
     }
     if lang.is_python() {
-        let header_indent = leading_spaces(lines[start]);
-        let mut levels: BTreeSet<usize> = BTreeSet::new();
-        for text_line in lines[start + 1..end].iter().copied() {
-            let trimmed = text_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let indent = leading_spaces(text_line);
-            if indent > header_indent {
-                levels.insert(indent);
-            }
+        if let Some(depth) = python_ast_nesting(text, symbol.start_line) {
+            return depth;
         }
-        let count = u32::try_from(levels.len()).unwrap_or(u32::MAX);
-        count.saturating_sub(1)
-    } else {
-        let mut depth = 0i32;
-        let mut max_depth = 0i32;
-        for text_line in lines[start..end].iter().copied() {
-            let code = strip_line_comment(lang, text_line);
-            for ch in code.chars() {
-                match ch {
-                    '{' => {
-                        depth += 1;
-                        if depth > max_depth {
-                            max_depth = depth;
-                        }
+        return python_indent_nesting(&lines, start, end);
+    }
+    let mut depth = 0i32;
+    let mut max_depth = 0i32;
+    for text_line in lines[start..end].iter().copied() {
+        for ch in text_line.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    if depth > max_depth {
+                        max_depth = depth;
                     }
-                    '}' => depth = (depth - 1).max(0),
-                    _ => {}
                 }
+                '}' => depth = (depth - 1).max(0),
+                _ => {}
             }
         }
-        u32::try_from(max_depth.saturating_sub(1)).unwrap_or(0)
+    }
+    u32::try_from(max_depth.saturating_sub(1)).unwrap_or(0)
+}
+
+/// Python nesting from the parsed block structure: the deepest block inside the function's own
+/// body. Dict literals, continued lines and multi-line strings are not blocks.
+fn python_ast_nesting(text: &str, start_line: u32) -> Option<u32> {
+    let mut parser = Parser::new();
+    parser.set_language(&ts_language(DesignLang::Python)).ok()?;
+    let tree = parser.parse(text, None)?;
+    let node = find_python_function(tree.root_node(), start_line)?;
+    Some(python_block_depth(node, 0).saturating_sub(1))
+}
+
+fn find_python_function<'a>(node: Node<'a>, start_line: u32) -> Option<Node<'a>> {
+    let line = u32::try_from(node.start_position().row + 1).ok()?;
+    if line == start_line
+        && matches!(
+            node.kind(),
+            "function_definition" | "async_function_definition"
+        )
+    {
+        return Some(node);
+    }
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
+        if let Some(child) = node.named_child(index)
+            && let Some(found) = find_python_function(child, start_line)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn python_block_depth(node: Node<'_>, enclosing_blocks: u32) -> u32 {
+    let mut max = enclosing_blocks;
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
+        let Some(child) = node.named_child(index) else {
+            continue;
+        };
+        let next = if child.kind() == "block" {
+            enclosing_blocks.saturating_add(1)
+        } else {
+            enclosing_blocks
+        };
+        max = max.max(next);
+        max = max.max(python_block_depth(child, next));
+    }
+    max
+}
+
+/// Fallback Python nesting over block-opening lines (`...:`), used when the AST parse fails.
+fn python_indent_nesting(lines: &[&str], start: usize, end: usize) -> u32 {
+    let header_indent = leading_spaces(lines[start]);
+    let mut levels: BTreeSet<usize> = BTreeSet::new();
+    for text_line in lines[start + 1..end].iter().copied() {
+        let trimmed = text_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.ends_with(':') {
+            continue;
+        }
+        let indent = leading_spaces(text_line);
+        if indent > header_indent {
+            levels.insert(indent);
+        }
+    }
+    u32::try_from(levels.len()).unwrap_or(u32::MAX)
+}
+
+fn ts_language(lang: DesignLang) -> Language {
+    match lang {
+        DesignLang::Rust => Language::new(tree_sitter_rust::LANGUAGE),
+        DesignLang::Python => Language::new(tree_sitter_python::LANGUAGE),
+        DesignLang::JavaScript => Language::new(tree_sitter_javascript::LANGUAGE),
+        DesignLang::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        DesignLang::Tsx => Language::new(tree_sitter_typescript::LANGUAGE_TSX),
+        DesignLang::Go => Language::new(tree_sitter_go::LANGUAGE),
+        DesignLang::C => Language::new(tree_sitter_c::LANGUAGE),
+        DesignLang::Cpp => Language::new(tree_sitter_cpp::LANGUAGE),
+        DesignLang::Java => Language::new(tree_sitter_java::LANGUAGE),
+        DesignLang::CSharp => Language::new(tree_sitter_c_sharp::LANGUAGE),
     }
 }
 
@@ -1178,4 +1566,98 @@ fn module_file_map(graph: &crate::intelligence::Graph) -> BTreeMap<String, Strin
 fn module_file_for(module_files: &BTreeMap<String, String>, unit: &str) -> Option<String> {
     let key = unit.strip_prefix("module:").unwrap_or(unit);
     module_files.get(key).cloned()
+}
+
+/// Which module each file belongs to (`file path` → `module:<name>`), from the graph's
+/// `Contains` edges.
+fn file_module_map(graph: &crate::intelligence::Graph) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Contains {
+            continue;
+        }
+        if edge.from.starts_with("module:")
+            && let Some(file) = edge.to.strip_prefix("file:")
+        {
+            map.entry(file.to_owned())
+                .or_insert_with(|| edge.from.clone());
+        }
+    }
+    map
+}
+
+/// The first resolved import edge in `graph` leaving `from_unit` (a module id or a file path)
+/// toward one of `target_units` (same granularity) or anywhere when `target_units` is `None`,
+/// with its real source path and line number.
+fn import_anchor(
+    graph: &crate::intelligence::Graph,
+    file_modules: &BTreeMap<String, String>,
+    from_unit: &str,
+    target_units: Option<&BTreeSet<String>>,
+) -> Option<(String, u32)> {
+    let from_is_module = from_unit.starts_with("module:");
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Imports {
+            continue;
+        }
+        let Some(from_file) = edge.from.strip_prefix("file:") else {
+            continue;
+        };
+        let Some(to_file) = edge.to.strip_prefix("file:") else {
+            continue;
+        };
+        let from_ok = if from_is_module {
+            file_modules
+                .get(from_file)
+                .is_some_and(|module| module == from_unit)
+        } else {
+            from_file == from_unit
+        };
+        if !from_ok {
+            continue;
+        }
+        if let Some(targets) = target_units {
+            let target_is_module = targets
+                .iter()
+                .next()
+                .is_some_and(|target| target.starts_with("module:"));
+            let to_ok = if target_is_module {
+                file_modules
+                    .get(to_file)
+                    .is_some_and(|module| targets.contains(module))
+            } else {
+                targets.contains(to_file)
+            };
+            if !to_ok {
+                continue;
+            }
+        }
+        if let Some(line) = edge.line {
+            return Some((
+                edge.path.clone().unwrap_or_else(|| from_file.to_owned()),
+                line,
+            ));
+        }
+    }
+    None
+}
+
+/// A real source location for one cycle: the first import edge between the cycle's units,
+/// falling back to the first unit's file when no edge carries a line.
+fn cycle_anchor(
+    graph: &crate::intelligence::Graph,
+    file_modules: &BTreeMap<String, String>,
+    module_files: &BTreeMap<String, String>,
+    targets: &BTreeSet<String>,
+) -> (String, u32) {
+    for unit in targets {
+        if let Some(anchor) = import_anchor(graph, file_modules, unit, Some(targets)) {
+            return anchor;
+        }
+    }
+    let first = targets.iter().next().map_or("", String::as_str);
+    (
+        module_file_for(module_files, first).unwrap_or_else(|| first.to_owned()),
+        1,
+    )
 }

@@ -766,6 +766,7 @@ fn build_clean_code(values: &Map<String, Value>) -> Result<ActionRequest, Action
             scope: scope.clone(),
             duplication,
             changed,
+            base_snapshot: None,
             documentation,
             design,
             data_architecture,

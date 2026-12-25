@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use coding::domain::{
-    AnalyzeFamily, AnalyzeSpec, DesignOptions, DesignRule, InlineFile, JobInput, JobKind,
-    MAX_DESIGN_MAX_PARAMETERS, Source,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DesignOptions, DesignRule, InlineFile, JobInput,
+    JobKind, MAX_DESIGN_MAX_PARAMETERS, Source,
 };
 use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{
@@ -72,12 +72,32 @@ impl Drop for WorkDir {
 }
 
 async fn run_design(name: &str, files: &[(&str, &str)], options: DesignOptions) -> RunnerResult {
+    run_design_scoped(name, files, options, AnalyzeScope::default()).await
+}
+
+async fn run_design_scoped(
+    name: &str,
+    files: &[(&str, &str)],
+    options: DesignOptions,
+    scope: AnalyzeScope,
+) -> RunnerResult {
     let work = WorkDir::new(name);
-    let spec = analyze_spec(inline(files), options);
+    let mut spec = analyze_spec(inline(files), options);
+    if let Some(analyze) = spec.input.analyze.as_mut() {
+        analyze.scope = scope;
+    }
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, work.source()).await;
     let _ = std::fs::remove_dir_all(work.source());
     result
+}
+
+fn line_of(source: &str, needle: &str) -> u32 {
+    let index = source
+        .lines()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("fixture line not found: {needle}"));
+    u32::try_from(index + 1).expect("fixture line fits u32")
 }
 
 fn design(result: &RunnerResult) -> &DesignReport {
@@ -361,4 +381,401 @@ async fn design_truncated_graph_is_degraded() {
         .expect("analysis:design check");
     assert_ne!(top.status, CheckStatus::Passed, "{top:?}");
     assert_eq!(result.status, Status::Failed, "{result:?}");
+}
+
+/// @verify=CC-U25-03
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix covering every rule and the false positives.
+#[tokio::test]
+async fn design_heuristics_are_ast_based() {
+    let heuristics = concat!(
+        "from os.path import *\n",
+        "from typing import Any\n",
+        "\n",
+        "def wide(a: int, b: int, c: int) -> int:\n",
+        "    return a + b + c\n",
+        "\n",
+        "def deep(x: int) -> int:\n",
+        "    if x > 0:\n",
+        "        if x > 1:\n",
+        "            if x > 2:\n",
+        "                return 1\n",
+        "    return 0\n",
+        "\n",
+        "def flag_fn(flag: bool) -> int:\n",
+        "    return 1\n",
+        "\n",
+        "def long_fn() -> int:\n",
+        "    a = 1\n",
+        "    b = 2\n",
+        "    c = 3\n",
+        "    return a + b + c\n",
+        "\n",
+        "def weak() -> Any:\n",
+        "    return 1\n",
+        "\n",
+        "def configure(options={\"mode\": \"fast\"}) -> dict:\n",
+        "    \"\"\"Configure.\"\"\"\n",
+        "    return options\n",
+        "\n",
+        "def annotated(options: dict = {\"mode\": \"fast\"}) -> dict:\n",
+        "    \"\"\"Annotated.\"\"\"\n",
+        "    return options\n",
+        "\n",
+        "def clean_label() -> str:\n",
+        "    \"\"\"Return a label.\"\"\"\n",
+        "    message = \"Any value\"\n",
+        "    # Any comment\n",
+        "    return message\n",
+        "\n",
+        "def dict_nesting() -> dict:\n",
+        "    \"\"\"Build.\"\"\"\n",
+        "    return {\n",
+        "        \"a\": {\n",
+        "            \"b\": {\n",
+        "                \"c\": {\n",
+        "                    \"d\": 1,\n",
+        "                },\n",
+        "            },\n",
+        "        },\n",
+        "    }\n",
+    );
+    let cast_ts = concat!(
+        "export function value(input: string): string {\n",
+        "  // We could cast as any here, but we keep the type.\n",
+        "  const message = \"as any\";\n",
+        "  return input + message;\n",
+        "}\n",
+    );
+    let weak_ts = concat!(
+        "export function weak(input: unknown): number {\n",
+        "  const value = input as any;\n",
+        "  return Number(value);\n",
+        "}\n",
+    );
+    let a_rs = concat!(
+        "// Crate a.\n",
+        "use b::b;\n",
+        "\n",
+        "pub fn alpha() -> i32 {\n",
+        "    b()\n",
+        "}\n",
+        "\n",
+        "fn dead_alpha() -> i32 {\n",
+        "    0\n",
+        "}\n",
+    );
+    let b_rs = concat!(
+        "// Crate b.\n",
+        "use a::alpha;\n",
+        "\n",
+        "pub fn b() -> i32 {\n",
+        "    alpha()\n",
+        "}\n",
+    );
+    let c_rs = concat!(
+        "// Crate c.\n",
+        "use a::alpha;\n",
+        "use b::b;\n",
+        "\n",
+        "pub fn c() -> i32 {\n",
+        "    alpha() + b()\n",
+        "}\n",
+    );
+    let files = [
+        ("heuristics.py", heuristics),
+        ("cast.ts", cast_ts),
+        ("weak.ts", weak_ts),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/src/lib.rs", a_rs),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", b_rs),
+        ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
+        ("c/src/lib.rs", c_rs),
+        (
+            ".coding/architecture.json",
+            "{\"rules\":[{\"name\":\"no-b-to-a\",\"kind\":\"no_import\",\"from\":[\"b\"],\"forbid\":[\"a\"]}]}",
+        ),
+    ];
+    let options = DesignOptions {
+        max_function_length: Some(4),
+        max_parameters: Some(2),
+        max_nesting_depth: Some(2),
+        max_fan_out: Some(1),
+        ..DesignOptions::default()
+    };
+    let result = run_design("ast-heuristics", &files, options).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = design(&result);
+
+    // False positives: strings/comments are not scanned, dict defaults are not annotations,
+    // and dict-literal indentation is not block nesting.
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| { !(finding.rule == "typing_hygiene" && finding.path == "cast.ts") }),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().all(|finding| {
+            !(finding.rule == "typing_hygiene"
+                && finding.path == "heuristics.py"
+                && finding.start_line == line_of(heuristics, "message = \"Any value\""))
+        }),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().all(|finding| {
+            !(finding.rule == "nesting_depth" && finding.message.contains("dict_nesting"))
+        }),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .metrics
+            .suppressions
+            .iter()
+            .any(|row| row.path == "cast.ts"),
+        "{:?}",
+        report.metrics.suppressions
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| { !(finding.rule == "new_suppression" && finding.path == "cast.ts") }),
+        "{:?}",
+        report.findings
+    );
+
+    // Each declared rule fires on its fixture with the real file and line.
+    let wildcard = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "wildcard_import" && finding.path == "heuristics.py")
+        .expect("wildcard_import finding");
+    assert_eq!(
+        wildcard.start_line,
+        line_of(heuristics, "from os.path import *")
+    );
+    assert_ne!(wildcard.hint, "");
+
+    let wide = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "parameter_count" && finding.path == "heuristics.py")
+        .expect("parameter_count finding");
+    assert_eq!(wide.start_line, line_of(heuristics, "def wide"));
+    assert!(wide.message.contains("wide"), "{}", wide.message);
+    assert_ne!(wide.hint, "");
+
+    let deep = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "nesting_depth" && finding.path == "heuristics.py")
+        .expect("nesting_depth finding");
+    assert_eq!(deep.start_line, line_of(heuristics, "def deep"));
+    assert!(deep.message.contains("deep"), "{}", deep.message);
+    assert_ne!(deep.hint, "");
+
+    let flag = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "boolean_flag_parameter" && finding.path == "heuristics.py")
+        .expect("boolean_flag_parameter finding");
+    assert_eq!(flag.start_line, line_of(heuristics, "def flag_fn"));
+    assert_ne!(flag.hint, "");
+
+    let long = report
+        .findings
+        .iter()
+        .find(|finding| {
+            finding.rule == "long_function"
+                && finding.path == "heuristics.py"
+                && finding.message.contains("long_fn")
+        })
+        .expect("long_function finding");
+    assert_eq!(long.start_line, line_of(heuristics, "def long_fn"));
+    assert_ne!(long.hint, "");
+
+    let typing = report
+        .findings
+        .iter()
+        .find(|finding| {
+            finding.rule == "typing_hygiene"
+                && finding.path == "heuristics.py"
+                && finding.start_line == line_of(heuristics, "def weak")
+        })
+        .expect("typing_hygiene finding for Any");
+    assert_ne!(typing.hint, "");
+
+    let missing = report
+        .findings
+        .iter()
+        .find(|finding| {
+            finding.rule == "missing_annotation"
+                && finding.path == "heuristics.py"
+                && finding.start_line == line_of(heuristics, "def configure")
+        })
+        .expect("missing_annotation finding for the dict-default parameter");
+    assert!(missing.message.contains("options"), "{}", missing.message);
+    assert!(
+        report.findings.iter().all(|finding| {
+            !(finding.rule == "missing_annotation"
+                && finding.start_line == line_of(heuristics, "def annotated"))
+        }),
+        "{:?}",
+        report.findings
+    );
+
+    // Weak typing and a suppression in real code are still reported.
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.rule == "typing_hygiene"
+                && finding.path == "weak.ts"
+                && finding.start_line == line_of(weak_ts, "as any")
+        }),
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(
+        report
+            .metrics
+            .suppressions_by_rule
+            .get("as_any")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "{:?}",
+        report.metrics.suppressions_by_rule
+    );
+
+    // Graph-derived facts carry real line numbers too.
+    let cycle = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "circular_import")
+        .expect("circular_import finding");
+    assert_eq!(cycle.path, "a/src/lib.rs");
+    assert_eq!(cycle.start_line, line_of(a_rs, "use b::b;"));
+
+    let architecture = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "architecture_rule")
+        .expect("architecture_rule finding");
+    assert!(
+        architecture.message.contains("no-b-to-a"),
+        "{}",
+        architecture.message
+    );
+    assert_eq!(architecture.path, "b/src/lib.rs");
+    assert_eq!(architecture.start_line, line_of(b_rs, "use a::alpha;"));
+
+    let fan_out = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "high_fan_out")
+        .expect("high_fan_out finding");
+    assert_eq!(fan_out.path, "c/src/lib.rs");
+    assert_eq!(fan_out.start_line, line_of(c_rs, "use a::alpha;"));
+
+    let dead = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "dead_code" && finding.path == "a/src/lib.rs")
+        .expect("dead_code finding");
+    assert_eq!(dead.start_line, line_of(a_rs, "fn dead_alpha"));
+    assert!(dead.message.contains("dead_alpha"), "{}", dead.message);
+}
+
+/// @verify=CC-U25-04
+#[tokio::test]
+async fn design_graph_facts_full_tree_and_lines() {
+    let a_rs = concat!(
+        "// Crate a.\n",
+        "use b::b;\n",
+        "\n",
+        "pub fn alpha() -> i32 {\n",
+        "    b()\n",
+        "}\n",
+        "\n",
+        "fn dead_alpha() -> i32 {\n",
+        "    0\n",
+        "}\n",
+    );
+    let b_rs = concat!(
+        "// Crate b.\n",
+        "use a::alpha;\n",
+        "\n",
+        "pub fn b() -> i32 {\n",
+        "    alpha()\n",
+        "}\n",
+        "\n",
+        "fn dead_beta() -> i32 {\n",
+        "    0\n",
+        "}\n",
+    );
+    let files = [
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/src/lib.rs", a_rs),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", b_rs),
+    ];
+    let scope = AnalyzeScope {
+        include: vec!["a/**".to_owned()],
+        ..AnalyzeScope::default()
+    };
+    let result =
+        run_design_scoped("graph-full-tree", &files, DesignOptions::default(), scope).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = design(&result);
+    assert!(report.coverage.complete, "{:?}", report.coverage);
+    assert!(
+        report.coverage.partition.files_outside_scope > 0,
+        "{:?}",
+        report.coverage.partition
+    );
+    let cycle = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "circular_import")
+        .expect("circular_import finding for the out-of-scope cycle");
+    assert_eq!(cycle.path, "a/src/lib.rs");
+    assert_eq!(cycle.start_line, line_of(a_rs, "use b::b;"));
+    assert_ne!(cycle.start_line, 1);
+
+    let inside = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "dead_code" && finding.path == "a/src/lib.rs")
+        .expect("dead_code finding inside the scan scope");
+    assert_eq!(inside.start_line, line_of(a_rs, "fn dead_alpha"));
+    assert!(inside.message.contains("dead_alpha"), "{}", inside.message);
+
+    let outside = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "dead_code" && finding.path == "b/src/lib.rs")
+        .expect("dead_code finding outside the scan scope");
+    assert_eq!(outside.start_line, line_of(b_rs, "fn dead_beta"));
+    assert!(outside.message.contains("dead_beta"), "{}", outside.message);
+
+    for name in [
+        "structure_rules",
+        "circular_import",
+        "dead_code",
+        "architecture_rules",
+        "fan_out",
+    ] {
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("missing {name} check"));
+        assert_eq!(check.status, FamilyCheckStatus::Computed, "{check:?}");
+    }
 }
