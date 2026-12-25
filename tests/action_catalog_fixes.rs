@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use coding::action_catalog::{
     self, ActionBinding, ActionEntry, ActionGroup, ExecutionTarget, FieldDescriptor, FieldKind,
 };
-use coding::domain::JobKind;
+use coding::domain::{AnalyzeFamily, CreateJobRequest, JobKind};
 
 fn object(value: Value) -> Map<String, Value> {
     match value {
@@ -631,4 +631,118 @@ fn dev_env_catalog_declares_bounded_fields() {
     assert_eq!(built.body["workdir"], ".");
     assert_eq!(built.body["override"], true);
     assert_eq!(built.body["reason"], "manifest image outdated");
+}
+
+/// @verify=CC-U22-02
+#[test]
+#[allow(clippy::too_many_lines)] // reason: one scenario checks catalog fields, builder, MCP schema and result shape.
+fn analyze_clean_code_action_serves_summary_contract() {
+    let entry = action_catalog::find("analyze.clean_code").expect("analyze.clean_code action");
+    let names = field_names(&entry);
+    for documented in [
+        "source",
+        "report",
+        "max_files",
+        "max_parameters",
+        "coverage_pct",
+        "threshold_lines_bp",
+        "applied",
+        "changed_lines",
+    ] {
+        assert!(
+            names.contains(&documented),
+            "analyze.clean_code is missing documented field {documented}"
+        );
+    }
+    let built = entry
+        .build_request(&object(json!({
+            "source": {"kind": "workspace", "id": "ws-1"},
+            "report": "artifact",
+            "max_files": 50,
+            "max_parameters": 6,
+            "coverage_pct": 80,
+            "threshold_lines_bp": 8000,
+            "applied": "[{\"path\":\"migrations/0001.sql\",\"checksum\":\"abc\"}]"
+        })))
+        .expect("documented clean-code fields are accepted");
+    assert_eq!(built.path, "/api/jobs");
+    let parsed: CreateJobRequest =
+        serde_json::from_value(built.body).expect("clean-code action builds a job body");
+    assert_eq!(parsed.kind, JobKind::Analyze);
+    let analyze = parsed.input.analyze.expect("analyze spec");
+    assert_eq!(
+        analyze.families,
+        vec![
+            AnalyzeFamily::Duplication,
+            AnalyzeFamily::Design,
+            AnalyzeFamily::Documentation,
+            AnalyzeFamily::DataArchitecture,
+            AnalyzeFamily::Tests,
+        ]
+    );
+    assert_eq!(
+        analyze.duplication.report,
+        coding::domain::DuplicationReportMode::Artifact
+    );
+    assert_eq!(analyze.documentation.max_files, Some(50));
+    assert_eq!(analyze.design.max_parameters, Some(6));
+    assert_eq!(
+        analyze.tests.coverage.as_ref().and_then(|c| c.coverage_pct),
+        Some(80)
+    );
+    assert_eq!(analyze.tests.thresholds.lines_bp, Some(8000));
+    assert_eq!(analyze.data_architecture.applied.len(), 1);
+
+    let tools = coding::mcp::catalog_tool_definitions(&coding::mcp::filter::ToolFilter::all());
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "coding_action_analyze_clean_code")
+        .expect("generated MCP tool for analyze.clean_code");
+    let properties = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("MCP tool properties");
+    for field in &entry.fields {
+        assert!(
+            properties.contains_key(&field.name),
+            "MCP tool is missing catalog field {}",
+            field.name
+        );
+    }
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert!(
+        entry.description.contains("coding.clean_code/1"),
+        "catalog entry names the summary contract"
+    );
+    assert!(
+        entry.description.contains("result.clean_code"),
+        "catalog entry names the durable job-result field"
+    );
+
+    let summary = coding::runner::clean_code::summarise(&[]);
+    assert_eq!(summary.contract, "coding.clean_code/1");
+    let value = serde_json::to_value(&summary).expect("summary serialises");
+    assert_eq!(value["contract"], "coding.clean_code/1");
+    assert_eq!(value["complete"], false);
+    let aspects = value["aspects"].as_array().expect("aspects");
+    assert_eq!(aspects.len(), 5);
+    for aspect in aspects {
+        assert_eq!(aspect["status"], "not_run");
+        for key in [
+            "aspect",
+            "status",
+            "findings_total",
+            "findings_truncated",
+            "severity_counts",
+            "checks",
+            "findings",
+        ] {
+            assert!(aspect.get(key).is_some(), "summary aspect missing {key}");
+        }
+    }
+    let mut result =
+        coding::runner::result::RunnerResult::new(coding::runner::result::Status::Succeeded, "ok");
+    result.clean_code = Some(summary);
+    let job = serde_json::to_value(&result).expect("job result serialises");
+    assert_eq!(job["clean_code"]["contract"], "coding.clean_code/1");
+    assert_eq!(job["clean_code"]["aspects"], value["aspects"]);
 }

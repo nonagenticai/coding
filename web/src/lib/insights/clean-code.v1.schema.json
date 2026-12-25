@@ -1,0 +1,252 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"title": "coding.clean_code/1",
+	"description": "Canonical consolidated clean-code summary carried in an analyze job result's clean_code field.",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["contract", "complete", "aspects"],
+	"properties": {
+		"contract": {
+			"type": "string",
+			"const": "coding.clean_code/1"
+		},
+		"complete": {
+			"type": "boolean"
+		},
+		"aspects": {
+			"type": "array",
+			"minItems": 5,
+			"maxItems": 5,
+			"items": {
+				"$ref": "#/$defs/aspect"
+			}
+		}
+	},
+	"$defs": {
+		"aspect": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"aspect",
+				"status",
+				"findings_total",
+				"findings_truncated",
+				"severity_counts",
+				"checks",
+				"findings"
+			],
+			"properties": {
+				"aspect": {
+					"type": "string",
+					"enum": ["duplication", "design", "documentation", "data_architecture", "tests"]
+				},
+				"status": {
+					"type": "string",
+					"enum": ["not_run", "degraded", "complete"]
+				},
+				"reason": {
+					"type": "string"
+				},
+				"findings_total": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"findings_truncated": {
+					"type": "boolean"
+				},
+				"severity_counts": {
+					"type": "object",
+					"additionalProperties": {
+						"type": "integer",
+						"minimum": 0
+					}
+				},
+				"metrics": {
+					"type": "object"
+				},
+				"gate": {
+					"$ref": "#/$defs/gate"
+				},
+				"checks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/check"
+					}
+				},
+				"findings": {
+					"type": "array",
+					"maxItems": 100,
+					"items": {
+						"$ref": "#/$defs/finding"
+					}
+				},
+				"artifacts": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/artifact"
+					}
+				}
+			}
+		},
+		"gate": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["verdict", "enforced"],
+			"properties": {
+				"verdict": {
+					"type": "string"
+				},
+				"enforced": {
+					"type": "boolean"
+				},
+				"reason": {
+					"type": "string"
+				},
+				"metrics": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/gate_metric"
+					}
+				}
+			}
+		},
+		"gate_metric": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["id", "verdict", "advisory"],
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"verdict": {
+					"type": "string"
+				},
+				"value_bp": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 10000
+				},
+				"threshold_bp": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 10000
+				},
+				"advisory": {
+					"type": "boolean"
+				}
+			}
+		},
+		"check": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "status"],
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"type": "string",
+					"enum": ["computed", "unverified", "not_computed"]
+				},
+				"reason": {
+					"type": "string"
+				}
+			}
+		},
+		"finding": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["rule", "severity", "message", "path", "start_line", "end_line", "file_line"],
+			"properties": {
+				"rule": {
+					"type": "string"
+				},
+				"severity": {
+					"type": "string"
+				},
+				"message": {
+					"type": "string"
+				},
+				"path": {
+					"type": "string"
+				},
+				"start_line": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"end_line": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"file_line": {
+					"type": "string"
+				},
+				"evidence": {
+					"type": "string"
+				},
+				"heuristic": {
+					"type": "boolean"
+				},
+				"hint": {
+					"type": "string"
+				},
+				"source": {
+					"type": "string"
+				}
+			}
+		},
+		"artifact": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"kind",
+				"format",
+				"encoding",
+				"sha256",
+				"compressed_bytes",
+				"uncompressed_bytes",
+				"complete"
+			],
+			"properties": {
+				"kind": {
+					"type": "string"
+				},
+				"format": {
+					"type": "string"
+				},
+				"encoding": {
+					"type": "string"
+				},
+				"sha256": {
+					"type": "string"
+				},
+				"compressed_bytes": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"uncompressed_bytes": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"source": {
+					"type": "string"
+				},
+				"complete": {
+					"type": "boolean"
+				},
+				"clusters": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"locations": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"findings": {
+					"type": "integer",
+					"minimum": 0
+				}
+			}
+		}
+	}
+}
