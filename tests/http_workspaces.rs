@@ -23,6 +23,9 @@ use coding::github_app::GitHubApp;
 use coding::source_archive::{self, PackFile};
 use coding::{AppState, app, db, store};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const TENANT: &str = "workspace-test";
 const OTHER_TENANT: &str = "workspace-other";
 
@@ -585,7 +588,18 @@ async fn git_import_snapshots_an_allowlisted_repository() {
         Ok(vec![1u8; 256])
     }));
     let mut state = state_for(&db.pool);
-    state.source_repos = vec!["fixture/repo".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["fixture/repo"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(github_app);
 
     // Not allowlisted: refused before any GitHub call.
@@ -596,7 +610,7 @@ async fn git_import_snapshots_an_allowlisted_repository() {
         json!({"from": {"kind": "git", "repo": "evil/repo", "ref": "main"}}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         body_json(resp).await["error"]["code"],
         "source_repo_not_allowed"
@@ -676,10 +690,12 @@ fn openapi_documents_the_workspace_surface() {
 }
 
 #[tokio::test]
-async fn git_import_without_an_app_is_a_typed_unavailable() {
+async fn git_import_without_an_app_fails_closed() {
     let db = TestDb::new().await;
-    let mut state = state_for(&db.pool);
-    state.source_repos = vec!["fixture/repo".to_owned()];
+    let state = state_for(&db.pool);
+    // Allowlist rows alone, no App installation row: strict rows-only resolution refuses with the
+    // typed installation error before any GitHub call.
+    tenant_seed::seed_tenant_allowlists(&db.pool, TENANT, &["fixture/repo"], &[], None, &[]).await;
     let resp = post_json(
         &state,
         TENANT,
@@ -687,10 +703,10 @@ async fn git_import_without_an_app_is_a_typed_unavailable() {
         json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         body_json(resp).await["error"]["code"],
-        "workspace_git_not_configured"
+        "github_app_not_installed"
     );
     db.finish().await;
 }
@@ -952,10 +968,21 @@ async fn workspace_git_import_uses_the_read_allowlist_only() {
         Ok(vec![1u8; 256])
     }));
     let mut state = state_for(&db.pool);
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &[],
+        &["fixture/repo"],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(github_app);
 
     // A repository on the delivery (write) allowlist is still refused for import.
-    state.output_repos = vec!["fixture/repo".to_owned()];
     let resp = post_json(
         &state,
         TENANT,
@@ -963,14 +990,22 @@ async fn workspace_git_import_uses_the_read_allowlist_only() {
         json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         body_json(resp).await["error"]["code"],
         "source_repo_not_allowed"
     );
 
     // An organisation pattern grants the import.
-    state.source_repos = vec!["fixture/*".to_owned()];
+    tenant_seed::seed_tenant_allowlists(
+        &db.pool,
+        TENANT,
+        &["fixture/*"],
+        &["fixture/repo"],
+        None,
+        &[],
+    )
+    .await;
     let resp = post_json(
         &state,
         TENANT,
@@ -1254,7 +1289,18 @@ async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker(
         Ok(vec![1u8; 256])
     }));
     let mut state = state_for(&db.pool);
-    state.source_repos = vec!["fixture/repo".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["fixture/repo"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(github_app);
     let id = create_empty(&state).await;
 

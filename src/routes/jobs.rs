@@ -76,124 +76,20 @@ pub async fn create_job(
     {
         return invalid_input(error);
     }
-    // Tenant-scoped GitHub resolution: a tenant with its own configuration uses its allowlists
-    // and App installation; a tenant without one fails closed once the deployment is
-    // multi-tenant. Legacy env-driven deployments keep their previous behaviour.
+    // Rows-only tenant GitHub resolution through the one shared precheck: an unallowlisted
+    // repository or a tenant without an active installation is refused before the job row exists
+    // (and before any GitHub call), and the denial is audited.
     let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
-    let resolved = match crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await
+    if let Err(error) = crate::tenant_github::precheck_job_input(
+        &state.pool,
+        tenant.as_str(),
+        req.kind,
+        &req.input,
+        &legacy,
+    )
+    .await
     {
-        Ok(resolved) => resolved,
-        Err(error) => return error.into_response(),
-    };
-    let github_source = req
-        .input
-        .git_source_urls()
-        .into_iter()
-        .any(|url| crate::github_app::github_repo_from_url(url).is_some());
-    let needs_github_app = github_source
-        || matches!(
-            req.kind,
-            JobKind::RepoTree
-                | JobKind::RepoFile
-                | JobKind::RepoCreate
-                | JobKind::Github
-                | JobKind::GithubOp
-                | JobKind::CiWait
-        );
-    if resolved.tenant_scoped && needs_github_app && resolved.app().is_none() {
-        return resolved.missing_installation_error().into_response();
-    }
-    // Repository creation is allowlisted by organisation, separately from the delivery/read
-    // repository list: creating a repo is a different authority from writing into one.
-    if req.kind == JobKind::RepoCreate {
-        let org = req
-            .input
-            .repo_create
-            .as_ref()
-            .and_then(|spec| spec.repo.split_once('/'))
-            .map_or("", |(org, _)| org);
-        if let Err(error) = resolved.require_create_org(org) {
-            return error.into_response();
-        }
-        if !resolved.tenant_scoped
-            && !crate::allowlist::org_allowed(&resolved.allowlists.create_orgs, org)
-        {
-            return AppError::coded(
-                StatusCode::BAD_REQUEST,
-                "create_org_not_allowed",
-                format!(
-                    "organisation {org:?} is not on CODING_CREATE_ORGS; a repo_create job may                      only create repositories in an allowlisted organisation"
-                ),
-            )
-            .into_response();
-        }
-    }
-    // A read is refused at the earliest point that can answer without a Pod: the repository must
-    // be on the read allowlist (`CODING_SOURCE_REPOS`), never on the delivery's write list. The
-    // worker checks it again at claim time.
-    if matches!(req.kind, JobKind::RepoTree | JobKind::RepoFile) {
-        let repo = req
-            .input
-            .read
-            .as_ref()
-            .map_or("", |read| read.repo.as_str());
-        if let Err(error) = resolved.require_source_repo(repo) {
-            return error.into_response();
-        }
-        if !resolved.tenant_scoped
-            && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo)
-        {
-            return source_repo_not_allowed(repo);
-        }
-    }
-    // A git clone from github.com may reach a private repository with the App's installation
-    // token, so the repository must be on `CODING_SOURCE_REPOS`. The worker checks it again at
-    // claim time before minting a token.
-    for url in req.input.git_source_urls() {
-        if let Some(repo) = crate::github_app::github_repo_from_url(url) {
-            if let Err(error) = resolved.require_source_repo(&repo) {
-                return error.into_response();
-            }
-            if !resolved.tenant_scoped
-                && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, &repo)
-            {
-                return source_repo_not_allowed(&repo);
-            }
-        }
-    }
-    // A `github` read uses the read allowlist and a comment uses the write allowlist, refused
-    // at create time and checked again in the worker before any GitHub call.
-    if req.kind == JobKind::Github
-        && let Some(spec) = &req.input.github
-    {
-        if spec.operation.is_write() {
-            if let Err(error) = resolved.require_output_repo(&spec.repo) {
-                return error.into_response();
-            }
-            if !resolved.tenant_scoped
-                && !crate::allowlist::repo_allowed(&resolved.allowlists.output_repos, &spec.repo)
-            {
-                return AppError::coded(
-                    StatusCode::BAD_REQUEST,
-                    "output_repo_not_allowed",
-                    format!(
-                        "{} is not on {}; a comment may only target an allowlisted repository",
-                        spec.repo,
-                        crate::allowlist::OUTPUT_REPOS_ENV
-                    ),
-                )
-                .into_response();
-            }
-        } else {
-            if let Err(error) = resolved.require_source_repo(&spec.repo) {
-                return error.into_response();
-            }
-            if !resolved.tenant_scoped
-                && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, &spec.repo)
-            {
-                return source_repo_not_allowed(&spec.repo);
-            }
-        }
+        return error.into_response();
     }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would
     // otherwise let a job read an archive the caller never uploaded. Both the single and the
@@ -282,23 +178,6 @@ fn invalid_json(rejection: &JsonRejection) -> Response {
         error: ErrorDetail {
             code: "invalid_job_input".to_owned(),
             message: rejection.body_text(),
-            details: None,
-            retryable: false,
-        },
-    };
-    (StatusCode::BAD_REQUEST, Json(body)).into_response()
-}
-
-/// Refuse a read whose repository is off `CODING_SOURCE_REPOS`, before a row exists and before
-/// any GitHub call.
-fn source_repo_not_allowed(repo: &str) -> Response {
-    let body = ErrorBody {
-        error: ErrorDetail {
-            code: "source_repo_not_allowed".to_owned(),
-            message: format!(
-                "{repo} is not on {}; a job may only read or clone an allowlisted repository",
-                crate::allowlist::SOURCE_REPOS_ENV
-            ),
             details: None,
             retryable: false,
         },

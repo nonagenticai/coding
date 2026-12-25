@@ -1318,8 +1318,9 @@ pub struct GithubAllowlists<'a> {
     /// `CODING_OUTPUT_REPOS`: repositories ordinary writes may target.
     pub output: &'a [String],
     /// `CODING_GITHUB_ADMIN_REPOS`: repositories elevated writes (merge/workflow) may target.
-    /// When empty, elevated writes fall back to `output`.
-    pub admin: &'a [String],
+    /// `None` means unset (elevated writes inherit `output`); `Some([])` explicitly denies every
+    /// elevated write.
+    pub admin: Option<&'a [String]>,
 }
 
 /// Authorize `op` on `repo` against the allowlists, before any GitHub call.
@@ -1332,13 +1333,10 @@ pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Resu
     let (allowlist, env_name) = match op.access() {
         GithubAccess::Read => (lists.source, SOURCE_REPOS_ENV),
         GithubAccess::Write => (lists.output, OUTPUT_REPOS_ENV),
-        GithubAccess::Admin => {
-            if lists.admin.is_empty() {
-                (lists.output, OUTPUT_REPOS_ENV)
-            } else {
-                (lists.admin, GITHUB_ADMIN_REPOS_ENV)
-            }
-        }
+        GithubAccess::Admin => match lists.admin {
+            Some(admin) => (admin, GITHUB_ADMIN_REPOS_ENV),
+            None => (lists.output, OUTPUT_REPOS_ENV),
+        },
     };
     if repo_allowed(allowlist, repo) {
         Ok(())
@@ -5726,7 +5724,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &[],
+            admin: None,
         };
         assert!(authorize("acme/src", GithubOp::RepoTree, &lists).is_ok());
         assert!(authorize("acme/src", GithubOp::RepoContents, &lists).is_ok());
@@ -5745,7 +5743,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         assert!(authorize("acme/src", GithubOp::IssuesGet, &lists).is_ok());
         assert!(authorize("acme/src", GithubOp::PullsListFiles, &lists).is_ok());
@@ -5763,13 +5761,28 @@ mod tests {
             "github_permission_denied",
             false,
         );
-        // With no admin list, elevated writes fall back to the output allowlist.
+        // Unset (absent) admin_repos inherits the output allowlist.
         let fallback = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &[],
+            admin: None,
         };
         assert!(authorize("acme/out", GithubOp::PullsMerge, &fallback).is_ok());
+        // An explicit empty admin_repos denies elevated writes rather than falling back.
+        let empty: Vec<String> = Vec::new();
+        let denied = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: Some(&empty),
+        };
+        let error = authorize("acme/out", GithubOp::PullsMerge, &denied)
+            .expect_err("explicit empty admin_repos must deny elevated writes");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
         let error = authorize("other/repo", GithubOp::IssuesList, &lists)
             .expect_err("not on the read allowlist");
         assert_coded(
@@ -5959,7 +5972,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_get",
@@ -5985,7 +5998,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_get",
@@ -6007,7 +6020,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_create",
@@ -6029,7 +6042,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         for body in [
             json!({
@@ -6078,7 +6091,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "pulls_list_files",
@@ -6108,7 +6121,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_list",
@@ -6134,7 +6147,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({"op": "repos_get", "repo": "fixture/gateway"}));
         let value = execute(Some(&app), &lists, &req)
@@ -6154,7 +6167,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({"op": "repos_list", "owner": "fixture"}));
         let value = execute(Some(&app), &lists, &req)
@@ -6356,7 +6369,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(body);
         execute(Some(&app), &lists, &req).await

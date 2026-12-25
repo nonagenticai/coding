@@ -28,6 +28,9 @@ use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 type Requests = Arc<Mutex<Vec<String>>>;
 type Bodies = Arc<Mutex<Vec<Value>>>;
 type RemoteRefs = Arc<Mutex<BTreeMap<String, String>>>;
@@ -426,7 +429,9 @@ async fn merge_base_fast_forward_and_merge_commit() {
     ];
     let (api, requests) = serve_fetch_stub(&fetch_files).await;
     let mut state = state_for(&pool);
-    state.source_repos = vec!["read/repo".to_owned()];
+    let root =
+        tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &["read/repo"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(app_for(&api));
 
     // Branch at commit A: main is the workspace branch with commit A.
@@ -542,7 +547,7 @@ async fn merge_base_fast_forward_and_merge_commit() {
     ])
     .await;
     let mut state_two = state_for(&pool);
-    state_two.source_repos = vec!["read/repo".to_owned()];
+    state_two.github_key_root = Some(root.path().to_path_buf());
     state_two.github_app = Some(app_for(&api_two));
     let revision = apply_write(&state_two, &workspace_two, 1, "src/ours.txt", "ours\n").await;
     let commit_ours_two =
@@ -700,7 +705,9 @@ async fn conflicting_merge_report_continue_abort() {
     let (api, _) =
         serve_fetch_stub(&[("src/lib.rs", "line one\nline two theirs\nline three\n")]).await;
     let mut state = state_for(&pool);
-    state.source_repos = vec!["read/repo".to_owned()];
+    let root =
+        tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &["read/repo"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(app_for(&api));
 
     // First flow: conflict -> resolve with edit ops -> continue.
@@ -844,11 +851,22 @@ async fn rebase_and_non_fast_forward_recovery() {
     ])
     .await;
     let mut fetch_state = state_for(&pool);
-    fetch_state.source_repos = vec!["read/repo".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        TENANT,
+        "1",
+        "2",
+        &["read/repo"],
+        &["write/repo"],
+        None,
+        &[],
+    )
+    .await;
+    fetch_state.github_key_root = Some(root.path().to_path_buf());
     fetch_state.github_app = Some(app_for(&fetch_api));
     let (push_api, push_requests, push_bodies, remote_refs) = serve_push_stub().await;
     let mut push_state = state_for(&pool);
-    push_state.output_repos = vec!["write/repo".to_owned()];
+    push_state.github_key_root = Some(root.path().to_path_buf());
     push_state.github_app = Some(app_for(&push_api));
 
     // Common base commit C on main.
@@ -1071,7 +1089,9 @@ async fn protected_branch_push_refused() {
     let workspace_id = seed_workspace(&pool, TENANT, &[("src/lib.rs", "base\n")]).await;
     let (api, requests, _bodies, _refs) = serve_push_stub().await;
     let mut state = state_for(&pool);
-    state.output_repos = vec!["write/repo".to_owned()];
+    let root =
+        tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(app_for(&api));
 
     let revision = apply_write(&state, &workspace_id, 1, "src/file.txt", "x\n").await;

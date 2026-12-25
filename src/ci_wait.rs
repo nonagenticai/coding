@@ -507,24 +507,14 @@ fn job_error_from_app(error: AppError) -> JobError {
     }
 }
 
-/// Execute one `ci_wait` claim in the worker process using the configured source allowlist.
+/// Execute one `ci_wait` claim in the worker process with the tenant's resolved source allowlist.
 ///
 /// # Errors
 ///
 /// `invalid_job_spec` for a malformed input/spec, `source_repo_not_allowed` when the repository
-/// is not on `CODING_SOURCE_REPOS`, `github_app_error` without the App, and mapped GitHub errors
-/// for non-retryable upstream refusals. A CI timeout is a successful job result with
+/// is not on the tenant source allowlist, `github_app_error` without the App, and mapped GitHub
+/// errors for non-retryable upstream refusals. A CI timeout is a successful job result with
 /// `status: "timeout"` and `state: "timed_out"`, not an `Err`.
-pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let allowlist = crate::allowlist::configured_source_repos();
-    execute_with_allowlist_and_pacing(github_app, claim, &allowlist, CiWaitPacing::default()).await
-}
-
-/// [`execute`] with caller-supplied read allowlist and poll pacing (the test seam).
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 pub async fn execute_with_allowlist(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,
@@ -537,7 +527,7 @@ pub async fn execute_with_allowlist(
 ///
 /// # Errors
 ///
-/// The same classes as [`execute`].
+/// The same classes as [`execute_with_allowlist`].
 #[allow(clippy::too_many_lines)] // reason: one linear poll loop with retry/backoff and timeout.
 pub async fn execute_with_allowlist_and_pacing(
     github_app: Option<&GitHubApp>,
@@ -576,7 +566,7 @@ pub async fn execute_with_allowlist_and_pacing(
     let lists = GithubAllowlists {
         source: allowlist,
         output: &[],
-        admin: &[],
+        admin: None,
     };
     let job_timeout_i64 = claim.timeout_seconds.max(1);
     let job_timeout = u64::try_from(job_timeout_i64).unwrap_or(u64::from(u32::MAX));

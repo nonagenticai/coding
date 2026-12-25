@@ -31,6 +31,9 @@ use coding::{AppState, app, db};
 #[path = "support/dev_kube.rs"]
 mod dev_kube;
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const TENANT: &str = "dev-env-test";
 const DIGEST_A: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const IMAGE_A: &str =
@@ -1393,6 +1396,9 @@ async fn dev_container_git_history_and_no_credentials_in_pod() {
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
+    // The workspace base repository must be on the tenant's allowlist rows; no App row is needed
+    // to materialise the checkout from the stored tree (zero GitHub calls, no credential).
+    tenant_seed::seed_tenant_allowlists(&db.pool, TENANT, &["fixture/repo"], &[], None, &[]).await;
     let manifest = manifest_for(&json!({}));
     let mut tree = Tree::new();
     for (path, text) in [
@@ -1973,9 +1979,18 @@ async fn gh_script_not_runnable_facts_via_gateway() {
     state.github_app = Some(std::sync::Arc::new(
         coding::github_app::GitHubApp::with_signer("1", "2", &stub_url, |_| Ok(vec![1u8; 256])),
     ));
-    state.source_repos = vec!["acme/app".to_owned()];
-    state.output_repos = vec!["acme/app".to_owned()];
-    state.github_admin_repos = vec!["acme/app".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["acme/app"],
+        &["acme/app"],
+        Some(&["acme/app"]),
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
 
     let script = "#!/usr/bin/env bash\nset -eu\ngh api repos/acme/app/check-runs\n";
     let workspace_id = create_gate_workspace(

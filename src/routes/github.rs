@@ -5,10 +5,11 @@
 //! as workspace GitHub import), every request is validated and allowlisted before GitHub is
 //! called, and the response is the GitHub JSON state for the operation.
 //!
-//! Tenant-scoped since U14: the tenant allowlists and the tenant's own App installation govern
-//! the call, a missing or disabled installation is `github_app_not_installed` (403) before any
-//! GitHub call, and every outcome (tenant, op, repo, result, typed code — never a payload or
-//! secret) is recorded in `github_access_audit`.
+//! Tenant-scoped since U14, rows-only since U21: the tenant allowlists and the tenant's own App
+//! installation (or user token) govern the call, a tenant without rows or with a disabled
+//! installation is `github_app_not_installed` (403) before any GitHub call, and every outcome
+//! (tenant, op, repo, result, typed code — never a payload or secret) is recorded in
+//! `github_access_audit`.
 
 use axum::Json;
 use axum::extract::State;
@@ -79,6 +80,14 @@ pub async fn execute(
             req.repo.clone()
         };
         let number = req.pull_number.or(req.issue_number);
+        // Validate the closed request contract before tenant resolution, so a malformed request
+        // is always 400 invalid_request whatever the tenant's installation state.
+        if let Err(error) = req.validate() {
+            let (outcome, code) = tenant_github::classify_error(&error);
+            tenant_github::record_audit(&state.pool, tenant.as_str(), op, &repo, outcome, code)
+                .await;
+            return Err(error);
+        }
         let legacy = tenant_github::legacy_defaults_for_state(&state);
         let resolved = match tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await {
             Ok(resolved) => resolved,
@@ -97,7 +106,7 @@ pub async fn execute(
                 return Err(error);
             }
         };
-        if resolved.tenant_scoped && resolved.app().is_none() {
+        if resolved.app().is_none() {
             let error = resolved.missing_installation_error();
             tenant_github::record_audit(
                 &state.pool,
@@ -121,7 +130,7 @@ pub async fn execute(
         let lists = GithubAllowlists {
             source: &resolved.allowlists.source_repos,
             output: &resolved.allowlists.output_repos,
-            admin: &resolved.allowlists.admin_repos,
+            admin: resolved.allowlists.admin_repos.as_deref(),
         };
         match github_gateway::execute(resolved.app(), &lists, &req).await {
             Ok(body) => {
