@@ -1337,6 +1337,7 @@ async fn deliver_create_repo_and_error_classes() {
         ("invalid_argument", 400, "invalid_request"),
         ("conflict_revision", 409, "revision_conflict"),
         ("conflict_content", 409, "edit_conflict"),
+        ("conflict_content", 409, "workspace_blob_missing"),
         ("limit", 413, "workspace_too_large"),
         ("unsupported", 400, "unsupported_job_kind"),
         ("infra_transient", 503, "unavailable"),

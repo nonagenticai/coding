@@ -47,10 +47,14 @@ FROM debian:12-slim AS runtime
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates fuse3 fuse-overlayfs slirp4netns uidmap \
+        ca-certificates fuse3 fuse-overlayfs passwd slirp4netns uidmap \
     && rm -rf /var/lib/apt/lists/* \
-    && echo '65532:100000:65536' > /etc/subuid \
-    && echo '65532:100000:65536' > /etc/subgid
+    && groupadd -g 65532 app \
+    && useradd -u 65532 -g 65532 -M -d /tmp -s /bin/bash app \
+    && sed -i '/^app:/d' /etc/subuid /etc/subgid \
+    && printf 'app:100000:65536\n' >> /etc/subuid \
+    && printf 'app:100000:65536\n' >> /etc/subgid \
+    && getent passwd app && grep '^app:' /etc/subuid /etc/subgid
 COPY --from=build /out/coding-builder /usr/local/bin/coding-builder
 COPY --from=buildkit /usr/bin/rootlesskit /usr/local/bin/rootlesskit
 COPY --from=buildkit /usr/bin/buildkitd /usr/local/bin/buildkitd
@@ -63,7 +67,7 @@ COPY --from=buildkit /usr/bin/buildkit-cni-loopback /usr/local/bin/buildkit-cni-
 # The only property the image must have at build time: it execs.
 RUN coding-builder --version
 
-ENV HOME=/tmp XDG_RUNTIME_DIR=/tmp/run BUILDKIT_HOST=unix:///tmp/run/buildkit/buildkitd.sock
+ENV HOME=/tmp XDG_RUNTIME_DIR=/tmp/run USER=app BUILDKIT_HOST=unix:///tmp/run/buildkit/buildkitd.sock
 WORKDIR /tmp
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/coding-builder"]
