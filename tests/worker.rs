@@ -19,8 +19,10 @@ use tokio::task::JoinHandle;
 use coding::db;
 use coding::domain::{JobError, JobKind, JobStatus};
 use coding::error::AppError;
-use coding::store::{self, JobClaim};
+use coding::store::{self, JobClaim, LeaseOwner};
 use coding::worker::{self, ExecutorFuture, JobExecutor, WorkerSettings};
+use coding::workspace::{Tree, TreeFile};
+use coding::workspace_store::{self, NewWorkspaceBase};
 
 mod support;
 
@@ -1147,6 +1149,198 @@ async fn fail_job_maps_a_timeout_to_timed_out() {
         .await
         .expect("read finished job");
     assert_eq!(row.0, "timed_out");
+    db.finish().await;
+}
+
+fn analyze_claim(workspace_id: &str, base_revision: i64) -> JobClaim {
+    JobClaim {
+        id: "00000000-0000-4000-8000-000000000250".to_owned(),
+        tenant_id: TENANT.to_owned(),
+        kind: JobKind::Analyze,
+        workspace_id: None,
+        input: json!({
+            "source": {"kind": "workspace", "id": workspace_id},
+            "analyze": {
+                "families": ["structure"],
+                "changed": {"base_revision": base_revision.to_string()}
+            }
+        }),
+        timeout_seconds: 60,
+        attempts: 1,
+        lease_owner: LeaseOwner::new("test-worker/unit"),
+    }
+}
+
+/// A workspace whose base revision contains two byte-identical files sharing one
+/// content-addressed blob.
+async fn create_shared_blob_workspace(pool: &PgPool) -> (String, i64) {
+    let mut tree = Tree::new();
+    for (path, text) in [
+        ("fixtures/procedure_published.json", "{\"id\":1}\n"),
+        ("fixtures/procedure_version.json", "{\"id\":1}\n"),
+        ("README.md", "# demo\n"),
+    ] {
+        tree.insert(
+            path.to_owned(),
+            TreeFile::regular(text.as_bytes().to_vec(), false),
+        );
+    }
+    let meta = workspace_store::create(
+        pool,
+        TENANT,
+        Some("shared-blob"),
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    (meta.id, meta.revision)
+}
+
+fn succeeded_pod() -> StubInner {
+    StubInner {
+        pod: Some(json!({"status": {"phase": "Succeeded"}})),
+        log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Two byte-identical files share one content-addressed workspace blob. The analyze base
+/// snapshot must carry both paths; consuming the shared blob for the first path used to drop
+/// every later duplicate silently.
+#[tokio::test]
+async fn analyze_base_snapshot_keeps_duplicate_files_sharing_one_blob() {
+    let db = TestDb::new().await;
+    let (workspace_id, revision) = create_shared_blob_workspace(&db.pool).await;
+    let stub = stub(succeeded_pod());
+    let sandbox = sandbox_for(&stub).await;
+
+    let result = worker::execute_sandbox(
+        &sandbox,
+        &db.pool,
+        Some("http://coding.example.test:8687"),
+        None,
+        analyze_claim(&workspace_id, revision),
+    )
+    .await
+    .expect("analyze job succeeds");
+    assert_eq!(result["status"], "succeeded", "{result}");
+
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    assert_eq!(created.len(), 1, "one Pod created");
+    let spec_text = created[0]["spec"]["containers"][0]["env"][0]["value"]
+        .as_str()
+        .expect("CODING_JOB_SPEC value");
+    let spec: Value = serde_json::from_str(spec_text).expect("job spec json");
+    let base = &spec["input"]["analyze"]["base_snapshot"];
+    assert_eq!(base["kind"], "upload", "base snapshot prepared: {base}");
+    let source_id = base["id"].as_str().expect("base snapshot source id");
+    let blob: Vec<u8> =
+        sqlx::query_scalar("SELECT blob FROM sources WHERE id = $1::uuid AND tenant_id = $2")
+            .bind(source_id)
+            .bind(TENANT)
+            .fetch_one(&db.pool)
+            .await
+            .expect("base snapshot source blob");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("worker-shared-blob-{}-{nanos}", std::process::id()));
+    coding::source_archive::unpack(&blob, &dir).expect("unpack base snapshot");
+    for path in [
+        "fixtures/procedure_published.json",
+        "fixtures/procedure_version.json",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).expect("duplicate-content file present"),
+            "{\"id\":1}\n",
+            "{path}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temp snapshot");
+    db.finish().await;
+}
+
+/// A missing base-revision blob fails the job instead of silently producing a snapshot with
+/// files omitted. The workspace advances to a second revision that no longer references the
+/// deleted blob, so only `prepare_analyze_base_snapshot` — not the current-source load — can
+/// detect it.
+#[tokio::test]
+async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files() {
+    let db = TestDb::new().await;
+    let (workspace_id, base_revision) = create_shared_blob_workspace(&db.pool).await;
+    let ops = [
+        coding::workspace::EditOp::Write {
+            path: "fixtures/procedure_published.json".to_owned(),
+            text: Some("{\"id\":2}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        },
+        coding::workspace::EditOp::Write {
+            path: "fixtures/procedure_version.json".to_owned(),
+            text: Some("{\"id\":3}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        },
+    ];
+    let (current_revision, _) =
+        workspace_store::apply(&db.pool, TENANT, &workspace_id, Some(base_revision), &ops)
+            .await
+            .expect("advance workspace past the shared blob");
+    assert_eq!(current_revision, base_revision + 1);
+
+    let sha = coding::workspace::sha256_hex(b"{\"id\":1}\n");
+    // Simulate a corrupt workspace blob store: the revision manifests (0 and 1) keep referencing
+    // the old sha while its blob row is gone. The real schema guards that with
+    // workspace_revision_files -> workspace_blobs, so drop the FK in this test's private schema.
+    sqlx::query(
+        "ALTER TABLE workspace_revision_files \
+         DROP CONSTRAINT workspace_revision_files_tenant_id_sha256_fkey",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("drop revision-blob FK in test schema");
+    let deleted = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+        .bind(TENANT)
+        .bind(&sha)
+        .execute(&db.pool)
+        .await
+        .expect("delete shared blob");
+    assert_eq!(deleted.rows_affected(), 1);
+
+    let stub = stub(succeeded_pod());
+    let sandbox = sandbox_for(&stub).await;
+    let error = worker::execute_sandbox(
+        &sandbox,
+        &db.pool,
+        Some("http://coding.example.test:8687"),
+        None,
+        analyze_claim(&workspace_id, base_revision),
+    )
+    .await
+    .expect_err("a missing base blob must fail the job");
+    assert_eq!(error.code, "workspace_unavailable", "{error:?}");
+    assert!(error.message.contains("is missing"), "{}", error.message);
+    assert!(
+        stub.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod is created for an incomplete base snapshot"
+    );
+    let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM sources WHERE tenant_id = $1")
+        .bind(TENANT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count sources");
+    assert_eq!(sources, 0, "no base-snapshot upload is created");
     db.finish().await;
 }
 
