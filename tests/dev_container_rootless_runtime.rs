@@ -116,9 +116,12 @@ fn dev_env_image_definitions_are_kata_compatible() {
         !active.contains("--port-driver=builtin"),
         "rootlesskit rejects any port driver with --net=host"
     );
+    let bare_state = active
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | '\\'))
+        .any(|token| token == "--state");
     assert!(
-        !active.contains("--state"),
-        "buildkitd v0.35.2 has no --state flag"
+        !bare_state,
+        "buildkitd v0.35.2 has no --state flag (rootlesskit's --state-dir is fine)"
     );
     assert!(dockerfile.contains(
         "--storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false"
