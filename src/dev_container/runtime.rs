@@ -596,25 +596,8 @@ async fn load_tree_at(
 ) -> Result<Tree, AppError> {
     let files = workspace_store::list_revision_files(pool, tenant, workspace_id, revision).await?;
     let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
-    let mut blobs = workspace_store::load_blobs(pool, tenant, &shas).await?;
-    let mut tree = Tree::new();
-    for file in files {
-        let data = blobs.remove(&file.sha256).ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {workspace_id}: blob {} for {} is missing",
-                file.sha256, file.path
-            ))
-        })?;
-        tree.insert(
-            file.path.clone(),
-            TreeFile {
-                data,
-                executable: file.executable(),
-                symlink: file.is_symlink(),
-            },
-        );
-    }
-    Ok(tree)
+    let blobs = workspace_store::load_blobs(pool, tenant, &shas).await?;
+    workspace_store::tree_from_files(workspace_id, files, blobs)
 }
 
 fn base_branch_of(meta: &WorkspaceMeta) -> String {
