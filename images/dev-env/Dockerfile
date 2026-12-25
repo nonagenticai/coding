@@ -67,11 +67,15 @@ RUN ln -sf /usr/share/docker.io/contrib/dockerd-rootless.sh /usr/local/bin/docke
        > /usr/local/bin/buildkitd-rootless \
     && chmod 0755 /usr/local/bin/buildkitd-rootless
 
-# Single-ID subordinate ranges: rootlesskit maps uid/gid 0 inside its user namespace to 65532
-# with one range, which newuidmap/newgidmap may write even without privilege escalation
-# (allowPrivilegeEscalation=false sets no_new_privs, so the setuid bit is ignored).
-RUN printf 'app:65532:1\n' >> /etc/subuid \
-    && printf 'app:65532:1\n' >> /etc/subgid
+# Subordinate ID range for rootlesskit: 65536 IDs, the range rootless Docker needs for image
+# layers and containers. The dev-container Pod runs in the coding-dev kata namespace with
+# SETUID/SETGID added, so the setuid newuidmap/newgidmap helpers can write the multi-ID map
+# inside the VM. A self-referential `app:65532:1` entry made rootlesskit 2.0.2 pass
+# `[0 65532 1 1 65532 1]` to newuidmap, which the kernel rejects with EINVAL.
+RUN sed -i '/^app:/d' /etc/subuid /etc/subgid \
+    && printf 'app:100000:65536\n' >> /etc/subuid \
+    && printf 'app:100000:65536\n' >> /etc/subgid \
+    && grep '^app:' /etc/subuid /etc/subgid
 
 # Build-time proof the image carries every tool the dev-container contract names:
 # docker + buildx + compose + rootless entrypoints, PostgreSQL 19 and Redis.

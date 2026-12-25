@@ -235,7 +235,7 @@ pub(crate) fn map_kube_error(error: SessionKubeError) -> AppError {
 }
 
 pub(crate) fn kube_from_env() -> Result<SessionKube, AppError> {
-    SessionKube::from_env().map_err(map_kube_error)
+    SessionKube::from_env_dev().map_err(map_kube_error)
 }
 
 fn pod_unavailable(message: impl Into<String>, pod_phase: &str) -> AppError {
@@ -1487,7 +1487,7 @@ fn reap_reason(row: &DevEnvRow) -> &'static str {
 
 pub(crate) async fn expire_row(state: &AppState, row: DevEnvRow) -> Result<DevEnvRow, AppError> {
     let report = match row.pod_name.as_deref() {
-        Some(pod_name) => match SessionKube::from_env() {
+        Some(pod_name) => match SessionKube::from_env_dev() {
             Ok(kube) => teardown_pod(&kube, pod_name).await,
             Err(error) => TeardownReport {
                 deleted: false,
@@ -1564,7 +1564,7 @@ pub async fn status(
     }
     if matches!(row.state.as_str(), "starting" | "running") {
         let (phase, pod_error) = match row.pod_name.as_deref() {
-            Some(pod_name) => match SessionKube::from_env() {
+            Some(pod_name) => match SessionKube::from_env_dev() {
                 Ok(kube) => match kube.phase(pod_name).await {
                     Ok(phase) => (phase, None),
                     Err(error) => (PodPhase::Unknown, Some(error.to_string())),
@@ -2481,7 +2481,7 @@ pub async fn teardown_for_workspace(
         }
         return;
     };
-    let Ok(kube) = SessionKube::from_env() else {
+    let Ok(kube) = SessionKube::from_env_dev() else {
         tracing::warn!(
             dev_env = %row.id,
             "dev container: kubernetes runtime unavailable during workspace teardown"
