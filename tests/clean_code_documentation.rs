@@ -395,8 +395,9 @@ async fn docs_links_and_stale_refs_resolve_against_full_tree() {
          Missing target [broken](../src/missing.py).\n\n\
          Stale names:\n",
     );
+    use std::fmt::Write as _;
     for index in 0..80 {
-        guide.push_str(&format!("- `stale_symbol_{index}`\n"));
+        let _ = writeln!(guide, "- `stale_symbol_{index}`");
     }
     let work = WorkDir::new("full-tree");
     let scope = AnalyzeScope {
