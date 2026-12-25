@@ -439,7 +439,7 @@ fn build_gate_view(
     };
     match build.state.as_deref() {
         Some("completed") if resolved.spec.image.is_some() => Ok(None),
-        Some("pending") | Some("building") => Ok(Some(building_view(row, &resolved.spec))),
+        Some("pending" | "building") => Ok(Some(building_view(row, &resolved.spec))),
         Some("failed") => Err(dev_env::dev_env_build_failed(
             &build.content_hash,
             build.error.as_deref().unwrap_or("build failed"),
