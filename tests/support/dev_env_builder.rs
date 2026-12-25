@@ -187,11 +187,12 @@ fn query_digest(query: &str) -> Option<String> {
     })
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for byte in digest {
         out.push(char::from(HEX[usize::from(byte >> 4)]));
