@@ -1468,14 +1468,20 @@ pub async fn run(
         );
     }
     let github_app = github_app.map(Arc::new);
-    // Materialise the deployment's current environment App/allowlists as the `default`
-    // tenant's rows once; every tenant (including `default`) reads rows only afterwards.
+    // Materialise the deployment's current environment App/allowlists for the configured
+    // bootstrap tenants (`CODING_GITHUB_BOOTSTRAP_TENANTS`) once; every tenant reads rows only
+    // afterwards.
     let bootstrap = crate::tenant_github::bootstrap_defaults_from_env();
-    match crate::tenant_github::bootstrap_default_tenant(&pool, &bootstrap).await {
-        Ok(true) => tracing::info!("worker: materialised default tenant GitHub rows"),
-        Ok(false) => {}
+    match crate::tenant_github::bootstrap_deployment_tenants(&pool, &bootstrap).await {
+        Ok(tenants) if !tenants.is_empty() => {
+            tracing::info!(
+                ?tenants,
+                "worker: materialised deployment tenant GitHub rows"
+            );
+        }
+        Ok(_) => {}
         Err(error) => {
-            tracing::warn!(error = %error, "worker: default tenant GitHub bootstrap failed");
+            tracing::warn!(error = %error, "worker: deployment tenant GitHub bootstrap failed");
         }
     }
     let api_url = std::env::var(API_URL_ENV)
