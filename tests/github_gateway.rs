@@ -835,6 +835,7 @@ async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Valu
         create_orgs: Vec::new(),
         github_admin_repos: allowed,
         mcp_http: None,
+        github_key_root: None,
     };
     let request = Request::builder()
         .method("POST")
