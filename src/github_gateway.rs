@@ -3335,16 +3335,18 @@ const DISABLE_AUTO_MERGE_MUTATION: &str = r"mutation DisableAutoMerge($pullReque
   }
 }";
 
+/// `EnqueuePullRequestPayload` exposes only `clientMutationId` and `mergeQueueEntry`
+/// (introspected 2026-12-25): selecting `pullRequest` on the payload is a schema error.
 const ENQUEUE_PULL_MUTATION: &str = r"mutation EnqueuePullRequest($pullRequestId: ID!) {
   enqueuePullRequest(input: {pullRequestId: $pullRequestId}) {
     mergeQueueEntry { id position state }
-    pullRequest { number }
   }
 }";
 
+/// `DequeuePullRequestPayload` exposes only `clientMutationId` and `mergeQueueEntry`.
 const DEQUEUE_PULL_MUTATION: &str = r"mutation DequeuePullRequest($id: ID!) {
   dequeuePullRequest(input: {id: $id}) {
-    pullRequest { number }
+    mergeQueueEntry { id position state }
   }
 }";
 
