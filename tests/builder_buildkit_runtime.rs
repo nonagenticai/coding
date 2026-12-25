@@ -1,4 +1,4 @@
-//! Builder rootless BuildKit runtime (U31, `@verify=CC-U31-01..02`). No database: the Pod
+//! Builder rootless `BuildKit` runtime (U31, `@verify=CC-U31-01..02`). No database: the Pod
 //! capabilities come from the manifest and the process arguments from pure helpers.
 
 use coding::dev_env_build::{rootless_buildkitd_args, rootlesskit_buildkit_args};
