@@ -6,6 +6,7 @@
 #![allow(clippy::similar_names)] // reason: binding names mirror the five wire aspect names.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -964,10 +965,7 @@ fn start_upload_stub() -> (String, Arc<Mutex<Vec<CapturedUpload>>>) {
         };
         let mut received = Vec::new();
         let mut chunk = [0_u8; 8192];
-        loop {
-            let Ok(count) = stream.read(&mut chunk) else {
-                break;
-            };
+        while let Ok(count) = stream.read(&mut chunk) {
             if count == 0 {
                 break;
             }
@@ -1018,6 +1016,7 @@ fn start_upload_stub() -> (String, Arc<Mutex<Vec<CapturedUpload>>>) {
 /// @verify=CC-U22-01
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one scenario asserts every aspect's canonical fields and the wire shape.
+#[allow(clippy::assert_is_empty)] // reason: emptiness assertions keep the not_run scenario readable.
 async fn analyze_result_carries_canonical_summary() {
     let files = [
         (
@@ -1145,9 +1144,10 @@ async fn analyze_result_carries_canonical_summary() {
 async fn artifact_carries_full_findings_with_inline_bound() {
     let mut source = String::new();
     for index in 0..150 {
-        source.push_str(&format!(
+        let _ = write!(
+            source,
             "def public_fn_{index}(value):\n    return value + {index}\n\n"
-        ));
+        );
     }
     let files = [("app.py", source.as_str())];
     let (url, captured) = start_upload_stub();
