@@ -452,7 +452,7 @@ async fn design_heuristics_are_ast_based() {
         "  return Number(value);\n",
         "}\n",
     );
-    let a_rs = concat!(
+    let alpha_crate = concat!(
         "// Crate a.\n",
         "use b::b;\n",
         "\n",
@@ -464,7 +464,7 @@ async fn design_heuristics_are_ast_based() {
         "    0\n",
         "}\n",
     );
-    let b_rs = concat!(
+    let beta_crate = concat!(
         "// Crate b.\n",
         "use a::alpha;\n",
         "\n",
@@ -472,7 +472,7 @@ async fn design_heuristics_are_ast_based() {
         "    alpha()\n",
         "}\n",
     );
-    let c_rs = concat!(
+    let gamma_crate = concat!(
         "// Crate c.\n",
         "use a::alpha;\n",
         "use b::b;\n",
@@ -486,11 +486,11 @@ async fn design_heuristics_are_ast_based() {
         ("cast.ts", cast_ts),
         ("weak.ts", weak_ts),
         ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
-        ("a/src/lib.rs", a_rs),
+        ("a/src/lib.rs", alpha_crate),
         ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
-        ("b/src/lib.rs", b_rs),
+        ("b/src/lib.rs", beta_crate),
         ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
-        ("c/src/lib.rs", c_rs),
+        ("c/src/lib.rs", gamma_crate),
         (
             ".coding/architecture.json",
             "{\"rules\":[{\"name\":\"no-b-to-a\",\"kind\":\"no_import\",\"from\":[\"b\"],\"forbid\":[\"a\"]}]}",
@@ -660,7 +660,7 @@ async fn design_heuristics_are_ast_based() {
         .find(|finding| finding.rule == "circular_import")
         .expect("circular_import finding");
     assert_eq!(cycle.path, "a/src/lib.rs");
-    assert_eq!(cycle.start_line, line_of(a_rs, "use b::b;"));
+    assert_eq!(cycle.start_line, line_of(alpha_crate, "use b::b;"));
 
     let architecture = report
         .findings
@@ -673,7 +673,10 @@ async fn design_heuristics_are_ast_based() {
         architecture.message
     );
     assert_eq!(architecture.path, "b/src/lib.rs");
-    assert_eq!(architecture.start_line, line_of(b_rs, "use a::alpha;"));
+    assert_eq!(
+        architecture.start_line,
+        line_of(beta_crate, "use a::alpha;")
+    );
 
     let fan_out = report
         .findings
@@ -681,21 +684,21 @@ async fn design_heuristics_are_ast_based() {
         .find(|finding| finding.rule == "high_fan_out")
         .expect("high_fan_out finding");
     assert_eq!(fan_out.path, "c/src/lib.rs");
-    assert_eq!(fan_out.start_line, line_of(c_rs, "use a::alpha;"));
+    assert_eq!(fan_out.start_line, line_of(gamma_crate, "use a::alpha;"));
 
     let dead = report
         .findings
         .iter()
         .find(|finding| finding.rule == "dead_code" && finding.path == "a/src/lib.rs")
         .expect("dead_code finding");
-    assert_eq!(dead.start_line, line_of(a_rs, "fn dead_alpha"));
+    assert_eq!(dead.start_line, line_of(alpha_crate, "fn dead_alpha"));
     assert!(dead.message.contains("dead_alpha"), "{}", dead.message);
 }
 
 /// @verify=CC-U25-04
 #[tokio::test]
 async fn design_graph_facts_full_tree_and_lines() {
-    let a_rs = concat!(
+    let alpha_crate = concat!(
         "// Crate a.\n",
         "use b::b;\n",
         "\n",
@@ -707,7 +710,7 @@ async fn design_graph_facts_full_tree_and_lines() {
         "    0\n",
         "}\n",
     );
-    let b_rs = concat!(
+    let beta_crate = concat!(
         "// Crate b.\n",
         "use a::alpha;\n",
         "\n",
@@ -721,9 +724,9 @@ async fn design_graph_facts_full_tree_and_lines() {
     );
     let files = [
         ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
-        ("a/src/lib.rs", a_rs),
+        ("a/src/lib.rs", alpha_crate),
         ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
-        ("b/src/lib.rs", b_rs),
+        ("b/src/lib.rs", beta_crate),
     ];
     let scope = AnalyzeScope {
         include: vec!["a/**".to_owned()],
@@ -745,7 +748,7 @@ async fn design_graph_facts_full_tree_and_lines() {
         .find(|finding| finding.rule == "circular_import")
         .expect("circular_import finding for the out-of-scope cycle");
     assert_eq!(cycle.path, "a/src/lib.rs");
-    assert_eq!(cycle.start_line, line_of(a_rs, "use b::b;"));
+    assert_eq!(cycle.start_line, line_of(alpha_crate, "use b::b;"));
     assert_ne!(cycle.start_line, 1);
 
     let inside = report
@@ -753,7 +756,7 @@ async fn design_graph_facts_full_tree_and_lines() {
         .iter()
         .find(|finding| finding.rule == "dead_code" && finding.path == "a/src/lib.rs")
         .expect("dead_code finding inside the scan scope");
-    assert_eq!(inside.start_line, line_of(a_rs, "fn dead_alpha"));
+    assert_eq!(inside.start_line, line_of(alpha_crate, "fn dead_alpha"));
     assert!(inside.message.contains("dead_alpha"), "{}", inside.message);
 
     let outside = report
@@ -761,7 +764,7 @@ async fn design_graph_facts_full_tree_and_lines() {
         .iter()
         .find(|finding| finding.rule == "dead_code" && finding.path == "b/src/lib.rs")
         .expect("dead_code finding outside the scan scope");
-    assert_eq!(outside.start_line, line_of(b_rs, "fn dead_beta"));
+    assert_eq!(outside.start_line, line_of(beta_crate, "fn dead_beta"));
     assert!(outside.message.contains("dead_beta"), "{}", outside.message);
 
     for name in [

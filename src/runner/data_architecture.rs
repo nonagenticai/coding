@@ -1432,8 +1432,8 @@ async fn replay_and_diff(
                     column.line,
                     Some(format!("declared {} {}", column.name, column.type_hint)),
                     format!(
-                        "Write a migration that adds column `{}.{}` or update the model.",
-                        table, column.name
+                        "Write a migration that adds column `{table}.{}` or update the model.",
+                        column.name
                     ),
                 ));
                 continue;
@@ -1459,8 +1459,8 @@ async fn replay_and_diff(
                         column.type_hint
                     )),
                     format!(
-                        "Align column `{}.{}` between the model and the migrations.",
-                        table, column.name
+                        "Align column `{table}.{}` between the model and the migrations.",
+                        column.name
                     ),
                 ));
             }

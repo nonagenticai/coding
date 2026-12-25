@@ -243,15 +243,12 @@ pub(crate) fn analyze(
         }
         let text = if let Some(text) = text {
             text
+        } else if let Ok(read) = std::fs::read_to_string(&path) {
+            read
         } else {
-            match std::fs::read_to_string(&path) {
-                Ok(read) => read,
-                Err(_) => {
-                    partition.files_skipped.unreadable =
-                        partition.files_skipped.unreadable.saturating_add(1);
-                    continue;
-                }
-            }
+            partition.files_skipped.unreadable =
+                partition.files_skipped.unreadable.saturating_add(1);
+            continue;
         };
         bytes_read = bytes_read.saturating_add(size);
         partition.files_analyzed = partition.files_analyzed.saturating_add(1);
@@ -1446,7 +1443,7 @@ fn nesting_depth(cleaned_code: &str, text: &str, symbol: &Symbol, lang: DesignLa
     }
     let mut depth = 0i32;
     let mut max_depth = 0i32;
-    for text_line in lines[start..end].iter().copied() {
+    for text_line in &lines[start..end] {
         for ch in text_line.chars() {
             match ch {
                 '{' => {
@@ -1473,7 +1470,7 @@ fn python_ast_nesting(text: &str, start_line: u32) -> Option<u32> {
     Some(python_block_depth(node, 0).saturating_sub(1))
 }
 
-fn find_python_function<'a>(node: Node<'a>, start_line: u32) -> Option<Node<'a>> {
+fn find_python_function(node: Node<'_>, start_line: u32) -> Option<Node<'_>> {
     let line = u32::try_from(node.start_position().row + 1).ok()?;
     if line == start_line
         && matches!(
