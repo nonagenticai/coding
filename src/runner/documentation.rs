@@ -43,8 +43,14 @@ pub const MAX_DOCUMENTATION_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_DOCUMENTATION_SYMBOLS: u64 = 20_000;
 /// Maximum stale-reference tokens inspected in one file.
 const MAX_STALE_TOKENS_PER_FILE: usize = 100;
-/// Maximum claim-reference symbol validations per run.
-const MAX_SYMBOL_VALIDATIONS: usize = 64;
+/// Symbol validations allowed per analyzed file: the run budget scales with the analyzed file
+/// count so a normal documentation set is not `unverified` after 64 tokens.
+const MAX_SYMBOL_VALIDATIONS_PER_FILE: usize = MAX_STALE_TOKENS_PER_FILE;
+/// Upper bound on claim-reference symbol validations in one run.
+const MAX_SYMBOL_VALIDATIONS: usize = 1_024;
+/// Maximum bytes read into the full-tree resolution index (every walked file, not only the
+/// scanned scope), so links and stale references resolve against the whole workspace tree.
+const MAX_RESOLUTION_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum markdown links inspected in one file.
 const MAX_LINKS_PER_FILE: usize = 200;
 /// Maximum evidence characters kept on one finding.
@@ -85,6 +91,7 @@ pub(crate) fn analyze(
     scope: &AnalyzeScope,
     options: &DocumentationOptions,
     changed: Option<&ChangedSpec>,
+    base_dir: Option<&Path>,
 ) -> Result<(DocumentationReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let cap = options.max_files.map_or(MAX_DOCUMENTATION_FILES, |value| {
@@ -95,16 +102,22 @@ pub(crate) fn analyze(
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = DocumentationCoveragePartition::default();
     let mut tree = Tree::new();
+    // Resolution index over the full workspace tree (all walked files, regardless of scope):
+    // links and stale references must resolve against files the scan scope excluded.
+    let mut resolve_tree = Tree::new();
+    let mut resolve_unread: BTreeSet<String> = BTreeSet::new();
+    let mut resolve_bytes: u64 = 0;
+    let mut resolution_incomplete = false;
     let mut bytes_read: u64 = 0;
     let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
-    for relative in paths {
+    for relative in &paths {
         partition.files_walked = partition.files_walked.saturating_add(1);
-        if !filter.in_scope(&relative) {
+        if !filter.in_scope(relative) {
             partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
             continue;
         }
         partition.files_eligible = partition.files_eligible.saturating_add(1);
-        if !is_documentation_file(&relative) {
+        if !is_documentation_file(relative) {
             partition.files_skipped.unsupported_language = partition
                 .files_skipped
                 .unsupported_language
@@ -115,7 +128,7 @@ pub(crate) fn analyze(
             partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
             continue;
         }
-        let path = dir.join(&relative);
+        let path = dir.join(relative);
         let Ok(metadata) = std::fs::metadata(&path) else {
             partition.files_skipped.unreadable =
                 partition.files_skipped.unreadable.saturating_add(1);
@@ -136,7 +149,41 @@ pub(crate) fn analyze(
         };
         bytes_read = bytes_read.saturating_add(metadata.len());
         partition.files_analyzed = partition.files_analyzed.saturating_add(1);
-        tree.insert(relative, TreeFile::regular(text.into_bytes(), false));
+        let data = text.into_bytes();
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        resolve_bytes = resolve_bytes.saturating_add(size);
+        resolve_tree.insert(relative.clone(), TreeFile::regular(data.clone(), false));
+        tree.insert(relative.clone(), TreeFile::regular(data, false));
+    }
+    // The rest of the full tree feeds link and stale-reference resolution only.
+    for relative in &paths {
+        if resolve_tree.contains_key(relative) {
+            continue;
+        }
+        let path = dir.join(relative);
+        let size = std::fs::metadata(&path).map_or(u64::MAX, |meta| meta.len());
+        let fits =
+            size <= file_byte_cap && resolve_bytes.saturating_add(size) <= MAX_RESOLUTION_BYTES;
+        let text = if fits {
+            std::fs::read_to_string(&path).ok()
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            resolve_bytes = resolve_bytes.saturating_add(size);
+            resolve_tree.insert(
+                relative.clone(),
+                TreeFile::regular(text.into_bytes(), false),
+            );
+        } else {
+            resolve_tree.insert(relative.clone(), TreeFile::regular(Vec::new(), false));
+            resolve_unread.insert(relative.clone());
+            if doc_lang(relative).is_some() {
+                // A source file the symbol index cannot read: missing-symbol claims are
+                // unverified rather than silently reported stale.
+                resolution_incomplete = true;
+            }
+        }
     }
     debug_assert!(
         partition.partition_valid(),
@@ -179,8 +226,45 @@ pub(crate) fn analyze(
         }
     }
 
+    // Names defined outside the scanned scope still satisfy stale-reference checks.
+    let mut resolution_names: u64 = 0;
+    for (path, file) in &resolve_tree {
+        if tree.contains_key(path) || doc_lang(path).is_none() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.data) else {
+            continue;
+        };
+        let mut outline = Outline::default();
+        symbols::parse_file_complete(path, text, &mut outline);
+        for symbol in &outline.symbols {
+            if symbol.name.is_empty() || symbol.name.starts_with('<') || symbol.kind == "impl" {
+                continue;
+            }
+            resolution_names = resolution_names.saturating_add(1);
+            if resolution_names > MAX_DOCUMENTATION_SYMBOLS.saturating_mul(4) {
+                resolution_incomplete = true;
+                break;
+            }
+            defined_names.insert(symbol.name.clone());
+        }
+        if resolution_incomplete {
+            break;
+        }
+    }
+
     // Phase B: inventories, stale references, broken relative links and commented-out code.
-    let mut stale = StaleScanner::new(&tree, &defined_names);
+    let validation_budget = usize::try_from(partition.files_analyzed)
+        .unwrap_or(usize::MAX)
+        .max(1)
+        .saturating_mul(MAX_SYMBOL_VALIDATIONS_PER_FILE)
+        .clamp(MAX_SYMBOL_VALIDATIONS_PER_FILE, MAX_SYMBOL_VALIDATIONS);
+    let mut stale = StaleScanner::new(
+        &resolve_tree,
+        &defined_names,
+        validation_budget,
+        &resolve_unread,
+    );
     for (path, file) in &tree {
         let Ok(text) = std::str::from_utf8(&file.data) else {
             continue;
@@ -200,7 +284,7 @@ pub(crate) fn analyze(
                     path,
                     line_no,
                     raw_line,
-                    &tree,
+                    &resolve_tree,
                     &mut findings,
                     &mut links_this_file,
                 );
@@ -247,7 +331,14 @@ pub(crate) fn analyze(
     }
     findings.extend(std::mem::take(&mut stale.findings));
 
-    let (docs_sync_check, docs_sync_findings) = docs_sync(changed, &public_symbols, &tree);
+    let base_tree = load_base_tree(base_dir);
+    let (docs_sync_check, docs_sync_findings) = docs_sync(
+        changed,
+        &public_symbols,
+        &tree,
+        base_tree.as_ref().map(|(tree, _)| tree),
+        base_tree.as_ref().is_some_and(|(_, truncated)| *truncated),
+    );
     findings.extend(docs_sync_findings);
     findings.sort_by(|left, right| {
         (
@@ -323,6 +414,15 @@ pub(crate) fn analyze(
         (
             FamilyCheckStatus::Unverified,
             Some("some symbol references could not be computed".to_owned()),
+        )
+    } else if resolution_incomplete {
+        (
+            FamilyCheckStatus::Unverified,
+            Some(
+                "the full-tree resolution index was incomplete; some references could not be \
+                 checked"
+                    .to_owned(),
+            ),
         )
     } else {
         (FamilyCheckStatus::Computed, None)
@@ -1213,6 +1313,7 @@ const PATH_EXTENSIONS: &[&str] = &[
     "cs", "md", "markdown", "sql", "toml", "json", "yaml", "yml", "sh", "txt", "html", "css",
 ];
 
+#[derive(Debug, Clone, Copy)]
 enum SymbolCheck {
     Found,
     Missing,
@@ -1222,20 +1323,29 @@ enum SymbolCheck {
 struct StaleScanner<'a> {
     tree: &'a Tree,
     defined_names: &'a BTreeSet<String>,
+    unread: &'a BTreeSet<String>,
     validation_budget: usize,
     budget_exhausted: bool,
     unverified: bool,
+    validated: BTreeMap<String, SymbolCheck>,
     findings: Vec<DocumentationFinding>,
 }
 
 impl<'a> StaleScanner<'a> {
-    fn new(tree: &'a Tree, defined_names: &'a BTreeSet<String>) -> Self {
+    fn new(
+        tree: &'a Tree,
+        defined_names: &'a BTreeSet<String>,
+        validation_budget: usize,
+        unread: &'a BTreeSet<String>,
+    ) -> Self {
         Self {
             tree,
             defined_names,
-            validation_budget: MAX_SYMBOL_VALIDATIONS,
+            unread,
+            validation_budget,
             budget_exhausted: false,
             unverified: false,
+            validated: BTreeMap::new(),
             findings: Vec::new(),
         }
     }
@@ -1333,6 +1443,16 @@ impl<'a> StaleScanner<'a> {
         }
         *tokens = tokens.saturating_add(1);
         let (file_path, line) = split_path_line(token);
+        if line.is_some() {
+            let normalized = file_path.trim_start_matches("./");
+            let normalized = normalized.strip_prefix("/workspace/").unwrap_or(normalized);
+            if self.unread.contains(&file_path) || self.unread.contains(normalized) {
+                // The target exists but its content was outside the resolution budget: a line
+                // claim on it is not computed rather than falsely stale.
+                self.unverified = true;
+                return;
+            }
+        }
         match claim_references::validate_file_reference(self.tree, &file_path, line, true) {
             Ok(report) => {
                 if report.valid == Some(false) {
@@ -1370,12 +1490,20 @@ impl<'a> StaleScanner<'a> {
         if self.defined_names.contains(name) || self.defined_names.contains(last) {
             return;
         }
-        if self.validation_budget == 0 {
-            self.budget_exhausted = true;
-            return;
-        }
-        self.validation_budget -= 1;
-        match symbol_validation(self.tree, name) {
+        let cached = self.validated.get(name).copied();
+        let check = if let Some(cached) = cached {
+            cached
+        } else {
+            if self.validation_budget == 0 {
+                self.budget_exhausted = true;
+                return;
+            }
+            self.validation_budget -= 1;
+            let check = symbol_validation(self.tree, name);
+            self.validated.insert(name.to_owned(), check);
+            check
+        };
+        match check {
             SymbolCheck::Found => {}
             SymbolCheck::Missing => self.findings.push(stale_finding(
                 path,
@@ -1545,35 +1673,205 @@ fn clamp(text: &str, max_chars: usize) -> String {
 
 // ── docs-sync ───────────────────────────────────────────────────────────────────────────────
 
+/// Read the materialised base-revision snapshot tree, bounded like the analyzed tree. `None`
+/// when the worker supplied no base snapshot.
+fn load_base_tree(base_dir: Option<&Path>) -> Option<(Tree, bool)> {
+    let dir = base_dir?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    let mut tree = Tree::new();
+    let mut truncated = walk_truncated;
+    let mut bytes_read: u64 = 0;
+    let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
+    for relative in paths {
+        if !is_documentation_file(&relative) {
+            continue;
+        }
+        let path = dir.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > file_byte_cap
+            || bytes_read.saturating_add(metadata.len()) > MAX_DOCUMENTATION_BYTES
+        {
+            truncated = true;
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        bytes_read = bytes_read.saturating_add(metadata.len());
+        tree.insert(relative, TreeFile::regular(text.into_bytes(), false));
+    }
+    Some((tree, truncated))
+}
+
+fn span_text(tree: &Tree, path: &str, start_line: u32, end_line: u32) -> Option<String> {
+    let file = tree.get(path)?;
+    let text = std::str::from_utf8(&file.data).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let start = usize::try_from(start_line).ok()?.checked_sub(1)?;
+    let end = usize::try_from(end_line).ok()?.min(lines.len());
+    if start >= lines.len() || start >= end {
+        return None;
+    }
+    Some(lines[start..end].join("\n"))
+}
+
+fn doc_span_text(tree: &Tree, path: &str, span: Option<(u32, u32)>) -> Option<String> {
+    let (start, end) = span?;
+    span_text(tree, path, start, end)
+}
+
+fn markdown_mentions_changed(tree: &Tree, base_tree: &Tree, symbol: &str) -> bool {
+    let member = symbol.rsplit('.').next().unwrap_or(symbol);
+    for (path, file) in tree {
+        if !is_markdown_path(path) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.data) else {
+            continue;
+        };
+        let base_text = base_tree
+            .get(path)
+            .and_then(|base| std::str::from_utf8(&base.data).ok());
+        if base_text == Some(text) {
+            continue;
+        }
+        if IDENT_RE.find_iter(text).any(|mat| mat.as_str() == member) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Docs-sync over the public API derived between the workspace base revision snapshot and the
+/// current tree: a public symbol whose declaration text changed since the base without a
+/// matching documentation change is `docs_out_of_sync`.
+fn docs_sync_from_base(
+    base: &str,
+    public_symbols: &[PublicSymbolInfo],
+    tree: &Tree,
+    base_tree: &Tree,
+) -> (FamilyCheck, Vec<DocumentationFinding>) {
+    let mut findings = Vec::new();
+    let mut base_analyses: BTreeMap<String, Option<FileAnalysis>> = BTreeMap::new();
+    for symbol in public_symbols {
+        let Some(lang) = doc_lang(&symbol.path) else {
+            continue;
+        };
+        let base_file_analysis = base_analyses.entry(symbol.path.clone()).or_insert_with(|| {
+            let file = base_tree.get(&symbol.path)?;
+            let text = std::str::from_utf8(&file.data).ok()?;
+            Some(analyze_file_symbols(&symbol.path, lang, text))
+        });
+        let current_span = span_text(tree, &symbol.path, symbol.start_line, symbol.end_line);
+        let base_symbol = base_file_analysis.as_ref().and_then(|analysis| {
+            analysis
+                .public_symbols
+                .iter()
+                .find(|candidate| candidate.name == symbol.name && candidate.kind == symbol.kind)
+        });
+        let changed = match base_symbol {
+            Some(base_symbol) => {
+                let base_span = span_text(
+                    base_tree,
+                    &symbol.path,
+                    base_symbol.start_line,
+                    base_symbol.end_line,
+                );
+                base_span != current_span
+            }
+            None => true,
+        };
+        if !changed {
+            continue;
+        }
+        let current_doc = doc_span_text(tree, &symbol.path, symbol.doc_span);
+        let base_doc = base_symbol
+            .and_then(|base_symbol| doc_span_text(base_tree, &symbol.path, base_symbol.doc_span));
+        let doc_changed =
+            current_doc != base_doc || markdown_mentions_changed(tree, base_tree, &symbol.name);
+        if doc_changed {
+            continue;
+        }
+        findings.push(DocumentationFinding {
+            rule: "docs_out_of_sync".to_owned(),
+            severity: "warning".to_owned(),
+            message: format!(
+                "Public {} `{}` changed since base {base} without a matching documentation \
+                 change",
+                symbol.kind, symbol.name
+            ),
+            path: symbol.path.clone(),
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            evidence: Some(clamp(&symbol.name, MAX_EVIDENCE_CHARS)),
+            heuristic: false,
+            hint: format!(
+                "Update the documentation for `{}` to match the change.",
+                symbol.name
+            ),
+        });
+    }
+    (
+        FamilyCheck {
+            name: "docs_sync".to_owned(),
+            status: FamilyCheckStatus::Computed,
+            reason: None,
+        },
+        findings,
+    )
+}
+
+#[allow(clippy::too_many_lines)] // reason: base-revision derivation plus the changed-lines path.
 fn docs_sync(
     changed: Option<&ChangedSpec>,
     public_symbols: &[PublicSymbolInfo],
     tree: &Tree,
+    base_tree: Option<&Tree>,
+    base_truncated: bool,
 ) -> (FamilyCheck, Vec<DocumentationFinding>) {
-    let Some(changed) = changed else {
-        return (
+    let not_computed = |reason: String| -> (FamilyCheck, Vec<DocumentationFinding>) {
+        (
             FamilyCheck {
                 name: "docs_sync".to_owned(),
                 status: FamilyCheckStatus::NotComputed,
-                reason: Some("changed_lines not supplied".to_owned()),
+                reason: Some(reason),
             },
             Vec::new(),
-        );
+        )
+    };
+    let Some(changed) = changed else {
+        return not_computed("changed_lines not supplied".to_owned());
     };
     if changed.changed_lines.is_empty() {
-        let reason = if changed.base_revision.is_some() {
-            "base_revision diff unavailable in runner; supply changed_lines"
-        } else {
-            "changed_lines not supplied"
+        let Some(base) = changed.base_revision.as_deref() else {
+            return not_computed("changed_lines not supplied".to_owned());
         };
-        return (
-            FamilyCheck {
-                name: "docs_sync".to_owned(),
-                status: FamilyCheckStatus::NotComputed,
-                reason: Some(reason.to_owned()),
-            },
-            Vec::new(),
-        );
+        let Some(base_tree) = base_tree else {
+            return not_computed(format!(
+                "base_revision {base} cannot be diffed: no base revision snapshot was supplied \
+                 to the runner; supply changed_lines or a workspace base revision snapshot"
+            ));
+        };
+        if base_truncated {
+            return (
+                FamilyCheck {
+                    name: "docs_sync".to_owned(),
+                    status: FamilyCheckStatus::Unverified,
+                    reason: Some(
+                        "the base revision snapshot was truncated by the read cap; docs-sync is \
+                         not computed"
+                            .to_owned(),
+                    ),
+                },
+                Vec::new(),
+            );
+        }
+        return docs_sync_from_base(base, public_symbols, tree, base_tree);
     }
     let mut ranges_by_file: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
     let mut markdown_changes: Vec<&ChangedLineRange> = Vec::new();

@@ -533,17 +533,23 @@ pub async fn run_unit(
 }
 
 /// `analyze` with an explicit family/scope/options spec; an absent spec or empty family list
-/// selects every family applicable to the detected ecosystem.
+/// selects every family applicable to the detected ecosystem. `base_dir` is the materialised
+/// base-revision snapshot when the worker supplied one (`analyze.base_snapshot`).
+#[allow(clippy::too_many_arguments)] // reason: mirrors the analysis dispatcher call shape.
 pub async fn run_analyze(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
     spec: Option<&crate::domain::AnalyzeSpec>,
+    base_dir: Option<&Path>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Verdict {
-    crate::runner::analysis::run(tools, dir, source, target_dir, spec, deadline, cancel).await
+    crate::runner::analysis::run_with_base(
+        tools, dir, source, target_dir, spec, base_dir, deadline, cancel,
+    )
+    .await
 }
 
 /// `scan`: secrets always, dependencies by manifest, infrastructure as code when the tree has it.
