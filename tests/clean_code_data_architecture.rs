@@ -39,6 +39,15 @@ fn analyze_spec(
     options: DataArchitectureOptions,
     changed: Option<ChangedSpec>,
 ) -> RunnerSpec {
+    analyze_spec_with_base(source, options, changed, None)
+}
+
+fn analyze_spec_with_base(
+    source: Source,
+    options: DataArchitectureOptions,
+    changed: Option<ChangedSpec>,
+    base_snapshot: Option<Source>,
+) -> RunnerSpec {
     RunnerSpec {
         job_id: "job-data-architecture".to_owned(),
         tenant_id: "tenant-test".to_owned(),
@@ -51,6 +60,7 @@ fn analyze_spec(
             analyze: Some(AnalyzeSpec {
                 families: vec![AnalyzeFamily::DataArchitecture],
                 changed,
+                base_snapshot,
                 data_architecture: options,
                 ..AnalyzeSpec::default()
             }),
@@ -427,4 +437,102 @@ async fn data_architecture_drift_is_not_computed_without_replay() {
         FamilyStatus::Degraded
     );
     assert_eq!(failed.status, Status::Failed, "{failed:?}");
+}
+
+/// @verify=CC-U25-05
+#[tokio::test]
+async fn migration_immutability_from_workspace_revision() {
+    let base_migration =
+        "CREATE TABLE users (\n    id SERIAL PRIMARY KEY,\n    name TEXT NOT NULL\n);\n";
+    let changed_migration = "CREATE TABLE users (\n    id SERIAL PRIMARY KEY,\n    name TEXT NOT NULL,\n    email TEXT\n);\n";
+    let base_files = [
+        ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+        ("migrations/0001_init.sql", base_migration),
+    ];
+    let current_files = [
+        ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+        ("migrations/0001_init.sql", changed_migration),
+    ];
+    let changed = ChangedSpec {
+        base_revision: Some("0".to_owned()),
+        changed_lines: Vec::new(),
+    };
+    let work = WorkDir::new("workspace-revision");
+    let spec = analyze_spec_with_base(
+        inline(&current_files),
+        DataArchitectureOptions::default(),
+        Some(changed),
+        Some(inline(&base_files)),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert!(
+        !work.source().join("src").join(".git").exists(),
+        "the runner tree must not carry git history"
+    );
+    let report = da_report(&result);
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "migration_changed_after_base")
+        .expect("migration_changed_after_base finding");
+    assert_eq!(finding.path, "migrations/0001_init.sql");
+    assert_eq!(finding.start_line, 1, "{finding:?}");
+    assert_ne!(finding.hint, "");
+    let check = family_check(report, "migration_immutability");
+    assert_eq!(check.status, FamilyCheckStatus::Computed, "{check:?}");
+    assert!(check.reason.is_none(), "{check:?}");
+}
+
+/// @verify=CC-U25-06
+#[tokio::test]
+async fn schema_drift_compares_columns() {
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+        (
+            "migrations/0001_init.sql",
+            "CREATE TABLE users (\n    id SERIAL PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+        ),
+        (
+            "models/schema.sql",
+            "CREATE TABLE users (\n    id SERIAL PRIMARY KEY,\n    name TEXT NOT NULL,\n    email TEXT NOT NULL\n);\n",
+        ),
+    ];
+    let result = run_data_architecture(
+        "drift-columns",
+        &files,
+        DataArchitectureOptions::default(),
+        None,
+    )
+    .await;
+    let report = da_report(&result);
+    let drift = family_check(report, "schema_drift");
+    if coding::runner::postgres::available() {
+        assert_eq!(drift.status, FamilyCheckStatus::Computed, "{drift:?}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "schema_drift" && finding.message.contains("email"))
+            .expect("schema_drift finding for the missing column");
+        assert!(
+            finding.message.contains("users.email"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding.message.to_ascii_lowercase().contains("text"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(finding.path, "models/schema.sql");
+        assert!(finding.start_line > 0, "{finding:?}");
+    } else {
+        assert_eq!(drift.status, FamilyCheckStatus::NotComputed, "{drift:?}");
+        assert!(
+            drift.reason.as_deref().is_some_and(|reason| {
+                reason.contains("PostgreSQL 19") || reason.contains("not available")
+            }),
+            "{drift:?}"
+        );
+    }
 }

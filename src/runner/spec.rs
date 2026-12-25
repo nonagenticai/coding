@@ -325,6 +325,14 @@ impl RunnerSpec {
             self.input
                 .validate_analyze_options()
                 .map_err(|error| SpecError::Invalid(error.message))?;
+            if let Some(base) = self
+                .input
+                .analyze
+                .as_ref()
+                .and_then(|analyze| analyze.base_snapshot.as_ref())
+            {
+                validate_source(base).map_err(SpecError::Invalid)?;
+            }
         }
         Ok(())
     }

@@ -426,13 +426,28 @@ impl FamilyRun {
 /// Run `analyze` over one materialised tree. `spec` is the caller's analyze request (families,
 /// scope, duplication options); an absent spec or empty family list selects every family
 /// applicable to the detected ecosystem.
-#[allow(clippy::too_many_lines)] // reason: one analyze run assembles every family check/report.
 pub async fn run(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
     spec: Option<&AnalyzeSpec>,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> security::Verdict {
+    run_with_base(tools, dir, source, target_dir, spec, None, deadline, cancel).await
+}
+
+/// [`run`] with the materialised base-revision snapshot (`analyze.base_snapshot`), when the
+/// worker delivered one; families that diff against `changed.base_revision` read it.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // reason: one analyze run assembles every family check/report.
+pub async fn run_with_base(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    spec: Option<&AnalyzeSpec>,
+    base_dir: Option<&Path>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> security::Verdict {
@@ -466,7 +481,7 @@ pub async fn run(
         let started = Instant::now();
         let run = if ecosystem.supports(family) {
             match run_family(
-                tools, family, ecosystem, dir, source, target_dir, spec, deadline, cancel,
+                tools, family, ecosystem, dir, source, target_dir, spec, base_dir, deadline, cancel,
             )
             .await
             {
@@ -667,6 +682,7 @@ async fn run_family(
     source: Option<&str>,
     target_dir: &Path,
     spec: &AnalyzeSpec,
+    base_dir: Option<&Path>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<FamilyRun, security::Verdict> {
@@ -681,21 +697,24 @@ async fn run_family(
         AnalyzeFamily::Hunts => {
             run_hunts(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
         }
-        AnalyzeFamily::Documentation => run_documentation(dir, spec),
+        AnalyzeFamily::Documentation => run_documentation(dir, spec, base_dir),
         AnalyzeFamily::Design => run_design(dir, spec),
         AnalyzeFamily::Tests => run_tests(dir, spec),
-        AnalyzeFamily::DataArchitecture => run_data_architecture(dir, spec, target_dir).await,
+        AnalyzeFamily::DataArchitecture => {
+            run_data_architecture(dir, spec, target_dir, base_dir).await
+        }
     })
 }
 
 /// Run the `documentation` family over `dir`. An incomplete scan is reported as
 /// `FamilyStatus::Degraded` with a reason and its top-level check is not clean.
-fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
+fn run_documentation(dir: &Path, spec: &AnalyzeSpec, base_dir: Option<&Path>) -> FamilyRun {
     let report = match crate::runner::documentation::analyze(
         dir,
         &spec.scope,
         &spec.documentation,
         spec.changed.as_ref(),
+        base_dir,
     ) {
         Ok((report, artifact)) => (report, artifact),
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
@@ -905,13 +924,19 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
 
 /// Run the `data_architecture` family over `dir`. Rules without an input, a missing immutability
 /// basis and a replay that did not run are reported as `FamilyStatus::Degraded`, never clean.
-async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path) -> FamilyRun {
+async fn run_data_architecture(
+    dir: &Path,
+    spec: &AnalyzeSpec,
+    target_dir: &Path,
+    base_dir: Option<&Path>,
+) -> FamilyRun {
     let scratch_root = target_dir.join("data-architecture");
     let report = match crate::runner::data_architecture::analyze(
         dir,
         &spec.scope,
         &spec.data_architecture,
         spec.changed.as_ref(),
+        base_dir,
         &scratch_root,
     )
     .await

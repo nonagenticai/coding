@@ -1431,6 +1431,12 @@ pub struct AnalyzeSpec {
     /// coverage). Absent means those checks are `not_computed`, never clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<ChangedSpec>,
+    /// Server-prepared snapshot of the tree at `changed.base_revision` (a workspace revision).
+    /// The worker materialises the workspace revision tree from the workspace store and sets
+    /// this at claim time, so the runner can diff against it without `.git`; a client request
+    /// must not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot: Option<Source>,
     /// Documentation-family options (valid only when `families` is empty or includes
     /// `documentation`).
     #[serde(default, skip_serializing_if = "DocumentationOptions::is_default")]
@@ -2927,7 +2933,7 @@ pub struct NamedSource {
 
 /// Where the code under test comes from. Tagged by `kind`, so a typo is a parse error rather than
 /// a source the runner silently cannot materialise.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// Files carried inline with the request; written to the work dir before the plan runs.
@@ -2974,7 +2980,7 @@ pub enum Source {
 }
 
 /// One file of an inline source. `path` is relative and checked by [`JobInput::validate`].
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InlineFile {
     pub path: String,
     pub text: String,
@@ -3220,6 +3226,16 @@ impl JobInput {
         }
         self.validate_upgrade(kind)?;
         self.validate_analyze(kind)?;
+        if self
+            .analyze
+            .as_ref()
+            .is_some_and(|analyze| analyze.base_snapshot.is_some())
+        {
+            return Err(InputError::new(
+                "input.analyze.base_snapshot is prepared by the worker; a request must not set \
+                 it",
+            ));
+        }
         self.validate_contract(kind)?;
         self.validate_ci_wait(kind)?;
         self.validate_hunt(kind)?;
