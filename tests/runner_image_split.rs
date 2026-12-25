@@ -37,6 +37,32 @@ fn instructions(dockerfile: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Logical Dockerfile lines: comments dropped, backslash continuations joined into one line.
+fn logical_lines(dockerfile: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for raw in dockerfile.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        match trimmed.strip_suffix('\\') {
+            Some(rest) => {
+                current.push_str(rest.trim_end());
+                current.push(' ');
+            }
+            None => {
+                current.push_str(trimmed);
+                out.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
 fn base_pin(dockerfile: &str) -> String {
     arg_default(dockerfile, "RUNNER_BASE_IMAGE").expect("ARG RUNNER_BASE_IMAGE default")
 }
@@ -183,8 +209,11 @@ fn base_rust_toolchain_matches_rust_toolchain_toml() {
         "images/runner-base/Dockerfile ARG RUST_TOOLCHAIN equals rust-toolchain.toml channel"
     );
     assert!(
-        base.contains("ENV RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}"),
-        "the base pins RUSTUP_TOOLCHAIN so a target repo cannot make rustup download mid-job"
+        logical_lines(&base).iter().any(|line| {
+            line.starts_with("ENV ") && line.contains("RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}")
+        }),
+        "the base pins ENV RUSTUP_TOOLCHAIN=${{RUST_TOOLCHAIN}} so a target repo cannot make \
+         rustup download mid-job"
     );
     assert_eq!(
         arg_default(&repo_file("Dockerfile"), "RUST_TOOLCHAIN").as_deref(),
