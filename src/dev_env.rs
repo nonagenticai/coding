@@ -919,6 +919,7 @@ struct PreparedSpec {
     build: Option<BuildCacheEntry>,
 }
 
+#[derive(Debug, Clone)]
 struct BuildCacheEntry {
     content_hash: String,
     image_digest: String,
