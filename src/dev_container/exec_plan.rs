@@ -793,7 +793,7 @@ pub fn validate_env(
             format!("at most {MAX_EXEC_ENV_ENTRIES} env entries ({count} given)"),
         ));
     }
-    let mut pairs = Vec::with_capacity(entries.len().min(MAX_EXEC_ENV_ENTRIES));
+    let mut pairs = Vec::with_capacity(MAX_EXEC_ENV_ENTRIES);
     for (name, value) in entries {
         validate_env_name(name, &format!("env.{name}"))?;
         if value.len() > MAX_EXEC_ENV_VALUE_BYTES || value.contains('\0') {
