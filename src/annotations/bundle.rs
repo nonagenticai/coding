@@ -619,7 +619,7 @@ pub(crate) async fn load_revision_tree(
     let mut tree = Tree::new();
     for (path, mode, bytes) in rows {
         let Some(data) = bytes else {
-            return Err(workspace_store::blob_missing(workspace_id, None, &path));
+            return Err(workspace_store::blob_missing(&workspace_id, None, &path));
         };
         let symlink = mode == crate::workspace::SYMLINK_MODE;
         let executable = mode & 0o111 != 0;
