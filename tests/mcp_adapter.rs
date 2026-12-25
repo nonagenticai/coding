@@ -1043,11 +1043,13 @@ async fn run_check_after_workspace_edit_derives_a_new_idempotency_key() {
                 .expect("idempotency key")
         })
         .collect();
-    assert_ne!(keys[0], keys[1], "an edit must derive a new key: {keys:?}");
+    // Submits [0] and [1] are the two pre-edit calls at revision 1; [2] is the identical call
+    // after the edit to revision 2.
     assert_eq!(
-        keys[0], keys[2],
+        keys[0], keys[1],
         "unchanged state must replay the same key: {keys:?}"
     );
+    assert_ne!(keys[0], keys[2], "an edit must derive a new key: {keys:?}");
     assert_eq!(submits[0].body["input"], submits[1].body["input"]);
     assert_eq!(submits[0].body["input"], submits[2].body["input"]);
     let _ = std::fs::remove_file(&journal);

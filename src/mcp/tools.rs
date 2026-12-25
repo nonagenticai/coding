@@ -2679,7 +2679,9 @@ fn workspace_binding(input: &Value) -> Option<String> {
 }
 
 /// Every workspace an input references as `(id, explicit revision pin)`, in the order they
-/// appear (`source`, then named `sources`). Aliases must already be resolved.
+/// appear (`source`, then named `sources`). A repeated workspace id keeps the first position and
+/// fills in a pin from a later reference when the first one carried none. Aliases must already
+/// be resolved.
 fn workspace_inputs(input: &Value) -> Vec<(String, Option<i64>)> {
     let mut workspaces: Vec<(String, Option<i64>)> = Vec::new();
     let mut add = |source: &Value| {
@@ -2689,16 +2691,17 @@ fn workspace_inputs(input: &Value) -> Vec<(String, Option<i64>)> {
         let Some(id) = source.get("id").and_then(Value::as_str) else {
             return;
         };
-        if workspaces
-            .iter()
-            .any(|(existing, _)| existing.as_str() == id)
+        let pin = source.get("revision").and_then(Value::as_i64);
+        if let Some(existing) = workspaces
+            .iter_mut()
+            .find(|(existing, _)| existing.as_str() == id)
         {
+            if existing.1.is_none() {
+                existing.1 = pin;
+            }
             return;
         }
-        workspaces.push((
-            id.to_owned(),
-            source.get("revision").and_then(Value::as_i64),
-        ));
+        workspaces.push((id.to_owned(), pin));
     };
     if let Some(source) = input.get("source") {
         add(source);
@@ -4025,6 +4028,16 @@ mod tests {
         );
         let single = json!({"source": {"kind": "workspace", "id": "ws-1"}});
         assert_eq!(workspace_inputs(&single), vec![("ws-1".to_owned(), None)]);
+        let repeated = json!({
+            "sources": [
+                {"name": "a", "profile": "rust", "source": {"kind": "workspace", "id": "ws-1"}},
+                {"name": "b", "profile": "python", "source": {"kind": "workspace", "id": "ws-1", "revision": 7}}
+            ]
+        });
+        assert_eq!(
+            workspace_inputs(&repeated),
+            vec![("ws-1".to_owned(), Some(7))]
+        );
         let upload = json!({"source": {"kind": "upload", "id": "src-1"}});
         assert_eq!(workspace_inputs(&upload), Vec::new());
     }
