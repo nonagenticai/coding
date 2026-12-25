@@ -1329,7 +1329,11 @@ async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files(
     )
     .await
     .expect_err("a missing base blob must fail the job");
-    assert_eq!(error.code, "workspace_unavailable", "{error:?}");
+    assert_eq!(error.code, "workspace_blob_missing", "{error:?}");
+    assert!(
+        !error.retryable,
+        "a missing blob is deterministic and must not be retried: {error:?}"
+    );
     assert!(error.message.contains("is missing"), "{}", error.message);
     assert!(
         stub.inner.lock().expect("stub lock").created.is_empty(),

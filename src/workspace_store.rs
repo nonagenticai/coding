@@ -1279,6 +1279,19 @@ pub async fn load_blobs(
     Ok(rows.into_iter().collect())
 }
 
+/// A deterministic missing-blob refusal: the workspace's stored tree references a
+/// content-addressed blob absent from `workspace_blobs`. Retrying the same revision can never
+/// succeed, so it is a coded `409 workspace_blob_missing` (non-retryable), not
+/// `AppError::Unavailable` (503, classified `infra_transient`).
+#[must_use]
+pub fn blob_missing(workspace_id: &str, sha256: Option<&str>, path: &str) -> AppError {
+    let message = match sha256 {
+        Some(sha) => format!("workspace {workspace_id}: blob {sha} for {path} is missing"),
+        None => format!("workspace {workspace_id}: blob for {path} is missing"),
+    };
+    AppError::coded(StatusCode::CONFLICT, "workspace_blob_missing", message)
+}
+
 /// Assemble a workspace tree from one revision's file metadata and its loaded blobs.
 ///
 /// Blobs are content-addressed: two files with identical content share one hash. A blob is moved
@@ -1287,7 +1300,10 @@ pub async fn load_blobs(
 ///
 /// # Errors
 ///
-/// `AppError::Unavailable` when a referenced blob is absent from `blobs`.
+/// `workspace_blob_missing` (409, non-retryable) when a referenced blob is absent from `blobs`.
+/// A missing blob is deterministic — retrying the same revision can never succeed — so it is a
+/// coded conflict, not `AppError::Unavailable` (which would answer 503 and classify as
+/// `infra_transient`, inviting a retry loop).
 pub fn tree_from_files<S: std::hash::BuildHasher>(
     workspace_id: &str,
     files: Vec<FileMeta>,
@@ -1305,12 +1321,7 @@ pub fn tree_from_files<S: std::hash::BuildHasher>(
         } else {
             blobs.remove(&file.sha256)
         }
-        .ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {workspace_id}: blob {} for {} is missing",
-                file.sha256, file.path
-            ))
-        })?;
+        .ok_or_else(|| blob_missing(workspace_id, Some(&file.sha256), &file.path))?;
         let executable = file.executable();
         let symlink = file.is_symlink();
         tree.insert(
@@ -1513,12 +1524,10 @@ pub async fn apply(
     };
     let mut initial = Tree::new();
     for meta in &metas {
-        let data = blobs.get(&meta.sha256).cloned().ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {id}: blob {} for {} is missing",
-                meta.sha256, meta.path
-            ))
-        })?;
+        let data = blobs
+            .get(&meta.sha256)
+            .cloned()
+            .ok_or_else(|| blob_missing(id, Some(&meta.sha256), &meta.path))?;
         initial.insert(
             meta.path.clone(),
             TreeFile {
