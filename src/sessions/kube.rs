@@ -379,6 +379,16 @@ impl SessionKube {
         Self::new(SessionKubeConfig::from_env()?)
     }
 
+    /// Build from the process environment bound to the dev namespace (`CODING_DEV_NAMESPACE`)
+    /// for workspace dev-container Pods.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionKubeConfig::from_env_dev`] errors plus [`SessionKube::new`] errors.
+    pub fn from_env_dev() -> Result<Self, SessionKubeError> {
+        Self::new(SessionKubeConfig::from_env_dev()?)
+    }
+
     /// The namespace session Pods are created in.
     #[must_use]
     pub fn namespace(&self) -> &str {
