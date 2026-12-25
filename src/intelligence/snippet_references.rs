@@ -553,7 +553,7 @@ fn find_receiver<'a>(
         }
         if let Some(class_name) = file_scope.instances.get(name)
             && let Some(members) =
-                find_class_members(class_name.as_str(), scopes, scope_id, file_scope)
+                find_class_members(class_name.as_str(), scopes, scope_id, Some(file_scope))
         {
             return ReceiverBinding::InstanceOf(members);
         }
