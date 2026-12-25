@@ -22,10 +22,11 @@ use crate::intelligence::{EdgeKind, graph, rules};
 use crate::runner::analysis::{
     MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
 };
+use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::result::{
     DESIGN_CONTRACT, DESIGN_ENGINE_NAME, DESIGN_ENGINE_VERSION, DesignEngine, DesignMetrics,
     DesignReport, DesignSuppressionCount, FamilyCheck, FamilyCheckStatus, FamilyCoverage,
-    FamilyCoveragePartition, FamilyFinding,
+    FamilyCoveragePartition, FamilyFinding, ReportArtifact,
 };
 use crate::symbols::{self, Symbol};
 use crate::workspace::Tree;
@@ -176,7 +177,7 @@ pub(crate) fn analyze(
     scope: &AnalyzeScope,
     options: &DesignOptions,
     changed: Option<&ChangedSpec>,
-) -> Result<DesignReport, String> {
+) -> Result<(DesignReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
@@ -724,6 +725,13 @@ pub(crate) fn analyze(
     });
     let findings_total = findings.len();
     let findings_truncated = findings_total > MAX_DESIGN_FINDINGS;
+    let severity_counts =
+        severity_histogram(findings.iter().map(|finding| finding.severity.as_str()));
+    let artifact = if findings_truncated {
+        findings_artifact("design", &canonical_family_findings(None, &findings))
+    } else {
+        None
+    };
     findings.truncate(MAX_DESIGN_FINDINGS);
 
     let scan_complete = partition.files_skipped.cap == 0
@@ -874,22 +882,27 @@ pub(crate) fn analyze(
         graph_check("fan_out", DesignRule::FanOut),
     ];
 
-    Ok(DesignReport {
-        engine: DesignEngine {
-            name: DESIGN_ENGINE_NAME,
-            version: DESIGN_ENGINE_VERSION,
-            contract: DESIGN_CONTRACT,
+    Ok((
+        DesignReport {
+            engine: DesignEngine {
+                name: DESIGN_ENGINE_NAME,
+                version: DESIGN_ENGINE_VERSION,
+                contract: DESIGN_CONTRACT,
+            },
+            metrics,
+            findings,
+            findings_total,
+            findings_truncated,
+            coverage: FamilyCoverage {
+                complete,
+                partition,
+            },
+            checks,
+            severity_counts,
+            findings_artifact: None,
         },
-        metrics,
-        findings,
-        findings_total,
-        findings_truncated,
-        coverage: FamilyCoverage {
-            complete,
-            partition,
-        },
-        checks,
-    })
+        artifact,
+    ))
 }
 
 fn read_architecture_config(dir: &Path) -> Option<String> {

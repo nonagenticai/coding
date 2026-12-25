@@ -35,6 +35,9 @@ use coding::github_gateway::{self, GithubAccess, GithubAllowlists, GithubOp, Git
 use coding::workspace::base64_encode;
 use coding::{AppState, app};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const REPO: &str = "acme/app";
 const NO_AUTO_REPO: &str = "acme/no-automerge";
 const TENANT: &str = "tenant-a";
@@ -687,7 +690,7 @@ async fn invoke_lists(base: &str, body: Value, repos: &[&str]) -> Result<Value, 
     let lists = GithubAllowlists {
         source: &allowed,
         output: &allowed,
-        admin: &allowed,
+        admin: Some(&allowed),
     };
     let request: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
     github_gateway::execute(Some(&github_app), &lists, &request).await
@@ -826,6 +829,19 @@ impl TestDb {
 
 async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Value) {
     let allowed = vec![REPO.to_owned(), NO_AUTO_REPO.to_owned()];
+    // Strict rows-only tenant resolution: seed the tenant's authoritative App + allowlists rows.
+    let root = tenant_seed::SeedKeyRoot::new("github-gateway");
+    let key_ref = tenant_seed::write_test_key(root.path(), TENANT, "private-key.pem");
+    tenant_seed::seed_tenant_app(pool, TENANT, "1", "2", &key_ref).await;
+    tenant_seed::seed_tenant_allowlists(
+        pool,
+        TENANT,
+        &[REPO, NO_AUTO_REPO],
+        &[REPO, NO_AUTO_REPO],
+        Some(&[REPO, NO_AUTO_REPO]),
+        &[],
+    )
+    .await;
     let state = AppState {
         pool: pool.clone(),
         default_tenant: None,
@@ -835,7 +851,7 @@ async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Valu
         create_orgs: Vec::new(),
         github_admin_repos: allowed,
         mcp_http: None,
-        github_key_root: None,
+        github_key_root: Some(root.path().to_path_buf()),
     };
     let request = Request::builder()
         .method("POST")

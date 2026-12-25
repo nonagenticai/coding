@@ -1318,8 +1318,9 @@ pub struct GithubAllowlists<'a> {
     /// `CODING_OUTPUT_REPOS`: repositories ordinary writes may target.
     pub output: &'a [String],
     /// `CODING_GITHUB_ADMIN_REPOS`: repositories elevated writes (merge/workflow) may target.
-    /// When empty, elevated writes fall back to `output`.
-    pub admin: &'a [String],
+    /// `None` means unset (elevated writes inherit `output`); `Some([])` explicitly denies every
+    /// elevated write.
+    pub admin: Option<&'a [String]>,
 }
 
 /// Authorize `op` on `repo` against the allowlists, before any GitHub call.
@@ -1332,13 +1333,10 @@ pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Resu
     let (allowlist, env_name) = match op.access() {
         GithubAccess::Read => (lists.source, SOURCE_REPOS_ENV),
         GithubAccess::Write => (lists.output, OUTPUT_REPOS_ENV),
-        GithubAccess::Admin => {
-            if lists.admin.is_empty() {
-                (lists.output, OUTPUT_REPOS_ENV)
-            } else {
-                (lists.admin, GITHUB_ADMIN_REPOS_ENV)
-            }
-        }
+        GithubAccess::Admin => match lists.admin {
+            Some(admin) => (admin, GITHUB_ADMIN_REPOS_ENV),
+            None => (lists.output, OUTPUT_REPOS_ENV),
+        },
     };
     if repo_allowed(allowlist, repo) {
         Ok(())
@@ -3121,16 +3119,7 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
         }
         GithubOp::ActionsRunsLogs => {
             let run_id = need(req.run_id, "run_id")?;
-            let path = format!("/repos/{repo}/actions/runs/{run_id}/logs");
-            let (bytes, content_type) = api.download(&path).await?;
-            Ok(json!({
-                "repo": repo,
-                "run_id": run_id,
-                "encoding": "base64",
-                "content_type": content_type,
-                "bytes": bytes.len(),
-                "content": base64_encode(&bytes),
-            }))
+            run_logs_document(api, repo, run_id).await
         }
         GithubOp::ActionsRunsRerun => {
             let run_id = need(req.run_id, "run_id")?;
@@ -4085,49 +4074,7 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
         }
         GithubOp::ActionsRunsJobsGet => {
             let run_id = need(req.run_id, "run_id")?;
-            let mut jobs: Vec<Value> = Vec::new();
-            let mut total = 0u64;
-            let mut page = 1u32;
-            let mut truncated = false;
-            let page_size = usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX);
-            loop {
-                let path =
-                    format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}");
-                let body = api.expect_ok(Method::GET, &path, None).await?;
-                if let Some(count) = body.get("total_count").and_then(Value::as_u64) {
-                    total = count;
-                }
-                let items = body["jobs"].as_array().cloned().unwrap_or_default();
-                let remaining = MAX_ACTION_JOBS.saturating_sub(jobs.len());
-                for item in items.iter().take(remaining) {
-                    let (projected, steps_truncated) = project_job(item);
-                    if steps_truncated {
-                        truncated = true;
-                    }
-                    jobs.push(projected);
-                }
-                if items.len() > remaining {
-                    truncated = true;
-                    break;
-                }
-                if items.len() < page_size
-                    || u64::try_from(jobs.len()).unwrap_or(u64::MAX) >= total
-                    || page >= 10
-                {
-                    break;
-                }
-                page += 1;
-            }
-            if total > u64::try_from(jobs.len()).unwrap_or(u64::MAX) {
-                truncated = true;
-            }
-            Ok(json!({
-                "repo": repo,
-                "run_id": run_id,
-                "jobs": jobs,
-                "total_count": total,
-                "truncated": truncated,
-            }))
+            run_jobs_document(api, repo, run_id).await
         }
         GithubOp::ActionsArtifactsList => {
             let mut pairs: Vec<(&str, String)> = Vec::new();
@@ -4693,6 +4640,137 @@ pub(crate) async fn ci_snapshot(
         },
         "actions_runs": runs,
         "actions_total_count": actions_total,
+    }))
+}
+
+/// Bounded jobs document with steps for one Actions run (`actions_runs_jobs_get` and `ci_wait`).
+async fn run_jobs_document(api: &Api<'_>, repo: &str, run_id: u64) -> Result<Value, AppError> {
+    let mut jobs: Vec<Value> = Vec::new();
+    let mut total = 0u64;
+    let mut page = 1u32;
+    let mut truncated = false;
+    let page_size = usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX);
+    loop {
+        let path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}");
+        let body = api.expect_ok(Method::GET, &path, None).await?;
+        if let Some(count) = body.get("total_count").and_then(Value::as_u64) {
+            total = count;
+        }
+        let items = body["jobs"].as_array().cloned().unwrap_or_default();
+        let remaining = MAX_ACTION_JOBS.saturating_sub(jobs.len());
+        for item in items.iter().take(remaining) {
+            let (projected, steps_truncated) = project_job(item);
+            if steps_truncated {
+                truncated = true;
+            }
+            jobs.push(projected);
+        }
+        if items.len() > remaining {
+            truncated = true;
+            break;
+        }
+        if items.len() < page_size
+            || u64::try_from(jobs.len()).unwrap_or(u64::MAX) >= total
+            || page >= 10
+        {
+            break;
+        }
+        page += 1;
+    }
+    if total > u64::try_from(jobs.len()).unwrap_or(u64::MAX) {
+        truncated = true;
+    }
+    Ok(json!({
+        "repo": repo,
+        "run_id": run_id,
+        "jobs": jobs,
+        "total_count": total,
+        "truncated": truncated,
+    }))
+}
+
+/// Bounded log-archive document for one Actions run (`actions_runs_logs` and `ci_wait`).
+async fn run_logs_document(api: &Api<'_>, repo: &str, run_id: u64) -> Result<Value, AppError> {
+    let path = format!("/repos/{repo}/actions/runs/{run_id}/logs");
+    let (bytes, content_type) = api.download(&path).await?;
+    Ok(json!({
+        "repo": repo,
+        "run_id": run_id,
+        "encoding": "base64",
+        "content_type": content_type,
+        "bytes": bytes.len(),
+        "content": base64_encode(&bytes),
+    }))
+}
+
+/// Fetch one Actions run's bounded jobs/steps and bounded log archive for `ci_wait`'s
+/// deterministic failure summary on a terminal failing verdict.
+///
+/// Read-only against the source allowlist. A failed jobs or logs read is reported in
+/// `jobs_error`/`logs_error` rather than discarding the other document, so the caller can still
+/// shape a partial summary.
+///
+/// # Errors
+///
+/// The same setup classes as [`ci_snapshot`]: invalid repo, permission denied, missing App and
+/// installation-token or client failures.
+pub(crate) async fn ci_run_failure_documents(
+    github_app: Option<&GitHubApp>,
+    lists: &GithubAllowlists<'_>,
+    repo: &str,
+    run_id: u64,
+) -> Result<Value, AppError> {
+    validate_repo(repo)?;
+    authorize(repo, GithubOp::ActionsRunsLogs, lists)?;
+    let app = github_app.ok_or_else(|| {
+        AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "the GitHub App is not configured, so CI failure details cannot be read".to_owned(),
+        )
+    })?;
+    let (token, api_base) = app.token_and_api_for(repo).await.map_err(|err| {
+        AppError::coded_retryable(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            format!("the GitHub App installation token could not be obtained: {err}"),
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let api = Api {
+        client: &client,
+        base: &api_base,
+        token: &token,
+    };
+    let (jobs, jobs_error) = match run_jobs_document(&api, repo, run_id).await {
+        Ok(document) => (document, None),
+        Err(error) => (
+            json!({"repo": repo, "run_id": run_id, "jobs": [], "total_count": 0, "truncated": true}),
+            Some(error.to_string()),
+        ),
+    };
+    let (logs, logs_error) = match run_logs_document(&api, repo, run_id).await {
+        Ok(document) => (document, None),
+        Err(error) => (Value::Null, Some(error.to_string())),
+    };
+    Ok(json!({
+        "repo": repo,
+        "run_id": run_id,
+        "jobs": jobs,
+        "logs": logs,
+        "jobs_error": jobs_error,
+        "logs_error": logs_error,
     }))
 }
 
@@ -5726,7 +5804,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &[],
+            admin: None,
         };
         assert!(authorize("acme/src", GithubOp::RepoTree, &lists).is_ok());
         assert!(authorize("acme/src", GithubOp::RepoContents, &lists).is_ok());
@@ -5745,7 +5823,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         assert!(authorize("acme/src", GithubOp::IssuesGet, &lists).is_ok());
         assert!(authorize("acme/src", GithubOp::PullsListFiles, &lists).is_ok());
@@ -5763,13 +5841,28 @@ mod tests {
             "github_permission_denied",
             false,
         );
-        // With no admin list, elevated writes fall back to the output allowlist.
+        // Unset (absent) admin_repos inherits the output allowlist.
         let fallback = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &[],
+            admin: None,
         };
         assert!(authorize("acme/out", GithubOp::PullsMerge, &fallback).is_ok());
+        // An explicit empty admin_repos denies elevated writes rather than falling back.
+        let empty: Vec<String> = Vec::new();
+        let denied = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: Some(&empty),
+        };
+        let error = authorize("acme/out", GithubOp::PullsMerge, &denied)
+            .expect_err("explicit empty admin_repos must deny elevated writes");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
         let error = authorize("other/repo", GithubOp::IssuesList, &lists)
             .expect_err("not on the read allowlist");
         assert_coded(
@@ -5959,7 +6052,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_get",
@@ -5985,7 +6078,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_get",
@@ -6007,7 +6100,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_create",
@@ -6029,7 +6122,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         for body in [
             json!({
@@ -6078,7 +6171,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "pulls_list_files",
@@ -6108,7 +6201,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({
             "op": "issues_list",
@@ -6134,7 +6227,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({"op": "repos_get", "repo": "fixture/gateway"}));
         let value = execute(Some(&app), &lists, &req)
@@ -6154,7 +6247,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(json!({"op": "repos_list", "owner": "fixture"}));
         let value = execute(Some(&app), &lists, &req)
@@ -6356,7 +6449,7 @@ mod tests {
         let lists = GithubAllowlists {
             source: &source,
             output: &output,
-            admin: &admin,
+            admin: Some(&admin),
         };
         let req = parse_request(body);
         execute(Some(&app), &lists, &req).await

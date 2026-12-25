@@ -28,6 +28,11 @@ use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db};
 
+#[path = "support/git_fake.rs"]
+mod git_fake;
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const TENANT: &str = "git-workspace-test";
 const OTHER_TENANT: &str = "git-workspace-other";
 const WEBHOOK_SECRET: &str = "coding-webhook-secret";
@@ -233,7 +238,11 @@ async fn workspace_git_status_commit_branch_diff_restore_flow() {
         .as_str()
         .expect("commit id")
         .to_owned();
-    assert_eq!(commit_id.len(), 64);
+    assert_eq!(commit_id.len(), 40);
+    assert!(
+        commit_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{commit_id}"
+    );
     assert_eq!(committed["commit"]["revision"], 2);
     assert_eq!(committed["status"]["dirty"], false);
     assert_eq!(committed["status"]["branch"]["head_commit"], commit_id);
@@ -587,6 +596,10 @@ fn repo_tarball() -> Vec<u8> {
 async fn git_stub_api(AxumState(stub): AxumState<GitStub>, request: Request<Body>) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let body_value = match request.into_body().collect().await {
+        Ok(collected) => serde_json::from_slice::<Value>(&collected.to_bytes()).ok(),
+        Err(_) => None,
+    };
     stub.requests
         .lock()
         .expect("stub")
@@ -625,13 +638,61 @@ async fn git_stub_api(AxumState(stub): AxumState<GitStub>, request: Request<Body
         .into_response();
     }
     if method == Method::POST && path == "/repos/write/repo/git/blobs" {
-        return Json(json!({"sha": "blobnew"})).into_response();
+        let content = body_value
+            .as_ref()
+            .and_then(|body| body["content"].as_str())
+            .unwrap_or_default();
+        let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let data = coding::workspace::base64_decode(&cleaned).unwrap_or_default();
+        return Json(json!({"sha": git_fake::blob_sha(&data)})).into_response();
     }
     if method == Method::POST && path == "/repos/write/repo/git/trees" {
-        return Json(json!({"sha": "treenew"})).into_response();
+        let items = body_value
+            .as_ref()
+            .and_then(|body| body["tree"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let entries: Vec<(String, String, String)> = items
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item["path"].as_str()?.to_owned(),
+                    item["mode"].as_str().unwrap_or("100644").to_owned(),
+                    item["sha"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        return Json(json!({"sha": git_fake::tree_sha(&entries)})).into_response();
     }
     if method == Method::POST && path == "/repos/write/repo/git/commits" {
-        return Json(json!({"sha": "commitnew"})).into_response();
+        let Some(body) = body_value.as_ref() else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"message": "no body"}))).into_response();
+        };
+        let parents: Vec<String> = body["parents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        let author = &body["author"];
+        let committer = &body["committer"];
+        let sha = git_fake::commit_sha(
+            body["message"].as_str().unwrap_or_default(),
+            body["tree"].as_str().unwrap_or_default(),
+            &parents,
+            author["name"].as_str().unwrap_or("coding"),
+            author["email"]
+                .as_str()
+                .unwrap_or("coding@nonagenticai.local"),
+            author["date"].as_str().unwrap_or("1970-01-01T00:00:00Z"),
+            committer["name"].as_str().unwrap_or("coding"),
+            committer["email"]
+                .as_str()
+                .unwrap_or("coding@nonagenticai.local"),
+            committer["date"].as_str().unwrap_or("1970-01-01T00:00:00Z"),
+        );
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == "/repos/write/repo/git/refs" {
         return Json(json!({"ref": "refs/heads/feature/x"})).into_response();
@@ -664,8 +725,18 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     let pool = db.pool.clone();
     let (api, requests) = serve_git_stub().await;
     let mut state = state_for(&pool);
-    state.source_repos = vec!["read/repo".to_owned()];
-    state.output_repos = vec!["write/repo".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        TENANT,
+        "1",
+        "2",
+        &["read/repo"],
+        &["write/repo"],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
         Ok(vec![1u8; 256])
     })));
@@ -707,7 +778,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
         json!({"workspace_id": workspace_id, "repo": "other/repo", "ref": "main"}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "refusal: {refused}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "refusal: {refused}");
     assert_eq!(refused["error"]["code"], "source_repo_not_allowed");
     assert_eq!(requests.lock().expect("requests").len(), before);
 
@@ -727,7 +798,11 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "push: {pushed}");
-    assert_eq!(pushed["commit"], "commitnew");
+    let fetched_head = fetched["status"]["head"]["commit_id"]
+        .as_str()
+        .expect("fetched head commit")
+        .to_owned();
+    assert_eq!(pushed["commit"], fetched_head.as_str());
     assert_eq!(pushed["pushed_revision"], revision);
     assert_eq!(pushed["unchanged"], false);
     assert_eq!(pushed["branch_created"], true);
@@ -754,7 +829,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     .await;
     assert_eq!(status, StatusCode::OK, "status: {after}");
     assert_eq!(after["branch"]["pushed"], true);
-    assert_eq!(after["branch"]["pushed_commit"], "commitnew");
+    assert_eq!(after["branch"]["pushed_commit"], fetched_head.as_str());
     assert_eq!(after["branch"]["pushed_revision"], revision);
     assert_eq!(after["branch"]["needs_push"], false);
 
@@ -787,7 +862,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "allowlist: {not_allowed}");
-    assert_eq!(not_allowed["error"]["code"], "github_permission_denied");
+    assert_eq!(not_allowed["error"]["code"], "output_repo_not_allowed");
     assert_eq!(requests.lock().expect("requests").len(), before);
 
     db.finish().await;

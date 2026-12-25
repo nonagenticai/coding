@@ -17,7 +17,7 @@ use crate::domain::{JobError, JobInput, JobKind, MAX_READ_FILE_BYTES, ReadSpec};
 use crate::github_app::GitHubApp;
 use crate::store::JobClaim;
 
-/// Read one `repo_tree`/`repo_file` claim.
+/// Read one `repo_tree`/`repo_file` claim with the tenant's resolved read allowlist.
 ///
 /// # Errors
 ///
@@ -25,20 +25,6 @@ use crate::store::JobClaim;
 /// `read_not_configured` (no App), `github_app_error` (no installation token),
 /// `github_permission_denied` (403: the App lacks Contents: read), `read_not_found` (404),
 /// `read_too_large`/`read_not_utf8`/`read_not_a_file` (file bounds), or `github_api_error`.
-pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let allowlist = crate::allowlist::configured_source_repos();
-    execute_with_allowlist(github_app, claim, &allowlist).await
-}
-
-/// [`execute`] with the allowlist supplied by the caller.
-///
-/// The environment is read in exactly one place ([`execute`]); this seam exists for the read
-/// tests, because `std::env::set_var` is unsafe in edition 2024 and a test that set it would race
-/// every other test thread.
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 pub async fn execute_with_allowlist(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,

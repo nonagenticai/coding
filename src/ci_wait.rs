@@ -27,6 +27,9 @@ pub const MAX_CI_WAIT_TIMEOUT_SECONDS: u64 = 86_400;
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Largest poll interval after exponential backoff.
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Extra time bound for fetching failure jobs/logs when the terminal failing snapshot already
+/// arrived at or past the wait deadline. The normal bound is the remaining wait budget.
+const FAILURE_SUMMARY_FETCH_FALLBACK_SECONDS: u64 = 15;
 
 /// The closed input of a `ci_wait` job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -365,6 +368,7 @@ fn build_result(
     spec_timeout: u64,
     job_timeout: u64,
     capped_by_job_deadline: bool,
+    failure_summary: Option<&Value>,
 ) -> Value {
     let (status, state_name, terminal) = match state {
         CiState::Success => ("succeeded", "success", true),
@@ -381,7 +385,8 @@ fn build_result(
         spec.branch.as_deref(),
         check_verdict,
         waited_ms,
-    );
+    )
+    .with_failure_summary(failure_summary.cloned());
     let evidence_value = serde_json::to_value(&evidence).unwrap_or(Value::Null);
     let conclusions = check_conclusions(snapshot);
     let check_names: Vec<Value> = conclusions
@@ -410,7 +415,7 @@ fn build_result(
              missing checks"
         ),
     };
-    json!({
+    let mut result = json!({
         "status": status,
         "state": state_name,
         "terminal": terminal,
@@ -447,7 +452,160 @@ fn build_result(
         "missing_checks_are_not_success": true,
         "check_verdict": check_verdict,
         "evidence": evidence_value,
+    });
+    if let Some(summary) = failure_summary {
+        result["failure_summary"] = summary.clone();
+    }
+    result
+}
+
+/// The failing Actions run document used to shape a failure summary from the snapshot.
+fn failing_run_document(snapshot: Option<&Value>, run_id: Option<u64>, state: CiState) -> Value {
+    let runs = snapshot
+        .and_then(|value| value.get("actions_runs"))
+        .and_then(Value::as_array);
+    let mut run = runs
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|run| run.get("id").and_then(Value::as_u64) == run_id)
+                .or_else(|| {
+                    items.iter().find(|run| {
+                        run.get("conclusion")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::ci_bridge::is_failing_conclusion)
+                    })
+                })
+        })
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if run.get("id").and_then(Value::as_u64).is_none()
+        && let Some(id) = run_id
+    {
+        run["id"] = json!(id);
+    }
+    if run.get("head_sha").and_then(Value::as_str).is_none()
+        && let Some(sha) = snapshot
+            .and_then(|value| value.get("head_sha"))
+            .filter(|sha| !sha.is_null())
+            .cloned()
+    {
+        run["head_sha"] = sha;
+    }
+    if !run
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .is_some_and(crate::ci_bridge::is_failing_conclusion)
+    {
+        run["conclusion"] = json!(match state {
+            CiState::Cancelled => "cancelled",
+            _ => "failure",
+        });
+    }
+    run
+}
+
+/// Jobs document for the failure summary: the fetched run jobs when present, else the failing
+/// check/run names observed in the snapshot (step-less entries).
+fn failing_jobs_document(snapshot: Option<&Value>, fetched: Value) -> Value {
+    let fetched_has_jobs = fetched
+        .get("jobs")
+        .and_then(Value::as_array)
+        .is_some_and(|jobs| !jobs.is_empty());
+    if fetched_has_jobs {
+        return fetched;
+    }
+    let mut entries: Vec<Value> = Vec::new();
+    if let Some(snapshot) = snapshot {
+        if let Some(checks) = snapshot.get("check_runs").and_then(Value::as_array) {
+            for check in checks {
+                if check
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::ci_bridge::is_failing_conclusion)
+                {
+                    entries.push(json!({
+                        "id": check.get("id").cloned().unwrap_or(Value::Null),
+                        "name": check.get("name").cloned().unwrap_or(Value::Null),
+                        "conclusion": check.get("conclusion").cloned().unwrap_or(Value::Null),
+                        "html_url": check.get("url").cloned().unwrap_or(Value::Null),
+                        "steps": [],
+                    }));
+                }
+            }
+        }
+        if entries.is_empty()
+            && let Some(runs) = snapshot.get("actions_runs").and_then(Value::as_array)
+        {
+            for run in runs {
+                if run
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::ci_bridge::is_failing_conclusion)
+                {
+                    entries.push(json!({
+                        "id": run.get("id").cloned().unwrap_or(Value::Null),
+                        "name": run.get("name").cloned().unwrap_or(Value::Null),
+                        "conclusion": run.get("conclusion").cloned().unwrap_or(Value::Null),
+                        "html_url": run.get("html_url").cloned().unwrap_or(Value::Null),
+                        "steps": [],
+                    }));
+                }
+            }
+        }
+    }
+    let total = entries.len();
+    json!({
+        "jobs": entries,
+        "total_count": total,
+        "truncated": false,
+        "source": "snapshot",
     })
+}
+
+/// Fetch the failing run's jobs/steps and bounded log archive within the wait budget and shape
+/// the deterministic failure summary. Returns `None` for a passing or pending verdict.
+async fn failure_summary_for_terminal(
+    app: &GitHubApp,
+    lists: &GithubAllowlists<'_>,
+    spec: &ValidatedSpec,
+    snapshot: Option<&Value>,
+    state: CiState,
+    deadline: Instant,
+) -> Option<Value> {
+    if !matches!(state, CiState::Failure | CiState::Cancelled) {
+        return None;
+    }
+    let check_verdict = crate::ci_bridge::check_verdict_for_state(state.as_str());
+    let run_id = crate::ci_bridge::snapshot_run_id(snapshot, check_verdict);
+    let run = failing_run_document(snapshot, run_id, state);
+    let fetched = if let Some(run_id) = run_id {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let budget = if remaining.is_zero() {
+            Duration::from_secs(FAILURE_SUMMARY_FETCH_FALLBACK_SECONDS)
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(
+            budget,
+            crate::github_gateway::ci_run_failure_documents(Some(app), lists, &spec.repo, run_id),
+        )
+        .await
+        {
+            Ok(Ok(documents)) => Some((
+                documents.get("jobs").cloned().unwrap_or(Value::Null),
+                documents.get("logs").cloned().unwrap_or(Value::Null),
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (jobs, logs) = fetched.unwrap_or((Value::Null, Value::Null));
+    let jobs = failing_jobs_document(snapshot, jobs);
+    Some(crate::ci_bridge::failure_summary_from_documents(
+        &run, &jobs, &logs,
+    ))
 }
 
 fn is_retryable(error: &AppError) -> bool {
@@ -507,24 +665,14 @@ fn job_error_from_app(error: AppError) -> JobError {
     }
 }
 
-/// Execute one `ci_wait` claim in the worker process using the configured source allowlist.
+/// Execute one `ci_wait` claim in the worker process with the tenant's resolved source allowlist.
 ///
 /// # Errors
 ///
 /// `invalid_job_spec` for a malformed input/spec, `source_repo_not_allowed` when the repository
-/// is not on `CODING_SOURCE_REPOS`, `github_app_error` without the App, and mapped GitHub errors
-/// for non-retryable upstream refusals. A CI timeout is a successful job result with
+/// is not on the tenant source allowlist, `github_app_error` without the App, and mapped GitHub
+/// errors for non-retryable upstream refusals. A CI timeout is a successful job result with
 /// `status: "timeout"` and `state: "timed_out"`, not an `Err`.
-pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let allowlist = crate::allowlist::configured_source_repos();
-    execute_with_allowlist_and_pacing(github_app, claim, &allowlist, CiWaitPacing::default()).await
-}
-
-/// [`execute`] with caller-supplied read allowlist and poll pacing (the test seam).
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 pub async fn execute_with_allowlist(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,
@@ -537,7 +685,7 @@ pub async fn execute_with_allowlist(
 ///
 /// # Errors
 ///
-/// The same classes as [`execute`].
+/// The same classes as [`execute_with_allowlist`].
 #[allow(clippy::too_many_lines)] // reason: one linear poll loop with retry/backoff and timeout.
 pub async fn execute_with_allowlist_and_pacing(
     github_app: Option<&GitHubApp>,
@@ -576,7 +724,7 @@ pub async fn execute_with_allowlist_and_pacing(
     let lists = GithubAllowlists {
         source: allowlist,
         output: &[],
-        admin: &[],
+        admin: None,
     };
     let job_timeout_i64 = claim.timeout_seconds.max(1);
     let job_timeout = u64::try_from(job_timeout_i64).unwrap_or(u64::from(u32::MAX));
@@ -605,6 +753,15 @@ pub async fn execute_with_allowlist_and_pacing(
                 last_snapshot = Some(snapshot);
                 last_error = None;
                 if state != CiState::Pending {
+                    let failure_summary = failure_summary_for_terminal(
+                        app,
+                        &lists,
+                        &spec,
+                        last_snapshot.as_ref(),
+                        state,
+                        deadline,
+                    )
+                    .await;
                     let elapsed = started.elapsed();
                     let waited = elapsed.as_secs();
                     let waited_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -619,6 +776,7 @@ pub async fn execute_with_allowlist_and_pacing(
                         spec.timeout_seconds,
                         job_timeout,
                         capped_by_job_deadline,
+                        failure_summary.as_ref(),
                     ));
                 }
             }
@@ -658,6 +816,7 @@ pub async fn execute_with_allowlist_and_pacing(
         spec.timeout_seconds,
         job_timeout,
         capped_by_job_deadline,
+        None,
     ))
 }
 
@@ -888,6 +1047,7 @@ mod tests {
             600,
             900,
             false,
+            None,
         );
         assert_eq!(result["status"], "timeout");
         assert_eq!(result["state"], "timed_out");
@@ -924,6 +1084,7 @@ mod tests {
             60,
             900,
             false,
+            None,
         );
         assert_eq!(result["status"], "failed");
         assert_eq!(result["state"], "failure");
