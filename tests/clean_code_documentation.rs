@@ -384,6 +384,8 @@ async fn documentation_docs_sync_flags_changed_public_symbol_without_doc_change(
 /// @verify=CC-U25-01
 #[tokio::test]
 async fn docs_links_and_stale_refs_resolve_against_full_tree() {
+    use std::fmt::Write as _;
+
     // The narrowed scope analyses docs/guide.md only; src/outside.py sits outside it. The link,
     // the path token and the symbol name must still resolve against the full workspace tree,
     // and the stale-validation budget must scale beyond the old 64-token cap.
@@ -395,7 +397,6 @@ async fn docs_links_and_stale_refs_resolve_against_full_tree() {
          Missing target [broken](../src/missing.py).\n\n\
          Stale names:\n",
     );
-    use std::fmt::Write as _;
     for index in 0..80 {
         let _ = writeln!(guide, "- `stale_symbol_{index}`");
     }
