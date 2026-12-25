@@ -12,19 +12,22 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use serde_json::json;
 use sqlx::PgPool;
 
 use crate::AppState;
-use crate::dev_env::{self, DevEnvPolicy, DevEnvSpec, ResolveInput, Resources};
+use crate::dev_env::{
+    self, DevEnvPolicy, DevEnvSpec, Provenance, ResolveInput, ResolvedEnv, Resources,
+};
 use crate::error::AppError;
 use crate::routes::dev_containers::{
-    CloseDevContainerResponse, DevContainerRefRequest, DevContainerView, OpenDevContainerRequest,
-    ReapDevContainerItem, ReapDevContainersRequest, ReapDevContainersResponse,
-    ReopenDevContainerRequest, SyncChangedFile, SyncDevContainerRequest, SyncDevContainerResponse,
+    CloseDevContainerResponse, DevContainerRefRequest, DevContainerView, DevSetupResult,
+    OpenDevContainerRequest, ReapDevContainerItem, ReapDevContainersRequest,
+    ReapDevContainersResponse, ReopenDevContainerRequest, SyncChangedFile, SyncDevContainerRequest,
+    SyncDevContainerResponse,
 };
 use crate::routes::sessions::engine::kube::{
     PodPhase, SESSION_READY_TIMEOUT, SessionKube, SessionKubeError,
@@ -43,7 +46,9 @@ use crate::workspace::{self, EditOp, OpOutcome, Tree, TreeFile};
 use crate::workspace_git;
 use crate::workspace_store::{self, WorkspaceMeta};
 
+use super::exec_plan;
 use super::git_checkout::{self, MirrorData};
+use super::protocol::{RunnerMeta, parse_last_json};
 use super::store::{self, DevEnvRow, NewMirror};
 
 /// Heartbeat interval for an asynchronous open while the row is `starting`.
@@ -54,6 +59,16 @@ const MATERIALIZE_TIMEOUT_SECONDS: u64 = 120;
 const SYNC_TIMEOUT_SECONDS: u64 = 120;
 /// Stdout cap for one sync read: 32 MiB compressed encodes to ~43 MiB of base64.
 const SYNC_STDOUT_CAP: usize = 48 * 1024 * 1024;
+/// Default per-command setup timeout in seconds when the spec omits `timeout`.
+const DEFAULT_SETUP_TIMEOUT_SECONDS: u32 = 120;
+/// Largest per-command setup timeout in seconds (mirrors the spec validation bound).
+const MAX_SETUP_TIMEOUT_SECONDS: u32 = 3600;
+/// Total wall-clock budget in seconds for all setup commands at one container start.
+const SETUP_TOTAL_TIMEOUT_SECONDS: u64 = 600;
+/// Bounded stdout stored per setup command.
+const MAX_SETUP_STDOUT_BYTES: usize = 8 * 1024;
+/// Bounded stderr stored per setup command.
+const MAX_SETUP_STDERR_BYTES: usize = 4 * 1024;
 /// Fixed argv that unpacks the checkout archive from stdin into `/workspace`.
 const CHECKOUT_MATERIALIZE_ARGV: [&str; 5] = ["tar", "-xzf", "-", "-C", "/workspace"];
 /// Fixed shell script that streams the checkout (without `.git`) as base64(gzip(tar)).
@@ -404,6 +419,8 @@ fn build_view(
         reconstructed: flags.reconstructed,
         in_memory_state_lost: flags.in_memory_state_lost,
         reused: flags.reused,
+        setup_state: row.setup_state.clone(),
+        setup_results: row.setup_results().unwrap_or_default(),
     }
 }
 
@@ -454,16 +471,70 @@ pub(crate) async fn require_target_row(
     row.ok_or_else(dev_env_not_found)
 }
 
-async fn ensure_row(
+fn resolve_input_for_row(row: &DevEnvRow, revision: i64) -> Option<ResolveInput<'_>> {
+    if row.provenance == "caller" {
+        // Rows created before U17 did not persist the caller definition; there is nothing to
+        // re-resolve against, so the stored spec stays authoritative for them.
+        let definition = row.definition.clone()?;
+        let override_enabled = row.override_reason.is_some();
+        Some(ResolveInput {
+            workspace_id: &row.workspace_id,
+            revision: Some(revision),
+            definition: Some(definition),
+            override_enabled,
+            reason: row.override_reason.as_deref(),
+        })
+    } else {
+        Some(ResolveInput {
+            workspace_id: &row.workspace_id,
+            revision: Some(revision),
+            definition: None,
+            override_enabled: false,
+            reason: None,
+        })
+    }
+}
+
+/// Re-resolve the row's definition at the workspace's current revision.
+///
+/// Repository manifests are parsed from the workspace tree at `revision` and ecosystem
+/// detection is re-run when that was the source; a caller-supplied definition is re-resolved
+/// from the definition persisted on the row.
+async fn resolve_for_row(
+    state: &AppState,
+    tenant: &str,
+    row: &DevEnvRow,
+    revision: i64,
+    policy: &DevEnvPolicy,
+) -> Result<ResolvedEnv, AppError> {
+    let Some(input) = resolve_input_for_row(row, revision) else {
+        let spec = row.spec()?;
+        let provenance = Provenance::parse(&row.provenance).ok_or_else(|| {
+            AppError::Unavailable(format!(
+                "stored dev-env provenance {:?} is unknown",
+                row.provenance
+            ))
+        })?;
+        return Ok(ResolvedEnv::from_stored(
+            row.revision,
+            spec,
+            provenance,
+            row.manifest_path.clone(),
+            row.manifest_hash.clone(),
+            row.override_reason.clone(),
+            row.definition.clone(),
+        ));
+    };
+    dev_env::resolve_preview(&state.pool, tenant, input, policy).await
+}
+
+async fn create_row(
     state: &AppState,
     tenant: &str,
     workspace_id: &str,
     revision: i64,
-) -> Result<DevEnvRow, AppError> {
-    if let Some(row) = store::find_by_workspace(&state.pool, tenant, workspace_id).await? {
-        return Ok(row);
-    }
-    let policy = DevEnvPolicy::from_env();
+    policy: &DevEnvPolicy,
+) -> Result<(DevEnvRow, ResolvedEnv), AppError> {
     let input = ResolveInput {
         workspace_id,
         revision: Some(revision),
@@ -471,10 +542,14 @@ async fn ensure_row(
         override_enabled: false,
         reason: None,
     };
-    let _ = dev_env::resolve(&state.pool, tenant, input, &policy).await?;
-    store::find_by_workspace(&state.pool, tenant, workspace_id)
+    let resolved = dev_env::resolve_preview(&state.pool, tenant, input, policy).await?;
+    let _ = dev_env::persist_resolved(&state.pool, tenant, workspace_id, &resolved).await?;
+    let row = store::find_by_workspace(&state.pool, tenant, workspace_id)
         .await?
-        .ok_or_else(|| AppError::Unavailable("resolved dev-environment row is missing".to_owned()))
+        .ok_or_else(|| {
+            AppError::Unavailable("resolved dev-environment row is missing".to_owned())
+        })?;
+    Ok((row, resolved))
 }
 
 async fn load_tree_at(
@@ -548,6 +623,38 @@ async fn mirror_base_tree(
     Ok((fetched.tree, Some(fetched.commit)))
 }
 
+async fn store_mirror(
+    state: &AppState,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+    source_key: &str,
+    mirror: &MirrorData,
+    commit_ref: Option<&str>,
+) -> Result<(), AppError> {
+    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
+    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
+    let base_ref = meta.base_ref.as_deref().unwrap_or(mirror.branch.as_str());
+    store::upsert_mirror(
+        &state.pool,
+        tenant,
+        &meta.id,
+        &NewMirror {
+            source_key,
+            repo: meta.base_repo.as_deref(),
+            base_ref,
+            base_commit_meta: commit_ref,
+            branch: &mirror.branch,
+            base_commit: &mirror.base_commit,
+            tree_sha: &mirror.tree_sha,
+            entries,
+            size_bytes,
+            archive: &mirror.archive,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn ensure_mirror(
     state: &AppState,
     tenant: &str,
@@ -570,9 +677,57 @@ async fn ensure_mirror(
             size_bytes: u64::try_from(existing.size_bytes).unwrap_or(0),
         });
     }
+    let branch = base_branch_of(meta);
+    if base_kind == "git"
+        && let Some(repo) = meta.base_repo.as_deref()
+    {
+        let legacy = tenant_github::legacy_defaults_for_state(state);
+        let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+        if let Some(app) = resolved.app()
+            && crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo)
+        {
+            let git_ref = meta.base_ref.as_deref().unwrap_or("main");
+            match workspace_git::fetch_history(
+                Some(app),
+                &resolved.allowlists.source_repos,
+                repo,
+                git_ref,
+                meta.base_commit.as_deref(),
+            )
+            .await
+            {
+                Ok(history) => {
+                    let mirror = git_checkout::build_mirror_from_history(
+                        &branch,
+                        &history.commit,
+                        &history.tree_sha,
+                        &history.objects,
+                        &history.shallow,
+                    )?;
+                    store_mirror(
+                        state,
+                        tenant,
+                        meta,
+                        &source_key,
+                        &mirror,
+                        Some(&history.commit),
+                    )
+                    .await?;
+                    return Ok(mirror);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        workspace = %meta.id,
+                        repo,
+                        error = %error,
+                        "dev container: base history fetch failed; using the synthetic base mirror"
+                    );
+                }
+            }
+        }
+    }
     let stored_base = load_tree_at(&state.pool, tenant, &meta.id, 0).await?;
     let (base_tree, fetched_commit) = mirror_base_tree(state, tenant, meta, stored_base).await?;
-    let branch = base_branch_of(meta);
     let commit_ref = fetched_commit.as_deref().or(meta.base_commit.as_deref());
     let source_label = match (
         meta.base_repo.as_deref(),
@@ -584,28 +739,7 @@ async fn ensure_mirror(
         _ => format!("workspace {}", meta.id),
     };
     let mirror = git_checkout::build_mirror(&branch, &base_tree, &source_label, unix_now_u64())?;
-    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
-    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
-    let branch_name = branch.as_str();
-    let base_ref = meta.base_ref.as_deref().unwrap_or(branch_name);
-    store::upsert_mirror(
-        &state.pool,
-        tenant,
-        &meta.id,
-        &NewMirror {
-            source_key: &source_key,
-            repo: meta.base_repo.as_deref(),
-            base_ref,
-            base_commit_meta: commit_ref,
-            branch: &mirror.branch,
-            base_commit: &mirror.base_commit,
-            tree_sha: &mirror.tree_sha,
-            entries,
-            size_bytes,
-            archive: &mirror.archive,
-        },
-    )
-    .await?;
+    store_mirror(state, tenant, meta, &source_key, &mirror, commit_ref).await?;
     Ok(mirror)
 }
 
@@ -661,13 +795,12 @@ async fn materialize_checkout(
 ///
 /// `dev_container_runtime_unavailable` (503), `dev_container_teardown_failed` (502) when a
 /// previous Pod could not be verified absent, and database failures.
-#[allow(clippy::too_many_arguments)] // reason: one start protocol over the open request's row, spec and flags.
 async fn start_container_open(
     state: &AppState,
     tenant: &str,
     meta: WorkspaceMeta,
     row: &DevEnvRow,
-    spec: &DevEnvSpec,
+    resolved: &ResolvedEnv,
     flags: ViewFlags,
 ) -> Result<DevContainerView, AppError> {
     let kube = kube_from_env()?;
@@ -687,6 +820,7 @@ async fn start_container_open(
         }
     }
     let pod_name = dev_container_pod_name(&row.id);
+    dev_env::record_build_cache(&state.pool, tenant, resolved).await?;
     let started = store::set_starting(
         &state.pool,
         tenant,
@@ -694,6 +828,7 @@ async fn start_container_open(
         meta.revision,
         &pod_name,
         kube.namespace(),
+        resolved,
     )
     .await?;
     let created_at = unix_now_u64();
@@ -701,6 +836,7 @@ async fn start_container_open(
         .started_at_epoch
         .unwrap_or(started.now_epoch)
         .saturating_add(DEV_CONTAINER_MAX_LIFETIME_SECONDS);
+    let spec = resolved.spec.clone();
     let task = OpenCompletion {
         state: state.clone(),
         kube,
@@ -717,7 +853,7 @@ async fn start_container_open(
             tracing::warn!(error = %error, "dev container open completion failed");
         }
     });
-    Ok(build_view(&started, spec, PodPhase::Unknown, None, flags))
+    Ok(build_view(&started, &spec, PodPhase::Unknown, None, flags))
 }
 
 /// Everything the detached open completion needs; owned so it can move into the task.
@@ -785,25 +921,51 @@ async fn complete_open(task: OpenCompletion) -> Result<(), AppError> {
     heartbeat.abort();
     match outcome {
         Ok(()) => Ok(()),
-        Err((reason, error)) => {
+        Err(failure) => {
             let report = teardown_pod(&kube, &pod_name).await;
             let _ = store::mark_failed(
                 &state.pool,
                 &tenant,
                 &row_id,
-                reason,
+                &failure.detail,
                 Some(&report),
                 report.verified_absent,
+                failure.setup_results.as_deref(),
             )
             .await;
-            Err(*error)
+            Err(*failure.error)
         }
     }
 }
 
-/// The checkout-prepare + Pod-start + materialise + mark-running sequence, tagged with the
-/// `close_reason` a failure is recorded under.
-#[allow(clippy::too_many_arguments)] // reason: mirrors the open request's pinned inputs.
+/// One detached-open failure: what gets recorded as `last_error`, the surfaced error and, for a
+/// failed setup run, the per-command outcomes recorded on the row.
+struct OpenFailure {
+    detail: String,
+    error: Box<AppError>,
+    setup_results: Option<Vec<DevSetupResult>>,
+}
+
+impl OpenFailure {
+    fn plain(reason: &'static str, error: AppError) -> Self {
+        Self {
+            detail: reason.to_owned(),
+            error: Box::new(error),
+            setup_results: None,
+        }
+    }
+
+    fn setup(detail: String, results: Vec<DevSetupResult>, error: AppError) -> Self {
+        Self {
+            detail,
+            error: Box::new(error),
+            setup_results: Some(results),
+        }
+    }
+}
+
+/// The checkout-prepare + Pod-start + materialise + setup + mark-running sequence.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: mirrors the open request's pinned inputs; one linear start sequence.
 async fn finish_open(
     state: &AppState,
     kube: &SessionKube,
@@ -814,19 +976,27 @@ async fn finish_open(
     pod_name: &str,
     created_at: u64,
     max_expires_at: i64,
-) -> Result<(), (&'static str, Box<AppError>)> {
+) -> Result<(), OpenFailure> {
     let tree = load_tree_at(&state.pool, tenant, &meta.id, meta.revision)
         .await
-        .map_err(|error| ("tree_load_failed", Box::new(error)))?;
+        .map_err(|error| OpenFailure::plain("tree_load_failed", error))?;
     let mirror = ensure_mirror(state, tenant, meta)
         .await
-        .map_err(|error| ("mirror_failed", Box::new(error)))?;
-    let checkout =
-        git_checkout::build_checkout_archive(&mirror, &tree, meta.revision, unix_now_u64())
-            .map_err(|error| ("checkout_archive_failed", Box::new(error)))?;
+        .map_err(|error| OpenFailure::plain("mirror_failed", error))?;
+    let commits = workspace_git::state::checkout_commits(&state.pool, tenant, meta)
+        .await
+        .map_err(|error| OpenFailure::plain("checkout_commits_failed", error))?;
+    let checkout = git_checkout::build_checkout_archive(
+        &mirror,
+        &tree,
+        &commits,
+        meta.revision,
+        unix_now_u64(),
+    )
+    .map_err(|error| OpenFailure::plain("checkout_archive_failed", error))?;
     let still_starting = store::find_by_id(&state.pool, tenant, row_id)
         .await
-        .map_err(|error| ("open_state_check_failed", Box::new(error)))?
+        .map_err(|error| OpenFailure::plain("open_state_check_failed", error))?
         .is_some_and(|row| row.state == "starting");
     if !still_starting {
         // Closed or reaped while the checkout was being prepared; nothing to start.
@@ -852,42 +1022,58 @@ async fn finish_open(
         .create_labelled_pod(DEV_CONTAINER_LABEL, row_id, &manifest)
         .await
     {
-        return Err((
+        return Err(OpenFailure::plain(
             "pod_create_failed",
-            Box::new(pod_unavailable(
+            pod_unavailable(
                 format!("dev container Pod could not be created: {error}"),
                 "unknown",
-            )),
+            ),
         ));
     }
     let phase = kube
         .wait_running(pod_name, SESSION_READY_TIMEOUT)
         .await
         .map_err(|error| {
-            (
+            OpenFailure::plain(
                 "pod_wait_failed",
-                Box::new(pod_unavailable(
+                pod_unavailable(
                     format!("dev container Pod did not start: {error}"),
                     "unknown",
-                )),
+                ),
             )
         })?;
     if phase != PodPhase::Running {
         let phase_name = phase.as_str();
-        return Err((
+        return Err(OpenFailure::plain(
             "pod_not_running",
-            Box::new(pod_unavailable(
+            pod_unavailable(
                 format!("dev container Pod did not reach Running (phase {phase_name})"),
                 phase_name,
-            )),
+            ),
         ));
     }
     materialize_checkout(kube, pod_name, &checkout)
         .await
-        .map_err(|error| ("checkout_materialize_failed", Box::new(error)))?;
+        .map_err(|error| OpenFailure::plain("checkout_materialize_failed", error))?;
+    let setup = run_setup(kube, pod_name, spec).await;
+    if let Some(detail) = setup.failure {
+        let error = AppError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "dev_env_setup_failed",
+            detail.clone(),
+        )
+        .with_details(json!({
+            "failure": detail,
+            "setup_results": &setup.results,
+        }));
+        return Err(OpenFailure::setup(detail, setup.results, error));
+    }
+    store::record_setup_completed(&state.pool, tenant, row_id, &setup.results)
+        .await
+        .map_err(|error| OpenFailure::plain("setup_record_failed", error))?;
     let updated = store::mark_running(&state.pool, tenant, row_id)
         .await
-        .map_err(|error| ("open_record_failed", Box::new(error)))?;
+        .map_err(|error| OpenFailure::plain("open_record_failed", error))?;
     if updated.state != "running" {
         tracing::info!(
             dev_env = %row_id,
@@ -896,6 +1082,197 @@ async fn finish_open(
         );
     }
     Ok(())
+}
+
+struct SetupRun {
+    results: Vec<DevSetupResult>,
+    failure: Option<String>,
+}
+
+fn setup_workdir(cwd: Option<&str>) -> String {
+    exec_plan::absolute_workdir(cwd.map_or(".", str::trim))
+}
+
+fn setup_failure_detail(result: &DevSetupResult) -> String {
+    let command = result.argv.join(" ");
+    let index = result.index;
+    if result.timed_out {
+        format!("setup[{index}] ({command}) timed out")
+    } else if let Some(signal) = &result.signal {
+        format!("setup[{index}] ({command}) terminated by {signal}")
+    } else if let Some(code) = result.exit_code {
+        format!("setup[{index}] ({command}) exited {code}")
+    } else {
+        let detail = result.stderr.trim();
+        if detail.is_empty() {
+            format!("setup[{index}] ({command}) failed without a result line")
+        } else {
+            format!("setup[{index}] ({command}) failed: {detail}")
+        }
+    }
+}
+
+async fn execute_setup_command(
+    kube: &SessionKube,
+    pod_name: &str,
+    index: usize,
+    command: &dev_env::SetupCommand,
+    workdir: &str,
+    timeout_seconds: u32,
+) -> Result<DevSetupResult, SessionKubeError> {
+    let run_dir = format!("{}/setup-{index}", exec_plan::RUNS_DIR);
+    let timeout_ms = u64::from(timeout_seconds).saturating_mul(1000);
+    let supervisor = exec_plan::foreground_argv(&run_dir, timeout_ms, workdir, &[], &command.argv);
+    let client_timeout = Duration::from_secs(
+        u64::from(timeout_seconds).saturating_add(exec_plan::EXEC_TIMEOUT_GRACE_SECONDS),
+    );
+    let outcome = kube
+        .exec_with_cap(
+            pod_name,
+            &supervisor,
+            None,
+            client_timeout,
+            exec_plan::SUPERVISOR_STDOUT_CAP,
+            exec_plan::SUPERVISOR_STDERR_CAP,
+        )
+        .await?;
+    if outcome.timed_out {
+        let _ = kube
+            .exec(
+                pod_name,
+                &exec_plan::stop_argv(&run_dir),
+                None,
+                Duration::from_secs(exec_plan::STOP_TIMEOUT_SECONDS),
+            )
+            .await;
+    }
+    let parsed = parse_last_json::<RunnerMeta>(&outcome.stdout);
+    let result_line_missing = parsed.is_none();
+    let meta = parsed.unwrap_or_default();
+    let collect = exec_plan::collect_argv(&run_dir, MAX_SETUP_STDOUT_BYTES, MAX_SETUP_STDERR_BYTES);
+    let collected = kube
+        .exec_with_cap(
+            pod_name,
+            &collect,
+            None,
+            Duration::from_secs(exec_plan::COLLECT_TIMEOUT_SECONDS),
+            MAX_SETUP_STDOUT_BYTES.saturating_add(1),
+            MAX_SETUP_STDERR_BYTES.saturating_add(1),
+        )
+        .await?;
+    let (stdout, stdout_truncated) =
+        exec_plan::bounded_tail(&collected.stdout, meta.stdout_bytes, MAX_SETUP_STDOUT_BYTES);
+    let (mut stderr, mut stderr_truncated) =
+        exec_plan::bounded_tail(&collected.stderr, meta.stderr_bytes, MAX_SETUP_STDERR_BYTES);
+    if let Some(error) = meta.error.as_deref() {
+        if error == "cwd_unavailable" {
+            stderr = format!("working directory {workdir} does not exist");
+            stderr_truncated = false;
+        } else if stderr.is_empty() {
+            stderr = format!("runner error: {error}");
+        }
+    } else if result_line_missing && stderr.is_empty() {
+        "setup command produced no result line".clone_into(&mut stderr);
+    }
+    let timed_out = meta.timed_out || outcome.timed_out;
+    let passed = meta.status == "done"
+        && meta.exit_code == Some(0)
+        && meta.signal.is_none()
+        && !timed_out
+        && !meta.cancelled;
+    let status = if passed { "passed" } else { "failed" };
+    let signal = meta.signal.clone();
+    Ok(DevSetupResult {
+        index,
+        argv: command.argv.clone(),
+        cwd: workdir.to_owned(),
+        status: status.to_owned(),
+        exit_code: meta.exit_code,
+        signal,
+        timed_out,
+        duration_ms: outcome.duration_ms,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+async fn run_setup(kube: &SessionKube, pod_name: &str, spec: &DevEnvSpec) -> SetupRun {
+    let mut results = Vec::with_capacity(spec.setup.len());
+    let deadline = Instant::now() + Duration::from_secs(SETUP_TOTAL_TIMEOUT_SECONDS);
+    for (index, command) in spec.setup.iter().enumerate() {
+        let workdir = setup_workdir(command.cwd.as_deref());
+        let configured = command
+            .timeout
+            .unwrap_or(DEFAULT_SETUP_TIMEOUT_SECONDS)
+            .clamp(1, MAX_SETUP_TIMEOUT_SECONDS);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let result = DevSetupResult {
+                index,
+                argv: command.argv.clone(),
+                cwd: workdir,
+                status: "failed".to_owned(),
+                exit_code: None,
+                signal: None,
+                timed_out: true,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: "setup total timeout exceeded".to_owned(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            };
+            let detail = setup_failure_detail(&result);
+            results.push(result);
+            return SetupRun {
+                results,
+                failure: Some(detail),
+            };
+        }
+        let remaining_seconds = u32::try_from(remaining.as_secs().max(1))
+            .unwrap_or(MAX_SETUP_TIMEOUT_SECONDS)
+            .min(configured);
+        let result = match execute_setup_command(
+            kube,
+            pod_name,
+            index,
+            command,
+            &workdir,
+            remaining_seconds,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => DevSetupResult {
+                index,
+                argv: command.argv.clone(),
+                cwd: workdir,
+                status: "failed".to_owned(),
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: format!("setup exec failed: {error}"),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+        };
+        let failed = result.status != "passed";
+        let detail = failed.then(|| setup_failure_detail(&result));
+        results.push(result);
+        if let Some(detail) = detail {
+            return SetupRun {
+                results,
+                failure: Some(detail),
+            };
+        }
+    }
+    SetupRun {
+        results,
+        failure: None,
+    }
 }
 
 /// Open or reuse the workspace's dev container at the current workspace revision.
@@ -924,13 +1301,30 @@ pub async fn open(
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
-    let row = ensure_row(state, tenant, &meta.id, meta.revision).await?;
-    let spec = row.spec()?;
-    check_resource_ceiling(spec.resources)?;
+    let policy = DevEnvPolicy::from_env();
+    let (row, resolved) = match store::find_by_workspace(&state.pool, tenant, &meta.id).await? {
+        Some(row) => {
+            let resolved = resolve_for_row(state, tenant, &row, meta.revision, &policy).await?;
+            (row, resolved)
+        }
+        None => create_row(state, tenant, &meta.id, meta.revision, &policy).await?,
+    };
+    check_resource_ceiling(resolved.spec.resources)?;
+    let stored_spec = row.spec()?;
+    let spec = resolved.spec.clone();
     let active = matches!(row.state.as_str(), "starting" | "running")
         && row
             .expires_at_epoch
             .is_some_and(|epoch| row.now_epoch < epoch);
+    if active && resolved.spec != stored_spec {
+        return Err(dev_env::spec_changed_error(
+            &stored_spec,
+            &resolved.spec,
+            row.revision,
+            row.container_revision,
+            meta.revision,
+        ));
+    }
     if active
         && row.state == "running"
         && let Some(pod_name) = row.pod_name.as_deref()
@@ -958,7 +1352,7 @@ pub async fn open(
             tenant,
             meta,
             &row,
-            &spec,
+            &resolved,
             ViewFlags {
                 reconstructed: true,
                 in_memory_state_lost: true,
@@ -984,7 +1378,7 @@ pub async fn open(
         tenant,
         meta,
         &row,
-        &spec,
+        &resolved,
         ViewFlags {
             reconstructed: had_container,
             in_memory_state_lost: had_container,
@@ -1210,7 +1604,7 @@ async fn resolve_reopen_target(
     tenant: &str,
     id: Option<&str>,
     workspace_id: Option<&str>,
-) -> Result<(DevEnvRow, WorkspaceMeta), AppError> {
+) -> Result<(WorkspaceMeta, DevEnvRow, ResolvedEnv), AppError> {
     validate_target(id, workspace_id)?;
     let workspace_id = if let Some(id) = id {
         let row = store::find_by_id(&state.pool, tenant, id)
@@ -1226,42 +1620,38 @@ async fn resolve_reopen_target(
         workspace_id.unwrap_or_default().to_owned()
     };
     let meta = workspace_store::get(&state.pool, tenant, &workspace_id).await?;
-    let row =
-        if let Some(row) = store::find_by_workspace(&state.pool, tenant, &workspace_id).await? {
-            row
-        } else {
-            let policy = DevEnvPolicy::from_env();
-            let input = ResolveInput {
-                workspace_id: &workspace_id,
-                revision: Some(meta.revision),
-                definition: None,
-                override_enabled: false,
-                reason: None,
-            };
-            let _ = dev_env::resolve(&state.pool, tenant, input, &policy).await?;
-            store::find_by_workspace(&state.pool, tenant, &workspace_id)
-                .await?
-                .ok_or_else(|| {
-                    AppError::Unavailable("resolved dev-environment row is missing".to_owned())
-                })?
-        };
-    Ok((row, meta))
+    let policy = DevEnvPolicy::from_env();
+    let (row, resolved) = match store::find_by_workspace(&state.pool, tenant, &workspace_id).await?
+    {
+        Some(row) => {
+            let resolved = resolve_for_row(state, tenant, &row, meta.revision, &policy).await?;
+            (row, resolved)
+        }
+        None => create_row(state, tenant, &workspace_id, meta.revision, &policy).await?,
+    };
+    Ok((meta, row, resolved))
 }
 
-/// Reconstruct the dev container from the current workspace tree and resolved spec; the previous
-/// container's in-memory state is lost and reported.
+/// Reconstruct the dev container from the current workspace tree and re-resolved spec; the
+/// previous container's in-memory state is lost and reported.
+///
+/// Unlike `open` on a live container, `reopen` always replaces the Pod, so a spec change at a
+/// newer workspace revision is applied to the new Pod and recorded on the row atomically with
+/// the `starting` transition (after the old Pod is verified absent). While a start is already in
+/// flight (`starting`), a changed spec is refused with `409 dev_env_spec_changed` instead of
+/// racing the detached completion.
 ///
 /// # Errors
 ///
-/// `dev_env_not_found`/`workspace_not_found` (404), `revision_conflict` (409),
-/// `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503), retryable Pod
-/// start failures (`503`) and `dev_container_teardown_failed` (502).
+/// `dev_env_not_found`/`workspace_not_found` (404), `revision_conflict`/`dev_env_spec_changed`
+/// (409), `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503), retryable
+/// Pod start failures (`503`) and `dev_container_teardown_failed` (502).
 pub async fn reopen(
     state: &AppState,
     tenant: &str,
     req: &ReopenDevContainerRequest,
 ) -> Result<DevContainerView, AppError> {
-    let (row, meta) = resolve_reopen_target(
+    let (meta, row, resolved) = resolve_reopen_target(
         state,
         tenant,
         req.id.as_deref(),
@@ -1273,8 +1663,8 @@ pub async fn reopen(
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
-    let spec = row.spec()?;
-    check_resource_ceiling(spec.resources)?;
+    check_resource_ceiling(resolved.spec.resources)?;
+    let spec = resolved.spec.clone();
     let flags = ViewFlags {
         reconstructed: true,
         in_memory_state_lost: true,
@@ -1285,9 +1675,19 @@ pub async fn reopen(
             .expires_at_epoch
             .is_some_and(|epoch| row.now_epoch < epoch);
     if active && row.state == "starting" {
+        let stored_spec = row.spec()?;
+        if resolved.spec != stored_spec {
+            return Err(dev_env::spec_changed_error(
+                &stored_spec,
+                &resolved.spec,
+                row.revision,
+                row.container_revision,
+                meta.revision,
+            ));
+        }
         return Ok(build_view(&row, &spec, PodPhase::Unknown, None, flags));
     }
-    start_container_open(state, tenant, meta, &row, &spec, flags).await
+    start_container_open(state, tenant, meta, &row, &resolved, flags).await
 }
 
 struct WorktreeArchive {
@@ -1817,6 +2217,30 @@ pub async fn sync(
     } else {
         store::touch(&state.pool, tenant, &row.id).await?;
     }
+    // Refresh the container checkout when the workspace revision moved and the container holds
+    // no unsynced edits (or its edits were just applied): the checkout history then matches the
+    // workspace commit graph on the next sync (ARCHITECTURE.md §8.6).
+    let container_clean = added.is_empty() && modified.is_empty() && deleted.is_empty();
+    if revision != base_revision && (container_clean || applied) {
+        let refresh_meta = WorkspaceMeta {
+            revision,
+            ..meta.clone()
+        };
+        let tree = load_tree_at(&state.pool, tenant, &row.workspace_id, revision).await?;
+        let mirror = ensure_mirror(state, tenant, &refresh_meta).await?;
+        let commits =
+            workspace_git::state::checkout_commits(&state.pool, tenant, &refresh_meta).await?;
+        let archive = git_checkout::build_checkout_archive(
+            &mirror,
+            &tree,
+            &commits,
+            revision,
+            unix_now_u64(),
+        )?;
+        materialize_checkout(&kube, &pod_name, &archive).await?;
+        let updated = store::mark_synced(&state.pool, tenant, &row.id, revision).await?;
+        revision = updated.synced_revision.unwrap_or(revision);
+    }
     Ok(SyncDevContainerResponse {
         id: row.id.clone(),
         workspace_id: row.workspace_id.clone(),
@@ -1941,53 +2365,60 @@ async fn process_reap_rows(
     })
 }
 
-/// Best-effort teardown of a workspace's dev container before the workspace is deleted.
+/// Best-effort teardown of a workspace's dev container before the workspace is deleted or
+/// restored.
 ///
-/// The `workspace_dev_envs` row cascades away with the workspace, so the Pod must be deleted
-/// first; a teardown failure is logged and recorded for the row before the delete proceeds.
-pub async fn teardown_for_workspace(state: &AppState, tenant: &str, workspace_id: &str) {
+/// The workspace delete path deletes the row with the workspace, so the Pod must be deleted
+/// first; the restore path keeps the row and marks it `closed`. `reason` names the caller
+/// (`workspace_deleted` / `workspace_restored`); a teardown failure is logged and recorded for
+/// the row with `<reason>_failed`, leaving the reaper to retry the verified teardown.
+pub async fn teardown_for_workspace(
+    state: &AppState,
+    tenant: &str,
+    workspace_id: &str,
+    reason: &'static str,
+) {
     let Ok(Some(row)) = store::find_by_workspace(&state.pool, tenant, workspace_id).await else {
-        return;
-    };
-    let Some(pod_name) = row.pod_name.as_deref() else {
         return;
     };
     if matches!(row.state.as_str(), "closed" | "reaped") && row.teardown_verified {
         return;
     }
+    let Some(pod_name) = row.pod_name.as_deref() else {
+        if matches!(row.state.as_str(), "starting" | "running") {
+            let report = absent_report();
+            let _ = store::record_teardown(&state.pool, tenant, &row.id, "closed", reason, &report)
+                .await;
+            let _ = store::mark_runtime_stopped(&state.pool, tenant, &row.id, reason).await;
+        }
+        return;
+    };
     let Ok(kube) = SessionKube::from_env() else {
         tracing::warn!(
             dev_env = %row.id,
-            "dev container: kubernetes runtime unavailable during workspace delete"
+            "dev container: kubernetes runtime unavailable during workspace teardown"
         );
         return;
     };
     let report = teardown_pod(&kube, pod_name).await;
     if report.verified_absent {
-        let _ = store::record_teardown(
-            &state.pool,
-            tenant,
-            &row.id,
-            "closed",
-            "workspace_deleted",
-            &report,
-        )
-        .await;
         let _ =
-            store::mark_runtime_stopped(&state.pool, tenant, &row.id, "workspace_deleted").await;
+            store::record_teardown(&state.pool, tenant, &row.id, "closed", reason, &report).await;
+        let _ = store::mark_runtime_stopped(&state.pool, tenant, &row.id, reason).await;
     } else {
         tracing::warn!(
             dev_env = %row.id,
             pod = %pod_name,
             error = ?report.error,
-            "dev container: pod teardown was not verified during workspace delete"
+            "dev container: pod teardown was not verified during workspace teardown"
         );
+        let failed_reason = format!("{reason}_failed");
         let _ = store::record_teardown(
             &state.pool,
             tenant,
             &row.id,
             &row.state,
-            "workspace_deleted_failed",
+            &failed_reason,
             &report,
         )
         .await;

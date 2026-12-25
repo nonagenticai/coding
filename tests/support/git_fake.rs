@@ -1,0 +1,566 @@
+//! Independent git object/pack helpers for the U18 fake GitHub stubs.
+//!
+//! The fake server computes canonical git object SHAs (tree, commit, blob) and a valid packfile
+//! so the tests prove the service's object construction and pack parsing against an independent
+//! implementation of the git object format.
+
+#![allow(
+    dead_code,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::items_after_statements
+)] // reason: shared test helpers; not every helper is used in each binary.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::State as AxumState;
+use axum::http::{Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use sha1::{Digest, Sha1};
+
+/// Canonical git object SHA-1 for `kind` and raw payload.
+#[must_use]
+pub fn object_sha(kind: &str, data: &[u8]) -> String {
+    let header = format!("{kind} {}\0", data.len());
+    let mut raw = Vec::with_capacity(header.len() + data.len());
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(data);
+    hex(&Sha1::digest(&raw))
+}
+
+/// Canonical blob SHA-1 for file content.
+#[must_use]
+pub fn blob_sha(data: &[u8]) -> String {
+    object_sha("blob", data)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(sha: &str) -> [u8; 20] {
+    let bytes = sha.as_bytes();
+    assert_eq!(bytes.len(), 40, "git sha {sha:?} is not 40 hex chars");
+    let mut out = [0u8; 20];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let text = std::str::from_utf8(&bytes[index * 2..index * 2 + 2]).expect("ascii hex");
+        *slot = u8::from_str_radix(text, 16).expect("hex byte");
+    }
+    out
+}
+
+/// Normalize a commit message to exactly one trailing newline (the canonical git form).
+#[must_use]
+pub fn normalize_message(message: &str) -> String {
+    if message.ends_with('\n') {
+        message.to_owned()
+    } else {
+        format!("{message}\n")
+    }
+}
+
+/// Parse an ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` into Unix seconds.
+#[must_use]
+pub fn iso_to_epoch(iso: &str) -> i64 {
+    // Tests always format with `format_utc_timestamp`; parse the fixed layout.
+    let year: i64 = iso[0..4].parse().expect("year");
+    let month: i64 = iso[5..7].parse().expect("month");
+    let day: i64 = iso[8..10].parse().expect("day");
+    let hour: i64 = iso[11..13].parse().expect("hour");
+    let minute: i64 = iso[14..16].parse().expect("minute");
+    let second: i64 = iso[17..19].parse().expect("second");
+    let days = days_from_civil(year, month, day);
+    days * 86_400 + hour * 3_600 + minute * 60 + second
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Build the canonical tree object bytes for nested entries and return `(sha, raw)`
+/// for the root tree plus every subtree.
+fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(String, Vec<u8>)>) {
+    #[derive(Default)]
+    struct Node {
+        files: BTreeMap<String, (String, String)>,
+        dirs: BTreeMap<String, Node>,
+    }
+    let mut root = Node::default();
+    for (path, mode, sha) in entries {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut node = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            node = node.dirs.entry((*part).to_owned()).or_default();
+        }
+        node.files.insert(
+            (*parts[parts.len() - 1]).to_owned(),
+            (mode.clone(), sha.clone()),
+        );
+    }
+    fn emit(node: &Node, objects: &mut Vec<(String, Vec<u8>)>) -> String {
+        let mut listing: Vec<(Vec<u8>, String, String, String)> = Vec::new();
+        for (name, (mode, sha)) in &node.files {
+            listing.push((
+                name.as_bytes().to_vec(),
+                mode.clone(),
+                name.clone(),
+                sha.clone(),
+            ));
+        }
+        for (name, child) in &node.dirs {
+            let sha = emit(child, objects);
+            let mut key = name.as_bytes().to_vec();
+            key.push(b'/');
+            listing.push((key, "40000".to_owned(), name.clone(), sha));
+        }
+        listing.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut body: Vec<u8> = Vec::new();
+        for (_, mode, name, sha) in listing {
+            body.extend_from_slice(mode.as_bytes());
+            body.push(b' ');
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&decode_hex(&sha));
+        }
+        let sha = object_sha("tree", &body);
+        objects.push((sha.clone(), body));
+        sha
+    }
+    let mut objects = Vec::new();
+    let sha = emit(&root, &mut objects);
+    (sha, objects)
+}
+
+/// Canonical git tree SHA-1 for a full list of `(path, mode, blob_sha)` entries.
+#[must_use]
+pub fn tree_sha(entries: &[(String, String, String)]) -> String {
+    build_tree_objects(entries).0
+}
+
+/// Canonical git commit SHA-1 from the GitHub create-commit fields.
+#[must_use]
+pub fn commit_sha(
+    message: &str,
+    tree: &str,
+    parents: &[String],
+    author_name: &str,
+    author_email: &str,
+    author_date: &str,
+    committer_name: &str,
+    committer_email: &str,
+    committer_date: &str,
+) -> String {
+    let mut body = format!("tree {tree}\n");
+    for parent in parents {
+        let _ = writeln!(body, "parent {parent}");
+    }
+    let _ = writeln!(
+        body,
+        "author {author_name} <{author_email}> {} +0000",
+        iso_to_epoch(author_date)
+    );
+    let _ = writeln!(
+        body,
+        "committer {committer_name} <{committer_email}> {} +0000\n",
+        iso_to_epoch(committer_date)
+    );
+    body.push_str(&normalize_message(message));
+    object_sha("commit", body.as_bytes())
+}
+
+/// Canonical git commit SHA-1 with explicit epoch seconds (for fixture histories).
+#[must_use]
+pub fn commit_sha_at(
+    message: &str,
+    tree: &str,
+    parents: &[String],
+    author: &str,
+    email: &str,
+    epoch: i64,
+) -> (String, Vec<u8>) {
+    let mut body = format!("tree {tree}\n");
+    for parent in parents {
+        let _ = writeln!(body, "parent {parent}");
+    }
+    let _ = writeln!(body, "author {author} <{email}> {epoch} +0000");
+    let _ = writeln!(body, "committer {author} <{email}> {epoch} +0000\n");
+    body.push_str(&normalize_message(message));
+    let sha = object_sha("commit", body.as_bytes());
+    (sha, body.into_bytes())
+}
+
+fn encode_pkt(text: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:04x}", text.len() + 4).into_bytes();
+    out.extend_from_slice(text);
+    out
+}
+
+fn pack_entry(kind_code: u8, data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut size = data.len();
+    let mut first = ((kind_code & 7) << 4) | u8::try_from(size & 0x0f).unwrap_or(0);
+    size >>= 4;
+    while size > 0 {
+        out.push(first | 0x80);
+        first = u8::try_from(size & 0x7f).unwrap_or(0);
+        size >>= 7;
+    }
+    out.push(first);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    encoder.write_all(data).expect("zlib write");
+    out.extend_from_slice(&encoder.finish().expect("zlib finish"));
+    out
+}
+
+/// Encode objects as a valid git packfile version 2 (no deltas) with its trailing checksum.
+#[must_use]
+pub fn packfile(objects: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"PACK");
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(objects.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    for (code, data) in objects {
+        out.extend_from_slice(&pack_entry(*code, data));
+    }
+    let digest = Sha1::digest(&out);
+    out.extend_from_slice(&digest[..]);
+    out
+}
+
+/// Frame a packfile as a git-upload-pack v2 fetch response (packfile section, sideband 1).
+#[must_use]
+pub fn upload_pack_response(pack: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&encode_pkt(b"packfile\n"));
+    for chunk in pack.chunks(60_000) {
+        let mut payload = Vec::with_capacity(chunk.len() + 1);
+        payload.push(1);
+        payload.extend_from_slice(chunk);
+        out.extend_from_slice(&encode_pkt(&payload));
+    }
+    out.extend_from_slice(b"0000");
+    out
+}
+
+/// Build a small fixture history: `(commit_shas)` parents-first with matching trees/blobs.
+pub struct FixtureRepo {
+    pub files_by_commit: Vec<Vec<(String, String)>>,
+    pub commits: Vec<String>,
+    pub objects: Vec<(u8, Vec<u8>)>,
+    seen_blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl FixtureRepo {
+    /// Create a fixture with `count` linear commits, each changing one file.
+    #[must_use]
+    pub fn linear(count: usize) -> Self {
+        let mut repo = Self {
+            files_by_commit: Vec::new(),
+            commits: Vec::new(),
+            objects: Vec::new(),
+            seen_blobs: BTreeMap::new(),
+        };
+        let mut files: Vec<(String, String)> =
+            vec![("README.md".to_owned(), "# base\n".to_owned())];
+        for index in 0..count {
+            files.push(("src/main.py".to_owned(), format!("print({index})\n")));
+            let entries: Vec<(String, String, String)> = files
+                .iter()
+                .map(|(path, text)| {
+                    (
+                        path.clone(),
+                        "100644".to_owned(),
+                        repo.blob(text.as_bytes()),
+                    )
+                })
+                .collect();
+            let (tree, tree_objects) = build_tree_objects(&entries);
+            for (sha, body) in tree_objects {
+                if !repo
+                    .objects
+                    .iter()
+                    .any(|(_, existing)| object_sha("tree", existing) == sha)
+                {
+                    repo.objects.push((2, body));
+                }
+            }
+            let parents: Vec<String> = repo.commits.last().cloned().into_iter().collect();
+            let message = format!("fixture commit {index}");
+            let (sha, body) = commit_sha_at(
+                &message,
+                &tree,
+                &parents,
+                "Fixture Author",
+                "fixture@example.com",
+                1_700_000_000 + i64::try_from(index).unwrap_or(0) * 60,
+            );
+            repo.commits.push(sha);
+            repo.objects.push((1, body));
+            repo.files_by_commit.push(files.clone());
+        }
+        repo
+    }
+
+    fn blob(&mut self, data: &[u8]) -> String {
+        let sha = blob_sha(data);
+        if !self.seen_blobs.contains_key(&sha) {
+            self.seen_blobs.insert(sha.clone(), data.to_vec());
+            self.objects.push((3, data.to_vec()));
+        }
+        sha
+    }
+
+    /// The packfile holding every fixture object.
+    #[must_use]
+    pub fn pack(&self) -> Vec<u8> {
+        packfile(&self.objects)
+    }
+
+    /// The head (base) commit SHA of the linear fixture.
+    #[must_use]
+    pub fn head(&self) -> String {
+        self.commits.last().cloned().unwrap_or_default()
+    }
+
+    /// The files of the head commit.
+    #[must_use]
+    pub fn head_files(&self) -> Vec<(String, String)> {
+        self.files_by_commit.last().cloned().unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+struct PushRemoteState {
+    repo: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    refs: Arc<Mutex<BTreeMap<String, String>>>,
+    patch_status: Arc<Mutex<Option<u16>>>,
+}
+
+/// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
+#[derive(Clone)]
+pub struct PushRemote {
+    /// `METHOD /path` for every request received.
+    pub requests: Arc<Mutex<Vec<String>>>,
+    /// Every JSON request body received.
+    pub bodies: Arc<Mutex<Vec<Value>>>,
+    /// Remote branch name to head SHA.
+    pub refs: Arc<Mutex<BTreeMap<String, String>>>,
+    /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
+    pub patch_status: Arc<Mutex<Option<u16>>>,
+}
+
+impl PushRemote {
+    /// Spawn a fake GitHub API for `repo` with the given initial remote branch heads.
+    pub async fn spawn(repo: &str, refs: BTreeMap<String, String>) -> (Self, String) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let refs = Arc::new(Mutex::new(refs));
+        let patch_status = Arc::new(Mutex::new(None));
+        let state = PushRemoteState {
+            repo: repo.to_owned(),
+            requests: Arc::clone(&requests),
+            bodies: Arc::clone(&bodies),
+            refs: Arc::clone(&refs),
+            patch_status: Arc::clone(&patch_status),
+        };
+        let router = Router::new().fallback(push_remote_api).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind push remote");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (
+            Self {
+                requests,
+                bodies,
+                refs,
+                patch_status,
+            },
+            format!("http://{address}"),
+        )
+    }
+}
+
+async fn push_remote_api(
+    AxumState(state): AxumState<PushRemoteState>,
+    request: Request<Body>,
+) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let body_value = match request.into_body().collect().await {
+        Ok(collected) => serde_json::from_slice::<Value>(&collected.to_bytes()).ok(),
+        Err(_) => None,
+    };
+    state
+        .requests
+        .lock()
+        .expect("requests")
+        .push(format!("{method} {path}"));
+    if let Some(body) = &body_value {
+        state.bodies.lock().expect("bodies").push(body.clone());
+    }
+    if path.starts_with("/app/installations/") {
+        return Json(json!({"token": "ghs_push_remote"})).into_response();
+    }
+    let repo_prefix = format!("/repos/{}", state.repo);
+    if method == Method::GET && path == repo_prefix {
+        return Json(json!({"private": false, "default_branch": "main"})).into_response();
+    }
+    if method == Method::GET
+        && let Some(branch) = path.strip_prefix(&format!("{repo_prefix}/git/ref/heads/"))
+    {
+        let refs = state.refs.lock().expect("refs");
+        return match refs.get(branch) {
+            Some(sha) => Json(json!({"object": {"sha": sha}})).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
+        };
+    }
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/commits/"))
+    {
+        let sha = rest.split('?').next().unwrap_or(rest);
+        return Json(json!({"tree": {"sha": format!("tree-{sha}")}})).into_response();
+    }
+    if method == Method::GET && path.starts_with(&format!("{repo_prefix}/git/trees/")) {
+        return Json(json!({
+            "truncated": false,
+            "tree": [{"path": "old.txt", "mode": "100644", "type": "blob", "sha": "oldblob"}]
+        }))
+        .into_response();
+    }
+    if method == Method::POST && path == format!("{repo_prefix}/git/blobs") {
+        let content = body_value
+            .as_ref()
+            .and_then(|body| body["content"].as_str())
+            .unwrap_or_default();
+        let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let data = coding::workspace::base64_decode(&cleaned).unwrap_or_default();
+        return Json(json!({"sha": blob_sha(&data)})).into_response();
+    }
+    if method == Method::POST && path == format!("{repo_prefix}/git/trees") {
+        let items = body_value
+            .as_ref()
+            .and_then(|body| body["tree"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let entries: Vec<(String, String, String)> = items
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item["path"].as_str()?.to_owned(),
+                    item["mode"].as_str().unwrap_or("100644").to_owned(),
+                    item["sha"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        return Json(json!({"sha": tree_sha(&entries)})).into_response();
+    }
+    if method == Method::POST && path == format!("{repo_prefix}/git/commits") {
+        let Some(body) = body_value.as_ref() else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"message": "no body"}))).into_response();
+        };
+        let message = body["message"].as_str().unwrap_or_default();
+        let tree = body["tree"].as_str().unwrap_or_default();
+        let parents: Vec<String> = body["parents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        let author = &body["author"];
+        let committer = &body["committer"];
+        let author_name = author["name"].as_str().unwrap_or("coding");
+        let author_email = author["email"]
+            .as_str()
+            .unwrap_or("coding@nonagenticai.local");
+        let author_date = author["date"].as_str().unwrap_or("1970-01-01T00:00:00Z");
+        let committer_name = committer["name"].as_str().unwrap_or("coding");
+        let committer_email = committer["email"]
+            .as_str()
+            .unwrap_or("coding@nonagenticai.local");
+        let committer_date = committer["date"].as_str().unwrap_or("1970-01-01T00:00:00Z");
+        let sha = commit_sha(
+            message,
+            tree,
+            &parents,
+            author_name,
+            author_email,
+            author_date,
+            committer_name,
+            committer_email,
+            committer_date,
+        );
+        return Json(json!({"sha": sha})).into_response();
+    }
+    if method == Method::POST && path == format!("{repo_prefix}/git/refs") {
+        if let Some(body) = body_value.as_ref()
+            && let (Some(reference), Some(sha)) = (body["ref"].as_str(), body["sha"].as_str())
+            && let Some(branch) = reference.strip_prefix("refs/heads/")
+        {
+            state
+                .refs
+                .lock()
+                .expect("refs")
+                .insert(branch.to_owned(), sha.to_owned());
+        }
+        return Json(json!({"ref": "refs/heads/new"})).into_response();
+    }
+    if method == Method::PATCH
+        && let Some(branch) = path.strip_prefix(&format!("{repo_prefix}/git/refs/heads/"))
+    {
+        let forced = *state.patch_status.lock().expect("patch status");
+        if let Some(status) = forced {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+            return (
+                code,
+                Json(json!({"message": "Update is not a fast forward"})),
+            )
+                .into_response();
+        }
+        if let Some(body) = body_value.as_ref()
+            && let Some(sha) = body["sha"].as_str()
+        {
+            state
+                .refs
+                .lock()
+                .expect("refs")
+                .insert(branch.to_owned(), sha.to_owned());
+        }
+        return Json(json!({"ref": format!("refs/heads/{branch}")})).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"message": "unexpected stub path"})),
+    )
+        .into_response()
+}

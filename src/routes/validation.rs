@@ -402,7 +402,8 @@ pub async fn validation_syntax(
 /// # Errors
 ///
 /// `400` for a malformed body, an invalid or missing `path`, `mode: "file"` without `path` or
-/// `id`, an unavailable language, or a snippet over the 256 KiB cap; an unsupported language or
+/// `id`, an unavailable language, or a snippet over the 256 KiB cap; `404 file_not_found` when
+/// `mode: "file"` names a `path` absent from the workspace revision; an unsupported language or
 /// parse failure is a typed non-valid report.
 #[utoipa::path(
     post,
@@ -413,6 +414,7 @@ pub async fn validation_syntax(
     responses(
         (status = 200, description = "Snippet check report (coding.snippet_check/1)"),
         (status = 400, description = "Malformed request body, invalid path or over a cap"),
+        (status = 404, description = "Workspace or target file not found"),
     )
 )]
 pub async fn validation_snippet(
@@ -433,6 +435,12 @@ pub async fn validation_snippet(
         Some(id) => Some(load_tree(&state, &tenant, id).await?),
         None => None,
     };
+    if mode == SnippetMode::File
+        && let (Some(id), Some(path), Some(tree)) =
+            (req.id.as_deref(), req.path.as_deref(), tree.as_ref())
+    {
+        require_file(tree, id, path)?;
+    }
     Ok(Json(validation::validate_snippet_with_mode(
         &language,
         &req.code,
