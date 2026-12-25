@@ -46,15 +46,12 @@ fn logical_lines(dockerfile: &str) -> Vec<String> {
         if trimmed.starts_with('#') {
             continue;
         }
-        match trimmed.strip_suffix('\\') {
-            Some(rest) => {
-                current.push_str(rest.trim_end());
-                current.push(' ');
-            }
-            None => {
-                current.push_str(trimmed);
-                out.push(std::mem::take(&mut current));
-            }
+        if let Some(rest) = trimmed.strip_suffix('\\') {
+            current.push_str(rest.trim_end());
+            current.push(' ');
+        } else {
+            current.push_str(trimmed);
+            out.push(std::mem::take(&mut current));
         }
     }
     if !current.is_empty() {
