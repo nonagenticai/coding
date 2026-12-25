@@ -1,4 +1,4 @@
-//! Dev-container rootless Docker/BuildKit runtime (U32, `@verify=CC-U32-01..03`). No database:
+//! Dev-container rootless `Docker`/`BuildKit` runtime (U32, `@verify=CC-U32-01..03`). No database:
 //! the Pod manifest, keep-alive script and image definitions are inspected directly.
 
 use coding::sandbox::{
