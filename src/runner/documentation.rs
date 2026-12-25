@@ -19,11 +19,14 @@ use crate::intelligence::claim_references;
 use crate::runner::analysis::{
     MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
 };
+use crate::runner::clean_code::{
+    canonical_documentation_findings, findings_artifact, severity_histogram,
+};
 use crate::runner::result::{
     DOCUMENTATION_CONTRACT, DOCUMENTATION_ENGINE_NAME, DOCUMENTATION_ENGINE_VERSION,
     DocumentationCoverage, DocumentationCoveragePartition, DocumentationEngine,
     DocumentationFileMetric, DocumentationFinding, DocumentationMetrics, DocumentationReport,
-    FamilyCheck, FamilyCheckStatus,
+    FamilyCheck, FamilyCheckStatus, ReportArtifact,
 };
 use crate::symbols::{self, Outline, Symbol};
 use crate::workspace::{Tree, TreeFile};
@@ -82,7 +85,7 @@ pub(crate) fn analyze(
     scope: &AnalyzeScope,
     options: &DocumentationOptions,
     changed: Option<&ChangedSpec>,
-) -> Result<DocumentationReport, String> {
+) -> Result<(DocumentationReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let cap = options.max_files.map_or(MAX_DOCUMENTATION_FILES, |value| {
         usize::try_from(value)
@@ -264,6 +267,16 @@ pub(crate) fn analyze(
     });
     let findings_total = findings.len();
     let findings_truncated = findings_total > MAX_DOCUMENTATION_FINDINGS;
+    let severity_counts =
+        severity_histogram(findings.iter().map(|finding| finding.severity.as_str()));
+    let artifact = if findings_truncated {
+        findings_artifact(
+            "documentation",
+            &canonical_documentation_findings(None, &findings),
+        )
+    } else {
+        None
+    };
     findings.truncate(MAX_DOCUMENTATION_FINDINGS);
 
     let complete = partition.files_skipped.cap == 0
@@ -338,29 +351,34 @@ pub(crate) fn analyze(
         docs_sync_check,
     ];
     let (doc_coverage_bp, doc_coverage_percent) = coverage_bp(documented_total, symbols_total);
-    Ok(DocumentationReport {
-        engine: DocumentationEngine {
-            name: DOCUMENTATION_ENGINE_NAME,
-            version: DOCUMENTATION_ENGINE_VERSION,
-            contract: DOCUMENTATION_CONTRACT,
+    Ok((
+        DocumentationReport {
+            engine: DocumentationEngine {
+                name: DOCUMENTATION_ENGINE_NAME,
+                version: DOCUMENTATION_ENGINE_VERSION,
+                contract: DOCUMENTATION_CONTRACT,
+            },
+            metrics: DocumentationMetrics {
+                documented_symbols: documented_total,
+                total_symbols: symbols_total,
+                doc_coverage_bp,
+                doc_coverage_percent,
+                files_analyzed: partition.files_analyzed,
+                files: file_metrics,
+            },
+            findings,
+            findings_total,
+            findings_truncated,
+            coverage: DocumentationCoverage {
+                complete,
+                partition,
+            },
+            checks,
+            severity_counts,
+            findings_artifact: None,
         },
-        metrics: DocumentationMetrics {
-            documented_symbols: documented_total,
-            total_symbols: symbols_total,
-            doc_coverage_bp,
-            doc_coverage_percent,
-            files_analyzed: partition.files_analyzed,
-            files: file_metrics,
-        },
-        findings,
-        findings_total,
-        findings_truncated,
-        coverage: DocumentationCoverage {
-            complete,
-            partition,
-        },
-        checks,
-    })
+        artifact,
+    ))
 }
 
 // ── file classification ─────────────────────────────────────────────────────────────────────

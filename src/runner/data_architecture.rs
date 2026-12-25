@@ -21,11 +21,12 @@ use crate::intelligence::graph::{self, parse_sql_tables};
 use crate::runner::analysis::{
     MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
 };
+use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::postgres;
 use crate::runner::result::{
     DATA_ARCHITECTURE_CONTRACT, DATA_ARCHITECTURE_ENGINE_NAME, DATA_ARCHITECTURE_ENGINE_VERSION,
     DataArchitectureEngine, DataArchitectureMetrics, DataArchitectureReport, FamilyCheck,
-    FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding,
+    FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding, ReportArtifact,
 };
 use crate::workspace::{Tree, sha256_hex};
 
@@ -505,7 +506,7 @@ pub(crate) async fn analyze(
     options: &DataArchitectureOptions,
     changed: Option<&ChangedSpec>,
     scratch_root: &Path,
-) -> Result<DataArchitectureReport, String> {
+) -> Result<(DataArchitectureReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
@@ -886,6 +887,16 @@ pub(crate) async fn analyze(
     });
     let findings_total = findings.len();
     let findings_truncated = findings_total > MAX_DATA_ARCHITECTURE_FINDINGS;
+    let severity_counts =
+        severity_histogram(findings.iter().map(|finding| finding.severity.as_str()));
+    let artifact = if findings_truncated {
+        findings_artifact(
+            "data_architecture",
+            &canonical_family_findings(None, &findings),
+        )
+    } else {
+        None
+    };
     findings.truncate(MAX_DATA_ARCHITECTURE_FINDINGS);
 
     let scan_complete = partition.files_skipped.cap == 0
@@ -938,22 +949,27 @@ pub(crate) async fn analyze(
         drift_check,
     ];
 
-    Ok(DataArchitectureReport {
-        engine: DataArchitectureEngine {
-            name: DATA_ARCHITECTURE_ENGINE_NAME,
-            version: DATA_ARCHITECTURE_ENGINE_VERSION,
-            contract: DATA_ARCHITECTURE_CONTRACT,
+    Ok((
+        DataArchitectureReport {
+            engine: DataArchitectureEngine {
+                name: DATA_ARCHITECTURE_ENGINE_NAME,
+                version: DATA_ARCHITECTURE_ENGINE_VERSION,
+                contract: DATA_ARCHITECTURE_CONTRACT,
+            },
+            metrics,
+            findings,
+            findings_total,
+            findings_truncated,
+            coverage: FamilyCoverage {
+                complete: scan_complete,
+                partition,
+            },
+            checks,
+            severity_counts,
+            findings_artifact: None,
         },
-        metrics,
-        findings,
-        findings_total,
-        findings_truncated,
-        coverage: FamilyCoverage {
-            complete: scan_complete,
-            partition,
-        },
-        checks,
-    })
+        artifact,
+    ))
 }
 
 #[allow(clippy::too_many_lines)] // reason: one ordered git base comparison.

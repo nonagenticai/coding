@@ -461,7 +461,7 @@ pub async fn run(
     let scope_requested = !spec.scope.is_empty();
     let mut checks = Vec::new();
     let mut reports = Vec::new();
-    let mut artifact: Option<Box<ReportArtifact>> = None;
+    let mut artifacts: Vec<ReportArtifact> = Vec::new();
     for family in families {
         let started = Instant::now();
         let run = if ecosystem.supports(family) {
@@ -600,7 +600,7 @@ pub async fn run(
         if let Some(mut report_artifact) = run.artifact {
             report_artifact.source_key.clear();
             report_artifact.source_key.push_str(source.unwrap_or(""));
-            artifact = Some(Box::new(report_artifact));
+            artifacts.push(report_artifact);
         }
         checks.push(Check {
             source: source.map(str::to_owned),
@@ -635,7 +635,7 @@ pub async fn run(
         ecosystem: ecosystem.as_str().to_owned(),
         checks,
         families: reports,
-        artifact,
+        artifacts,
     }
 }
 
@@ -697,9 +697,10 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         &spec.documentation,
         spec.changed.as_ref(),
     ) {
-        Ok(report) => report,
+        Ok((report, artifact)) => (report, artifact),
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
     };
+    let (report, artifact) = report;
     let degraded = !report.coverage.complete;
     let items: Vec<Finding> = report
         .findings
@@ -745,7 +746,7 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: None,
         tests: None,
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -761,9 +762,10 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let report =
         match crate::runner::design::analyze(dir, &spec.scope, &spec.design, spec.changed.as_ref())
         {
-            Ok(report) => report,
+            Ok((report, artifact)) => (report, artifact),
             Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
         };
+    let (report, artifact) = report;
     let degraded = !report.coverage.complete;
     let items: Vec<Finding> = report
         .findings
@@ -808,7 +810,7 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: Some(report),
         tests: None,
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -823,9 +825,10 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
 fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let report =
         match crate::runner::tests::analyze(dir, &spec.scope, &spec.tests, spec.changed.as_ref()) {
-            Ok(report) => report,
+            Ok((report, artifact)) => (report, artifact),
             Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
         };
+    let (report, artifact) = report;
     let degraded_reason = if !report.coverage.complete {
         Some(format!(
             "tests coverage incomplete: {} of {} eligible files were not analyzed",
@@ -890,7 +893,7 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: None,
         tests: Some(report),
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -913,9 +916,10 @@ async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path
     )
     .await
     {
-        Ok(report) => report,
+        Ok((report, artifact)) => (report, artifact),
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
     };
+    let (report, artifact) = report;
     let degraded_reason = if report.coverage.complete {
         report
             .checks
@@ -974,7 +978,7 @@ async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path
         design: None,
         tests: None,
         data_architecture: Some(report),
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -2337,6 +2341,15 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let mut options = resolved.options;
     outcome.near_metric.clone_into(&mut options.near_metric);
     options.min_similarity_bp_lowered = outcome.min_similarity_bp_lowered;
+    let mut severity_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for cluster in &retained {
+        let severity = crate::runner::clean_code::cluster_severity(cluster).to_owned();
+        *severity_counts.entry(severity).or_insert(0) += 1;
+    }
+    if clusters_omitted > 0 {
+        *severity_counts.entry("unknown".to_owned()).or_insert(0) +=
+            u64::try_from(clusters_omitted).unwrap_or(u64::MAX);
+    }
     let mut report = DuplicationReport {
         engine: DuplicationEngine::default(),
         mode,
@@ -2372,6 +2385,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         gate,
         items,
         artifact: None,
+        severity_counts,
     };
     report.refresh_counts();
     let mut artifact = None;
@@ -2430,11 +2444,15 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
                 artifact = Some(ReportArtifact {
                     kind: "duplication_report",
                     format: crate::runner::result::DUPLICATION_CONTRACT,
-                    engine: report.engine.clone(),
+                    engine: Some(report.engine.clone()),
                     source_key: String::new(),
                     bytes,
                     clusters: retained.len(),
                     locations: outcome.locations,
+                    findings: 0,
+                    complete: crate::runner::result::duplication_artifact_complete(
+                        &report.truncation_reasons,
+                    ),
                 });
             }
             Err(error) => {

@@ -3,10 +3,12 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import { statusTone, severityTone } from '$lib/insights/model';
+	import { artifactDownloadHref } from '$lib/jobs/history-artifacts';
 	import {
 		aspectMetricRows,
 		cleanCodeStatusTone,
 		type CleanCodeAspect,
+		type CleanCodeArtifactPointer,
 		type CleanCodeRow,
 		type CleanCodeScanInfo,
 	} from '$lib/insights/clean-code';
@@ -23,16 +25,16 @@
 		return aspect.gate?.verdict ?? 'none';
 	}
 
-	function artifactSummary(aspect: CleanCodeAspect): string {
-		const artifact = aspect.artifact;
-		if (!artifact) return 'artifact pointer unavailable';
+	function artifactSummary(artifact: CleanCodeArtifactPointer): string {
 		const parts: string[] = [];
+		if (artifact.kind) parts.push(artifact.kind);
 		if (artifact.format) parts.push(artifact.format);
 		if (artifact.clusters !== null) parts.push(`${artifact.clusters} clusters`);
 		if (artifact.locations !== null) parts.push(`${artifact.locations} locations`);
+		if (artifact.findings !== null) parts.push(`${artifact.findings} findings`);
 		if (artifact.sha256) parts.push(`sha256 ${artifact.sha256.slice(0, 12)}`);
-		if (artifact.pointer) parts.push(artifact.pointer);
-		if (artifact.complete !== null) parts.push(artifact.complete ? 'complete' : 'incomplete');
+		if (artifact.source) parts.push(`source ${artifact.source}`);
+		parts.push(artifact.complete ? 'complete' : 'incomplete');
 		return parts.join(' · ') || 'artifact pointer';
 	}
 </script>
@@ -42,9 +44,9 @@
 		<h2 class="section-title">Clean code</h2>
 		<p class="section-sub">
 			Consolidated <code>coding.clean_code/1</code> summary over the five clean-code aspects (duplication,
-			design, documentation, data_architecture, tests), derived per read from the latest analyze job result.
-			Nothing is stored; an aspect absent from the run is shown as not run and an incomplete aspect is shown
-			as degraded, never clean.
+			design, documentation, data_architecture, tests), carried by the latest analyze job result whose
+			<code>clean_code</code> summary is present. An aspect absent from the run is shown as not run and an
+			incomplete aspect is shown as degraded, never clean.
 			<a href={actionsHref}>Open Actions → Analysis</a> to run an analyze job.
 		</p>
 	</div>
@@ -80,9 +82,10 @@
 					{:else if !row.summary}
 						{#if row.job}
 							<Callout kind="gap" title="Analyze job has no clean-code summary">
-								Analyze job <a href={`/jobs/${encodeURIComponent(row.job.id)}`} class="mono">{row.job.id}</a>
-								is <strong>{row.job.status}</strong> and carries no analysis result yet. This is not a clean result;
-								open the job page to follow it.
+								No loaded analyze job carries a <code>coding.clean_code/1</code> summary; the newest analyze
+								job <a href={`/jobs/${encodeURIComponent(row.job.id)}`} class="mono">{row.job.id}</a>
+								is <strong>{row.job.status}</strong>. This is not a clean result; open the job page or submit
+								a clean-code run from <a href={actionsHref}>Actions → Analysis</a>.
 							</Callout>
 						{:else}
 							<Callout kind="info" title="No analyze job results yet">
@@ -121,7 +124,7 @@
 										{#if aspect.status === 'degraded'}
 											<span class="degraded-marker" data-testid="clean-code-degraded">degraded</span>
 										{/if}
-										{#if aspect.report_mode === 'artifact'}
+										{#if aspect.artifacts.length > 0}
 											<Chip text="artifact" variant="warn" />
 										{/if}
 									</header>
@@ -138,11 +141,13 @@
 											</p>
 										{/if}
 
-										{#if aspect.report_mode === 'artifact'}
-											<p class="artifact-line" data-testid="clean-code-artifact">
-												<a href={`/jobs/${encodeURIComponent(row.job?.id ?? '')}/artifact`}>Job artifact</a>
-												· {artifactSummary(aspect)}
-											</p>
+										{#if aspect.artifacts.length > 0}
+											<div class="artifact-line" data-testid="clean-code-artifact">
+												{#each aspect.artifacts as artifact, index (`${artifact.kind}:${artifact.source ?? ''}:${index}`)}
+													<a href={artifactDownloadHref(row.job?.id ?? '', artifact)}>Job artifact</a>
+													· {artifactSummary(artifact)}
+												{/each}
+											</div>
 										{/if}
 
 										<div class="chips" data-testid="clean-code-counts">
@@ -187,9 +192,9 @@
 												{#if aspect.gate.reason}
 													<span class="muted">{aspect.gate.reason}</span>
 												{/if}
-												{#each aspect.gate.metrics as metric, index (`${metric.metric}:${index}`)}
+												{#each aspect.gate.metrics as metric, index (`${metric.id}:${index}`)}
 													<span class="chip muted">
-														{metric.metric} · {metric.verdict ?? 'unknown'}
+														{metric.id} · {metric.verdict}
 														{#if metric.value_bp !== null && metric.threshold_bp !== null}
 															({metric.value_bp}/{metric.threshold_bp} bp)
 														{/if}

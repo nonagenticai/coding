@@ -24,7 +24,13 @@ use crate::error::AppError;
 use crate::tenant::{TenantHeader, TenantId};
 
 /// Artifact kinds accepted by this transport.
-const KNOWN_ARTIFACT_KINDS: &[&str] = &["duplication_report"];
+const KNOWN_ARTIFACT_KINDS: &[&str] = &[
+    "duplication_report",
+    "clean_code_findings_design",
+    "clean_code_findings_documentation",
+    "clean_code_findings_data_architecture",
+    "clean_code_findings_tests",
+];
 /// Formats accepted by this transport.
 const KNOWN_ARTIFACT_FORMATS: &[&str] = &[
     "coding.duplication/2",
@@ -32,6 +38,7 @@ const KNOWN_ARTIFACT_FORMATS: &[&str] = &[
     "coding.duplication/4",
     "coding.duplication/5",
     "coding.duplication/6",
+    "coding.clean_code/1",
 ];
 /// The only encoding accepted by this transport.
 const ARTIFACT_ENCODING: &str = "gzip+json";
@@ -42,7 +49,7 @@ const MAX_SOURCE_NAME_BYTES: usize = 128;
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JobArtifactUpload {
-    /// `duplication_report`.
+    /// `duplication_report` or `clean_code_findings_<aspect>`.
     pub kind: String,
     /// Named source for a multi-source job; absent for a single-source job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,7 +81,7 @@ pub struct JobArtifactUploaded {
 #[serde(deny_unknown_fields)]
 pub struct JobArtifactRequest {
     pub id: String,
-    /// `duplication_report`.
+    /// `duplication_report` or `clean_code_findings_<aspect>`.
     pub kind: String,
     /// Named source for a multi-source job; absent for a single-source job.
     #[serde(default, skip_serializing_if = "Option::is_none")]

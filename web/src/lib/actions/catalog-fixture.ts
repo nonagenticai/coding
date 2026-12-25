@@ -3692,7 +3692,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Clean-code analysis',
 			description:
-				'Run all five clean-code aspects (duplication, design, documentation, data_architecture, tests) in one analyze job; derive the consolidated coding.clean_code/1 summary from its analysis[].',
+				'Run all five clean-code aspects (duplication, design, documentation, data_architecture, tests) in one analyze job; the job result carries the canonical coding.clean_code/1 summary (bounded inline findings with true severity totals, complete lists by artifact) in result.clean_code.',
 			target: 'job',
 			binding: {
 				surface: 'job',
