@@ -1000,7 +1000,7 @@ pub async fn execute_sandbox(
 
 /// [`execute_sandbox`] with the tenant's resolved App and source allowlist supplied by the worker
 /// loop. No installation token is ever placed in the Pod.
-#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the sandbox handles.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
 async fn execute_sandbox_with_context(
     sandbox: &Sandbox,
     pool: &PgPool,
@@ -1053,6 +1053,28 @@ async fn execute_sandbox_with_context(
     if let Some(upload) = files_upload {
         spec["files_upload"] = upload;
     }
+    if spec_kind == JobKind::DevEnvBuild {
+        let base = api_url.ok_or_else(|| {
+            invalid_spec(format!(
+                "job {} is a dev_env_build but this worker has no API URL",
+                claim.id
+            ))
+        })?;
+        let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+        let token = store::mint_dev_env_build_token(pool, &claim.tenant_id, &claim.id, ttl)
+            .await
+            .map_err(app_to_job)?
+            .ok_or_else(|| {
+                invalid_spec(format!(
+                    "job {} has no row for a dev-env build upload token",
+                    claim.id
+                ))
+            })?;
+        spec["build_upload"] = json!({
+            "url": format!("{}/api/jobs/dev-env-build/upload", base.trim_end_matches('/')),
+            "token": token,
+        });
+    }
     if needs_report_artifact(spec_kind, &prepared.input) && sandbox.analyze_options_enabled() {
         let base = api_url.ok_or_else(|| {
             invalid_spec(format!(
@@ -1091,7 +1113,50 @@ async fn execute_sandbox_with_context(
             "sandbox: could not delete the runner pod"
         );
     }
+    if spec_kind == JobKind::DevEnvBuild {
+        settle_build_outcome(pool, &claim, &outcome).await;
+    }
     Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Reconcile the `dev_env_image_builds` row after a builder Pod reaches a terminal outcome.
+///
+/// A successful upload already recorded the completed row; this only marks rows that did not
+/// complete (builder failure, timeout, or a result with no accepted archive) as failed so
+/// `resolve`/`open` surface the typed build failure without waiting for an extra sweep.
+async fn settle_build_outcome(pool: &PgPool, claim: &JobClaim, outcome: &Result<Value, JobError>) {
+    let update = match outcome {
+        Ok(result) => {
+            let succeeded = result.get("status").and_then(Value::as_str) == Some("succeeded");
+            if succeeded {
+                crate::dev_env_build::mark_job_succeeded_without_archive(
+                    pool,
+                    &claim.tenant_id,
+                    &claim.id,
+                )
+                .await
+            } else {
+                let message = result
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|summary| !summary.trim().is_empty())
+                    .unwrap_or("builder job reported failure");
+                crate::dev_env_build::mark_job_failed(pool, &claim.tenant_id, &claim.id, message)
+                    .await
+            }
+        }
+        Err(error) => {
+            crate::dev_env_build::mark_job_failed(pool, &claim.tenant_id, &claim.id, &error.message)
+                .await
+        }
+    };
+    if let Err(error) = update {
+        tracing::warn!(
+            job_id = %claim.id,
+            error = %error,
+            "dev-env build state could not be updated after the builder job"
+        );
+    }
 }
 
 /// Whether this analyze job requests the complete duplication report artifact.
@@ -1359,7 +1424,8 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::GoNotEnabled
         | SandboxError::CNotEnabled
         | SandboxError::JavaNotEnabled
-        | SandboxError::CSharpNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::CSharpNotEnabled
+        | SandboxError::BuilderNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }
@@ -2222,6 +2288,7 @@ mod tests {
             JobKind::ParityBehaviour,
             JobKind::ParityPerf,
             JobKind::Contract,
+            JobKind::DevEnvBuild,
         ] {
             assert!(
                 !is_worker_side(kind),

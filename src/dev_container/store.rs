@@ -74,8 +74,10 @@ pub struct DevEnvRow {
     pub setup_state: String,
     /// Recorded setup command outcomes, when a start ran setup.
     pub setup_result: Option<Value>,
-    pub image: String,
-    pub image_digest: String,
+    /// Effective digest-pinned image; absent while a build is pending/building/failed.
+    pub image: Option<String>,
+    /// Effective image digest; absent while a build is pending/building/failed.
+    pub image_digest: Option<String>,
     pub state: String,
     pub pod_name: Option<String>,
     pub pod_namespace: Option<String>,
@@ -348,8 +350,8 @@ pub async fn set_starting(
     .bind(resolved.manifest_hash.as_deref())
     .bind(resolved.override_reason.as_deref())
     .bind(resolved.definition.clone())
-    .bind(&resolved.spec.image)
-    .bind(&resolved.spec.image_digest)
+    .bind(resolved.spec.image.as_deref())
+    .bind(resolved.spec.image_digest.as_deref())
     .bind(resource_profile)
     .execute(pool)
     .await

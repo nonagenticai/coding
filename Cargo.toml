@@ -22,6 +22,14 @@ path = "src/main.rs"
 name = "coding-runner"
 path = "src/bin/runner.rs"
 
+# The in-pod builder baked into `images/builder/Dockerfile` (`ENTRYPOINT`): reads
+# CODING_JOB_SPEC, fetches the bounded build context with its capability token, runs rootless
+# BuildKit, finalizes the OCI archive with the declared base digest, and uploads it with the
+# per-job build token. It never holds a registry, GitHub or tenant credential.
+[[bin]]
+name = "coding-builder"
+path = "src/bin/builder.rs"
+
 # Local stdio MCP adapter over the coding HTTP API (`docs/MCP.md`). It stores no repository
 # content or tokens; it keeps a small append-only journal for aliases, revisions and job ids.
 [[bin]]

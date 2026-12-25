@@ -30,10 +30,13 @@ use coding::workspace::{EditOp, Tree, TreeFile, sha256_hex};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db};
 
+#[path = "support/dev_env_builder.rs"]
+mod dev_env_builder;
 #[path = "support/dev_kube.rs"]
 mod dev_kube;
 #[path = "support/git_fake.rs"]
 mod git_fake;
+mod support;
 
 #[path = "support/tenant_seed.rs"]
 mod tenant_seed;
@@ -275,6 +278,7 @@ async fn dev_env_manifest_resolves_and_records_provenance() {
 // @verify=CC-U9-02
 #[tokio::test]
 async fn dev_env_containerfile_build_is_cached_by_content_digest() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
     let manifest = json!({
@@ -303,26 +307,35 @@ async fn dev_env_containerfile_build_is_cached_by_content_digest() {
     .await;
     assert_eq!(first.status(), StatusCode::OK);
     let first_body = body_json(first).await;
-    let digest = first_body["image_digest"]
-        .as_str()
-        .expect("image_digest")
-        .to_owned();
-    assert!(digest.starts_with("sha256:"), "{digest}");
-    assert_eq!(digest.len(), 7 + 64, "{digest}");
+    assert_eq!(first_body["build"]["state"], "pending");
+    assert!(
+        first_body.get("image").is_none(),
+        "an unbuilt spec never carries an image reference: {first_body}"
+    );
     assert_eq!(first_body["base_image"], IMAGE_A);
     assert_eq!(first_body["provenance"], "repository");
-    assert!(
-        first_body["image"]
-            .as_str()
-            .expect("image")
-            .ends_with(digest.as_str())
-    );
     let content_hash = first_body["build"]["content_hash"]
         .as_str()
         .expect("content_hash")
         .to_owned();
     assert_eq!(first_body["build"]["containerfile"], "Dockerfile");
     assert_eq!(first_body["build"]["context"], ".");
+
+    // Simulate the builder Pod upload + service push completing for this content.
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let image =
+        format!("registry.example.test:5000/coding-dev-env/{TENANT}/{content_hash}@{digest}");
+    coding::dev_env_build::record_completed(
+        &db.pool,
+        TENANT,
+        &content_hash,
+        IMAGE_A,
+        "Dockerfile",
+        &image,
+        &digest,
+    )
+    .await
+    .expect("record a completed build");
 
     let (builds, cached_digest): (i32, String) = sqlx::query_as(
         "SELECT builds, image_digest FROM dev_env_image_builds \
@@ -343,7 +356,9 @@ async fn dev_env_containerfile_build_is_cached_by_content_digest() {
     .await;
     assert_eq!(second.status(), StatusCode::OK);
     let second_body = body_json(second).await;
+    assert_eq!(second_body["image"], image.as_str());
     assert_eq!(second_body["image_digest"], digest.as_str());
+    assert_eq!(second_body["build"]["state"], "completed");
     assert_eq!(second_body["build"]["content_hash"], content_hash.as_str());
 
     let (builds_after, cache_rows): (i32, i64) = sqlx::query_as(
@@ -358,7 +373,8 @@ async fn dev_env_containerfile_build_is_cached_by_content_digest() {
     assert_eq!(builds_after, 1, "second resolution must not rebuild");
     assert_eq!(cache_rows, 1);
 
-    // Different Containerfile content is content-addressed to a different digest and cache row.
+    // Different Containerfile content is content-addressed to a different content hash and
+    // starts its own pending build row.
     let changed_containerfile = format!("FROM {IMAGE_A}\nRUN echo two\n");
     let (changed_workspace, changed_revision) = create_workspace(
         &db.pool,
@@ -375,10 +391,12 @@ async fn dev_env_containerfile_build_is_cached_by_content_digest() {
     .await;
     assert_eq!(changed.status(), StatusCode::OK);
     let changed_body = body_json(changed).await;
-    let changed_digest = changed_body["image_digest"]
+    let changed_hash = changed_body["build"]["content_hash"]
         .as_str()
-        .expect("changed digest");
-    assert_ne!(changed_digest, digest.as_str());
+        .expect("changed content hash");
+    assert_ne!(changed_hash, content_hash.as_str());
+    assert_eq!(changed_body["build"]["state"], "pending");
+    assert!(changed_body.get("image").is_none());
     assert_eq!(build_rows(&db.pool).await, 2);
 
     db.finish().await;
@@ -3762,4 +3780,705 @@ fn real_dev_image_tooling() {
         coding::dev_container::exec_plan::POSTGRES_DSN.contains(":5432")
             && coding::dev_container::exec_plan::REDIS_DSN.contains(":6379")
     );
+}
+// ─────────────────────────────────────────────────────────────────────────────
+// U16 — real Containerfile build (builder job → service validation/push → cached digest)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const U16_BUILDER_IMAGE: &str = "ghcr.io/example/coding-builder@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+const U16_REGISTRY_USER: &str = "registry";
+const U16_REGISTRY_PASSWORD: &str = "test-registry-password";
+
+fn configure_u16_env(registry_url: &str) {
+    // reason: the worker sandbox and the dev-env resolver read process env; CONTAINER_ENV_LOCK
+    // serialises the dev-env tests that mutate it.
+    unsafe {
+        std::env::set_var("CODING_BUILDER_IMAGE", U16_BUILDER_IMAGE);
+        std::env::set_var("CODING_DEV_ENV_REGISTRY_URL", registry_url);
+        std::env::set_var("CODING_DEV_ENV_REGISTRY_USERNAME", U16_REGISTRY_USER);
+        std::env::set_var("CODING_DEV_ENV_REGISTRY_PASSWORD", U16_REGISTRY_PASSWORD);
+        std::env::remove_var("CODING_DEV_ENV_REGISTRY_CA_PATH");
+        std::env::remove_var("CODING_DEV_ENV_REGISTRIES");
+        std::env::remove_var("CODING_DEV_ENV_IMAGE");
+        std::env::set_var("CODING_RUNS_NAMESPACE", "coding-runs");
+        std::env::set_var("CODING_RUNNER_IMAGE", KUBE_RUNNER_IMAGE);
+        std::env::set_var("CODING_RUNS_PULL_SECRET", "registry-pull-secret");
+        std::env::set_var("CODING_KATA_RUNTIME_CLASS", "coding-kata");
+        std::env::set_var("CODING_KATA_RUNTIME_CLASS_LARGE", "coding-kata-large");
+        std::env::set_var("SANDBOX_TOKEN", "test-token");
+        std::env::remove_var("SANDBOX_CA_PATH");
+    }
+}
+
+fn builder_sandbox(kube_url: &str) -> coding::sandbox::Sandbox {
+    let mut config = support::config(kube_url);
+    config.builder_image = Some(U16_BUILDER_IMAGE.to_owned());
+    coding::sandbox::Sandbox::new(config).expect("builder sandbox client")
+}
+
+async fn spawn_api(state: &AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind api");
+    let address = listener.local_addr().expect("api address");
+    let router = app(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{address}")
+}
+
+fn u16_manifest() -> String {
+    json!({
+        "image": IMAGE_A,
+        "build": {
+            "containerfile": "Dockerfile",
+            "context": "app",
+            "args": [{"name": "MODE", "value": "dev"}]
+        }
+    })
+    .to_string()
+}
+
+async fn u16_build_workspace(pool: &PgPool) -> (String, i64) {
+    let manifest = u16_manifest();
+    let containerfile = format!("FROM {IMAGE_A}\nCOPY hello.txt /hello.txt\n");
+    create_workspace(
+        pool,
+        &[
+            (MANIFEST_PATH, manifest.as_str()),
+            ("Dockerfile", containerfile.as_str()),
+            ("app/hello.txt", "hello world\n"),
+        ],
+    )
+    .await
+}
+
+async fn u16_claim_builder_job(pool: &PgPool) -> coding::store::JobClaim {
+    coding::store::claim_job(pool, "u16-test-worker", 120)
+        .await
+        .expect("claim query")
+        .expect("a queued builder job")
+}
+
+async fn u16_execute_claimed_job(
+    pool: &PgPool,
+    sandbox: &coding::sandbox::Sandbox,
+    api_url: Option<&str>,
+    claim: coding::store::JobClaim,
+) -> Result<Value, coding::domain::JobError> {
+    let outcome =
+        coding::worker::execute_sandbox(sandbox, pool, api_url, None, claim.clone()).await;
+    match &outcome {
+        Ok(result) => {
+            coding::store::complete_job(pool, &claim.lease_owner, &claim.id, result)
+                .await
+                .expect("complete job");
+        }
+        Err(error) => {
+            coding::store::fail_job(pool, &claim.lease_owner, &claim.id, error)
+                .await
+                .expect("fail job");
+        }
+    }
+    outcome
+}
+
+async fn u16_build_jobs(pool: &PgPool) -> i64 {
+    let row: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'dev_env_build'")
+            .bind(TENANT)
+            .fetch_one(pool)
+            .await
+            .expect("count build jobs");
+    row.0
+}
+
+async fn u16_build_row(
+    pool: &PgPool,
+    content_hash: &str,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT state, image, image_digest, last_error FROM dev_env_image_builds \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(content_hash)
+    .fetch_one(pool)
+    .await
+    .expect("build row")
+}
+
+// @verify=CC-U16-01
+#[tokio::test]
+async fn builder_job_produces_oci_archive_without_credentials() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+
+    let resolved = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved_body = body_json(resolved).await;
+    assert_eq!(resolved_body["build"]["state"], "pending");
+    assert!(resolved_body.get("image").is_none());
+    let content_hash = resolved_body["build"]["content_hash"]
+        .as_str()
+        .expect("content hash")
+        .to_owned();
+
+    let (kube, kube_url) =
+        dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Success).await;
+    let sandbox = builder_sandbox(&kube_url);
+    let api_url = spawn_api(&state).await;
+    let claim = u16_claim_builder_job(&db.pool).await;
+    assert_eq!(claim.kind, coding::domain::JobKind::DevEnvBuild);
+    let result = u16_execute_claimed_job(&db.pool, &sandbox, Some(&api_url), claim)
+        .await
+        .expect("builder job succeeds");
+    assert_eq!(result["status"], "succeeded");
+    assert!(
+        kube.wait_terminal(std::time::Duration::from_secs(5)).await,
+        "simulated builder reached a terminal phase"
+    );
+    let simulation = kube.simulation().expect("simulated builder ran");
+    assert_eq!(
+        simulation.upload_status, 200,
+        "upload body: {}",
+        simulation.upload_body
+    );
+
+    // Pod spec: digest-pinned published builder image, Restricted-PSS security, no credential.
+    let manifest = kube.manifest().expect("builder Pod manifest");
+    let spec = &manifest["spec"];
+    let container = &spec["containers"][0];
+    assert_eq!(container["name"], "builder");
+    assert_eq!(container["image"], U16_BUILDER_IMAGE);
+    assert_eq!(spec["automountServiceAccountToken"], false);
+    assert_eq!(spec["securityContext"]["runAsNonRoot"], true);
+    assert_eq!(spec["securityContext"]["runAsUser"], 65532);
+    assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    assert_eq!(
+        container["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
+    assert_eq!(
+        container["securityContext"]["capabilities"]["drop"],
+        json!(["ALL"])
+    );
+    assert!(
+        spec.get("imagePullSecrets").is_none(),
+        "builder Pod must carry no pull secret: {manifest}"
+    );
+    let manifest_text = manifest.to_string();
+    for forbidden in [
+        U16_REGISTRY_PASSWORD,
+        "imagePullSecrets",
+        "secretKeyRef",
+        "registry-pull-secret",
+        "SCCACHE",
+        "ghs_",
+        "x-access-token",
+        "-----BEGIN",
+    ] {
+        assert!(
+            !manifest_text.contains(forbidden),
+            "builder Pod manifest carries forbidden credential marker {forbidden}"
+        );
+    }
+    let env = container["env"].as_array().expect("container env");
+    assert_eq!(
+        env.len(),
+        1,
+        "builder Pod env only carries CODING_JOB_SPEC: {env:?}"
+    );
+    assert_eq!(env[0]["name"], "CODING_JOB_SPEC");
+    let job_spec: Value =
+        serde_json::from_str(env[0]["value"].as_str().expect("job spec")).expect("spec JSON");
+    assert_eq!(job_spec["kind"], "dev_env_build");
+    assert_eq!(
+        job_spec["input"]["dev_env_build"]["content_hash"],
+        content_hash.as_str()
+    );
+    assert_eq!(job_spec["input"]["dev_env_build"]["base_image"], IMAGE_A);
+    assert_eq!(job_spec["input"]["source"]["kind"], "upload");
+    assert!(
+        job_spec["input"]["source"]["url"]
+            .as_str()
+            .is_some_and(|url| url.contains("/api/sources/"))
+    );
+    assert!(
+        job_spec["build_upload"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/api/jobs/dev-env-build/upload"))
+    );
+    assert!(!job_spec.to_string().contains(U16_REGISTRY_PASSWORD));
+    assert!(!job_spec.to_string().contains(&registry_url));
+
+    // Produced OCI archive: bounded, base-digest annotated, layers carry the added file.
+    assert!(
+        simulation
+            .source_files
+            .iter()
+            .any(|path| path == "Containerfile")
+    );
+    assert!(
+        simulation
+            .source_files
+            .iter()
+            .any(|path| path == "context/hello.txt")
+    );
+    assert!(simulation.archive.len() <= coding::dev_env_build::MAX_OCI_ARCHIVE_BYTES);
+    let parsed = coding::dev_env_build::parse_oci_archive(&simulation.archive, Some(DIGEST_A))
+        .expect("valid OCI archive");
+    assert!(parsed.layers.len() <= coding::dev_env_build::MAX_OCI_LAYERS);
+    assert_eq!(
+        parsed.manifest["annotations"][coding::dev_env_build::BASE_DIGEST_ANNOTATION],
+        DIGEST_A
+    );
+    assert_eq!(
+        parsed.config["config"]["Labels"][coding::dev_env_build::BASE_DIGEST_ANNOTATION],
+        DIGEST_A
+    );
+    assert_eq!(parsed.layers.len(), 1);
+    let layer_tar = parsed.layers[0].data.clone();
+    let mut archive = tar::Archive::new(std::io::Cursor::new(layer_tar));
+    let mut found = false;
+    for entry in archive.entries().expect("layer entries") {
+        let mut entry = entry.expect("layer entry");
+        if entry.path().expect("entry path").to_string_lossy() == "hello.txt" {
+            let mut content = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut content).expect("layer file");
+            assert_eq!(content, "hello world\n");
+            found = true;
+        }
+    }
+    assert!(found, "layer must carry the added file");
+
+    // Completed build row records the registry digest, not a content-hash fabrication.
+    let upload_response: Value =
+        serde_json::from_str(&simulation.upload_body).expect("upload JSON");
+    assert_eq!(upload_response["content_hash"], content_hash.as_str());
+    let image = upload_response["image"].as_str().expect("image");
+    assert!(image.contains(&format!("/coding-dev-env/{TENANT}/{content_hash}@sha256:")));
+    assert_eq!(
+        upload_response["image_digest"],
+        upload_response["manifest_digest"]
+    );
+    let (state_col, row_image, row_digest, row_error) =
+        u16_build_row(&db.pool, &content_hash).await;
+    assert_eq!(state_col, "completed");
+    assert_eq!(row_image.as_deref(), Some(image));
+    assert_eq!(
+        row_digest.as_deref(),
+        upload_response["image_digest"].as_str()
+    );
+    assert!(row_error.is_none());
+    assert!(
+        !kube.deleted().is_empty(),
+        "builder Pod is deleted after the job"
+    );
+    let _ = registry;
+    db.finish().await;
+}
+
+// @verify=CC-U16-02
+#[tokio::test]
+async fn build_pushed_under_tenant_path_and_cached() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let registry_host = registry_url.trim_start_matches("http://").to_owned();
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let resolved = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved_body = body_json(resolved).await;
+    let content_hash = resolved_body["build"]["content_hash"]
+        .as_str()
+        .expect("content hash")
+        .to_owned();
+    assert_eq!(u16_build_jobs(&db.pool).await, 1);
+
+    let (kube, kube_url) =
+        dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Success).await;
+    let sandbox = builder_sandbox(&kube_url);
+    let api_url = spawn_api(&state).await;
+    let claim = u16_claim_builder_job(&db.pool).await;
+    let result = u16_execute_claimed_job(&db.pool, &sandbox, Some(&api_url), claim)
+        .await
+        .expect("builder job succeeds");
+    assert_eq!(result["status"], "succeeded");
+    let simulation = kube.simulation().expect("simulated builder");
+    assert_eq!(
+        simulation.upload_status, 200,
+        "upload body: {}",
+        simulation.upload_body
+    );
+    let upload: Value = serde_json::from_str(&simulation.upload_body).expect("upload JSON");
+    let image = upload["image"].as_str().expect("image").to_owned();
+    let image_digest = upload["image_digest"].as_str().expect("digest").to_owned();
+    let repository = format!("coding-dev-env/{TENANT}/{content_hash}");
+    assert_eq!(
+        image,
+        format!("{registry_host}/{repository}@{image_digest}")
+    );
+    assert_eq!(upload["manifest_digest"], image_digest.as_str());
+
+    // The registry holds the manifest and every blob at the tenant-scoped path.
+    let (media_type, manifest_bytes) = registry
+        .manifest(&repository, &image_digest)
+        .expect("pushed manifest");
+    assert!(media_type.contains("manifest"));
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("manifest JSON");
+    let config_digest = manifest["config"]["digest"]
+        .as_str()
+        .expect("config digest");
+    assert!(
+        registry.blob(&repository, config_digest).is_some(),
+        "config blob stored"
+    );
+    for layer in manifest["layers"].as_array().expect("layers") {
+        let digest = layer["digest"].as_str().expect("layer digest");
+        assert!(
+            registry.blob(&repository, digest).is_some(),
+            "layer blob stored"
+        );
+    }
+    assert!(
+        registry.requests().iter().all(|request| request.authorized),
+        "every push request used the service credential"
+    );
+    assert!(
+        registry
+            .requests()
+            .iter()
+            .any(|request| request.path.contains(&repository)),
+        "push path is tenant-scoped"
+    );
+    // Pullable through the Registry v2 HTTP API with the service credential.
+    let client = reqwest::Client::new();
+    let pull = client
+        .get(format!(
+            "{registry_url}/v2/{repository}/manifests/{image_digest}"
+        ))
+        .basic_auth(U16_REGISTRY_USER, Some(U16_REGISTRY_PASSWORD))
+        .send()
+        .await
+        .expect("pull manifest");
+    assert_eq!(pull.status().as_u16(), 200);
+    assert_eq!(
+        pull.headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok()),
+        Some(image_digest.as_str())
+    );
+    let _ = pull.bytes().await.expect("manifest body");
+
+    // A second resolve with the same content hits the cache: same digest, no second build job.
+    let requests_before = registry.requests().len();
+    let second = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = body_json(second).await;
+    assert_eq!(second_body["image"], image.as_str());
+    assert_eq!(second_body["image_digest"], image_digest.as_str());
+    assert_eq!(second_body["build"]["state"], "completed");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "cache hit must not enqueue another build"
+    );
+    assert_eq!(
+        registry.requests().len(),
+        requests_before,
+        "cache hit must not push again"
+    );
+    let (builds,): (i32,) = sqlx::query_as(
+        "SELECT builds FROM dev_env_image_builds WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .fetch_one(&db.pool)
+    .await
+    .expect("build row counters");
+    assert_eq!(builds, 1);
+    db.finish().await;
+}
+
+// @verify=CC-U16-03
+#[tokio::test]
+async fn build_spec_never_yields_fabricated_digest() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let registry_host = registry_url.trim_start_matches("http://").to_owned();
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+
+    let resolved = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved_body = body_json(resolved).await;
+    let content_hash = resolved_body["build"]["content_hash"]
+        .as_str()
+        .expect("content hash")
+        .to_owned();
+    assert_eq!(resolved_body["build"]["state"], "pending");
+    assert!(
+        resolved_body.get("image").is_none(),
+        "resolve must not return a fabricated image: {resolved_body}"
+    );
+    assert!(
+        resolved_body.get("image_digest").is_none(),
+        "resolve must not return a fabricated digest: {resolved_body}"
+    );
+    let fabricated = format!("sha256:{content_hash}");
+    assert_ne!(resolved_body["image_digest"], json!(fabricated.as_str()));
+    assert!(
+        !resolved_body.to_string().contains(&fabricated),
+        "no fabricated content-hash digest anywhere: {resolved_body}"
+    );
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "resolve enqueues exactly one builder job"
+    );
+
+    // Opening while queued reports the build in progress and creates no container Pod.
+    let opened = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let opened_body = body_json(opened).await;
+    assert_eq!(opened_body["state"], "building", "{opened_body}");
+    assert_eq!(opened_body["build_state"], "pending");
+    assert!(opened_body.get("image").is_none());
+    assert!(opened_body.get("image_digest").is_none());
+
+    // A builder that fails surfaces the typed build failure from open.
+    let (kube, kube_url) = dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Fail(
+        "buildkit failed: synthetic builder error".to_owned(),
+    ))
+    .await;
+    let sandbox = builder_sandbox(&kube_url);
+    let claim = u16_claim_builder_job(&db.pool).await;
+    let failure = u16_execute_claimed_job(&db.pool, &sandbox, Some("http://127.0.0.1:9"), claim)
+        .await
+        .expect_err("a failed builder pod fails the job");
+    assert_eq!(failure.code, "runner_failed");
+    let (state_col, row_image, row_digest, row_error) =
+        u16_build_row(&db.pool, &content_hash).await;
+    assert_eq!(state_col, "failed");
+    assert!(row_image.is_none());
+    assert!(row_digest.is_none());
+    assert!(row_error.is_some());
+
+    let failed_open = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(failed_open.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let failed_body = body_json(failed_open).await;
+    assert_eq!(error_code(&failed_body), "dev_env_build_failed");
+    assert_eq!(
+        failed_body["error"]["details"]["content_hash"],
+        content_hash.as_str()
+    );
+    assert_eq!(
+        kube.created_count(),
+        1,
+        "open created no dev-container Pod after the build failed"
+    );
+    let resolved_again = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved_again.status(), StatusCode::OK);
+    let resolved_again_body = body_json(resolved_again).await;
+    assert_eq!(resolved_again_body["build"]["state"], "failed");
+    assert!(resolved_again_body.get("image").is_none());
+    assert!(
+        resolved_again_body["build"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "a failed build is not re-enqueued for the same content"
+    );
+
+    // An image tag resolves to a digest once at resolve time via the service credential.
+    let tag_digest = format!("sha256:{}", "22".repeat(32));
+    registry.set_tag("example/dev", "tag", &tag_digest);
+    let tag_manifest = json!({"image": format!("{registry_host}/example/dev:tag")}).to_string();
+    let (tag_workspace, tag_revision) =
+        create_workspace(&db.pool, &[(MANIFEST_PATH, tag_manifest.as_str())]).await;
+    let tag_resolved = resolve(
+        &state,
+        json!({"workspace_id": tag_workspace, "revision": tag_revision}),
+    )
+    .await;
+    assert_eq!(tag_resolved.status(), StatusCode::OK);
+    let tag_body = body_json(tag_resolved).await;
+    assert_eq!(
+        tag_body["image"],
+        format!("{registry_host}/example/dev@{tag_digest}").as_str()
+    );
+    assert_eq!(tag_body["image_digest"], tag_digest.as_str());
+    assert_eq!(registry.count("HEAD", "/v2/example/dev/manifests/tag"), 1);
+    assert!(
+        registry
+            .requests()
+            .iter()
+            .filter(|request| request.path.contains("/v2/example/dev/manifests/tag"))
+            .all(|request| request.authorized)
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U16-04
+#[test]
+fn builder_deployment_prerequisites() {
+    let workflow = include_str!("../.github/workflows/builder-image.yml");
+    for needle in [
+        "images/builder/Dockerfile",
+        "ghcr.io/${{ github.repository }}-builder",
+        "docker buildx build",
+        "docker push",
+        "RepoDigests",
+        "sha256",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "builder workflow must contain {needle:?}"
+        );
+    }
+    let dockerfile = include_str!("../images/builder/Dockerfile");
+    for needle in [
+        "BUILDKIT_VERSION",
+        "BUILDKIT_SHA256",
+        "moby/buildkit:v${BUILDKIT_VERSION}-rootless@sha256:${BUILDKIT_SHA256}",
+        "rootlesskit",
+        "coding-builder --version",
+        "USER 65532:65532",
+        "ENTRYPOINT [\"/usr/local/bin/coding-builder\"]",
+        "read-only",
+    ] {
+        assert!(
+            dockerfile.contains(needle),
+            "builder Dockerfile must contain {needle:?}"
+        );
+    }
+    let prerequisites = include_str!("../deploy/dev-env-builder-prerequisites.yaml");
+    for needle in [
+        "coding-dev-env-registry-egress",
+        "namespace: coding",
+        "203.0.113.10/32",
+        "port: 5000",
+        "coding-runs-dev-env-builder-egress",
+        "internal-ca",
+        "/etc/coding-ca/ca.crt",
+        "coding-dev-env-registry",
+        "CODING_DEV_ENV_REGISTRY_URL",
+        "CODING_DEV_ENV_REGISTRY_USERNAME",
+        "CODING_DEV_ENV_REGISTRY_PASSWORD",
+        "CODING_DEV_ENV_REGISTRY_CA_PATH",
+        "CODING_BUILDER_IMAGE",
+        "mounted ONLY in the coding and coding-worker containers",
+    ] {
+        assert!(
+            prerequisites.contains(needle),
+            "deployment prerequisites must record {needle:?}"
+        );
+    }
+
+    // The worker refuses a tag-only builder image and emits a builder Pod with no credential.
+    let env_pairs = [
+        ("CODING_RUNS_NAMESPACE", "coding-runs"),
+        ("CODING_RUNNER_IMAGE", KUBE_RUNNER_IMAGE),
+        ("SANDBOX_API_URL", "http://127.0.0.1:1"),
+        ("SANDBOX_TOKEN", "test-token"),
+    ];
+    let tag_only = coding::sandbox::SandboxConfig::from_lookup(
+        |key| {
+            if key == "CODING_BUILDER_IMAGE" {
+                Some("ghcr.io/nonagenticai/coding-builder:latest".to_owned())
+            } else {
+                env_pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        },
+        |_| None,
+    );
+    assert!(matches!(
+        tag_only,
+        Err(coding::sandbox::SandboxError::Invalid {
+            name: "CODING_BUILDER_IMAGE",
+            ..
+        })
+    ));
+    let config = coding::sandbox::SandboxConfig::from_lookup(
+        |key| {
+            if key == "CODING_BUILDER_IMAGE" {
+                Some(U16_BUILDER_IMAGE.to_owned())
+            } else {
+                env_pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        },
+        |_| None,
+    )
+    .expect("valid builder sandbox config");
+    assert_eq!(config.builder_image.as_deref(), Some(U16_BUILDER_IMAGE));
+    let sandbox = coding::sandbox::Sandbox::new(config).expect("sandbox client");
+    let manifest = sandbox
+        .pod_manifest(
+            "job-builder",
+            "tenant-a",
+            coding::domain::JobKind::DevEnvBuild,
+            &json!({"kind": "dev_env_build"}),
+        )
+        .expect("builder manifest");
+    assert_eq!(
+        manifest["spec"]["containers"][0]["image"],
+        U16_BUILDER_IMAGE
+    );
+    assert_eq!(manifest["spec"]["containers"][0]["name"], "builder");
+    assert!(manifest["spec"].get("imagePullSecrets").is_none());
+    assert_eq!(manifest["spec"]["automountServiceAccountToken"], false);
+    assert!(!manifest.to_string().contains("secretKeyRef"));
+    assert!(!manifest.to_string().contains("SCCACHE"));
 }

@@ -751,7 +751,9 @@ mod tests {
     use crate::domain::{AnalyzeFamily, GithubOperation, JobKind};
 
     /// Job kinds whose Wave 1 implementation and catalog entry have not landed yet.
-    const PENDING_JOB_KINDS: &[JobKind] = &[];
+    /// `dev_env_build` is an internal kind enqueued by dev-env resolution; it is intentionally
+    /// absent from the public action catalog.
+    const PENDING_JOB_KINDS: &[JobKind] = &[JobKind::DevEnvBuild];
 
     #[test]
     fn every_accepted_job_kind_has_a_catalog_entry() {
@@ -1132,6 +1134,7 @@ mod tests {
             JobKind::CiWait => 31,
             JobKind::Hunt => 32,
             JobKind::ClosureAudit => 33,
+            JobKind::DevEnvBuild => 34,
         }
     }
 
@@ -1172,6 +1175,7 @@ mod tests {
             JobKind::CiWait,
             JobKind::Hunt,
             JobKind::ClosureAudit,
+            JobKind::DevEnvBuild,
         ] {
             let _ = exhaustive_job_kind(candidate);
             if !kinds.contains(&candidate) {

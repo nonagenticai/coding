@@ -1,0 +1,75 @@
+# Dev-env Containerfile builder deployment prerequisites (U16, coding#234).
+#
+# This file records the deployment-side changes the live builder and the service-side registry
+# push require. The private gitops lane applies them alongside the coding Deployment with the
+# real host address, CA ConfigMap and SOPS-encrypted credential; this public copy carries
+# placeholders (TEST-NET-3 for the registry IP, `<deployment-registry-host>` for its name).
+#
+#   * `coding` namespace egress to the deployment registry (`<deployment-registry-host>:5000`,
+#     placeholder `203.0.113.10/32`): the namespace policy's 0.0.0.0/0 rule excludes the tailnet
+#     range used by the registry host, so the service-side push (and image-tag resolution) is
+#     REJECTED without this additive pod-scoped NetworkPolicy.
+#   * `coding-runs` namespace egress to the same registry host/port: a builder Pod may pull an
+#     allowlisted base image that lives in the deployment registry.
+#   * The existing `internal-ca` ConfigMap (key `ca.crt`) mounted at `/etc/coding-ca/ca.crt`
+#     in the `coding` and `coding-worker` containers, pointed at by
+#     `CODING_DEV_ENV_REGISTRY_CA_PATH=/etc/coding-ca/ca.crt` (the registry serves HTTPS with a
+#     self-signed CA).
+#   * The push credential Secret `coding-dev-env-registry` (keys `username`, `password`; SOPS
+#     encrypted in gitops) referenced ONLY by the `coding` and `coding-worker` containers as
+#     `CODING_DEV_ENV_REGISTRY_USERNAME` / `CODING_DEV_ENV_REGISTRY_PASSWORD`. It is never
+#     placed in any coding-runs Pod spec.
+#   * `CODING_BUILDER_IMAGE=ghcr.io/nonagenticai/coding-builder:latest@sha256:<digest>` with the
+#     digest published by `.github/workflows/builder-image.yml`; `Sandbox::from_env` refuses a
+#     tag-only value.
+#   * `CODING_DEV_ENV_REGISTRY_URL=https://<deployment-registry-host>:5000` (required by the
+#     service; never defaulted in source).
+#
+# Nothing in this file is mounted into a builder Pod: the builder Pod carries no registry,
+# GitHub or tenant credential.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coding-dev-env-registry-egress
+  namespace: coding
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 5000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coding-runs-dev-env-builder-egress
+  namespace: coding-runs
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 5000
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coding-dev-env-builder-prerequisites
+  namespace: coding
+data:
+  CODING_BUILDER_IMAGE: "ghcr.io/nonagenticai/coding-builder:latest@sha256:<digest from builder-image.yml>"
+  CODING_DEV_ENV_REGISTRY_URL: "https://<deployment-registry-host>:5000"
+  CODING_DEV_ENV_REGISTRY_CA_PATH: "/etc/coding-ca/ca.crt"
+  CODING_DEV_ENV_REGISTRY_CA_CONFIGMAP: "internal-ca"
+  CODING_DEV_ENV_REGISTRY_USERNAME: "secretKeyRef coding-dev-env-registry/username (mounted ONLY in the coding and coding-worker containers)"
+  CODING_DEV_ENV_REGISTRY_PASSWORD: "secretKeyRef coding-dev-env-registry/password (mounted ONLY in the coding and coding-worker containers)"
+  CODING_DEV_ENV_PUSH_CREDENTIAL_SECRET: "coding-dev-env-registry"
+  REGISTRY_HOST: "203.0.113.10/32:5000 (placeholder for the deployment registry host)"
