@@ -52,6 +52,269 @@ pub struct MirrorData {
     pub size_bytes: u64,
 }
 
+/// One real git object fetched from the base repository (from a packfile).
+#[derive(Debug, Clone)]
+pub struct HistoryObject {
+    /// Git object kind: `commit`, `tree`, `blob` or `tag`.
+    pub kind: &'static str,
+    /// Canonical git object SHA-1 (40 lowercase hex).
+    pub sha: String,
+    /// Raw object payload (without the `kind length\0` header).
+    pub data: Vec<u8>,
+}
+
+/// One workspace commit materialised as a real git commit in the checkout.
+#[derive(Debug, Clone)]
+pub struct CheckoutCommit {
+    /// Workspace commit id as recorded in the workspace git graph.
+    pub commit_id: String,
+    /// Workspace tree snapshot the commit records.
+    pub tree: Tree,
+    /// Declared parent commit ids (workspace commits or a base/external SHA).
+    pub parents: Vec<String>,
+    /// Commit message as composed (trailers included, without a forced trailing newline).
+    pub message: String,
+    /// Author label (`Name <email>` or a bare name).
+    pub author: Option<String>,
+    /// Committer label (`Name <email>` or a bare name).
+    pub committer: Option<String>,
+    /// Commit timestamp (Unix seconds, UTC).
+    pub timestamp: i64,
+}
+
+/// A commit object built deterministically from its git fields.
+#[derive(Debug, Clone)]
+pub struct BuiltCommit {
+    /// Canonical git commit SHA-1.
+    pub sha: String,
+    /// Raw commit object payload.
+    pub body: String,
+    /// Author name parsed from the author label.
+    pub author_name: String,
+    /// Author email parsed from the author label.
+    pub author_email: String,
+    /// Committer name parsed from the committer label.
+    pub committer_name: String,
+    /// Committer email parsed from the committer label.
+    pub committer_email: String,
+    /// Commit message in its canonical trailing-newline form.
+    pub message: String,
+}
+
+/// Parse a commit person label into `(name, email)`.
+///
+/// `Name <email>` keeps both halves; a bare label becomes the name with `default_email`; an
+/// absent or blank label yields the defaults.
+#[must_use]
+pub fn parse_identity(
+    label: Option<&str>,
+    default_name: &str,
+    default_email: &str,
+) -> (String, String) {
+    let Some(raw) = label.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (default_name.to_owned(), default_email.to_owned());
+    };
+    if let Some(open) = raw.find('<')
+        && let Some(close_rel) = raw[open + 1..].find('>')
+    {
+        let name = raw[..open].trim();
+        let email = raw[open + 1..open + 1 + close_rel].trim();
+        return (
+            if name.is_empty() {
+                default_name.to_owned()
+            } else {
+                name.to_owned()
+            },
+            if email.is_empty() {
+                default_email.to_owned()
+            } else {
+                email.to_owned()
+            },
+        );
+    }
+    (raw.to_owned(), default_email.to_owned())
+}
+
+/// Canonical commit message bytes: exactly one trailing newline.
+#[must_use]
+pub fn normalize_commit_message(message: &str) -> String {
+    if message.ends_with('\n') {
+        message.to_owned()
+    } else {
+        format!("{message}\n")
+    }
+}
+
+/// Build the canonical git commit object for one commit's git fields.
+///
+/// The author and committer share `timestamp` with a `+0000` zone, matching the ISO-8601 UTC
+/// date sent to GitHub when the same commit is created remotely.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when the tree or a parent is not a 40-hex object id.
+pub fn build_commit(
+    tree_sha: &str,
+    parents: &[String],
+    message: &str,
+    author: Option<&str>,
+    committer: Option<&str>,
+    timestamp: i64,
+) -> Result<BuiltCommit, AppError> {
+    decode_sha(tree_sha)?;
+    for parent in parents {
+        decode_sha(parent)?;
+    }
+    let (author_name, author_email) = parse_identity(author, GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL);
+    let (committer_name, committer_email) =
+        parse_identity(committer.or(author), GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL);
+    let normalized = normalize_commit_message(message);
+    let mut body = format!("tree {tree_sha}\n");
+    for parent in parents {
+        let _ = writeln!(body, "parent {parent}");
+    }
+    let _ = writeln!(
+        body,
+        "author {author_name} <{author_email}> {timestamp} +0000"
+    );
+    let _ = writeln!(
+        body,
+        "committer {committer_name} <{committer_email}> {timestamp} +0000"
+    );
+    body.push('\n');
+    body.push_str(&normalized);
+    let sha = object_sha_hex("commit", body.as_bytes());
+    Ok(BuiltCommit {
+        sha,
+        body,
+        author_name,
+        author_email,
+        committer_name,
+        committer_email,
+        message: normalized,
+    })
+}
+
+/// Canonical git object SHA-1 string for `kind` and raw payload.
+#[must_use]
+pub fn object_sha_hex(kind: &str, data: &[u8]) -> String {
+    let header = format!("{kind} {}\0", data.len());
+    let mut raw = Vec::with_capacity(header.len() + data.len());
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(data);
+    hex(&Sha1::digest(&raw))
+}
+
+/// One flat workspace tree entry: `(path, git mode, blob SHA-1)`.
+pub type GitTreeFile = (String, &'static str, String);
+
+/// The root tree SHA-1 and flat `(path, mode, blob sha)` entries of a workspace tree.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when an object cannot be written.
+pub fn git_tree_entries(tree: &Tree) -> Result<(String, Vec<GitTreeFile>), AppError> {
+    let mut objects = Objects::default();
+    let root = objects.write_tree(tree)?;
+    let files = tree
+        .iter()
+        .map(|(path, file)| {
+            let mode = if file.symlink {
+                "120000"
+            } else if file.executable {
+                "100755"
+            } else {
+                "100644"
+            };
+            (path.clone(), mode, hex(&blob_sha(&file.data)))
+        })
+        .collect();
+    Ok((root, files))
+}
+
+/// The canonical git tree SHA-1 of a workspace tree.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when an object cannot be written.
+pub fn workspace_tree_sha(tree: &Tree) -> Result<String, AppError> {
+    Ok(git_tree_entries(tree)?.0)
+}
+
+/// Build the bounded bare mirror from real fetched git objects.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when an object's SHA does not match its payload or zlib packing
+/// fails, and `workspace_too_large` when the archive exceeds the shared workspace caps.
+pub fn build_mirror_from_history(
+    branch: &str,
+    base_commit: &str,
+    tree_sha: &str,
+    objects: &[HistoryObject],
+    shallow: &[String],
+) -> Result<MirrorData, AppError> {
+    decode_sha(base_commit)?;
+    decode_sha(tree_sha)?;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "HEAD".to_owned(),
+        format!("ref: refs/heads/{branch}\n").into_bytes(),
+    );
+    files.insert(
+        "config".to_owned(),
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n".to_vec(),
+    );
+    files.insert(
+        format!("refs/heads/{branch}"),
+        format!("{base_commit}\n").into_bytes(),
+    );
+    if !shallow.is_empty() {
+        let mut text = String::new();
+        for sha in shallow {
+            decode_sha(sha)?;
+            let _ = writeln!(text, "{sha}");
+        }
+        files.insert("shallow".to_owned(), text.into_bytes());
+    }
+    for object in objects {
+        decode_sha(&object.sha)?;
+        let header = format!("{} {}\0", object.kind, object.data.len());
+        let mut raw = Vec::with_capacity(header.len() + object.data.len());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(&object.data);
+        let computed = hex(&Sha1::digest(&raw));
+        if computed != object.sha {
+            return Err(AppError::Unavailable(format!(
+                "fetched git {} object {} hashes to {}",
+                object.kind, object.sha, computed
+            )));
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        encoder
+            .write_all(&raw)
+            .map_err(|error| AppError::Unavailable(format!("git object compression: {error}")))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|error| AppError::Unavailable(format!("git object compression: {error}")))?;
+        files.insert(
+            format!("objects/{}/{}", &object.sha[..2], &object.sha[2..]),
+            compressed,
+        );
+    }
+    let archive = pack_files(&files)?;
+    let entries = files.len();
+    let size_bytes = u64::try_from(archive.len()).unwrap_or(u64::MAX);
+    Ok(MirrorData {
+        branch: branch.to_owned(),
+        base_commit: base_commit.to_owned(),
+        tree_sha: tree_sha.to_owned(),
+        archive,
+        entries,
+        size_bytes,
+    })
+}
+
 /// Build the bounded bare mirror for one base tree.
 ///
 /// # Errors
@@ -100,9 +363,10 @@ pub fn build_mirror(
 /// Materialise the full checkout archive for one workspace tree on top of the mirror.
 ///
 /// The archive holds the working tree, `.git/HEAD`, `.git/config` (remote `origin` pointing at
-/// the embedded mirror), the local branch at the workspace commit, `origin/<branch>` at the
-/// base commit, every git object, the mirror itself under `.git/mirror.git/`, and a valid
-/// index v2 matching the working tree.
+/// the embedded mirror), the local branch at the workspace head commit (the real workspace
+/// commit chain when one exists, else the base commit or a synthetic workspace-revision commit),
+/// `origin/<branch>` at the base commit, every git object, the mirror itself under
+/// `.git/mirror.git/`, and a valid index v2 matching the working tree.
 ///
 /// # Errors
 ///
@@ -112,6 +376,7 @@ pub fn build_mirror(
 pub fn build_checkout_archive(
     mirror: &MirrorData,
     workspace_tree: &Tree,
+    commits: &[CheckoutCommit],
     revision: i64,
     timestamp: u64,
 ) -> Result<Vec<u8>, AppError> {
@@ -119,16 +384,49 @@ pub fn build_checkout_archive(
     let mut objects = Objects::default();
     let base_tree_sha = mirror.tree_sha.clone();
     let head_tree_sha = objects.write_tree(workspace_tree)?;
-    let head_commit = if head_tree_sha == base_tree_sha {
-        mirror.base_commit.clone()
+    let head_commit = if commits.is_empty() {
+        if head_tree_sha == base_tree_sha {
+            mirror.base_commit.clone()
+        } else {
+            let message = format!("{WORKSPACE_COMMIT_PREFIX} {revision}\n");
+            objects.write_commit(
+                &head_tree_sha,
+                Some(&mirror.base_commit),
+                &message,
+                timestamp,
+            )?
+        }
     } else {
-        let message = format!("{WORKSPACE_COMMIT_PREFIX} {revision}\n");
-        objects.write_commit(
-            &head_tree_sha,
-            Some(&mirror.base_commit),
-            &message,
-            timestamp,
-        )?
+        let mut mapping: BTreeMap<String, String> = BTreeMap::new();
+        let mut head = String::new();
+        for commit in commits {
+            let tree_sha = objects.write_tree(&commit.tree)?;
+            let parents: Vec<String> = commit
+                .parents
+                .iter()
+                .map(|parent| {
+                    mapping
+                        .get(parent)
+                        .cloned()
+                        .unwrap_or_else(|| parent.clone())
+                })
+                .filter(|parent| {
+                    parent.len() == 40 && parent.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .collect();
+            let built = build_commit(
+                &tree_sha,
+                &parents,
+                &commit.message,
+                commit.author.as_deref(),
+                commit.committer.as_deref(),
+                commit.timestamp,
+            )?;
+            let sha = objects.put("commit", built.body.as_bytes())?;
+            mapping.insert(commit.commit_id.clone(), sha.clone());
+            head = sha;
+        }
+        head
     };
 
     let mut files: BTreeMap<String, PackFile> = BTreeMap::new();
@@ -175,6 +473,9 @@ pub fn build_checkout_archive(
     for (path, data) in &mirror_files {
         if path.starts_with("objects/") {
             insert_bytes(&mut files, &format!(".git/{path}"), data.clone());
+        }
+        if path == "shallow" {
+            insert_bytes(&mut files, ".git/shallow", data.clone());
         }
         insert_bytes(&mut files, &format!(".git/mirror.git/{path}"), data.clone());
     }
@@ -516,7 +817,8 @@ mod tests {
         let files = read_mirror_files(&mirror).expect("mirror files");
         assert!(files.contains_key("HEAD"));
         assert!(files.contains_key("refs/heads/main"));
-        let archive = build_checkout_archive(&mirror, &tree, 1, 1_700_000_001).expect("checkout");
+        let archive =
+            build_checkout_archive(&mirror, &tree, &[], 1, 1_700_000_001).expect("checkout");
         let read = source_archive::read_tree(&archive).expect("read checkout");
         let paths: Vec<&str> = read.files.iter().map(|file| file.path.as_str()).collect();
         assert!(paths.contains(&"README.md"));
@@ -541,6 +843,61 @@ mod tests {
             ".git/config".to_owned(),
             TreeFile::regular(b"x".to_vec(), false),
         );
-        assert!(build_checkout_archive(&mirror, &tree, 1, 1).is_err());
+        assert!(build_checkout_archive(&mirror, &tree, &[], 1, 1).is_err());
+    }
+
+    #[test]
+    fn checkout_materialises_workspace_commit_chain() {
+        let mut base_tree = Tree::new();
+        base_tree.insert(
+            "README.md".to_owned(),
+            TreeFile::regular(b"# base\n".to_vec(), false),
+        );
+        let mirror = build_mirror("main", &base_tree, "fixture", 1_700_000_000).expect("mirror");
+        let mut workspace = base_tree.clone();
+        workspace.insert(
+            "src/a.rs".to_owned(),
+            TreeFile::regular(b"pub fn a() {}\n".to_vec(), false),
+        );
+        let parents = vec![mirror.base_commit.clone()];
+        let built = build_commit(
+            &workspace_tree_sha(&workspace).expect("tree sha"),
+            &parents,
+            "add a",
+            Some("Alice <alice@example.com>"),
+            Some("Bob <bob@example.com>"),
+            1_700_000_100,
+        )
+        .expect("commit");
+        let commit = CheckoutCommit {
+            commit_id: built.sha.clone(),
+            tree: workspace.clone(),
+            parents,
+            message: "add a".to_owned(),
+            author: Some("Alice <alice@example.com>".to_owned()),
+            committer: Some("Bob <bob@example.com>".to_owned()),
+            timestamp: 1_700_000_100,
+        };
+        let archive = build_checkout_archive(&mirror, &workspace, &[commit], 2, 1_700_000_200)
+            .expect("checkout");
+        let read = source_archive::read_tree(&archive).expect("read checkout");
+        let head = read
+            .files
+            .iter()
+            .find(|file| file.path == ".git/refs/heads/main")
+            .expect("head ref");
+        assert_eq!(
+            String::from_utf8_lossy(&head.data).trim(),
+            built.sha.as_str()
+        );
+        let origin = read
+            .files
+            .iter()
+            .find(|file| file.path == ".git/refs/remotes/origin/main")
+            .expect("origin ref");
+        assert_eq!(
+            String::from_utf8_lossy(&origin.data).trim(),
+            mirror.base_commit.as_str()
+        );
     }
 }

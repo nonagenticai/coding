@@ -39,6 +39,8 @@ const MAX_STATUS_COMMITS: usize = 50;
 const MAX_LOADED_COMMITS: i64 = 20_000;
 /// Largest number of commits one rebase may replay.
 const MAX_REBASE_COMMITS: usize = 200;
+/// Largest number of workspace commits materialised into the dev-container checkout.
+const MAX_CHECKOUT_COMMITS: usize = 200;
 /// Largest number of lines summed over all reported conflict hunks.
 const MAX_REPORT_LINES: usize = 2_000;
 /// Largest number of working-tree paths listed in status/diff summaries.
@@ -280,6 +282,8 @@ pub(crate) struct CommitRow {
     pub(crate) trailers: Value,
     pub(crate) pushed_commit: Option<String>,
     pub(crate) created_at: String,
+    /// Commit creation time as Unix seconds (the timestamp baked into the git commit object).
+    pub(crate) created_at_epoch: i64,
 }
 
 /// The parents of one commit row (the `parents` array, falling back to `parent_commit`).
@@ -298,7 +302,8 @@ pub(crate) fn commit_trailers(row: &CommitRow) -> Vec<String> {
 
 const COMMIT_COLUMNS: &str = "commit_id, branch, parent_commit, parents, revision, message, \
     author, committer, trailers, pushed_commit, \
-    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at";
+    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
+    floor(extract(epoch from created_at))::bigint AS created_at_epoch";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct FileMetaRow {
@@ -654,6 +659,8 @@ pub(crate) struct NewCommit<'a> {
     pub(crate) author: Option<&'a str>,
     pub(crate) committer: Option<&'a str>,
     pub(crate) trailers: &'a [String],
+    /// Unix-seconds commit timestamp baked into the git commit object.
+    pub(crate) committed_at: i64,
 }
 
 pub(crate) async fn insert_commit_tx(
@@ -666,8 +673,8 @@ pub(crate) async fn insert_commit_tx(
         r"
         INSERT INTO workspace_git_commits
             (tenant_id, workspace_id, commit_id, branch, parent_commit, parents,
-             revision, message, author, committer, trailers)
-        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             revision, message, author, committer, trailers, created_at)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12))
         ON CONFLICT (workspace_id, commit_id) DO NOTHING
         ",
     )
@@ -682,6 +689,7 @@ pub(crate) async fn insert_commit_tx(
     .bind(commit.author)
     .bind(commit.committer)
     .bind(json!(commit.trailers))
+    .bind(commit.committed_at)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1145,7 +1153,7 @@ async fn list_branches(
     Ok(rows)
 }
 
-async fn load_commits(
+pub(crate) async fn load_commits(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
@@ -1321,6 +1329,106 @@ pub(crate) async fn load_tree(
         );
     }
     Ok(tree)
+}
+
+/// Unix-seconds database clock for a new commit timestamp.
+pub(crate) async fn now_epoch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<i64, AppError> {
+    let (now,): (i64,) = sqlx::query_as("SELECT floor(extract(epoch from now()))::bigint")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(now)
+}
+
+/// Canonical git tree SHA-1 for one workspace revision.
+async fn tree_sha_at_revision(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<String, AppError> {
+    let tree = load_tree(pool, tenant, workspace_id, TreeSource::Revision(revision)).await?;
+    crate::dev_container::git_checkout::workspace_tree_sha(&tree)
+}
+
+/// Materialise the workspace's current branch commit graph for the dev-container checkout.
+///
+/// Returns commits parents-first; a branch with no workspace commit yields an empty list (the
+/// checkout then falls back to its base commit or synthetic workspace-revision commit).
+///
+/// # Errors
+///
+/// `AppError::Database` or `AppError::Unavailable` when a commit revision tree cannot be loaded.
+pub(crate) async fn checkout_commits(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+) -> Result<Vec<crate::dev_container::git_checkout::CheckoutCommit>, AppError> {
+    let current_branch = ensure_state(pool, tenant, meta).await?;
+    let Some(branch) = get_branch(pool, tenant, &meta.id, &current_branch).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(head) = branch.head_commit else {
+        return Ok(Vec::new());
+    };
+    let commits = load_commits(pool, tenant, &meta.id).await?;
+    let ordered = commit_chain(&commits, &head, MAX_CHECKOUT_COMMITS);
+    let mut trees: BTreeMap<i64, Tree> = BTreeMap::new();
+    let mut out = Vec::with_capacity(ordered.len());
+    for row in ordered {
+        let tree = if let Some(tree) = trees.get(&row.revision) {
+            tree.clone()
+        } else {
+            let loaded =
+                load_tree(pool, tenant, &meta.id, TreeSource::Revision(row.revision)).await?;
+            trees.insert(row.revision, loaded.clone());
+            loaded
+        };
+        out.push(crate::dev_container::git_checkout::CheckoutCommit {
+            commit_id: row.commit_id.clone(),
+            tree,
+            parents: commit_parents(&row),
+            message: row.message.clone(),
+            author: row.author.clone(),
+            committer: row.committer.clone(),
+            timestamp: row.created_at_epoch,
+        });
+    }
+    Ok(out)
+}
+
+/// Commits reachable from `head` through parents, parents-first, bounded by `limit`.
+pub(crate) fn commit_chain(
+    commits: &BTreeMap<String, CommitRow>,
+    head: &str,
+    limit: usize,
+) -> Vec<CommitRow> {
+    let mut ordered: Vec<CommitRow> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    collect_commit_postorder(commits, head, limit, &mut visited, &mut ordered);
+    ordered
+}
+
+fn collect_commit_postorder(
+    commits: &BTreeMap<String, CommitRow>,
+    commit_id: &str,
+    limit: usize,
+    visited: &mut BTreeSet<String>,
+    ordered: &mut Vec<CommitRow>,
+) {
+    if ordered.len() >= limit || !visited.insert(commit_id.to_owned()) {
+        return;
+    }
+    let Some(row) = commits.get(commit_id) else {
+        return;
+    };
+    for parent in commit_parents(row) {
+        if commits.contains_key(&parent) {
+            collect_commit_postorder(commits, &parent, limit, visited, ordered);
+        }
+    }
+    ordered.push(row.clone());
 }
 
 async fn lock_blobs_shared_tx(
@@ -2115,19 +2223,26 @@ pub async fn commit(
     if exists.is_none() {
         return Err(revision_not_found(&meta.id, revision));
     }
-    let parents: Vec<String> = branch.head_commit.clone().into_iter().collect();
+    let mut parents: Vec<String> = branch.head_commit.clone().into_iter().collect();
+    if parents.is_empty()
+        && let Some(base) = branch.base_commit.as_deref()
+        && base.len() == 40
+        && base.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        parents.push(base.to_owned());
+    }
     let committer = req.committer.clone();
-    let commit_id = local_commit_id_v2(
-        tenant,
-        &meta.id,
-        &branch_name,
+    let tree_sha = tree_sha_at_revision(pool, tenant, &meta.id, revision).await?;
+    let committed_at = now_epoch_tx(&mut tx).await?;
+    let commit_id = crate::dev_container::git_checkout::build_commit(
+        &tree_sha,
         &parents,
-        revision,
         &committed_message,
         req.author.as_deref(),
         committer.as_deref(),
-        &req.trailers,
-    );
+        committed_at,
+    )?
+    .sha;
     set_commit_label_tx(
         &mut tx,
         tenant,
@@ -2145,13 +2260,14 @@ pub async fn commit(
         NewCommit {
             commit_id: &commit_id,
             branch: &branch_name,
-            parent_commit: branch.head_commit.as_deref(),
+            parent_commit: parents.first().map(String::as_str),
             parents: &parents,
             revision,
             message: &committed_message,
             author: req.author.as_deref(),
             committer: committer.as_deref(),
             trailers: &req.trailers,
+            committed_at,
         },
     )
     .await?;
@@ -2880,17 +2996,17 @@ pub async fn merge(
         (Some(head), source) => vec![head.clone(), source],
         (None, source) => vec![source],
     };
-    let commit_id = local_commit_id_v2(
-        tenant,
-        &meta.id,
-        &branch_name,
+    let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&outcome.tree)?;
+    let committed_at = now_epoch_tx(&mut tx).await?;
+    let commit_id = crate::dev_container::git_checkout::build_commit(
+        &tree_sha,
         &parents,
-        revision,
         &committed_message,
         Some(&author),
         Some(&committer),
-        &req.trailers,
-    );
+        committed_at,
+    )?
+    .sha;
     insert_commit_tx(
         &mut tx,
         tenant,
@@ -2905,6 +3021,7 @@ pub async fn merge(
             author: Some(&author),
             committer: Some(&committer),
             trailers: &req.trailers,
+            committed_at,
         },
     )
     .await?;
@@ -3056,17 +3173,17 @@ async fn replay_rebase_in_tx(
         .await?;
         let committer = commit.committer.clone().or_else(|| commit.author.clone());
         let parents = vec![ctx.current_head.clone()];
-        let commit_id = local_commit_id_v2(
-            ctx.tenant,
-            ctx.workspace_id,
-            ctx.branch,
+        let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&outcome.tree)?;
+        let committed_at = now_epoch_tx(tx).await?;
+        let commit_id = crate::dev_container::git_checkout::build_commit(
+            &tree_sha,
             &parents,
-            revision,
             &commit.message,
             commit.author.as_deref(),
             committer.as_deref(),
-            &commit.trailers,
-        );
+            committed_at,
+        )?
+        .sha;
         insert_commit_tx(
             tx,
             ctx.tenant,
@@ -3081,6 +3198,7 @@ async fn replay_rebase_in_tx(
                 author: commit.author.as_deref(),
                 committer: committer.as_deref(),
                 trailers: &commit.trailers,
+                committed_at,
             },
         )
         .await?;
@@ -3418,18 +3536,18 @@ pub async fn continue_operation(
                 None => vec![merge_state.source_commit.clone()],
             };
             let revision = meta.revision;
-            let commit_id = local_commit_id_v2(
-                tenant,
-                &meta.id,
-                &merge_state.branch,
+            let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&working)?;
+            let mut tx = pool.begin().await?;
+            let committed_at = now_epoch_tx(&mut tx).await?;
+            let commit_id = crate::dev_container::git_checkout::build_commit(
+                &tree_sha,
                 &parents,
-                revision,
                 &merge_state.message,
                 merge_state.author.as_deref(),
                 merge_state.committer.as_deref(),
-                &merge_state.trailers,
-            );
-            let mut tx = pool.begin().await?;
+                committed_at,
+            )?
+            .sha;
             insert_commit_tx(
                 &mut tx,
                 tenant,
@@ -3444,6 +3562,7 @@ pub async fn continue_operation(
                     author: merge_state.author.as_deref(),
                     committer: merge_state.committer.as_deref(),
                     trailers: &merge_state.trailers,
+                    committed_at,
                 },
             )
             .await?;
@@ -3555,18 +3674,18 @@ pub async fn continue_operation(
                 .clone()
                 .or_else(|| current_commit.author.clone());
             let parents = vec![rebase_state.current_head.clone()];
-            let commit_id = local_commit_id_v2(
-                tenant,
-                &meta.id,
-                &rebase_state.branch,
+            let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&working)?;
+            let mut tx = pool.begin().await?;
+            let committed_at = now_epoch_tx(&mut tx).await?;
+            let commit_id = crate::dev_container::git_checkout::build_commit(
+                &tree_sha,
                 &parents,
-                revision,
                 &current_commit.message,
                 current_commit.author.as_deref(),
                 committer.as_deref(),
-                &current_commit.trailers,
-            );
-            let mut tx = pool.begin().await?;
+                committed_at,
+            )?
+            .sha;
             insert_commit_tx(
                 &mut tx,
                 tenant,
@@ -3581,6 +3700,7 @@ pub async fn continue_operation(
                     author: current_commit.author.as_deref(),
                     committer: committer.as_deref(),
                     trailers: &current_commit.trailers,
+                    committed_at,
                 },
             )
             .await?;
