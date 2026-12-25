@@ -80,7 +80,7 @@ pub const BUILDER_FETCH_BACKOFF: Duration = Duration::from_millis(500);
 ///
 /// The kata guest carries neither `/dev/net/tun` nor an `ip` binary, so rootlesskit's
 /// `slirp4netns` network driver cannot create its tap (`nsenter: failed to execute ip`); the
-/// Pod's own network namespace, bounded by the `coding-dev` NetworkPolicy, is used instead.
+/// Pod's own network namespace, bounded by the `coding-dev` `NetworkPolicy`, is used instead.
 /// `buildkitd` v0.35.2 accepts `--addr` and `--root` but no `--state` flag.
 #[must_use]
 pub fn rootlesskit_buildkit_args(addr: &str, root: &str) -> Vec<String> {
