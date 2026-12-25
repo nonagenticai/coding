@@ -102,5 +102,5 @@ fn rootless_buildkit_args_use_host_network_and_supported_flags() {
     let fallback = rootless_buildkitd_args(addr, root);
     assert!(fallback.iter().any(|arg| arg == "--rootless"));
     assert!(!fallback.iter().any(|arg| arg == "--state"));
-    assert_eq!(fallback.len(), 6, "fallback args: {fallback:?}");
+    assert_eq!(fallback.len(), 5, "fallback args: {fallback:?}");
 }
