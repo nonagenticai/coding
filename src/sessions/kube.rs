@@ -260,7 +260,7 @@ impl SessionKubeConfig {
         let config = SandboxConfig::from_env()
             .map_err(|error| SessionKubeError::Config(error.to_string()))?;
         let mut kube = Self::from_sandbox_config(&config);
-        kube.namespace = config.dev_namespace.clone();
+        kube.namespace.clone_from(&config.dev_namespace);
         Ok(kube)
     }
 

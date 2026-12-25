@@ -34,8 +34,9 @@ use crate::domain::{JobKind, Profile};
 pub const NAMESPACE_ENV: &str = "CODING_RUNS_NAMESPACE";
 /// `CODING_DEV_NAMESPACE`: the namespace dev-container Pods and `dev_env_build` builder Pods are
 /// created in. Optional; unset falls back to [`NAMESPACE_ENV`]. The deployment sets it to a
-/// dedicated kata namespace whose PodSecurity profile allows the `SETUID`/`SETGID` capabilities
-/// rootless Docker and BuildKit need (`newuidmap` maps a subordinate ID range inside the VM)
+/// dedicated kata namespace whose `PodSecurity` profile allows the `SETUID`/`SETGID`
+/// capabilities rootless Docker and `BuildKit` need (`newuidmap` maps a subordinate ID range
+/// inside the VM)
 /// without weakening the Restricted profile that guards untrusted job Pods.
 pub const DEV_NAMESPACE_ENV: &str = "CODING_DEV_NAMESPACE";
 /// `CODING_RUNNER_IMAGE`: the runner image, `image@sha256:<digest>`. Required.
@@ -1084,6 +1085,7 @@ impl Sandbox {
     /// `SandboxError::Manifest` when the job id is not a valid label value or the spec cannot
     /// be serialized, and `SandboxError::SpecTooLarge` when the encoded spec exceeds the
     /// env-size cap.
+    #[allow(clippy::too_many_lines)] // reason: one declarative Pod manifest with the builder capability branch.
     pub fn pod_manifest(
         &self,
         job_id: &str,
@@ -1713,10 +1715,6 @@ impl Sandbox {
         Ok(name.to_owned())
     }
 
-    async fn get_pod(&self, name: &str) -> Result<Value, SandboxError> {
-        self.get_pod_in(&self.config.namespace, name).await
-    }
-
     async fn get_pod_in(&self, namespace: &str, name: &str) -> Result<Value, SandboxError> {
         let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
         let response = self
@@ -1928,7 +1926,7 @@ pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
 /// non-root, read-only root filesystem, no service-account token, no host mounts and only two
 /// bounded `emptyDir` volumes (`/workspace` and `/tmp`). It carries exactly the `SETUID` and
 /// `SETGID` capabilities (with privilege escalation allowed for the setuid `newuidmap` helper)
-/// so rootless Docker and BuildKit can map their subordinate ID range; every other capability
+/// so rootless Docker and `BuildKit` can map their subordinate ID range; every other capability
 /// is dropped. No credential of any kind is placed in the Pod: the environment holds fixed
 /// non-secret values, the resolved spec's validated non-secret entries and the deployment proxy
 /// when one is configured.
