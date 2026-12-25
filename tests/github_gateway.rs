@@ -103,6 +103,8 @@ struct FakeState {
     branch_protection: Value,
     repo_meta: Value,
     no_auto_repo_meta: Value,
+    update_branch_conflict: bool,
+    graphql_rate_limit: bool,
 }
 
 impl Default for FakeState {
@@ -140,6 +142,8 @@ impl Default for FakeState {
             branch_protection: Value::Null,
             repo_meta: repo_meta(),
             no_auto_repo_meta: no_auto_repo_meta(),
+            update_branch_conflict: false,
+            graphql_rate_limit: false,
         }
     }
 }
@@ -237,13 +241,51 @@ async fn api(State(fake): State<Fake>, request: AxumRequest) -> Response {
     state.requests.push(Recorded {
         method: method.clone(),
         path: path.clone(),
-        query,
+        query: query.clone(),
         headers,
         body: body.clone(),
     });
     let empty = Value::Null;
     let body_ref = body.as_ref().unwrap_or(&empty);
-    handle(&method, &path, body_ref, &mut state)
+    handle(&method, &path, query.as_deref(), body_ref, &mut state)
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_owned())
+    })
+}
+
+/// Serve one page of `items` like GitHub's `per_page`/`page` query parameters.
+fn page_items<T: Clone>(items: &[T], query: Option<&str>) -> Vec<T> {
+    let per_page = query_param(query, "per_page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 100);
+    let page = query_param(query, "page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let start = page.saturating_sub(1).saturating_mul(per_page);
+    if start >= items.len() {
+        return Vec::new();
+    }
+    let end = start.saturating_add(per_page).min(items.len());
+    items[start..end].to_vec()
+}
+
+/// Every thread node GitHub returns carries its pull request scope; a thread stored without one
+/// in the fixture belongs to the pull request under test.
+fn thread_for_node(thread: &Value, default_number: u64) -> Value {
+    let mut node = thread.clone();
+    if node.get("pullRequest").is_none() {
+        node["pullRequest"] = json!({
+            "number": default_number,
+            "repository": {"nameWithOwner": REPO},
+        });
+    }
+    node
 }
 
 fn pull_json(state: &FakeState) -> Value {
@@ -286,6 +328,18 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let variables = body.get("variables").cloned().unwrap_or(Value::Null);
+    if query.contains("convertPullRequestToDraft") {
+        state.draft = true;
+        return json!({"data": {"convertPullRequestToDraft": {
+            "pullRequest": {"id": "PR_kwDO", "isDraft": true},
+        }}});
+    }
+    if query.contains("markPullRequestReadyForReview") {
+        state.draft = false;
+        return json!({"data": {"markPullRequestReadyForReview": {
+            "pullRequest": {"id": "PR_kwDO", "isDraft": false},
+        }}});
+    }
     if query.contains("unresolveReviewThread") {
         let thread_id = variables
             .get("threadId")
@@ -297,7 +351,8 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
             .find(|thread| thread.get("id").and_then(Value::as_str) == Some(thread_id))
         {
             thread["isResolved"] = Value::Bool(false);
-            return json!({"data": {"unresolveReviewThread": {"thread": thread.clone()}}});
+            let node = thread_for_node(thread, 7);
+            return json!({"data": {"unresolveReviewThread": {"thread": node}}});
         }
         return json!({"errors": [{"type": "NOT_FOUND", "message": "review thread not found"}]});
     }
@@ -312,7 +367,8 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
             .find(|thread| thread.get("id").and_then(Value::as_str) == Some(thread_id))
         {
             thread["isResolved"] = Value::Bool(true);
-            return json!({"data": {"resolveReviewThread": {"thread": thread.clone()}}});
+            let node = thread_for_node(thread, 7);
+            return json!({"data": {"resolveReviewThread": {"thread": node}}});
         }
         return json!({"errors": [{"type": "NOT_FOUND", "message": "review thread not found"}]});
     }
@@ -368,9 +424,52 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
         }}}});
     }
     if query.contains("reviewThreads") {
+        let owner = variables
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("acme");
+        let name = variables
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("app");
+        let number = variables.get("number").and_then(Value::as_u64).unwrap_or(7);
+        let repo_name = format!("{owner}/{name}");
+        let matching: Vec<&Value> = state
+            .threads
+            .iter()
+            .filter(|thread| match thread.get("pullRequest") {
+                Some(pull) => {
+                    let pr_number = pull.get("number").and_then(Value::as_u64);
+                    let pr_repo = pull
+                        .pointer("/repository/nameWithOwner")
+                        .and_then(Value::as_str);
+                    pr_number == Some(number)
+                        && pr_repo.is_some_and(|value| value.eq_ignore_ascii_case(&repo_name))
+                }
+                None => true,
+            })
+            .collect();
+        let after = variables
+            .get("after")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let offset = after.parse::<usize>().unwrap_or(0);
+        let end = offset.saturating_add(100).min(matching.len());
+        let nodes: Vec<Value> = matching
+            .get(offset.min(matching.len())..end)
+            .unwrap_or(&[])
+            .iter()
+            .map(|thread| thread_for_node(thread, number))
+            .collect();
+        let has_next = end < matching.len();
+        let end_cursor = if has_next {
+            Value::String(end.to_string())
+        } else {
+            Value::Null
+        };
         return json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "pageInfo": {"hasNextPage": false, "endCursor": Value::Null},
-            "nodes": state.threads.clone(),
+            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+            "nodes": nodes,
         }}}}});
     }
     if query.contains("PullRequestReviewThread") {
@@ -382,8 +481,7 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
             .threads
             .iter()
             .find(|thread| thread.get("id").and_then(Value::as_str) == Some(id))
-            .cloned()
-            .unwrap_or(Value::Null);
+            .map_or(Value::Null, |thread| thread_for_node(thread, 7));
         return json!({"data": {"node": node}});
     }
     if query.contains("pullRequest(number") {
@@ -401,11 +499,26 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
     json!({"errors": [{"type": "BAD_REQUEST", "message": "unexpected GraphQL query"}]})
 }
 
-fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Response {
+fn handle(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &Value,
+    state: &mut FakeState,
+) -> Response {
     if method == "POST" && path.starts_with("/app/installations/") {
         return json_reply(200, json!({"token": TOKEN}));
     }
     if method == "POST" && path == "/graphql" {
+        if state.graphql_rate_limit {
+            return json_reply(
+                403,
+                json!({
+                    "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+                    "documentation_url": "https://docs.github.com/rest/overview/resources-in-the-rest-api#secondary-rate-limits"
+                }),
+            );
+        }
         let reply = handle_graphql(state, body);
         return json_reply(200, reply);
     }
@@ -422,11 +535,15 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         match method {
             "GET" => return json_reply(200, pull_json(state)),
             "PATCH" => {
+                if body.get("draft").is_some() {
+                    // GitHub ignores the REST draft field; only the GraphQL mutations toggle it.
+                    return json_reply(
+                        422,
+                        json!({"message": "draft is not accepted through REST PATCH"}),
+                    );
+                }
                 if let Some(value) = body.get("state").and_then(Value::as_str) {
                     state.pr_state = value.to_owned();
-                }
-                if let Some(value) = body.get("draft").and_then(Value::as_bool) {
-                    state.draft = value;
                 }
                 if let Some(value) = body.get("base").and_then(Value::as_str) {
                     state.base_ref = value.to_owned();
@@ -549,6 +666,15 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         );
     }
     if method == "PUT" && path == format!("/repos/{REPO}/pulls/7/update-branch") {
+        if state.update_branch_conflict {
+            return json_reply(
+                422,
+                json!({
+                    "message": "Validation Failed",
+                    "errors": [{"resource": "PullRequest", "field": "head_ref", "code": "merge_conflict"}]
+                }),
+            );
+        }
         state.head_sha = SHA_NEW.to_owned();
         return json_reply(
             202,
@@ -559,14 +685,25 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         let next_state = body.get("state").and_then(Value::as_str).unwrap_or("open");
         return json_reply(200, json!({"number": 12, "state": next_state}));
     }
-    if method == "GET" && path == format!("/repos/{REPO}/check-runs/42/annotations") {
-        let annotations = state.annotations.get(&42).cloned().unwrap_or_default();
-        return json_reply(200, Value::Array(annotations));
+    let check_run_prefix = format!("/repos/{REPO}/check-runs/");
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix(&check_run_prefix)
+        && let Some(id_text) = rest.strip_suffix("/annotations")
+        && let Ok(run_id) = id_text.parse::<u64>()
+    {
+        let items = state.annotations.get(&run_id).cloned().unwrap_or_default();
+        return json_reply(200, Value::Array(page_items(&items, query)));
     }
-    if method == "GET" && path == format!("/repos/{REPO}/commits/abc123/check-runs") {
+    let commit_prefix = format!("/repos/{REPO}/commits/");
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix(&commit_prefix)
+        && let Some(sha) = rest.strip_suffix("/check-runs")
+        && !sha.contains('/')
+    {
+        let runs = page_items(&state.check_runs, query);
         return json_reply(
             200,
-            json!({"total_count": state.check_runs.len(), "check_runs": state.check_runs.clone()}),
+            json!({"total_count": state.check_runs.len(), "check_runs": runs}),
         );
     }
     if method == "GET" && path == format!("/repos/{REPO}/actions/runs/99/jobs") {
@@ -579,9 +716,10 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         && (path == format!("/repos/{REPO}/actions/runs/99/artifacts")
             || path == format!("/repos/{REPO}/actions/artifacts"))
     {
+        let artifacts = page_items(&state.artifacts, query);
         return json_reply(
             200,
-            json!({"total_count": state.artifacts.len(), "artifacts": state.artifacts.clone()}),
+            json!({"total_count": state.artifacts.len(), "artifacts": artifacts}),
         );
     }
     if method == "GET" && path == format!("/repos/{REPO}/actions/artifacts/77/zip") {
@@ -593,7 +731,7 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
             .into_response();
     }
     if method == "GET" && path == format!("/repos/{REPO}/tags") {
-        return json_reply(200, Value::Array(state.tags.clone()));
+        return json_reply(200, Value::Array(page_items(&state.tags, query)));
     }
     if method == "POST" && path == format!("/repos/{REPO}/git/refs") {
         let reference = body
@@ -657,7 +795,7 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(404, json!({"message": "Not Found"}));
     }
     if method == "GET" && path == format!("/repos/{REPO}/rulesets") {
-        return json_reply(200, Value::Array(state.rulesets.clone()));
+        return json_reply(200, Value::Array(page_items(&state.rulesets, query)));
     }
     let ruleset_prefix = format!("/repos/{REPO}/rulesets/");
     if method == "GET"
@@ -1133,20 +1271,27 @@ async fn review_thread_reply_resolve_unresolve_round_trip() {
     .await;
     assert_eq!(value["resolved"], true);
     let api = api_requests(&requests);
-    assert_eq!(api.len(), 3);
+    assert_eq!(api.len(), 4);
     assert_request(&api[0], "GET", "/repos/acme/app");
     assert_request(&api[1], "POST", "/graphql");
     assert!(
-        api[1].body.as_ref().expect("mutation")["query"]
+        api[1].body.as_ref().expect("scope query")["query"]
+            .as_str()
+            .expect("query")
+            .contains("PullRequestReviewThread")
+    );
+    assert_request(&api[2], "POST", "/graphql");
+    assert!(
+        api[2].body.as_ref().expect("mutation")["query"]
             .as_str()
             .expect("query")
             .contains("resolveReviewThread")
     );
     assert_eq!(
-        api[1].body.as_ref().expect("mutation")["variables"]["threadId"],
+        api[2].body.as_ref().expect("mutation")["variables"]["threadId"],
         "PRRT_open"
     );
-    assert_request(&api[2], "POST", "/graphql");
+    assert_request(&api[3], "POST", "/graphql");
 
     let (value, requests) = run_ok(
         &fake,
@@ -1161,9 +1306,9 @@ async fn review_thread_reply_resolve_unresolve_round_trip() {
     .await;
     assert_eq!(value["resolved"], false);
     let api = api_requests(&requests);
-    assert_eq!(api.len(), 3);
+    assert_eq!(api.len(), 4);
     assert!(
-        api[1].body.as_ref().expect("mutation")["query"]
+        api[2].body.as_ref().expect("mutation")["query"]
             .as_str()
             .expect("query")
             .contains("unresolveReviewThread")
@@ -1277,10 +1422,27 @@ async fn pr_metadata_and_draft_toggle() {
     .await;
     assert_eq!(value["draft"], true);
     let api = api_requests(&requests);
-    assert_eq!(api.len(), 2);
+    assert_eq!(api.len(), 4);
     assert_request(&api[0], "GET", "/repos/acme/app");
-    assert_request(&api[1], "PATCH", "/repos/acme/app/pulls/7");
-    assert_body(&api[1], json!({"draft": true}));
+    assert_request(&api[1], "POST", "/graphql");
+    assert!(
+        api[1].body.as_ref().expect("node id query")["query"]
+            .as_str()
+            .expect("query")
+            .contains("pullRequest(number")
+    );
+    assert_request(&api[2], "POST", "/graphql");
+    assert!(
+        api[2].body.as_ref().expect("draft mutation")["query"]
+            .as_str()
+            .expect("query")
+            .contains("convertPullRequestToDraft")
+    );
+    assert_eq!(
+        api[2].body.as_ref().expect("draft mutation")["variables"]["pullRequestId"],
+        "PR_kwDO"
+    );
+    assert_request(&api[3], "GET", "/repos/acme/app/pulls/7");
 
     let (value, requests) = run_ok(
         &fake,
@@ -1290,9 +1452,21 @@ async fn pr_metadata_and_draft_toggle() {
     .await;
     assert_eq!(value["draft"], false);
     let api = api_requests(&requests);
-    assert_eq!(api.len(), 2);
-    assert_request(&api[1], "PATCH", "/repos/acme/app/pulls/7");
-    assert_body(&api[1], json!({"draft": false}));
+    assert_eq!(api.len(), 4);
+    assert_request(&api[0], "GET", "/repos/acme/app");
+    assert_request(&api[1], "POST", "/graphql");
+    assert_request(&api[2], "POST", "/graphql");
+    assert!(
+        api[2].body.as_ref().expect("ready mutation")["query"]
+            .as_str()
+            .expect("query")
+            .contains("markPullRequestReadyForReview")
+    );
+    assert_eq!(
+        api[2].body.as_ref().expect("ready mutation")["variables"]["pullRequestId"],
+        "PR_kwDO"
+    );
+    assert_request(&api[3], "GET", "/repos/acme/app/pulls/7");
 
     let (value, requests) = run_ok(
         &fake,
@@ -1599,7 +1773,11 @@ async fn checks_jobs_artifacts_reads_bounded() {
     assert_eq!(value["annotations"][0]["annotation_level"], "failure");
     let api = api_requests(&requests);
     assert_eq!(api.len(), 1);
-    assert_request(&api[0], "GET", "/repos/acme/app/check-runs/42/annotations");
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/check-runs/42/annotations?per_page=100&page=1",
+    );
 
     let (value, requests) = run_ok(
         &fake,
@@ -1619,7 +1797,11 @@ async fn checks_jobs_artifacts_reads_bounded() {
         "GET",
         "/repos/acme/app/commits/abc123/check-runs?per_page=100&page=1",
     );
-    assert_request(&api[1], "GET", "/repos/acme/app/check-runs/42/annotations");
+    assert_request(
+        &api[1],
+        "GET",
+        "/repos/acme/app/check-runs/42/annotations?per_page=100&page=1",
+    );
 
     let (value, requests) = run_ok(
         &fake,
@@ -1655,7 +1837,11 @@ async fn checks_jobs_artifacts_reads_bounded() {
     assert_eq!(value["artifacts"][0]["name"], "coverage");
     let api = api_requests(&requests);
     assert_eq!(api.len(), 1);
-    assert_request(&api[0], "GET", "/repos/acme/app/actions/runs/99/artifacts");
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/actions/runs/99/artifacts?per_page=100&page=1",
+    );
 
     let (value, requests) = run_ok(
         &fake,
@@ -1773,7 +1959,7 @@ async fn releases_and_ruleset_reads() {
     assert_eq!(value["tags"][0]["sha"], SHA40);
     let api = api_requests(&requests);
     assert_eq!(api.len(), 1);
-    assert_request(&api[0], "GET", "/repos/acme/app/tags");
+    assert_request(&api[0], "GET", "/repos/acme/app/tags?per_page=100&page=1");
 
     let (value, requests) = run_ok(
         &fake,
@@ -1844,7 +2030,11 @@ async fn releases_and_ruleset_reads() {
     assert_eq!(value["rulesets"][0]["enforcement"], "active");
     let api = api_requests(&requests);
     assert_eq!(api.len(), 1);
-    assert_request(&api[0], "GET", "/repos/acme/app/rulesets");
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/rulesets?per_page=100&page=1",
+    );
 
     let (value, requests) = run_ok(
         &fake,
@@ -1947,5 +2137,551 @@ async fn releases_and_ruleset_reads() {
         fake.take_requests().is_empty(),
         "refused before any GitHub call"
     );
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U19-01
+/// Scenario: converting to draft and marking ready send the GraphQL mutations and a round trip
+/// succeeds
+#[tokio::test]
+async fn draft_toggle_uses_graphql_mutations() {
+    let fake = Fake::new();
+    let base = serve(fake.clone()).await;
+    let pull_path = format!("/repos/{REPO}/pulls/7");
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "pulls_convert_draft", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["draft"], true);
+    let api = api_requests(&requests);
+    assert!(
+        api.iter()
+            .all(|request| !(request.method == "PATCH" && request.path == pull_path)),
+        "the draft toggle never sends the ignored REST PATCH: {api:?}"
+    );
+    let queries: Vec<String> = api
+        .iter()
+        .filter(|request| request.path == "/graphql")
+        .filter_map(|request| {
+            request
+                .body
+                .as_ref()
+                .and_then(|body| body["query"].as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("convertPullRequestToDraft")),
+        "convert uses the GraphQL mutation: {queries:?}"
+    );
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "pulls_mark_ready", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["draft"], false);
+    let api = api_requests(&requests);
+    assert!(
+        api.iter()
+            .all(|request| !(request.method == "PATCH" && request.path == pull_path)),
+        "mark-ready never sends the ignored REST PATCH: {api:?}"
+    );
+    let queries: Vec<String> = api
+        .iter()
+        .filter(|request| request.path == "/graphql")
+        .filter_map(|request| {
+            request
+                .body
+                .as_ref()
+                .and_then(|body| body["query"].as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("markPullRequestReadyForReview")),
+        "mark-ready uses the GraphQL mutation: {queries:?}"
+    );
+
+    // Draft -> ready -> draft round trip succeeds.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "pulls_convert_draft", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["draft"], true);
+    let api = api_requests(&requests);
+    assert!(
+        api.iter()
+            .all(|request| !(request.method == "PATCH" && request.path == pull_path)),
+        "the round trip never sends a REST draft PATCH"
+    );
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U19-02
+/// Scenario: a thread belonging to another repository or PR is refused and a thread beyond the
+/// first 200 is found
+#[tokio::test]
+async fn thread_mutations_are_repo_pr_scoped() {
+    let fake = Fake::new();
+    fake.with(|state| {
+        state.threads = vec![json!({
+            "id": "PRRT_foreign",
+            "isResolved": false,
+            "isOutdated": false,
+            "path": "src/lib.rs",
+            "line": 1,
+            "originalLine": 1,
+            "startLine": Value::Null,
+            "pullRequest": {"number": 1, "repository": {"nameWithOwner": "other/repo"}},
+            "comments": {"nodes": [{
+                "databaseId": 700,
+                "author": {"login": "eve"},
+                "body": "foreign finding",
+                "createdAt": "2026-12-24T00:00:00Z",
+                "path": "src/lib.rs",
+                "line": 1,
+                "state": "COMMENTED",
+                "url": "https://example.test/thread/foreign"
+            }]}
+        })];
+    });
+    let base = serve(fake.clone()).await;
+
+    let error = invoke(
+        &base,
+        json!({
+            "op": "pulls_review_thread_resolve",
+            "repo": REPO,
+            "pull_number": 7,
+            "thread_id": "PRRT_foreign"
+        }),
+    )
+    .await
+    .expect_err("a foreign thread cannot be resolved through this repo/PR");
+    assert_coded(error, StatusCode::FORBIDDEN, "github_permission_denied");
+    let api = api_requests(&fake.take_requests());
+    assert!(
+        api.iter()
+            .filter(|request| request.path == "/graphql")
+            .all(|request| {
+                !request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["query"].as_str())
+                    .is_some_and(|query| query.contains("resolveReviewThread"))
+            }),
+        "no resolve mutation is sent for a foreign thread"
+    );
+
+    let error = invoke(
+        &base,
+        json!({
+            "op": "pulls_review_thread_unresolve",
+            "repo": REPO,
+            "pull_number": 7,
+            "thread_id": "PRRT_foreign"
+        }),
+    )
+    .await
+    .expect_err("a foreign thread cannot be unresolved through this repo/PR");
+    assert_coded(error, StatusCode::FORBIDDEN, "github_permission_denied");
+    let api = api_requests(&fake.take_requests());
+    assert!(
+        api.iter()
+            .filter(|request| request.path == "/graphql")
+            .all(|request| {
+                !request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["query"].as_str())
+                    .is_some_and(|query| query.contains("unresolveReviewThread"))
+            }),
+        "no unresolve mutation is sent for a foreign thread"
+    );
+
+    let error = invoke(
+        &base,
+        json!({
+            "op": "pulls_review_thread_reply",
+            "repo": REPO,
+            "pull_number": 7,
+            "thread_id": "PRRT_foreign",
+            "body": "nope"
+        }),
+    )
+    .await
+    .expect_err("a foreign thread cannot be replied to through this repo/PR");
+    assert_coded(error, StatusCode::FORBIDDEN, "github_permission_denied");
+    let api = api_requests(&fake.take_requests());
+    assert!(
+        api.iter()
+            .all(|request| !request.path.ends_with("/replies")),
+        "no reply is posted to a foreign thread"
+    );
+
+    let error = invoke(
+        &base,
+        json!({
+            "op": "pulls_review_thread_reply",
+            "repo": REPO,
+            "pull_number": 7,
+            "comment_id": 700,
+            "body": "nope"
+        }),
+    )
+    .await
+    .expect_err("the foreign comment is not on the caller's pull request");
+    assert_coded(error, StatusCode::NOT_FOUND, "github_not_found");
+    let _ = fake.take_requests();
+
+    // 250 threads on the caller's PR: the 250th is found past the 200-thread list cap.
+    fake.with(|state| {
+        state.threads = (1..=250)
+            .map(|index| {
+                json!({
+                    "id": format!("PRRT_own_{index}"),
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "path": "src/lib.rs",
+                    "line": index,
+                    "originalLine": index,
+                    "startLine": Value::Null,
+                    "comments": {"nodes": [{
+                        "databaseId": 1000 + index,
+                        "author": {"login": "bob"},
+                        "body": format!("thread {index}"),
+                        "createdAt": "2026-12-24T00:00:00Z",
+                        "path": "src/lib.rs",
+                        "line": index,
+                        "state": "COMMENTED",
+                        "url": format!("https://example.test/thread/{index}")
+                    }]}
+                })
+            })
+            .collect();
+    });
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({
+            "op": "pulls_review_thread_reply",
+            "repo": REPO,
+            "pull_number": 7,
+            "comment_id": 1250,
+            "body": "reply on the 250th thread"
+        }),
+    )
+    .await;
+    assert_eq!(value["id"], "PRRT_own_250");
+    assert_eq!(value["reply"]["body"], "reply on the 250th thread");
+    assert_eq!(value["comments"].as_array().map(Vec::len), Some(2));
+    let api = api_requests(&requests);
+    let listings = api
+        .iter()
+        .filter(|request| {
+            request.path == "/graphql"
+                && request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["query"].as_str())
+                    .is_some_and(|query| query.contains("reviewThreads"))
+        })
+        .count();
+    assert_eq!(
+        listings, 3,
+        "thread lookup paged through all 250 threads: {api:?}"
+    );
+    assert!(
+        api.iter()
+            .any(|request| request.path == format!("/repos/{REPO}/pulls/7/comments/1250/replies")),
+        "the reply went to the 250th thread's comment"
+    );
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U19-03
+/// Scenario: paginated and truncated lists report every item or an explicit truncation flag
+#[tokio::test]
+async fn pagination_and_truncation_flags_are_honest() {
+    let fake = Fake::new();
+    fake.with(|state| {
+        // 120 annotations on one check run: two pages, every item returned.
+        state.annotations.insert(
+            42,
+            (0..120)
+                .map(|index| {
+                    json!({
+                        "path": "src/lib.rs",
+                        "start_line": index + 1,
+                        "end_line": index + 1,
+                        "annotation_level": "failure",
+                        "message": format!("annotation {index}"),
+                        "title": "T",
+                        "raw_details": "",
+                        "blob_href": "https://example.test/blob/src/lib.rs"
+                    })
+                })
+                .collect(),
+        );
+        // 105 check runs on a sha: the second page is read and the 20-run cap is honest.
+        state.check_runs = (0..105)
+            .map(|index| json!({"id": 2000 + index, "name": format!("ci-{index}")}))
+            .collect();
+        // Five tags and five rulesets: all pages read with a smaller per_page.
+        state.tags = (0..5)
+            .map(|index| json!({"name": format!("v{index}"), "commit": {"sha": SHA40}}))
+            .collect();
+        state.rulesets = (0..5)
+            .map(|index| {
+                json!({
+                    "id": 100 + index,
+                    "name": format!("ruleset {index}"),
+                    "target": "branch",
+                    "source_type": "Repository",
+                    "source": REPO,
+                    "enforcement": "active"
+                })
+            })
+            .collect();
+        // Five artifacts: all pages read with per_page 2.
+        state.artifacts = (0..5)
+            .map(|index| {
+                json!({
+                    "id": 300 + index,
+                    "name": format!("artifact-{index}"),
+                    "size_in_bytes": 10,
+                    "expired": false
+                })
+            })
+            .collect();
+    });
+    let base = serve(fake.clone()).await;
+
+    // Annotations by check-run id: every page is read, no truncation.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "checks_annotations_list", "repo": REPO, "check_run_id": 42}),
+    )
+    .await;
+    assert_eq!(value["annotations"].as_array().map(Vec::len), Some(120));
+    assert_eq!(value["truncated"], false);
+    let api = api_requests(&requests);
+    assert_eq!(api.len(), 2);
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/check-runs/42/annotations?per_page=100&page=1",
+    );
+    assert_request(
+        &api[1],
+        "GET",
+        "/repos/acme/app/check-runs/42/annotations?per_page=100&page=2",
+    );
+
+    // Sha mode: every check-run page is read; more than 20 runs reports truncated honestly.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "checks_annotations_list", "repo": REPO, "sha": "abc123"}),
+    )
+    .await;
+    assert_eq!(value["check_runs_total"], 105);
+    assert_eq!(value["truncated"], true);
+    let api = api_requests(&requests);
+    assert_eq!(
+        api.iter()
+            .filter(|request| request.path == "/repos/acme/app/commits/abc123/check-runs")
+            .count(),
+        2,
+        "both check-run pages were read"
+    );
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs?per_page=100&page=1",
+    );
+    assert_request(
+        &api[1],
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs?per_page=100&page=2",
+    );
+
+    // Artifacts: a smaller per_page reads every page; a total beyond the cap is flagged.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "actions_artifacts_list", "repo": REPO, "run_id": 99, "per_page": 2}),
+    )
+    .await;
+    assert_eq!(value["artifacts"].as_array().map(Vec::len), Some(5));
+    assert_eq!(value["total_count"], 5);
+    assert_eq!(value["truncated"], false);
+    let api = api_requests(&requests);
+    assert_eq!(api.len(), 3);
+    assert_request(
+        &api[0],
+        "GET",
+        "/repos/acme/app/actions/runs/99/artifacts?per_page=2&page=1",
+    );
+    assert_request(
+        &api[1],
+        "GET",
+        "/repos/acme/app/actions/runs/99/artifacts?per_page=2&page=2",
+    );
+    assert_request(
+        &api[2],
+        "GET",
+        "/repos/acme/app/actions/runs/99/artifacts?per_page=2&page=3",
+    );
+
+    fake.with(|state| {
+        state.artifacts = (0..130)
+            .map(|index| json!({"id": 400 + index, "name": format!("artifact-{index}")}))
+            .collect();
+    });
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "actions_artifacts_list", "repo": REPO, "run_id": 99}),
+    )
+    .await;
+    assert_eq!(value["artifacts"].as_array().map(Vec::len), Some(100));
+    assert_eq!(value["total_count"], 130);
+    assert_eq!(value["truncated"], true);
+    assert_eq!(api_requests(&requests).len(), 1);
+
+    // Tags: every page is read with a smaller per_page; beyond the cap is flagged.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "tags_list", "repo": REPO, "per_page": 2}),
+    )
+    .await;
+    assert_eq!(value["tags"].as_array().map(Vec::len), Some(5));
+    assert_eq!(value["truncated"], false);
+    let api = api_requests(&requests);
+    assert_eq!(api.len(), 3);
+    assert_request(&api[0], "GET", "/repos/acme/app/tags?per_page=2&page=1");
+    assert_request(&api[1], "GET", "/repos/acme/app/tags?per_page=2&page=2");
+    assert_request(&api[2], "GET", "/repos/acme/app/tags?per_page=2&page=3");
+
+    fake.with(|state| {
+        state.tags = (0..130)
+            .map(|index| json!({"name": format!("v{index}"), "commit": {"sha": SHA40}}))
+            .collect();
+    });
+    let (value, _requests) = run_ok(&fake, &base, json!({"op": "tags_list", "repo": REPO})).await;
+    assert_eq!(value["tags"].as_array().map(Vec::len), Some(100));
+    assert_eq!(value["truncated"], true);
+
+    // Rulesets: every page is read with a smaller per_page; beyond the cap is flagged.
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "rulesets_list", "repo": REPO, "per_page": 2}),
+    )
+    .await;
+    assert_eq!(value["rulesets"].as_array().map(Vec::len), Some(5));
+    assert_eq!(value["truncated"], false);
+    let api = api_requests(&requests);
+    assert_eq!(api.len(), 3);
+    assert_request(&api[0], "GET", "/repos/acme/app/rulesets?per_page=2&page=1");
+    assert_request(&api[1], "GET", "/repos/acme/app/rulesets?per_page=2&page=2");
+    assert_request(&api[2], "GET", "/repos/acme/app/rulesets?per_page=2&page=3");
+
+    fake.with(|state| {
+        state.rulesets = (0..130)
+            .map(|index| json!({"id": 500 + index, "name": format!("ruleset {index}")}))
+            .collect();
+    });
+    let (value, _requests) =
+        run_ok(&fake, &base, json!({"op": "rulesets_list", "repo": REPO})).await;
+    assert_eq!(value["rulesets"].as_array().map(Vec::len), Some(100));
+    assert_eq!(value["truncated"], true);
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U19-04
+/// Scenario: update-branch returns GitHub's outcome and a GraphQL secondary limit is retryable
+#[tokio::test]
+async fn update_branch_and_rate_limit_honesty() {
+    let fake = Fake::new();
+    fake.with(|state| state.update_branch_conflict = true);
+    let base = serve(fake.clone()).await;
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({
+            "op": "pulls_update_branch",
+            "repo": REPO,
+            "pull_number": 7,
+            "expected_head_sha": SHA40
+        }),
+    )
+    .await;
+    assert_eq!(value["updated"], false);
+    assert_eq!(value["conflict"], true);
+    assert_eq!(value["message"], "Validation Failed");
+    assert_eq!(value["merged"], false);
+    assert_eq!(value["state"], "open");
+    let api = api_requests(&requests);
+    assert_eq!(api.len(), 3);
+    assert_request(&api[0], "GET", "/repos/acme/app");
+    assert_request(&api[1], "PUT", "/repos/acme/app/pulls/7/update-branch");
+    assert_body(&api[1], json!({"expected_head_sha": SHA40}));
+    assert_request(&api[2], "GET", "/repos/acme/app/pulls/7");
+
+    fake.with(|state| state.update_branch_conflict = false);
+    let (value, _requests) = run_ok(
+        &fake,
+        &base,
+        json!({
+            "op": "pulls_update_branch",
+            "repo": REPO,
+            "pull_number": 7,
+            "expected_head_sha": SHA40
+        }),
+    )
+    .await;
+    assert_eq!(value["updated"], true);
+    assert_eq!(value["conflict"], false);
+    assert_eq!(value["message"], "Updating pull request branch.");
+    assert_eq!(value["head_sha"], SHA_NEW);
+
+    fake.with(|state| state.graphql_rate_limit = true);
+    let error = invoke(
+        &base,
+        json!({"op": "pulls_review_threads_list", "repo": REPO, "pull_number": 7}),
+    )
+    .await
+    .expect_err("a GraphQL 403 secondary rate limit is an error");
+    match error {
+        AppError::Coded {
+            status,
+            code,
+            retryable,
+            ..
+        } => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(code, "github_api_error");
+            assert!(retryable, "a secondary rate limit is retryable");
+        }
+        other => panic!("expected coded rate-limit error, got {other:?}"),
+    }
+    let _ = fake.take_requests();
     assert_eq!(fake.unexpected(), 0);
 }

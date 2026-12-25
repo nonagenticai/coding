@@ -996,7 +996,7 @@ async fn pull_request_operations_build_and_parse_requests() {
             json!({
                 "number": 7,
                 "state": "open",
-                "draft": true,
+                "draft": false,
                 "merged": false,
                 "mergeable": true,
                 "title": "PR",
@@ -1045,6 +1045,21 @@ async fn pull_request_operations_build_and_parse_requests() {
         "PUT",
         "/repos/acme/app/pulls/7/merge",
         Reply::json(200, json!({"merged": true, "sha": "merge-sha"})),
+    );
+    mock.route(
+        "POST",
+        "/graphql",
+        Reply::json(
+            200,
+            json!({
+                "data": {
+                    "repository": {"pullRequest": {"id": "PR_kwDO"}},
+                    "markPullRequestReadyForReview": {
+                        "pullRequest": {"id": "PR_kwDO", "isDraft": false}
+                    }
+                }
+            }),
+        ),
     );
     let base = serve(mock.clone()).await;
 
@@ -1240,10 +1255,21 @@ async fn pull_request_operations_build_and_parse_requests() {
     )
     .await;
     assert_eq!(value["draft"], false);
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
     assert_request(&requests[0], "GET", "/repos/acme/app");
-    assert_request(&requests[1], "PATCH", "/repos/acme/app/pulls/7");
-    assert_body(&requests[1], json!({"draft": false}));
+    assert_request(&requests[1], "POST", "/graphql");
+    assert_request(&requests[2], "POST", "/graphql");
+    assert!(
+        requests[2].body.as_ref().expect("body")["query"]
+            .as_str()
+            .expect("query")
+            .contains("markPullRequestReadyForReview")
+    );
+    assert_eq!(
+        requests[2].body.as_ref().expect("body")["variables"]["pullRequestId"],
+        "PR_kwDO"
+    );
+    assert_request(&requests[3], "GET", "/repos/acme/app/pulls/7");
     assert_eq!(mock.unexpected(), 0);
 }
 

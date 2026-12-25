@@ -117,6 +117,10 @@ pub const MAX_RULESETS: usize = 100;
 pub const MAX_THREAD_COMMENTS: usize = 100;
 /// Largest number of check runs whose annotations are aggregated for one commit.
 const MAX_ANNOTATION_CHECK_RUNS: usize = 20;
+/// Largest number of pages scanned when looking a review thread up by its comment id.
+const MAX_REVIEW_THREAD_LOOKUP_PAGES: u32 = 100;
+/// Largest number of check-run pages read when aggregating annotations for one commit.
+const MAX_CHECK_RUN_PAGES: u32 = 10;
 /// Commit message of the empty marker commit created by `branches_claim`.
 const LANE_MARKER_MESSAGE: &str = "lane: start";
 
@@ -1214,6 +1218,7 @@ impl GithubRequest {
                 }
             }
             GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
+                require_number("pull_number", self.pull_number)?;
                 required_text("thread_id", self.thread_id.as_deref(), MAX_THREAD_ID_BYTES)?;
             }
             GithubOp::PullsUpdate => {
@@ -1825,18 +1830,22 @@ impl Api<'_> {
             )
         })?;
         let status = response.status();
-        let rate_limited = status == StatusCode::FORBIDDEN
+        let exhausted = status == StatusCode::FORBIDDEN
             && response
                 .headers()
                 .get("x-ratelimit-remaining")
                 .and_then(|value| value.to_str().ok())
                 == Some("0");
+        let retry_after =
+            status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
         let text = response.text().await.unwrap_or_default();
         let body = if text.trim().is_empty() {
             Value::Null
         } else {
             serde_json::from_str(&text).unwrap_or(Value::String(text))
         };
+        let rate_limited = status == StatusCode::FORBIDDEN
+            && (exhausted || retry_after || indicates_rate_limit(&body));
         Ok(ApiResponse {
             status,
             body,
@@ -1900,18 +1909,22 @@ impl Api<'_> {
             })?;
         let status = response.status();
         if !status.is_success() {
-            let rate_limited = status == StatusCode::FORBIDDEN
+            let exhausted = status == StatusCode::FORBIDDEN
                 && response
                     .headers()
                     .get("x-ratelimit-remaining")
                     .and_then(|value| value.to_str().ok())
                     == Some("0");
+            let retry_after =
+                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
             let text = response.text().await.unwrap_or_default();
             let body = if text.trim().is_empty() {
                 Value::Null
             } else {
                 serde_json::from_str(&text).unwrap_or(Value::String(text))
             };
+            let rate_limited = status == StatusCode::FORBIDDEN
+                && (exhausted || retry_after || indicates_rate_limit(&body));
             return Err(map_failure(
                 &ApiResponse {
                     status,
@@ -1974,18 +1987,22 @@ impl Api<'_> {
             })?;
         let status = response.status();
         if !status.is_success() {
-            let rate_limited = status == StatusCode::FORBIDDEN
+            let exhausted = status == StatusCode::FORBIDDEN
                 && response
                     .headers()
                     .get("x-ratelimit-remaining")
                     .and_then(|value| value.to_str().ok())
                     == Some("0");
+            let retry_after =
+                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
             let text = response.text().await.unwrap_or_default();
             let body = if text.trim().is_empty() {
                 Value::Null
             } else {
                 serde_json::from_str(&text).unwrap_or(Value::String(text))
             };
+            let rate_limited = status == StatusCode::FORBIDDEN
+                && (exhausted || retry_after || indicates_rate_limit(&body));
             return Err(map_failure(
                 &ApiResponse {
                     status,
@@ -2029,6 +2046,32 @@ impl Api<'_> {
         }
         Ok((bytes.to_vec(), content_type))
     }
+}
+
+/// Whether a GitHub error body names a primary/secondary rate limit or abuse detection, even
+/// when the response does not carry `x-ratelimit-remaining: 0` (GitHub's secondary limit).
+fn indicates_rate_limit(body: &Value) -> bool {
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(message) = body.get("message").and_then(Value::as_str) {
+        texts.push(message);
+    }
+    if let Some(text) = body.as_str() {
+        texts.push(text);
+    }
+    if let Some(errors) = body.get("errors").and_then(Value::as_array) {
+        for error in errors {
+            if error.get("type").and_then(Value::as_str) == Some("RATE_LIMITED") {
+                return true;
+            }
+            if let Some(message) = error.get("message").and_then(Value::as_str) {
+                texts.push(message);
+            }
+        }
+    }
+    texts.iter().any(|text| {
+        let lowered = text.to_ascii_lowercase();
+        lowered.contains("rate limit") || lowered.contains("abuse detection")
+    })
 }
 
 fn map_failure(response: &ApiResponse, path: &str) -> AppError {
@@ -2095,6 +2138,16 @@ fn graphql_error(errors: &[Value]) -> AppError {
             StatusCode::UNPROCESSABLE_ENTITY,
             "github_auto_merge_unavailable",
             format!("GitHub refused the auto-merge operation: {snippet}"),
+        );
+    }
+    if kind == "RATE_LIMITED"
+        || lowered.contains("rate limit")
+        || lowered.contains("abuse detection")
+    {
+        return AppError::coded_retryable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_api_error",
+            format!("GitHub GraphQL rate limit exceeded: {snippet}"),
         );
     }
     match kind {
@@ -3026,12 +3079,7 @@ async fn pulls_group(
         }
         GithubOp::PullsMarkReady => {
             let number = need(req.pull_number, "pull_number")?;
-            api.expect_ok(
-                Method::PATCH,
-                &format!("/repos/{repo}/pulls/{number}"),
-                Some(&json!({"draft": false})),
-            )
-            .await
+            set_pull_draft_state(api, repo, number, false).await
         }
         GithubOp::PullsMerge => {
             let number = need(req.pull_number, "pull_number")?;
@@ -3237,6 +3285,7 @@ const REVIEW_THREAD_NODE_QUERY: &str = r"query ReviewThread($id: ID!) {
   node(id: $id) {
     ... on PullRequestReviewThread {
       id isResolved isOutdated path line originalLine startLine
+      pullRequest { number repository { nameWithOwner } }
       comments(first: 100) {
         nodes { databaseId author { login } body createdAt path line state url }
       }
@@ -3253,6 +3302,18 @@ const RESOLVE_THREAD_MUTATION: &str = r"mutation ResolveReviewThread($threadId: 
 const UNRESOLVE_THREAD_MUTATION: &str = r"mutation UnresolveReviewThread($threadId: ID!) {
   unresolveReviewThread(input: {threadId: $threadId}) {
     thread { id isResolved }
+  }
+}";
+
+const CONVERT_PULL_TO_DRAFT_MUTATION: &str = r"mutation ConvertPullRequestToDraft($pullRequestId: ID!) {
+  convertPullRequestToDraft(input: {pullRequestId: $pullRequestId}) {
+    pullRequest { id isDraft }
+  }
+}";
+
+const MARK_PULL_READY_MUTATION: &str = r"mutation MarkPullRequestReadyForReview($pullRequestId: ID!) {
+  markPullRequestReadyForReview(input: {pullRequestId: $pullRequestId}) {
+    pullRequest { id isDraft }
   }
 }";
 
@@ -3425,6 +3486,89 @@ async fn fetch_review_thread_node(api: &Api<'_>, thread_id: &str) -> Result<Valu
     Ok(node)
 }
 
+/// Whether a fetched review thread node belongs to `repo` pull request `number`.
+fn review_thread_in_pr(node: &Value, repo: &str, number: u32) -> bool {
+    let actual_number = node.pointer("/pullRequest/number").and_then(Value::as_u64);
+    let actual_repo = node
+        .pointer("/pullRequest/repository/nameWithOwner")
+        .and_then(Value::as_str);
+    actual_number == Some(u64::from(number))
+        && actual_repo.is_some_and(|name| name.eq_ignore_ascii_case(repo))
+}
+
+/// Fetch a review thread and refuse it unless it belongs to `repo` pull request `number`,
+/// before any mutation or reply. A foreign thread is a typed 403 naming no foreign content.
+async fn fetch_scoped_review_thread(
+    api: &Api<'_>,
+    repo: &str,
+    number: u32,
+    thread_id: &str,
+) -> Result<Value, AppError> {
+    let node = fetch_review_thread_node(api, thread_id).await?;
+    if !review_thread_in_pr(&node, repo, number) {
+        return Err(permission_denied(format!(
+            "review thread {thread_id} does not belong to {repo}#{number}; refused before any change"
+        )));
+    }
+    Ok(node)
+}
+
+/// Find the review thread on a pull request that contains `comment_id`, paging through every
+/// thread rather than stopping at the list cap (so a late thread is not a spurious 404).
+async fn find_review_thread_by_comment(
+    api: &Api<'_>,
+    repo: &str,
+    number: u32,
+    comment_id: u64,
+) -> Result<Option<Value>, AppError> {
+    let (owner, name) = split_repo(repo)?;
+    let mut after = Value::Null;
+    let mut page = 0u32;
+    loop {
+        page = page.saturating_add(1);
+        let body = api
+            .graphql(
+                REVIEW_THREADS_QUERY,
+                json!({
+                    "owner": owner,
+                    "name": name,
+                    "number": number,
+                    "after": after.clone(),
+                }),
+            )
+            .await?;
+        let connection = &body["data"]["repository"]["pullRequest"]["reviewThreads"];
+        if let Some(thread) = connection["nodes"].as_array().and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|thread| thread_contains_comment(thread, comment_id))
+        }) {
+            return Ok(Some(thread.clone()));
+        }
+        let has_next = connection["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(false);
+        if !has_next {
+            return Ok(None);
+        }
+        let cursor = connection["pageInfo"]["endCursor"].clone();
+        if cursor.is_null() {
+            return Ok(None);
+        }
+        if page >= MAX_REVIEW_THREAD_LOOKUP_PAGES {
+            return Err(AppError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "github_api_error",
+                format!(
+                    "review thread lookup for comment {comment_id} exceeded \
+                     {MAX_REVIEW_THREAD_LOOKUP_PAGES} pages"
+                ),
+            ));
+        }
+        after = cursor;
+    }
+}
+
 fn thread_contains_comment(thread: &Value, comment_id: u64) -> bool {
     thread
         .get("comments")
@@ -3577,7 +3721,7 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             let number = need(req.pull_number, "pull_number")?;
             let text = need(req.body.as_deref(), "body")?;
             let (thread_id, comment_id) = if let Some(thread_id) = req.thread_id.as_deref() {
-                let node = fetch_review_thread_node(api, thread_id).await?;
+                let node = fetch_scoped_review_thread(api, repo, number, thread_id).await?;
                 let comment_id = node
                     .get("comments")
                     .and_then(|comments| comments.get("nodes"))
@@ -3594,13 +3738,8 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
                     })?;
                 (thread_id.to_owned(), comment_id)
             } else if let Some(comment_id) = req.comment_id {
-                let (threads, _) = fetch_review_threads(api, repo, number).await?;
-                let thread_id = threads
-                    .iter()
-                    .find(|thread| thread_contains_comment(thread, comment_id))
-                    .and_then(|thread| thread.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                let thread = find_review_thread_by_comment(api, repo, number, comment_id)
+                    .await?
                     .ok_or_else(|| {
                         AppError::coded(
                             StatusCode::NOT_FOUND,
@@ -3608,6 +3747,17 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
                             format!(
                                 "review comment {comment_id} was not found on pull request #{number}"
                             ),
+                        )
+                    })?;
+                let thread_id = thread
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            StatusCode::BAD_GATEWAY,
+                            "github_api_error",
+                            format!("GitHub returned no node id for review comment {comment_id}"),
                         )
                     })?;
                 (thread_id, comment_id)
@@ -3624,7 +3774,7 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
                     Some(&json!({ "body": text })),
                 )
                 .await?;
-            let node = fetch_review_thread_node(api, &thread_id).await?;
+            let node = fetch_scoped_review_thread(api, repo, number, &thread_id).await?;
             let (projected, truncated) = project_review_thread(&node);
             let mut response = thread_response(repo, Some(number), projected, truncated);
             if let Some(object) = response.as_object_mut() {
@@ -3635,6 +3785,8 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
         }
         GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
             let thread_id = need(req.thread_id.as_deref(), "thread_id")?;
+            let number = need(req.pull_number, "pull_number")?;
+            fetch_scoped_review_thread(api, repo, number, thread_id).await?;
             let mutation = if req.op == GithubOp::PullsReviewThreadResolve {
                 RESOLVE_THREAD_MUTATION
             } else {
@@ -3642,9 +3794,9 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             };
             api.graphql(mutation, json!({ "threadId": thread_id }))
                 .await?;
-            let node = fetch_review_thread_node(api, thread_id).await?;
+            let node = fetch_scoped_review_thread(api, repo, number, thread_id).await?;
             let (projected, truncated) = project_review_thread(&node);
-            Ok(thread_response(repo, req.pull_number, projected, truncated))
+            Ok(thread_response(repo, Some(number), projected, truncated))
         }
         _ => Err(unexpected_op(req.op)),
     }
@@ -3668,6 +3820,25 @@ async fn fetch_pull_node_id(api: &Api<'_>, repo: &str, number: u32) -> Result<St
                 format!("GitHub returned no node id for pull request #{number}"),
             )
         })
+}
+
+/// Convert a pull request to draft or mark it ready with GitHub's GraphQL mutations (the REST
+/// `draft` field on PATCH is ignored by GitHub) and return the pull request read back over REST.
+async fn set_pull_draft_state(
+    api: &Api<'_>,
+    repo: &str,
+    number: u32,
+    draft: bool,
+) -> Result<Value, AppError> {
+    let pull_id = fetch_pull_node_id(api, repo, number).await?;
+    let mutation = if draft {
+        CONVERT_PULL_TO_DRAFT_MUTATION
+    } else {
+        MARK_PULL_READY_MUTATION
+    };
+    api.graphql(mutation, json!({ "pullRequestId": pull_id }))
+        .await?;
+    read_back_pull(api, repo, number).await
 }
 
 async fn read_merge_control_state(
@@ -3784,12 +3955,7 @@ async fn pull_controls_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value
         }
         GithubOp::PullsConvertDraft => {
             let number = need(req.pull_number, "pull_number")?;
-            api.expect_ok(
-                Method::PATCH,
-                &format!("/repos/{repo}/pulls/{number}"),
-                Some(&json!({ "draft": true })),
-            )
-            .await
+            set_pull_draft_state(api, repo, number, true).await
         }
         GithubOp::PullsAutoMergeEnable => {
             let number = need(req.pull_number, "pull_number")?;
@@ -3876,23 +4042,34 @@ async fn pull_controls_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value
                 .expected_head_sha
                 .as_ref()
                 .map(|sha| json!({ "expected_head_sha": sha }));
-            let result = api
-                .expect_ok(
-                    Method::PUT,
-                    &format!("/repos/{repo}/pulls/{number}/update-branch"),
-                    body.as_ref(),
-                )
-                .await?;
+            let path = format!("/repos/{repo}/pulls/{number}/update-branch");
+            let response = api.call(Method::PUT, &path, body.as_ref()).await?;
+            let status = response.status;
+            if !status.is_success() && status != StatusCode::UNPROCESSABLE_ENTITY {
+                return Err(map_failure(&response, &path));
+            }
             let pull = read_back_pull(api, repo, number).await?;
+            let github = response.body;
+            let message = github
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let text = github.to_string().to_ascii_lowercase();
+            let conflict = status == StatusCode::UNPROCESSABLE_ENTITY
+                && (text.contains("conflict")
+                    || text.contains("cannot_update")
+                    || text.contains("cannot update"));
             Ok(json!({
                 "repo": repo,
                 "pull_number": number,
-                "updated": true,
+                "updated": status.is_success(),
+                "conflict": conflict,
+                "message": message,
                 "head_sha": pull.pointer("/head/sha").cloned().unwrap_or(Value::Null),
                 "head_ref": pull.pointer("/head/ref").cloned().unwrap_or(Value::Null),
                 "state": pull.get("state").cloned().unwrap_or(Value::Null),
                 "merged": pull.get("merged").cloned().unwrap_or(Value::Null),
-                "github": result,
+                "github": github,
             }))
         }
         GithubOp::PullsClose | GithubOp::PullsReopen => {
@@ -4005,59 +4182,125 @@ fn project_artifact(artifact: &Value) -> Value {
     })
 }
 
+/// Read check-run annotations across every page up to `limit` items. `truncated` is true when
+/// GitHub holds more annotations than returned (including a page-budget clip).
+async fn fetch_annotations_bounded(
+    api: &Api<'_>,
+    repo: &str,
+    check_run_id: u64,
+    limit: usize,
+) -> Result<(Vec<Value>, bool), AppError> {
+    let per_page = MAX_PER_PAGE;
+    let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+    let mut items: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut page = 1u32;
+    loop {
+        let path = format!(
+            "/repos/{repo}/check-runs/{check_run_id}/annotations?per_page={per_page}&page={page}"
+        );
+        let raw = api.expect_ok(Method::GET, &path, None).await?;
+        let batch: &[Value] = raw.as_array().map_or(&[], Vec::as_slice);
+        let count = batch.len();
+        let remaining = limit.saturating_sub(items.len());
+        if count > remaining {
+            items.extend_from_slice(&batch[..remaining]);
+            truncated = true;
+            break;
+        }
+        items.extend_from_slice(batch);
+        if count < per_page_usize {
+            break;
+        }
+        if items.len() >= limit {
+            let probe_path = format!(
+                "/repos/{repo}/check-runs/{check_run_id}/annotations?per_page={per_page}&page={}",
+                page.saturating_add(1)
+            );
+            let probe = api.expect_ok(Method::GET, &probe_path, None).await?;
+            truncated = probe.as_array().is_some_and(|items| !items.is_empty());
+            break;
+        }
+        if page >= MAX_PAGE {
+            truncated = true;
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok((items, truncated))
+}
+
 #[allow(clippy::too_many_lines)] // reason: four flat CI-detail read operations over the same API.
 async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
     let repo = req.repo.as_str();
     match req.op {
         GithubOp::ChecksAnnotationsList => {
             if let Some(check_run_id) = req.check_run_id {
-                let raw = api
-                    .expect_ok(
-                        Method::GET,
-                        &format!("/repos/{repo}/check-runs/{check_run_id}/annotations"),
-                        None,
-                    )
-                    .await?;
-                let items: &[Value] = raw.as_array().map_or(&[], Vec::as_slice);
-                let (annotations, truncated) = project_annotations(items, check_run_id, None);
+                let (raw_items, mut truncated) =
+                    fetch_annotations_bounded(api, repo, check_run_id, MAX_ANNOTATIONS).await?;
+                let total = raw_items.len();
+                let (annotations, projected_truncated) =
+                    project_annotations(&raw_items, check_run_id, None);
+                truncated = truncated || projected_truncated;
                 Ok(json!({
                     "repo": repo,
                     "check_run_id": check_run_id,
                     "sha": Value::Null,
                     "annotations": annotations,
-                    "total": items.len(),
+                    "total": total,
                     "truncated": truncated,
                 }))
             } else {
                 let sha = need(req.sha.as_deref(), "sha")?;
-                let path = format!(
-                    "/repos/{repo}/commits/{}/check-runs?per_page=100&page=1",
-                    encode_path(sha)
-                );
-                let body = api.expect_ok(Method::GET, &path, None).await?;
-                let runs = body["check_runs"].as_array().cloned().unwrap_or_default();
+                let per_page = MAX_PER_PAGE;
+                let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+                let mut runs: Vec<Value> = Vec::new();
+                let mut page = 1u32;
+                let mut truncated = false;
+                loop {
+                    let path = format!(
+                        "/repos/{repo}/commits/{}/check-runs?per_page={per_page}&page={page}",
+                        encode_path(sha)
+                    );
+                    let body = api.expect_ok(Method::GET, &path, None).await?;
+                    let batch = body["check_runs"].as_array().cloned().unwrap_or_default();
+                    let count = batch.len();
+                    runs.extend(batch);
+                    let complete = count < per_page_usize
+                        || body["total_count"].as_u64().is_some_and(|total| {
+                            u64::try_from(runs.len()).unwrap_or(u64::MAX) >= total
+                        });
+                    if complete {
+                        break;
+                    }
+                    if page >= MAX_CHECK_RUN_PAGES {
+                        truncated = true;
+                        break;
+                    }
+                    page = page.saturating_add(1);
+                }
+                let check_runs_total = runs.len();
                 let mut annotations: Vec<Value> = Vec::new();
-                let mut truncated = runs.len() > MAX_ANNOTATION_CHECK_RUNS;
+                if runs.len() > MAX_ANNOTATION_CHECK_RUNS {
+                    truncated = true;
+                }
                 for run in runs.iter().take(MAX_ANNOTATION_CHECK_RUNS) {
                     let Some(run_id) = run.get("id").and_then(Value::as_u64) else {
                         continue;
                     };
                     let run_name = run.get("name").and_then(Value::as_str);
-                    let raw = api
-                        .expect_ok(
-                            Method::GET,
-                            &format!("/repos/{repo}/check-runs/{run_id}/annotations"),
-                            None,
-                        )
-                        .await?;
-                    let items: &[Value] = raw.as_array().map_or(&[], Vec::as_slice);
                     let remaining = MAX_ANNOTATIONS.saturating_sub(annotations.len());
-                    if items.len() > remaining {
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    let (raw_items, run_truncated) =
+                        fetch_annotations_bounded(api, repo, run_id, remaining).await?;
+                    if run_truncated {
                         truncated = true;
                     }
-                    let keep = items.len().min(remaining);
                     let (mut projected, clipped) =
-                        project_annotations(&items[..keep], run_id, run_name);
+                        project_annotations(&raw_items, run_id, run_name);
                     if clipped {
                         truncated = true;
                     }
@@ -4067,6 +4310,7 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                     "repo": repo,
                     "check_run_id": Value::Null,
                     "sha": sha,
+                    "check_runs_total": check_runs_total,
                     "annotations": annotations,
                     "truncated": truncated,
                 }))
@@ -4077,32 +4321,62 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
             run_jobs_document(api, repo, run_id).await
         }
         GithubOp::ActionsArtifactsList => {
-            let mut pairs: Vec<(&str, String)> = Vec::new();
-            push_paging(&mut pairs, req);
-            let path = match req.run_id {
-                Some(run_id) => format!(
-                    "/repos/{repo}/actions/runs/{run_id}/artifacts{}",
-                    query_string(&pairs)
-                ),
-                None => format!("/repos/{repo}/actions/artifacts{}", query_string(&pairs)),
-            };
-            let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items: &[Value] = body["artifacts"].as_array().map_or(&[], Vec::as_slice);
-            let total = body
-                .get("total_count")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| u64::try_from(items.len()).unwrap_or(u64::MAX));
-            let artifacts: Vec<Value> = items
-                .iter()
-                .take(MAX_ARTIFACTS)
-                .map(project_artifact)
-                .collect();
+            let per_page = req.per_page.unwrap_or(MAX_PER_PAGE);
+            let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+            let start_page = req.page.unwrap_or(1);
+            let mut page = start_page;
+            let mut raw_items: Vec<Value> = Vec::new();
+            let mut github_total: Option<u64> = None;
+            let mut truncated = false;
+            loop {
+                let base_path = match req.run_id {
+                    Some(run_id) => format!("/repos/{repo}/actions/runs/{run_id}/artifacts"),
+                    None => format!("/repos/{repo}/actions/artifacts"),
+                };
+                let path = format!("{base_path}?per_page={per_page}&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                if let Some(value) = body.get("total_count").and_then(Value::as_u64) {
+                    github_total = Some(value);
+                }
+                let batch = body["artifacts"].as_array().cloned().unwrap_or_default();
+                let count = batch.len();
+                let remaining = MAX_ARTIFACTS.saturating_sub(raw_items.len());
+                if count > remaining {
+                    raw_items.extend(batch.into_iter().take(remaining));
+                    truncated = true;
+                    break;
+                }
+                raw_items.extend(batch);
+                if count < per_page_usize {
+                    break;
+                }
+                if raw_items.len() >= MAX_ARTIFACTS {
+                    if github_total.is_none() {
+                        truncated = true;
+                    }
+                    break;
+                }
+                if page >= MAX_PAGE {
+                    truncated = true;
+                    break;
+                }
+                page = page.saturating_add(1);
+            }
+            let skipped = u64::from(start_page.saturating_sub(1)) * u64::from(per_page);
+            let collected = u64::try_from(raw_items.len()).unwrap_or(u64::MAX);
+            let total = github_total.unwrap_or_else(|| skipped.saturating_add(collected));
+            if collected < total.saturating_sub(skipped) {
+                truncated = true;
+            }
+            let artifacts: Vec<Value> = raw_items.iter().map(project_artifact).collect();
             Ok(json!({
                 "repo": repo,
                 "run_id": req.run_id,
+                "page": start_page,
+                "per_page": per_page,
                 "artifacts": artifacts,
                 "total_count": total,
-                "truncated": items.len() > MAX_ARTIFACTS,
+                "truncated": truncated,
             }))
         }
         GithubOp::ActionsArtifactDownload => {
@@ -4250,14 +4524,44 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
     let repo = req.repo.as_str();
     match req.op {
         GithubOp::TagsList => {
-            let mut pairs: Vec<(&str, String)> = Vec::new();
-            push_paging(&mut pairs, req);
-            let path = format!("/repos/{repo}/tags{}", query_string(&pairs));
-            let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
-            let tags: Vec<Value> = items
+            let per_page = req.per_page.unwrap_or(MAX_PER_PAGE);
+            let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+            let start_page = req.page.unwrap_or(1);
+            let mut page = start_page;
+            let mut raw_items: Vec<Value> = Vec::new();
+            let mut truncated = false;
+            loop {
+                let path = format!("/repos/{repo}/tags?per_page={per_page}&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                let batch: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
+                let count = batch.len();
+                let remaining = MAX_TAGS.saturating_sub(raw_items.len());
+                if count > remaining {
+                    raw_items.extend_from_slice(&batch[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                raw_items.extend_from_slice(batch);
+                if count < per_page_usize {
+                    break;
+                }
+                if raw_items.len() >= MAX_TAGS {
+                    let probe_path = format!(
+                        "/repos/{repo}/tags?per_page={per_page}&page={}",
+                        page.saturating_add(1)
+                    );
+                    let probe = api.expect_ok(Method::GET, &probe_path, None).await?;
+                    truncated = probe.as_array().is_some_and(|items| !items.is_empty());
+                    break;
+                }
+                if page >= MAX_PAGE {
+                    truncated = true;
+                    break;
+                }
+                page = page.saturating_add(1);
+            }
+            let tags: Vec<Value> = raw_items
                 .iter()
-                .take(MAX_TAGS)
                 .map(|tag| {
                     json!({
                         "name": tag.get("name").cloned().unwrap_or(Value::Null),
@@ -4268,8 +4572,8 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             Ok(json!({
                 "repo": repo,
                 "tags": tags,
-                "total": items.len(),
-                "truncated": items.len() > MAX_TAGS,
+                "total": tags.len(),
+                "truncated": truncated,
             }))
         }
         GithubOp::TagsCreate => {
@@ -4370,20 +4674,48 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             Ok(response)
         }
         GithubOp::RulesetsList => {
-            let body = api
-                .expect_ok(Method::GET, &format!("/repos/{repo}/rulesets"), None)
-                .await?;
-            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
-            let rulesets: Vec<Value> = items
-                .iter()
-                .take(MAX_RULESETS)
-                .map(project_ruleset_summary)
-                .collect();
+            let per_page = req.per_page.unwrap_or(MAX_PER_PAGE);
+            let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+            let start_page = req.page.unwrap_or(1);
+            let mut page = start_page;
+            let mut raw_items: Vec<Value> = Vec::new();
+            let mut truncated = false;
+            loop {
+                let path = format!("/repos/{repo}/rulesets?per_page={per_page}&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                let batch: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
+                let count = batch.len();
+                let remaining = MAX_RULESETS.saturating_sub(raw_items.len());
+                if count > remaining {
+                    raw_items.extend_from_slice(&batch[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                raw_items.extend_from_slice(batch);
+                if count < per_page_usize {
+                    break;
+                }
+                if raw_items.len() >= MAX_RULESETS {
+                    let probe_path = format!(
+                        "/repos/{repo}/rulesets?per_page={per_page}&page={}",
+                        page.saturating_add(1)
+                    );
+                    let probe = api.expect_ok(Method::GET, &probe_path, None).await?;
+                    truncated = probe.as_array().is_some_and(|items| !items.is_empty());
+                    break;
+                }
+                if page >= MAX_PAGE {
+                    truncated = true;
+                    break;
+                }
+                page = page.saturating_add(1);
+            }
+            let rulesets: Vec<Value> = raw_items.iter().map(project_ruleset_summary).collect();
             Ok(json!({
                 "repo": repo,
                 "rulesets": rulesets,
-                "total": items.len(),
-                "truncated": items.len() > MAX_RULESETS,
+                "total": rulesets.len(),
+                "truncated": truncated,
             }))
         }
         GithubOp::RulesetsGet => {
