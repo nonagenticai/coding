@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use coding::dev_env_build::{
     BUILDER_FETCH_ATTEMPTS, BUILDER_FETCH_BACKOFF, FetchAttemptError, MAX_OCI_ARCHIVE_BYTES,
     fetch_build_context_with_retry, finalize_oci_archive, parse_oci_archive,
+    rootless_buildkitd_args, rootlesskit_buildkit_args,
 };
 use coding::domain::{JobKind, Source};
 use coding::runner::spec::{RunnerSpec, SPEC_ENV};
@@ -297,28 +298,14 @@ async fn ensure_buildkit(started: Instant, deadline_seconds: u64) -> Result<Stri
         command
             .env("XDG_RUNTIME_DIR", "/tmp/run")
             .env("HOME", "/tmp")
-            .arg("--copy-up=/etc")
-            .arg("--copy-up=/run")
-            .arg("--net=slirp4netns")
-            .arg("/usr/local/bin/buildkitd")
-            .arg("--addr")
-            .arg(BUILDKIT_ADDR)
-            .arg("--root")
-            .arg("/tmp/buildkit/root")
-            .arg("--state")
-            .arg("/tmp/buildkit/state")
-            .arg("--oci-worker-no-process-sandbox");
+            .args(rootlesskit_buildkit_args(
+                BUILDKIT_ADDR,
+                "/tmp/buildkit/root",
+            ));
         command
     } else {
         let mut command = Command::new("buildkitd");
-        command
-            .arg("--rootless")
-            .arg("--addr")
-            .arg(BUILDKIT_ADDR)
-            .arg("--root")
-            .arg("/tmp/buildkit/root")
-            .arg("--state")
-            .arg("/tmp/buildkit/state");
+        command.args(rootless_buildkitd_args(BUILDKIT_ADDR, "/tmp/buildkit/root"));
         command
     };
     command
