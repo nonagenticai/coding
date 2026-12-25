@@ -987,10 +987,11 @@ async fn build_diff_metrics(ctx: &EvidenceContext<'_>) -> Result<DiffMetrics, Ap
     let mut base_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for meta in &base_meta {
         let Some(data) = blobs.get(&meta.sha256) else {
-            return Err(AppError::Unavailable(format!(
-                "workspace {}: base blob {} for {} is missing",
-                ctx.workspace_id, meta.sha256, meta.path
-            )));
+            return Err(workspace_store::blob_missing(
+                &ctx.workspace_id,
+                Some(&meta.sha256),
+                &meta.path,
+            ));
         };
         base_map.insert(meta.path.clone(), data.clone());
     }

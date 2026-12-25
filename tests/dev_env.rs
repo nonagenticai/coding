@@ -1205,6 +1205,13 @@ async fn dev_container_pod_manifest_defaults_build_outputs_outside_workspace() {
         .map(|(_, value)| value.as_str())
         .collect();
     assert_eq!(bytecode, vec!["1"], "{env:?}");
+    // The scratch volume that holds /tmp/cargo-target follows the workspace disk_gi (default 20),
+    // so a large cargo target cannot outgrow the cap and get the Pod (and unsynced edits) evicted.
+    let volumes = manifest["spec"]["volumes"].as_array().expect("volumes");
+    assert_eq!(volumes[0]["name"], "workspace");
+    assert_eq!(volumes[0]["emptyDir"]["sizeLimit"], "20Gi");
+    assert_eq!(volumes[1]["name"], "scratch");
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "20Gi");
 
     db.finish().await;
 }
@@ -1997,7 +2004,9 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(volumes[0]["name"], "workspace");
     assert_eq!(volumes[0]["emptyDir"]["sizeLimit"], "20Gi");
     assert_eq!(volumes[1]["name"], "scratch");
-    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "4Gi");
+    // The scratch cap follows the workspace disk_gi (4 GiB floor): a cargo target dir under
+    // /tmp/cargo-target can exceed 4 GiB, and an evicted emptyDir would also drop unsynced edits.
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "20Gi");
     let mounts = container["volumeMounts"].as_array().expect("mounts");
     assert_eq!(mounts.len(), 2);
     assert_eq!(mounts[0]["mountPath"], "/workspace");

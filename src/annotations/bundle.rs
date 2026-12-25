@@ -566,7 +566,8 @@ pub(crate) fn scope_from_view(view: &EvidenceScopeView) -> Scope {
 /// # Errors
 ///
 /// `workspace_not_found` (404), `revision_not_found` (404), `AppError::BadRequest` for a
-/// malformed id and `AppError::Unavailable` when a referenced blob is missing.
+/// malformed id and `409 workspace_blob_missing` (deterministic, non-retryable) when a
+/// referenced blob is missing.
 pub(crate) async fn load_revision_tree(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -618,9 +619,7 @@ pub(crate) async fn load_revision_tree(
     let mut tree = Tree::new();
     for (path, mode, bytes) in rows {
         let Some(data) = bytes else {
-            return Err(AppError::Unavailable(format!(
-                "workspace {workspace_id}: blob for {path} is missing"
-            )));
+            return Err(workspace_store::blob_missing(workspace_id, None, &path));
         };
         let symlink = mode == crate::workspace::SYMLINK_MODE;
         let executable = mode & 0o111 != 0;

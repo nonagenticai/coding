@@ -1715,8 +1715,20 @@ pub const DEV_CONTAINER_LABEL: &str = "coding.io/dev-env";
 pub const DEV_CONTAINER_ROLE: &str = "dev-container";
 /// The bounded writable work volume mount inside a dev container.
 pub const DEV_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
-/// The scratch (`/tmp`) `emptyDir` cap inside a dev container.
-pub const DEV_CONTAINER_SCRATCH_SIZE_LIMIT: &str = "4Gi";
+/// Smallest scratch (`/tmp`) `emptyDir` cap inside a dev container.
+pub const DEV_CONTAINER_SCRATCH_MIN_GI: u32 = 4;
+
+/// Scratch (`/tmp`) `emptyDir` cap for a dev container: the larger of 4 GiB and the workspace
+/// volume's `disk_gi`. The scratch volume holds the build-output defaults (`CARGO_TARGET_DIR`,
+/// caches under `HOME=/tmp`) and the run logs; a cargo target directory for a large workspace can
+/// exceed 4 GiB, and kubelet evicts a Pod whose `emptyDir` exceeds its sizeLimit — which would
+/// also discard the `/workspace` volume and any unsynced edits. Tying the cap to the caller's
+/// `disk_gi` keeps the build-cache budget in proportion to the workspace they sized (the ceiling
+/// `DEV_CONTAINER_MAX_DISK_GI` still bounds it).
+#[must_use]
+pub fn dev_container_scratch_size_limit(disk_gi: u32) -> String {
+    format!("{}Gi", disk_gi.max(DEV_CONTAINER_SCRATCH_MIN_GI))
+}
 /// Default `CARGO_TARGET_DIR` for a dev container: cargo's build output lands on the `/tmp`
 /// scratch volume instead of `/workspace/target`, so a `cargo check`/`build` in the checkout is
 /// not reported as added files by `dev_env.sync` when the repository has no `.gitignore`. An
@@ -1966,7 +1978,7 @@ pub fn dev_container_pod_manifest(
                 },
                 {
                     "name": "scratch",
-                    "emptyDir": { "sizeLimit": DEV_CONTAINER_SCRATCH_SIZE_LIMIT },
+                    "emptyDir": { "sizeLimit": dev_container_scratch_size_limit(input.disk_gi) },
                 },
             ],
         },
