@@ -340,14 +340,17 @@ async fn serve() -> Result<(), StartupError> {
             )))
         })?
         .map(std::sync::Arc::new);
-    // Materialise the deployment's current environment App/allowlists as the `default`
-    // tenant's rows once; every tenant (including `default`) reads rows only afterwards.
+    // Materialise the deployment's current environment App/allowlists for the configured
+    // bootstrap tenants (`CODING_GITHUB_BOOTSTRAP_TENANTS`) once; every tenant reads rows only
+    // afterwards.
     let bootstrap = coding::tenant_github::bootstrap_defaults_from_env();
-    match coding::tenant_github::bootstrap_default_tenant(&pool, &bootstrap).await {
-        Ok(true) => tracing::info!("materialised default tenant GitHub rows"),
-        Ok(false) => {}
+    match coding::tenant_github::bootstrap_deployment_tenants(&pool, &bootstrap).await {
+        Ok(tenants) if !tenants.is_empty() => {
+            tracing::info!(?tenants, "materialised deployment tenant GitHub rows");
+        }
+        Ok(_) => {}
         Err(error) => {
-            tracing::warn!(error = %error, "default tenant GitHub bootstrap failed");
+            tracing::warn!(error = %error, "deployment tenant GitHub bootstrap failed");
         }
     }
     let listener = TcpListener::bind(cfg.bind_addr).await?;
