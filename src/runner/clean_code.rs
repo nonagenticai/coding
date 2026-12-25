@@ -757,7 +757,7 @@ fn accumulate_design(acc: &mut Accumulator, report: Option<&DesignReport>, sourc
     }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
     acc.add_total(total);
-    let inline = family_findings(source, &report.findings);
+    let inline = canonical_family_findings(source, &report.findings);
     let counts = if report.severity_counts.is_empty() {
         severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
     } else {
@@ -793,7 +793,7 @@ fn accumulate_documentation(
     }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
     acc.add_total(total);
-    let inline = documentation_findings(source, &report.findings);
+    let inline = canonical_documentation_findings(source, &report.findings);
     let counts = if report.severity_counts.is_empty() {
         severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
     } else {
@@ -829,7 +829,7 @@ fn accumulate_data_architecture(
     }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
     acc.add_total(total);
-    let inline = family_findings(source, &report.findings);
+    let inline = canonical_family_findings(source, &report.findings);
     let counts = if report.severity_counts.is_empty() {
         severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
     } else {
@@ -861,7 +861,7 @@ fn accumulate_tests(acc: &mut Accumulator, report: Option<&TestsReport>, source:
     }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
     acc.add_total(total);
-    let inline = family_findings(source, &report.findings);
+    let inline = canonical_family_findings(source, &report.findings);
     let counts = if report.severity_counts.is_empty() {
         severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
     } else {
@@ -964,6 +964,7 @@ fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -
                     )
                 },
             );
+            let file_line = format!("{path}:{start_line}");
             Finding {
                 rule: format!("duplication_{}", cluster.kind),
                 severity: cluster_severity(cluster).to_owned(),
@@ -974,7 +975,7 @@ fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -
                 path,
                 start_line,
                 end_line,
-                file_line: format!("{path}:{start_line}"),
+                file_line,
                 evidence: None,
                 heuristic: false,
                 hint: Some(format!(

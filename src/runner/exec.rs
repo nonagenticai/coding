@@ -2536,6 +2536,7 @@ async fn upload_report_artifact(
 }
 
 /// What one successful artifact upload recorded, before projection onto the family contracts.
+#[derive(Debug)]
 struct UploadedArtifact {
     kind: String,
     format: String,
@@ -2664,7 +2665,7 @@ fn attach_uploaded_artifact(
             report.findings_artifact = Some(manifest.clone());
         }
         if let Some(report) = family.data_architecture.as_mut() {
-            report.findings_artifact = Some(manifest);
+            report.findings_artifact = Some(manifest.clone());
         }
     }
 }
