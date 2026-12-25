@@ -148,7 +148,13 @@ fn validate_target_version(version: &str) -> Result<(), AppError> {
     }
 }
 
-async fn submit_job(
+/// Submit one bounded job through the same rows-only tenant GitHub precheck every job-create path
+/// uses (refusing an unallowlisted repository or missing installation before the row exists).
+///
+/// # Errors
+///
+/// `invalid_job_input` for a bad input, the shared tenant GitHub refusals, and database errors.
+pub async fn submit_job(
     state: &AppState,
     tenant: &str,
     kind: JobKind,
@@ -156,6 +162,8 @@ async fn submit_job(
     timeout_seconds: u32,
 ) -> Result<Job, AppError> {
     input.validate(kind).map_err(input_error)?;
+    let legacy = crate::tenant_github::legacy_defaults_for_state(state);
+    crate::tenant_github::precheck_job_input(&state.pool, tenant, kind, input, &legacy).await?;
     let input_value = serde_json::to_value(input).map_err(|error| {
         AppError::BadRequest(format!("job input could not be serialized: {error}"))
     })?;

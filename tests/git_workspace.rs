@@ -30,6 +30,8 @@ use coding::{AppState, app, db};
 
 #[path = "support/git_fake.rs"]
 mod git_fake;
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
 
 const TENANT: &str = "git-workspace-test";
 const OTHER_TENANT: &str = "git-workspace-other";
@@ -723,8 +725,18 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     let pool = db.pool.clone();
     let (api, requests) = serve_git_stub().await;
     let mut state = state_for(&pool);
-    state.source_repos = vec!["read/repo".to_owned()];
-    state.output_repos = vec!["write/repo".to_owned()];
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        TENANT,
+        "1",
+        "2",
+        &["read/repo"],
+        &["write/repo"],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     state.github_app = Some(Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
         Ok(vec![1u8; 256])
     })));
@@ -766,7 +778,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
         json!({"workspace_id": workspace_id, "repo": "other/repo", "ref": "main"}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "refusal: {refused}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "refusal: {refused}");
     assert_eq!(refused["error"]["code"], "source_repo_not_allowed");
     assert_eq!(requests.lock().expect("requests").len(), before);
 
@@ -850,7 +862,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "allowlist: {not_allowed}");
-    assert_eq!(not_allowed["error"]["code"], "github_permission_denied");
+    assert_eq!(not_allowed["error"]["code"], "output_repo_not_allowed");
     assert_eq!(requests.lock().expect("requests").len(), before);
 
     db.finish().await;

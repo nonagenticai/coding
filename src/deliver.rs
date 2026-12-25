@@ -47,8 +47,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 /// worker) must never share, or delete, another attempt's tree.
 static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Deliver one `github_op` claim. Returns the job result (`status`, `pr_number`, `pr_url`,
-/// `branch`, `head_sha`).
+/// Deliver one `github_op` claim with the tenant's resolved output allowlist.
 ///
 /// # Errors
 ///
@@ -56,27 +55,6 @@ static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `output_repo_not_visible`, `output_base_missing`, `workspace_base_missing`,
 /// `workspace_base_stale`, `source_unavailable`, `output_invalid` (the archive),
 /// `github_app_error` or `github_api_error` (retryable on 5xx/429).
-// One linear write sequence: every check precedes the first write, and splitting the steps into
-// helpers would scatter that order across call sites — the order IS the safety argument.
-#[allow(clippy::too_many_lines)]
-pub async fn execute(
-    pool: &PgPool,
-    github_app: Option<&GitHubApp>,
-    claim: JobClaim,
-) -> Result<Value, JobError> {
-    let allowlist = output_allowlist()?;
-    execute_with_allowlist(pool, github_app, claim, &allowlist).await
-}
-
-/// [`execute`] with the repository allowlist supplied by the caller.
-///
-/// The environment is read in exactly one place ([`execute`]); this seam exists for the delivery
-/// tests, because `std::env::set_var` is unsafe in edition 2024 and a test that set it would race
-/// every other test thread.
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 // One linear write sequence: every check precedes the first write, and splitting the steps into
 // helpers would scatter that order across call sites — the order IS the safety argument.
 #[allow(clippy::too_many_lines)]
@@ -915,15 +893,8 @@ impl Drop for Cleanup {
     }
 }
 
-/// The allowlisted repositories (`CODING_OUTPUT_REPOS`, comma- or whitespace-separated).
-fn output_allowlist() -> Result<Vec<String>, JobError> {
-    allowlist_from(&std::env::var(OUTPUT_REPOS_ENV).unwrap_or_default())
-}
-
-/// The configured repository allowlist (`CODING_OUTPUT_REPOS`), empty when unset.
-///
-/// The serve role resolves this once at startup so a read job can be refused at create time; the
-/// worker reads it again at claim time, so both roles answer from the same variable.
+/// The configured repository allowlist (`CODING_OUTPUT_REPOS`), empty when unset. Used only by
+/// the startup bootstrap that materialises the `default` tenant's rows.
 #[must_use]
 pub fn configured_output_repos() -> Vec<String> {
     parse_allowlist(&std::env::var(OUTPUT_REPOS_ENV).unwrap_or_default())
@@ -937,6 +908,7 @@ fn parse_allowlist(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn allowlist_from(raw: &str) -> Result<Vec<String>, JobError> {
     let repos = parse_allowlist(raw);
     if repos.is_empty() {

@@ -465,7 +465,7 @@ async fn run_gateway(
     let lists = GithubAllowlists {
         source,
         output,
-        admin: &admin,
+        admin: Some(&admin),
     };
     let req: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
     github_gateway::execute(Some(&app), &lists, &req).await

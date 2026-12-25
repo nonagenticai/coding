@@ -25,20 +25,24 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use tower::ServiceExt;
 
-use coding::domain::JobKind;
+use coding::domain::{JobInput, JobKind, Source};
 use coding::github_app::GitHubApp;
+use coding::store::{JobClaim, LeaseOwner};
 use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db, store};
 
 #[path = "support/git_fake.rs"]
 mod git_fake;
+mod support;
 
 const TENANT_A: &str = "tenant-a";
 const TENANT_B: &str = "tenant-b";
 const FETCHED_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const INSTALLATION_ID: &str = "131797507";
 const SESSION_ID: &str = "22222222-2222-4222-8222-222222222222";
+/// Serialises the tests that set `CODING_GITHUB_TENANT_KEY_ROOT` for `worker::execute_sandbox`.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ─────────────────────────────────────────────────────────────────────────────
 // A private schema in the shared test database
@@ -225,6 +229,8 @@ struct GhStub {
 struct GhInner {
     /// Installation ids passed to `POST /app/installations/{id}/access_tokens`, in order.
     mints: Vec<String>,
+    /// Scripted token responses, indexed by mint number; the default token when exhausted.
+    mint_bodies: Vec<Value>,
     /// Every request: `(method, path, authorization header)`.
     requests: Vec<(String, String, Option<String>)>,
 }
@@ -279,12 +285,32 @@ async fn gh_handler(State(stub): State<GhStub>, request: Request) -> Response {
         && path.starts_with("/app/installations/")
         && path.ends_with("/access_tokens")
     {
-        let id = path.split('/').nth(3).unwrap_or("0").to_owned();
-        stub.inner.lock().expect("stub lock").mints.push(id);
-        return Json(json!({"token": "ghs_tenant_installation"})).into_response();
+        let body = {
+            let mut inner = stub.inner.lock().expect("stub lock");
+            let id = path.split('/').nth(3).unwrap_or("0").to_owned();
+            inner.mints.push(id);
+            let index = inner.mints.len().saturating_sub(1);
+            inner
+                .mint_bodies
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| json!({"token": "ghs_tenant_installation"}))
+        };
+        return Json(body).into_response();
     }
     if method == Method::GET && path == "/repos/tenant-a/private/commits/main" {
         return Json(json!({"sha": FETCHED_COMMIT})).into_response();
+    }
+    if method == Method::GET && path == "/repos/tenant-a/admin" {
+        return Json(json!({"private": true, "default_branch": "main"})).into_response();
+    }
+    if method == Method::PUT && path == "/repos/tenant-a/admin/pulls/1/merge" {
+        return Json(json!({
+            "sha": FETCHED_COMMIT,
+            "merged": true,
+            "message": "Pull Request successfully merged"
+        }))
+        .into_response();
     }
     if method == Method::GET && path.starts_with("/repos/tenant-a/private/tarball/") {
         return (
@@ -1028,6 +1054,1131 @@ async fn tenant_key_reference_is_confined_to_the_tenant_key_directory() {
     let (status, body) = post_save_config(&state, TENANT_A, &with_prefix).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["private_key_ref"], with_prefix.as_str());
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U21 helpers — strict rows-only resolution (CC-U21-01..05)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)] // reason: one flat test fixture row seed.
+async fn seed_rows(
+    pool: &PgPool,
+    tenant: &str,
+    app_id: &str,
+    installation_id: &str,
+    key_ref: &str,
+    source: &[&str],
+    output: &[&str],
+    admin: Option<&[&str]>,
+    create_orgs: &[&str],
+) {
+    sqlx::query(
+        r"
+        INSERT INTO tenant_github_apps
+            (tenant_id, app_id, installation_id, private_key_ref, user_token_ref, state)
+        VALUES ($1, $2, $3, $4, NULL, 'active')
+        ON CONFLICT (tenant_id) DO UPDATE SET
+            app_id = EXCLUDED.app_id,
+            installation_id = EXCLUDED.installation_id,
+            private_key_ref = EXCLUDED.private_key_ref,
+            user_token_ref = NULL,
+            state = 'active',
+            updated_at = now()
+        ",
+    )
+    .bind(tenant)
+    .bind(app_id)
+    .bind(installation_id)
+    .bind(key_ref)
+    .execute(pool)
+    .await
+    .expect("seed tenant app row");
+    let source: Vec<String> = source.iter().map(|value| (*value).to_owned()).collect();
+    let output: Vec<String> = output.iter().map(|value| (*value).to_owned()).collect();
+    let admin: Option<Vec<String>> = admin.map(|entries| {
+        entries
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>()
+    });
+    let create_orgs: Vec<String> = create_orgs
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+    sqlx::query(
+        r"
+        INSERT INTO tenant_github_allowlists
+            (tenant_id, source_repos, output_repos, admin_repos, create_orgs)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (tenant_id) DO UPDATE SET
+            source_repos = EXCLUDED.source_repos,
+            output_repos = EXCLUDED.output_repos,
+            admin_repos = EXCLUDED.admin_repos,
+            create_orgs = EXCLUDED.create_orgs,
+            updated_at = now()
+        ",
+    )
+    .bind(tenant)
+    .bind(&source)
+    .bind(&output)
+    .bind(admin)
+    .bind(&create_orgs)
+    .execute(pool)
+    .await
+    .expect("seed tenant allowlist row");
+}
+
+struct TestKeyPair {
+    pem: String,
+    public_der: Vec<u8>,
+}
+
+fn generate_test_key() -> TestKeyPair {
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::signature::KeyPair as _;
+    let key = aws_lc_rs::signature::RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
+        .expect("generate RSA key");
+    let der: Pkcs8V1Der<'static> = key.as_der().expect("pkcs8 der");
+    let body = coding::workspace::base64_encode(AsRef::<[u8]>::as_ref(&*der));
+    let marker = "PRIVATE KEY";
+    let pem = format!("-----BEGIN {marker}-----\n{body}\n-----END {marker}-----\n");
+    let public_der = key.public_key().as_ref().to_vec();
+    TestKeyPair { pem, public_der }
+}
+
+fn decode_b64url(segment: &str) -> Vec<u8> {
+    let mut values = Vec::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => panic!("invalid base64url"),
+        };
+        values.push(value);
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        let mut n = 0u32;
+        for (index, value) in chunk.iter().enumerate() {
+            n |= u32::from(*value) << (18 - 6 * index);
+        }
+        let [_, high, middle, low] = n.to_be_bytes();
+        out.push(high);
+        if chunk.len() > 2 {
+            out.push(middle);
+        }
+        if chunk.len() > 3 {
+            out.push(low);
+        }
+    }
+    out
+}
+
+fn jwt_verifies_with(jwt: &str, public_der: &[u8]) -> bool {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let signature = decode_b64url(parts[2]);
+    let key = aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
+        public_der,
+    );
+    key.verify(signing_input.as_bytes(), &signature).is_ok()
+}
+
+fn job_claim(id: &str, tenant: &str, kind: JobKind, input: Value) -> JobClaim {
+    JobClaim {
+        id: id.to_owned(),
+        tenant_id: tenant.to_owned(),
+        kind,
+        workspace_id: None,
+        input,
+        timeout_seconds: 60,
+        attempts: 1,
+        lease_owner: LeaseOwner::new("test-worker/unit"),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U21-01 — a tenant without rows fails closed; default resolves from materialised rows
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn tenant_without_rows_fails_closed() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u21-no-rows");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.source_repos = vec!["tenant-a/private".to_owned()];
+    state.output_repos = vec!["tenant-a/private".to_owned()];
+    state.create_orgs = vec!["tenant-a".to_owned()];
+
+    // The bootstrap materialises the deployment env App + allowlists as the default tenant rows.
+    let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
+    assert!(
+        coding::tenant_github::bootstrap_default_tenant(&db.pool, &defaults)
+            .await
+            .expect("bootstrap default tenant")
+    );
+    assert!(
+        !coding::tenant_github::bootstrap_default_tenant(&db.pool, &defaults)
+            .await
+            .expect("idempotent bootstrap"),
+        "a second bootstrap must not overwrite existing rows"
+    );
+    let row: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT app_id, installation_id, private_key_ref, user_token_ref \
+         FROM tenant_github_apps WHERE tenant_id = 'default'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("default app row");
+    assert_eq!(
+        row,
+        (
+            Some("1111".to_owned()),
+            Some("2222".to_owned()),
+            Some("legacy:".to_owned()),
+            None
+        )
+    );
+    let lists: (Vec<String>, Vec<String>, Option<Vec<String>>, Vec<String>) = sqlx::query_as(
+        "SELECT source_repos, output_repos, admin_repos, create_orgs \
+         FROM tenant_github_allowlists WHERE tenant_id = 'default'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("default allowlist row");
+    assert!(lists.0.contains(&"tenant-a/private".to_owned()));
+    assert!(lists.1.contains(&"tenant-a/private".to_owned()));
+    assert!(lists.2.is_none(), "unset admin inherits output");
+    assert!(lists.3.contains(&"tenant-a".to_owned()));
+
+    // A tenant with NO rows never falls back to the configured legacy env App or allowlists.
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_not_installed"
+    );
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/jobs",
+        json!({
+            "kind": "repo_tree",
+            "input": {"read": {"repo": "tenant-a/private", "ref": "main"}}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_not_installed"
+    );
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "tenant-a/private", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_not_installed"
+    );
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(
+            inner.requests.is_empty(),
+            "no GitHub call: {:?}",
+            inner.requests
+        );
+        assert!(inner.mints.is_empty(), "no token mint: {:?}", inner.mints);
+    }
+
+    // The default tenant resolves from its materialised rows and reaches GitHub.
+    let resp = post_json(
+        &state,
+        Some("default"),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints, vec!["2222".to_owned()]);
+        assert!(inner.requests.iter().any(|(method, path, auth)| {
+            method == "GET"
+                && path == "/repos/tenant-a/private"
+                && auth.as_deref() == Some("Bearer ghs_tenant_installation")
+        }));
+    }
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U21-02 — every GitHub-touching path uses the one tenant resolver
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one linear inventory over every GitHub-touching path.
+async fn all_paths_use_tenant_allowlist() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u21-all-paths");
+    let mut state = state_with_app(&db.pool, Some(legacy.clone()), key_root.path());
+    let key_ref = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    seed_rows(
+        &db.pool,
+        TENANT_A,
+        "1",
+        "2",
+        &key_ref,
+        &["tenant-a/allowed"],
+        &["tenant-a/allowed"],
+        Some(&["tenant-a/allowed"]),
+        &["tenant-a"],
+    )
+    .await;
+    state.github_key_root = Some(key_root.path().to_path_buf());
+    let denied_repo = "tenant-a/private";
+
+    // 1. Gateway.
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/github",
+        json!({"op": "repos_get", "repo": denied_repo}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_permission_denied"
+    );
+
+    // 2. Git push / fetch.
+    let workspace_id = "00000000-0000-4000-8000-000000000001";
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/git/push",
+        json!({"workspace_id": workspace_id, "repo": denied_repo, "branch": "feature/x"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "output_repo_not_allowed"
+    );
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/git/fetch",
+        json!({"workspace_id": workspace_id, "repo": denied_repo, "ref": "main", "branch": "x"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "source_repo_not_allowed"
+    );
+
+    // 3. Workspace import.
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": denied_repo, "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "source_repo_not_allowed"
+    );
+
+    // 4. Job create across every GitHub-touching kind.
+    let git_url = format!("https://github.com/{denied_repo}.git");
+    for (kind, input) in [
+        (
+            "test",
+            json!({"source": {"kind": "git", "url": git_url, "ref": "main"}}),
+        ),
+        (
+            "repo_tree",
+            json!({"read": {"repo": denied_repo, "ref": "main"}}),
+        ),
+        (
+            "hunt",
+            json!({"source": {"kind": "git", "url": git_url, "ref": "main"}, "hunt": {}}),
+        ),
+        (
+            "closure_audit",
+            json!({
+                "source": {"kind": "git", "url": git_url, "ref": "main"},
+                "closure_audit": {}
+            }),
+        ),
+        (
+            "graph",
+            json!({"source": {"kind": "git", "url": git_url, "ref": "main"}}),
+        ),
+        (
+            "ci_wait",
+            json!({"ci_wait": {"repo": denied_repo, "pr": 1}}),
+        ),
+    ] {
+        let resp = post_json(
+            &state,
+            Some(TENANT_A),
+            "/api/jobs",
+            json!({"kind": kind, "input": input}),
+        )
+        .await;
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+        assert_eq!(
+            body["error"]["code"], "source_repo_not_allowed",
+            "{kind}: {body}"
+        );
+    }
+    // github_op's output allowlist refusal is checked through the output code specifically.
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/jobs",
+        json!({
+            "kind": "github_op",
+            "input": {
+                "source": {"kind": "workspace", "id": workspace_id},
+                "output": {"repo": denied_repo, "title": "nope"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "output_repo_not_allowed"
+    );
+
+    // 5. Testing job create.
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/testing/tests/run",
+        json!({
+            "kind": "test",
+            "input": {"source": {"kind": "git", "url": git_url, "ref": "main"}},
+            "timeout_seconds": 60
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "source_repo_not_allowed"
+    );
+
+    // 6. packages/runtime submit path uses the same resolver.
+    let package_input = JobInput {
+        source: Some(Source::Git {
+            url: git_url.clone(),
+            git_ref: "main".to_owned(),
+            depth: 1,
+            token: None,
+        }),
+        ..JobInput::default()
+    };
+    let package_error = coding::routes::packages::engine::runtime::submit_job(
+        &state,
+        TENANT_A,
+        JobKind::Test,
+        &package_input,
+        60,
+    )
+    .await
+    .expect_err("packages runtime refuses an unallowlisted repository");
+    match package_error {
+        coding::error::AppError::Coded { code, .. } => {
+            assert_eq!(code, "source_repo_not_allowed");
+        }
+        other => panic!("unexpected packages error: {other:?}"),
+    }
+
+    // 7. Worker-side hunt / closure_audit / intelligence paths resolve the tenant allowlist.
+    let hunt_claim = job_claim(
+        "00000000-0000-4000-8000-000000000011",
+        TENANT_A,
+        JobKind::Hunt,
+        json!({"source": {"kind": "git", "url": git_url, "ref": "main"}, "hunt": {}}),
+    );
+    let error = coding::hunt::execute(&db.pool, Some(legacy.as_ref()), hunt_claim)
+        .await
+        .expect_err("hunt refuses the unallowlisted repository");
+    assert_eq!(error.code, "source_repo_not_allowed");
+
+    let closure_claim = job_claim(
+        "00000000-0000-4000-8000-000000000012",
+        TENANT_A,
+        JobKind::ClosureAudit,
+        json!({
+            "source": {"kind": "git", "url": git_url, "ref": "main"},
+            "closure_audit": {}
+        }),
+    );
+    let error = coding::closure_audit::execute(&db.pool, Some(legacy.as_ref()), closure_claim)
+        .await
+        .expect_err("closure_audit refuses the unallowlisted repository");
+    assert_eq!(error.code, "source_repo_not_allowed");
+
+    let graph_claim = job_claim(
+        "00000000-0000-4000-8000-000000000013",
+        TENANT_A,
+        JobKind::Graph,
+        json!({"source": {"kind": "git", "url": git_url, "ref": "main"}}),
+    );
+    let error = coding::intelligence_jobs::execute(&db.pool, Some(legacy.as_ref()), graph_claim)
+        .await
+        .expect_err("intelligence refuses the unallowlisted repository");
+    assert_eq!(error.code, "source_repo_not_allowed");
+
+    // 8. Worker sandbox git source: refused before any Pod or GitHub call.
+    {
+        let _env_guard = ENV_LOCK.lock().await;
+        // SAFETY: serialised by ENV_LOCK in this test binary; no other test reads this variable
+        // concurrently.
+        unsafe {
+            std::env::set_var("CODING_GITHUB_TENANT_KEY_ROOT", key_root.path());
+        }
+        let k8s = support::stub(support::StubInner::default());
+        let sandbox = support::sandbox_for(&k8s).await;
+        let sandbox_claim = job_claim(
+            "00000000-0000-4000-8000-000000000014",
+            TENANT_A,
+            JobKind::Test,
+            json!({"source": {"kind": "git", "url": git_url, "ref": "main"}}),
+        );
+        let error = coding::worker::execute_sandbox(
+            &sandbox,
+            &db.pool,
+            Some("http://coding.example.test:8687"),
+            Some(legacy.as_ref()),
+            sandbox_claim,
+        )
+        .await
+        .expect_err("worker git source refuses the unallowlisted repository");
+        assert_eq!(error.code, "source_repo_not_allowed");
+        assert!(
+            k8s.inner.lock().expect("k8s stub").created.is_empty(),
+            "no Pod is created for a refused source"
+        );
+    }
+
+    // 9. Mirror fetch (dev container open) refuses an unallowlisted base repository.
+    let mut tree = Tree::new();
+    tree.insert(
+        "README.md".to_owned(),
+        TreeFile::regular(b"# base\n".to_vec(), false),
+    );
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT_A,
+        Some("private-mirror"),
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(denied_repo),
+            git_ref: Some("main"),
+            commit: Some(FETCHED_COMMIT),
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace with unallowlisted base");
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace.id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "source_repo_not_allowed"
+    );
+
+    // Every path refused before any GitHub call.
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(
+            inner.requests.is_empty(),
+            "GitHub calls: {:?}",
+            inner.requests
+        );
+        assert!(inner.mints.is_empty(), "token mints: {:?}", inner.mints);
+    }
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U21-03 — explicit empty admin_repos denies admin ops; unset inherits output
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn empty_admin_allowlist_denies_admin_ops() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u21-admin");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.github_key_root = Some(key_root.path().to_path_buf());
+
+    // Explicitly empty admin_repos denies elevated writes, even though output_repos contains it.
+    let key_empty = write_test_key(key_root.path(), "tenant-empty-admin", "private-key.pem");
+    seed_rows(
+        &db.pool,
+        "tenant-empty-admin",
+        "1",
+        "2",
+        &key_empty,
+        &["tenant-a/admin"],
+        &["tenant-a/admin"],
+        Some(&[]),
+        &[],
+    )
+    .await;
+    let resp = post_json(
+        &state,
+        Some("tenant-empty-admin"),
+        "/api/github",
+        json!({"op": "pulls_merge", "repo": "tenant-a/admin", "pull_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "github_permission_denied", "{body}");
+    assert!(
+        stub.inner.lock().expect("stub lock").requests.is_empty(),
+        "no GitHub call for a denied elevated write"
+    );
+
+    // Populated admin_repos allows the same admin operation.
+    let key_admin = write_test_key(key_root.path(), "tenant-admin", "private-key.pem");
+    seed_rows(
+        &db.pool,
+        "tenant-admin",
+        "1",
+        "2",
+        &key_admin,
+        &["tenant-a/admin"],
+        &["tenant-a/admin"],
+        Some(&["tenant-a/admin"]),
+        &[],
+    )
+    .await;
+    let resp = post_json(
+        &state,
+        Some("tenant-admin"),
+        "/api/github",
+        json!({"op": "pulls_merge", "repo": "tenant-a/admin", "pull_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+
+    // Unset (absent) admin_repos inherits output_repos: the same op is allowed.
+    let key_unset = write_test_key(key_root.path(), "tenant-unset-admin", "private-key.pem");
+    seed_rows(
+        &db.pool,
+        "tenant-unset-admin",
+        "1",
+        "2",
+        &key_unset,
+        &["tenant-a/admin"],
+        &["tenant-a/admin"],
+        None,
+        &[],
+    )
+    .await;
+    let resp = post_json(
+        &state,
+        Some("tenant-unset-admin"),
+        "/api/github",
+        json!({"op": "pulls_merge", "repo": "tenant-a/admin", "pull_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+
+    let put_count = stub
+        .inner
+        .lock()
+        .expect("stub lock")
+        .requests
+        .iter()
+        .filter(|(method, path, _)| {
+            method == "PUT" && path == "/repos/tenant-a/admin/pulls/1/merge"
+        })
+        .count();
+    assert_eq!(put_count, 2, "two allowed merges reached the stub");
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U21-04 — no installation token in a job Pod; success and denial both audited
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct TraceCapture {
+    events: Arc<Mutex<Vec<Value>>>,
+}
+
+struct TraceFields(serde_json::Map<String, Value>);
+
+impl tracing::field::Visit for TraceFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), Value::String(format!("{value:?}")));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0
+            .insert(field.name().to_owned(), Value::String(value.to_owned()));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+}
+
+impl<S: tracing::Subscriber + 'static> tracing_subscriber::Layer<S> for TraceCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != "github_audit" {
+            return;
+        }
+        let mut visitor = TraceFields(serde_json::Map::new());
+        event.record(&mut visitor);
+        self.events
+            .lock()
+            .expect("trace lock")
+            .push(Value::Object(visitor.0));
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one worker job plus one denial traced end to end.
+async fn no_token_in_pod_and_full_audit() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u21-no-token");
+    let mut state = state_with_app(&db.pool, Some(legacy.clone()), key_root.path());
+    let key_ref = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    seed_rows(
+        &db.pool,
+        TENANT_A,
+        "1",
+        "2",
+        &key_ref,
+        &["tenant-a/private"],
+        &["tenant-a/private"],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(key_root.path().to_path_buf());
+
+    let capture = TraceCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let k8s = support::stub(support::StubInner {
+        pod: Some(json!({"status": {"phase": "Succeeded"}})),
+        log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let sandbox = support::sandbox_for(&k8s).await;
+    {
+        let _env_guard = ENV_LOCK.lock().await;
+        // SAFETY: serialised by ENV_LOCK in this test binary.
+        unsafe {
+            std::env::set_var("CODING_GITHUB_TENANT_KEY_ROOT", key_root.path());
+        }
+        let claim = job_claim(
+            "33333333-3333-4333-8333-333333333333",
+            TENANT_A,
+            JobKind::Test,
+            json!({"source": {
+                "kind": "git",
+                "url": "https://github.com/tenant-a/private.git",
+                "ref": "main"
+            }}),
+        );
+        coding::worker::execute_sandbox(
+            &sandbox,
+            &db.pool,
+            Some("http://coding.example.test:8687"),
+            Some(legacy.as_ref()),
+            claim,
+        )
+        .await
+        .expect("the private repo job succeeds");
+    }
+
+    // The Pod spec carries no installation token and no github.com git source: the tree was
+    // fetched server-side and handed over as an upload capability.
+    let created = k8s.inner.lock().expect("k8s stub").created.clone();
+    assert_eq!(created.len(), 1, "one Pod created");
+    let spec_text = created[0]["spec"]["containers"][0]["env"][0]["value"]
+        .as_str()
+        .expect("CODING_JOB_SPEC value");
+    let spec: Value = serde_json::from_str(spec_text).expect("job spec json");
+    assert!(
+        !spec_text.contains("ghs_tenant_installation"),
+        "no installation token in the Pod spec: {spec_text}"
+    );
+    assert!(
+        !spec_text.contains("x-access-token"),
+        "no git authorization header in the Pod spec: {spec_text}"
+    );
+    assert!(
+        !spec_text.contains("github.com/tenant-a/private"),
+        "the private repo is fetched server-side, not cloned in the Pod: {spec_text}"
+    );
+    let source = &spec["input"]["source"];
+    assert_eq!(source["kind"], "upload", "{source}");
+    let url = source["url"].as_str().expect("upload url");
+    assert!(
+        url.starts_with("http://coding.example.test:8687/api/sources/"),
+        "the Pod fetches the prepared archive from this service: {url}"
+    );
+
+    // Second request: a denial through the gateway on an unallowlisted repository.
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/unlisted"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_permission_denied"
+    );
+
+    // Audit rows exist for both the worker success and the denial, with tenant, op, repo and
+    // result, and no secret payload.
+    let allowed: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM github_access_audit \
+         WHERE tenant_id = $1 AND op = 'test' AND repo = 'tenant-a/private' AND outcome = 'allowed'",
+    )
+    .bind(TENANT_A)
+    .fetch_one(&db.pool)
+    .await
+    .expect("allowed audit row count");
+    assert!(allowed >= 1, "worker success is audited");
+    let denied: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM github_access_audit \
+         WHERE tenant_id = $1 AND op = 'repos_get' AND repo = 'tenant-a/unlisted' \
+           AND outcome = 'denied' AND code = 'github_permission_denied'",
+    )
+    .bind(TENANT_A)
+    .fetch_one(&db.pool)
+    .await
+    .expect("denied audit row count");
+    assert!(denied >= 1, "the denial is audited");
+    let token_leaks: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM github_access_audit \
+         WHERE op LIKE '%ghs_%' OR repo LIKE '%ghs_%' OR code LIKE '%ghs_%'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("audit leak count");
+    assert_eq!(token_leaks, 0, "audit rows carry no token");
+
+    let events = capture.events.lock().expect("trace lock").clone();
+    assert!(
+        events.iter().any(|event| {
+            event["tenant"] == TENANT_A
+                && event["op"] == "test"
+                && event["repo"] == "tenant-a/private"
+                && event["outcome"] == "allowed"
+        }),
+        "worker success trace event present: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["tenant"] == TENANT_A
+                && event["repo"] == "tenant-a/unlisted"
+                && !event["outcome"].is_null()
+        }),
+        "denial trace event present: {events:?}"
+    );
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U21-05 — key rotation, token expiry and the per-tenant user-token option
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one key-rotation, expiry and user-token journey.
+async fn key_rotation_expiry_and_user_token() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u21-key-lifecycle");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.github_key_root = Some(key_root.path().to_path_buf());
+
+    let tenant = "tenant-rotate";
+    let key_a = generate_test_key();
+    let key_a_path = key_root.path().join(tenant).join("private-key.pem");
+    std::fs::create_dir_all(key_a_path.parent().expect("key dir")).expect("create key dir");
+    std::fs::write(&key_a_path, &key_a.pem).expect("write key A");
+    seed_rows(
+        &db.pool,
+        tenant,
+        "1",
+        "2",
+        "private-key.pem",
+        &["tenant-a/private"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.mint_bodies = vec![
+            json!({"token": "ghs_expired", "expires_at": "2020-01-01T00:00:00Z"}),
+            json!({"token": "ghs_fresh", "expires_at": "2099-01-01T00:00:00Z"}),
+        ];
+    }
+
+    // First call: mint #1 with key A, but GitHub reports the token already expired.
+    let resp = post_json(
+        &state,
+        Some(tenant),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints.len(), 1);
+        let last_api_auth = inner
+            .requests
+            .iter()
+            .rev()
+            .find(|(_, path, _)| path == "/repos/tenant-a/private")
+            .and_then(|(_, _, auth)| auth.clone());
+        assert_eq!(last_api_auth.as_deref(), Some("Bearer ghs_expired"));
+    }
+
+    // Rotate the key file to key B: no restart.
+    let key_b = generate_test_key();
+    std::fs::write(&key_a_path, &key_b.pem).expect("rotate key file to B");
+
+    // Next call: the expired token is not reused, the new key material is read, and a fresh
+    // token is minted with the rotated key.
+    let resp = post_json(
+        &state,
+        Some(tenant),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints.len(), 2, "expired token triggered a fresh mint");
+        let last_api_auth = inner
+            .requests
+            .iter()
+            .rev()
+            .find(|(_, path, _)| path == "/repos/tenant-a/private")
+            .and_then(|(_, _, auth)| auth.clone());
+        assert_eq!(last_api_auth.as_deref(), Some("Bearer ghs_fresh"));
+        let mint_jwts: Vec<String> = inner
+            .requests
+            .iter()
+            .filter(|(_, path, _)| path.starts_with("/app/installations/"))
+            .filter_map(|(_, _, auth)| {
+                auth.as_deref()
+                    .and_then(|value| value.strip_prefix("Bearer "))
+            })
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(mint_jwts.len(), 2);
+        assert!(
+            jwt_verifies_with(&mint_jwts[0], &key_a.public_der),
+            "first mint signed by key A"
+        );
+        assert!(
+            jwt_verifies_with(&mint_jwts[1], &key_b.public_der),
+            "second mint signed by the rotated key B"
+        );
+        assert!(
+            !jwt_verifies_with(&mint_jwts[1], &key_a.public_der),
+            "rotated key material replaced key A"
+        );
+    }
+
+    // The fresh token is cached until its expires_at: no third mint.
+    let resp = post_json(
+        &state,
+        Some(tenant),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").mints.len(),
+        2,
+        "a token with a future expires_at is reused"
+    );
+
+    // A tenant with a user-scoped token (no App installation) completes a gateway read; only the
+    // reference is stored or returned, never the token.
+    let user_tenant = "tenant-user";
+    let token_value = "ghp_user_scoped_token";
+    let token_file = key_root.path().join(user_tenant).join("token.txt");
+    std::fs::create_dir_all(token_file.parent().expect("token dir")).expect("create token dir");
+    std::fs::write(&token_file, format!("{token_value}\n")).expect("write user token");
+    let resp = post_json(
+        &state,
+        Some(user_tenant),
+        "/api/github/config/save",
+        json!({
+            "user_token_ref": "token.txt",
+            "state": "active",
+            "source_repos": ["tenant-a/private"],
+            "output_repos": [],
+            "create_orgs": []
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let saved = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(
+        !saved.to_string().contains(token_value),
+        "the response never carries the token"
+    );
+    assert_eq!(saved["user_token_ref"], "token.txt");
+    assert!(saved["app_id"].is_null());
+    let stored: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT app_id, user_token_ref, private_key_ref FROM tenant_github_apps WHERE tenant_id = $1",
+    )
+    .bind(user_tenant)
+    .fetch_one(&db.pool)
+    .await
+    .expect("user token row");
+    assert_eq!(
+        stored,
+        (None, Some("token.txt".to_owned()), None),
+        "only the reference is stored"
+    );
+    let plaintext_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM tenant_github_apps \
+         WHERE tenant_id = $1 AND (user_token_ref = $2 OR private_key_ref = $2)",
+    )
+    .bind(user_tenant)
+    .bind(token_value)
+    .fetch_one(&db.pool)
+    .await
+    .expect("plaintext probe");
+    assert_eq!(plaintext_rows, 0, "no plaintext token stored");
+
+    let resp = post_json(
+        &state,
+        Some(user_tenant),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let user_auth = inner
+            .requests
+            .iter()
+            .rev()
+            .find(|(_, path, _)| path == "/repos/tenant-a/private")
+            .and_then(|(_, _, auth)| auth.clone());
+        let expected_user_auth = format!("Bearer {token_value}");
+        assert_eq!(user_auth.as_deref(), Some(expected_user_auth.as_str()));
+    }
+    let audit_leaks: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM github_access_audit \
+         WHERE op LIKE '%ghp_%' OR repo LIKE '%ghp_%' OR code LIKE '%ghp_%'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("audit leak probe");
+    assert_eq!(audit_leaks, 0);
 
     db.finish().await;
 }
