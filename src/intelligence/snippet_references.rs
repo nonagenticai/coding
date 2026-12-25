@@ -48,6 +48,8 @@ pub struct ReferenceOutcome {
     pub issues: Vec<SyntaxIssue>,
     /// Whether more unresolved references existed than were listed.
     pub truncated: bool,
+    /// Whether the workspace index (file/byte selection cap) was truncated.
+    pub index_truncated: bool,
     /// References that resolved to imported external packages (never in the workspace).
     pub external_unverified: usize,
 }
@@ -59,6 +61,7 @@ impl ReferenceOutcome {
             reason: Some(reason.to_owned()),
             issues: Vec::new(),
             truncated: false,
+            index_truncated: false,
             external_unverified: 0,
         }
     }
@@ -69,6 +72,7 @@ impl ReferenceOutcome {
             reason: Some(reason),
             issues: Vec::new(),
             truncated: false,
+            index_truncated: false,
             external_unverified: 0,
         }
     }
@@ -144,6 +148,16 @@ pub fn check_python_references(
         }
     }
 
+    let selection = WorkspaceScope::default().select_reported(tree);
+    let (selected_files, index_truncated, index_reason) = match &selection {
+        Ok(selection) => (
+            Some(&selection.files),
+            selection.truncated,
+            selection.reason.clone(),
+        ),
+        Err(_) => (None, false, None),
+    };
+
     let mut issues = Vec::new();
     let mut truncated = false;
     let mut symbol_index: Option<Vec<SymbolCandidate>> = None;
@@ -152,7 +166,10 @@ pub fn check_python_references(
             truncated = true;
             break;
         }
-        let candidates = symbol_index.get_or_insert_with(|| workspace_symbols(tree));
+        let candidates = symbol_index.get_or_insert_with(|| match selected_files {
+            Some(files) => workspace_symbols(files),
+            None => Vec::new(),
+        });
         let suggestions =
             suggestions_for(&reference.name, reference.kind, path, candidates.as_slice());
         let severity = match mode {
@@ -187,7 +204,9 @@ pub fn check_python_references(
         });
     }
 
-    let (status, reason) = if issues.is_empty() && external_unverified > 0 {
+    let (status, reason) = if let Some(reason) = index_reason {
+        ("unverified".to_owned(), Some(reason))
+    } else if issues.is_empty() && external_unverified > 0 {
         (
             "unverified".to_owned(),
             Some(format!(
@@ -202,6 +221,7 @@ pub fn check_python_references(
         reason,
         issues,
         truncated,
+        index_truncated,
         external_unverified,
     }
 }
@@ -223,6 +243,10 @@ struct Scope {
     names: BTreeSet<String>,
     imports: BTreeMap<String, ImportedBinding>,
     stars: Vec<String>,
+    /// Classes defined in this scope, mapped to their known member names.
+    classes: BTreeMap<String, BTreeSet<String>>,
+    /// Locally bound names inferred to be instances of a class defined in scope.
+    instances: BTreeMap<String, String>,
 }
 
 /// Nested scope frames held in an arena, so a reference created inside a function can be
@@ -438,6 +462,14 @@ fn map_import_result(status: &str, symbol_status: Option<&str>) -> Resolution {
     }
 }
 
+enum ReceiverBinding<'a> {
+    Import(&'a ImportedBinding),
+    InScopeClass(&'a BTreeSet<String>),
+    InstanceOf(&'a BTreeSet<String>),
+    Local,
+    Missing,
+}
+
 fn resolve_attribute(
     reference: &RawReference,
     scopes: &Scopes,
@@ -448,9 +480,22 @@ fn resolve_attribute(
     let Some(base) = reference.base.as_deref() else {
         return AttributeResolution::Skip;
     };
-    let Some(binding) = find_binding(base, scopes, reference.scope, file_scope) else {
-        // An unresolved bare receiver was already reported as its own reference.
-        return AttributeResolution::Skip;
+    let binding = match find_receiver(base, scopes, reference.scope, file_scope) {
+        ReceiverBinding::Import(binding) => binding,
+        ReceiverBinding::InScopeClass(members) | ReceiverBinding::InstanceOf(members) => {
+            let resolved = members.contains(reference.name.as_str());
+            return if resolved {
+                AttributeResolution::Resolved
+            } else {
+                AttributeResolution::Skip
+            };
+        }
+        ReceiverBinding::Local | ReceiverBinding::Missing => {
+            // An unresolved bare receiver was already reported as its own reference; an
+            // in-scope local without a statically known class member set is not an
+            // unresolved attribute.
+            return AttributeResolution::Skip;
+        }
     };
     let Some(module_abs) = binding_module_abs(tree, base_path, binding) else {
         return AttributeResolution::Skip;
@@ -476,26 +521,61 @@ fn resolve_attribute(
     }
 }
 
-fn find_binding<'a>(
+fn find_receiver<'a>(
     name: &str,
     scopes: &'a Scopes,
     scope_id: usize,
     file_scope: Option<&'a Scope>,
-) -> Option<&'a ImportedBinding> {
+) -> ReceiverBinding<'a> {
     for scope in scopes.chain(scope_id).into_iter().rev() {
         if let Some(binding) = scope.imports.get(name) {
-            return Some(binding);
+            return ReceiverBinding::Import(binding);
+        }
+        if let Some(members) = scope.classes.get(name) {
+            return ReceiverBinding::InScopeClass(members);
+        }
+        if let Some(class_name) = scope.instances.get(name)
+            && let Some(members) =
+                find_class_members(class_name.as_str(), scopes, scope_id, file_scope)
+        {
+            return ReceiverBinding::InstanceOf(members);
         }
         if scope.names.contains(name) {
-            return None;
+            return ReceiverBinding::Local;
         }
     }
-    if let Some(file_scope) = file_scope
-        && let Some(binding) = file_scope.imports.get(name)
-    {
-        return Some(binding);
+    if let Some(file_scope) = file_scope {
+        if let Some(binding) = file_scope.imports.get(name) {
+            return ReceiverBinding::Import(binding);
+        }
+        if let Some(members) = file_scope.classes.get(name) {
+            return ReceiverBinding::InScopeClass(members);
+        }
+        if let Some(class_name) = file_scope.instances.get(name)
+            && let Some(members) =
+                find_class_members(class_name.as_str(), scopes, scope_id, file_scope)
+        {
+            return ReceiverBinding::InstanceOf(members);
+        }
+        if file_scope.names.contains(name) {
+            return ReceiverBinding::Local;
+        }
     }
-    None
+    ReceiverBinding::Missing
+}
+
+fn find_class_members<'a>(
+    class_name: &str,
+    scopes: &'a Scopes,
+    scope_id: usize,
+    file_scope: Option<&'a Scope>,
+) -> Option<&'a BTreeSet<String>> {
+    for scope in scopes.chain(scope_id).into_iter().rev() {
+        if let Some(members) = scope.classes.get(class_name) {
+            return Some(members);
+        }
+    }
+    file_scope.and_then(|scope| scope.classes.get(class_name))
 }
 
 fn binding_module_abs(
@@ -551,11 +631,12 @@ fn field_text(node: Node<'_>, source: &[u8], field: &str) -> Option<String> {
 
 fn collect_bindings(node: Node<'_>, source: &[u8], scope: &mut Scope) {
     match node.kind() {
-        "function_definition" | "async_function_definition" | "class_definition" => {
+        "function_definition" | "async_function_definition" => {
             if let Some(name) = field_text(node, source, "name") {
                 scope.names.insert(name);
             }
         }
+        "class_definition" => collect_class_bindings(node, source, scope),
         "decorated_definition" => {
             for child in named_children(node) {
                 if child.kind() != "decorator" {
@@ -574,6 +655,7 @@ fn collect_bindings(node: Node<'_>, source: &[u8], scope: &mut Scope) {
             let left = node.child_by_field_name("left");
             if let Some(left) = left {
                 bind_target(left, source, scope);
+                record_instance_binding(node, left, source, scope);
             }
             let left_id = left.map(|node| node.id());
             for child in named_children(node) {
@@ -671,6 +753,117 @@ fn collect_bindings(node: Node<'_>, source: &[u8], scope: &mut Scope) {
             }
         }
     }
+}
+
+fn collect_class_bindings(node: Node<'_>, source: &[u8], scope: &mut Scope) {
+    let Some(name) = field_text(node, source, "name") else {
+        return;
+    };
+    let mut members = BTreeSet::new();
+    let body = node.child_by_field_name("body").or_else(|| {
+        named_children(node)
+            .into_iter()
+            .find(|child| child.kind() == "block")
+    });
+    if let Some(body) = body {
+        collect_class_members(body, source, &mut members);
+    }
+    scope.classes.insert(name.clone(), members);
+    scope.names.insert(name);
+}
+
+fn collect_class_members(node: Node<'_>, source: &[u8], members: &mut BTreeSet<String>) {
+    match node.kind() {
+        "function_definition" | "async_function_definition" | "class_definition" => {
+            if let Some(name) = field_text(node, source, "name") {
+                members.insert(name);
+            }
+        }
+        "decorated_definition" => {
+            for child in named_children(node) {
+                if child.kind() != "decorator" {
+                    collect_class_members(child, source, members);
+                }
+            }
+        }
+        "assignment" | "augmented_assignment" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_target_names(left, source, members);
+            }
+        }
+        _ => {
+            for child in named_children(node) {
+                collect_class_members(child, source, members);
+            }
+        }
+    }
+}
+
+fn collect_target_names(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            if let Ok(text) = node.utf8_text(source) {
+                let name = text.trim();
+                if !name.is_empty() {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        "attribute" | "subscript" | "integer" | "string" | "float" | "true" | "false" | "none" => {}
+        _ => {
+            for child in named_children(node) {
+                collect_target_names(child, source, names);
+            }
+        }
+    }
+}
+
+fn record_instance_binding(node: Node<'_>, left: Node<'_>, source: &[u8], scope: &mut Scope) {
+    if left.kind() != "identifier" {
+        return;
+    }
+    let Ok(variable) = left.utf8_text(source) else {
+        return;
+    };
+    let variable = variable.trim();
+    if variable.is_empty() {
+        return;
+    }
+    let class_name =
+        constructor_call_name(node, source).or_else(|| annotation_type_name(node, source));
+    if let Some(class_name) = class_name {
+        scope.instances.insert(variable.to_owned(), class_name);
+    }
+}
+
+fn constructor_call_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let right = node.child_by_field_name("right")?;
+    if right.kind() != "call" {
+        return None;
+    }
+    let function = right.child_by_field_name("function")?;
+    if function.kind() != "identifier" {
+        return None;
+    }
+    let text = function.utf8_text(source).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn annotation_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let type_node = node.child_by_field_name("type")?;
+    let text = type_node.utf8_text(source).ok()?.trim();
+    let base = text.rsplit('.').next().unwrap_or(text).trim();
+    if base.is_empty()
+        || !base
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some(base.to_owned())
 }
 
 fn collect_import_statement(node: Node<'_>, source: &[u8], scope: &mut Scope) {
@@ -1285,12 +1478,9 @@ struct SymbolCandidate {
     path: String,
 }
 
-fn workspace_symbols(tree: &Tree) -> Vec<SymbolCandidate> {
-    let Ok(selected) = WorkspaceScope::default().select(tree) else {
-        return Vec::new();
-    };
+fn workspace_symbols(selected: &BTreeMap<&str, &str>) -> Vec<SymbolCandidate> {
     let mut candidates = Vec::new();
-    for (path, text) in selected {
+    for (&path, &text) in selected {
         if !symbols::supports_path(path) {
             continue;
         }

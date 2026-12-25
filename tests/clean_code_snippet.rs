@@ -141,6 +141,31 @@ async fn create_workspace_with(state: &AppState, files: &[(&str, &str)]) -> Stri
     id
 }
 
+/// Create a workspace from many files, applying at most 200 writes per revision.
+async fn create_workspace_with_many(state: &AppState, files: &[(String, String)]) -> String {
+    let resp = post_json(state, "/api/workspaces", json!({"from": {"kind": "empty"}})).await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("workspace id").to_owned();
+    for chunk in files.chunks(200) {
+        let ops: Vec<Value> = chunk
+            .iter()
+            .map(|(path, text)| json!({"op": "write", "path": path, "text": text}))
+            .collect();
+        let resp = post_json(
+            state,
+            "/api/workspaces/apply",
+            json!({"id": id, "ops": ops}),
+        )
+        .await;
+        let status = resp.status();
+        let applied = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+    }
+    id
+}
+
 /// @verify=CC-U1-01
 #[tokio::test]
 async fn snippet_path_resolves_relative_import() {
@@ -1123,5 +1148,304 @@ async fn snippet_file_compares_parameters_beyond_signature_truncation() {
             .is_some_and(|signature| signature.contains("additional_booking_requirement_notes")),
         "{entry}"
     );
+    db.finish().await;
+}
+
+/// @verify=CC-U24-01
+#[tokio::test]
+async fn file_mode_missing_path_is_typed_error() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            ("app/domain/booking.py", "def reserve():\n    return True\n"),
+        ],
+    )
+    .await;
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/missing.py",
+            "mode": "file",
+            "language": "python",
+            "code": "def reserve():\n    return True\n",
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "file_not_found", "{body}");
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("app/domain/missing.py"), "{message}");
+    assert!(body.get("symbol_diff").is_none(), "{body}");
+    assert!(body.get("issues").is_none(), "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U24-02
+#[tokio::test]
+async fn file_mode_non_python_identical_file_not_changed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let original = "pub fn existing() -> i32 {\n    1\n}\n\npub fn helper(value: i32) -> i32 {\n    value + 1\n}\n";
+    let id = create_workspace_with(&state, &[("src/lib.rs", original)]).await;
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "src/lib.rs",
+            "mode": "file",
+            "language": "rust",
+            "code": original,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diff = &body["symbol_diff"];
+    assert_eq!(diff["added"], json!([]), "{diff}");
+    assert_eq!(diff["removed"], json!([]), "{diff}");
+    assert_eq!(diff["changed"], json!([]), "{diff}");
+    assert_eq!(diff["unchanged"], 2, "{diff}");
+    let checks = body["checks"].as_array().expect("checks array");
+    let symbol_diff = checks
+        .iter()
+        .find(|check| check["id"] == "symbol_diff")
+        .expect("symbol_diff check");
+    assert_eq!(symbol_diff["status"], "computed", "{symbol_diff}");
+    let breaking: Vec<&Value> = body["issues"]
+        .as_array()
+        .expect("issues array")
+        .iter()
+        .filter(|issue| issue["rule"] == "breaking_call_site")
+        .collect();
+    assert!(breaking.is_empty(), "{breaking:?}");
+    db.finish().await;
+}
+
+const MULTILINE_BOOKING_SIGNATURE: &str = "def reserve_booking(\n    client_id,\n    slot_id,\n    booking_reference_identifier,\n    customer_identifier,\n    service_code,\n    location_identifier,\n    start_timestamp,\n    end_timestamp,\n    departure_booking_reference,\n    additional_booking_requirement_note,\n):\n    return client_id\n";
+
+/// @verify=CC-U24-03
+#[tokio::test]
+async fn file_mode_multiline_signature_change_detected() {
+    assert!(
+        MULTILINE_BOOKING_SIGNATURE.len() > coding::symbols::MAX_SIGNATURE_BYTES,
+        "multi-line signature must exceed the outline signature cap"
+    );
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            ("app/domain/booking.py", MULTILINE_BOOKING_SIGNATURE),
+        ],
+    )
+    .await;
+
+    let identical = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": MULTILINE_BOOKING_SIGNATURE,
+        }),
+    )
+    .await;
+    let identical_status = identical.status();
+    let identical_body = body_json(identical).await;
+    assert_eq!(identical_status, StatusCode::OK, "{identical_body}");
+    assert_eq!(
+        identical_body["symbol_diff"]["changed"],
+        json!([]),
+        "{identical_body}"
+    );
+    assert_eq!(
+        identical_body["symbol_diff"]["unchanged"], 1,
+        "{identical_body}"
+    );
+
+    let changed_code = MULTILINE_BOOKING_SIGNATURE.replace(
+        "additional_booking_requirement_note,",
+        "additional_booking_requirement_notes,",
+    );
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": changed_code,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changed = body["symbol_diff"]["changed"]
+        .as_array()
+        .expect("changed array");
+    let entry = changed
+        .iter()
+        .find(|entry| entry["name"] == "reserve_booking")
+        .unwrap_or_else(|| panic!("multi-line signature change not detected: {body}"));
+    assert_eq!(entry["signature_changed"], true, "{entry}");
+    assert_eq!(entry["signature_status"], "changed", "{entry}");
+    assert!(
+        entry["after_signature"]
+            .as_str()
+            .is_some_and(|signature| signature.contains("additional_booking_requirement_notes")),
+        "{entry}"
+    );
+    let checks = body["checks"].as_array().expect("checks array");
+    let symbol_diff = checks
+        .iter()
+        .find(|check| check["id"] == "symbol_diff")
+        .expect("symbol_diff check");
+    assert_eq!(symbol_diff["status"], "computed", "{symbol_diff}");
+    db.finish().await;
+}
+
+/// @verify=CC-U24-04
+#[tokio::test]
+async fn snippet_index_truncation_is_unverified() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let mut files: Vec<(String, String)> =
+        Vec::with_capacity(coding::intelligence::MAX_INTELLIGENCE_FILES + 1);
+    files.push((
+        "aaa/target.py".to_owned(),
+        "def reserve():\n    return True\n".to_owned(),
+    ));
+    for index in 0..coding::intelligence::MAX_INTELLIGENCE_FILES {
+        files.push((
+            format!("aaa/modules/mod_{index:05}.py"),
+            format!("VALUE = {index}\n"),
+        ));
+    }
+    assert_eq!(
+        files.len(),
+        coding::intelligence::MAX_INTELLIGENCE_FILES + 1,
+        "workspace must exceed the reference index cap"
+    );
+    let id = create_workspace_with_many(&state, &files).await;
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/service.py",
+            "language": "python",
+            "code": "def run():\n    return 1\n",
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let checks = body["checks"].as_array().expect("checks array");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "unverified", "{references}");
+    assert_eq!(references["truncated"], true, "{references}");
+    assert!(
+        references["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{references}"
+    );
+    assert_eq!(body["truncated"], true, "{body}");
+    assert_ne!(body["verdict"], "valid", "{body}");
+
+    let file_resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "aaa/target.py",
+            "mode": "file",
+            "language": "python",
+            "code": "def reserve():\n    return False\n",
+        }),
+    )
+    .await;
+    let file_status = file_resp.status();
+    let file_body = body_json(file_resp).await;
+    assert_eq!(file_status, StatusCode::OK, "{file_body}");
+    let file_checks = file_body["checks"].as_array().expect("checks array");
+    let breaking = file_checks
+        .iter()
+        .find(|check| check["id"] == "breaking_call_sites")
+        .expect("breaking_call_sites check");
+    assert_eq!(breaking["status"], "unverified", "{breaking}");
+    assert_eq!(breaking["truncated"], true, "{breaking}");
+    assert!(
+        breaking["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{breaking}"
+    );
+    assert_eq!(file_body["truncated"], true, "{file_body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U24-05
+#[tokio::test]
+async fn snippet_attribute_on_inscope_class_resolves() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[("app/__init__.py", ""), ("app/domain/__init__.py", "")],
+    )
+    .await;
+
+    let code = "class Booking:\n    def reserve(self):\n        return True\n\ndef run():\n    booking = Booking()\n    return booking.reserve()\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/service.py",
+            "language": "python",
+            "code": code,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let unresolved: Vec<&Value> = body["issues"]
+        .as_array()
+        .expect("issues array")
+        .iter()
+        .filter(|issue| issue["rule"] == "unresolved_reference")
+        .collect();
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+    let checks = body["checks"].as_array().expect("checks array");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "computed", "{references}");
     db.finish().await;
 }
