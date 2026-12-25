@@ -25,6 +25,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Dev-container `open` and `reopen` are now asynchronous, matching `session.open`: the row moves
+  to `starting` and the response returns that view at once; a detached task prepares the
+  checkout, creates the Pod, waits for it to run (up to 480 s — a cold runner-image pull measured
+  3m32s on mf1, 2026-12-25) and materialises the checkout, then marks the row `running` or tears
+  the Pod down and marks it `failed`. Callers poll `POST /api/dev-envs/status` until `state`
+  reads `running` or `failed`; `exec`/`sync`/services still refuse a non-running container with
+  `409 dev_container_not_running`. Calling `open` while a start is in flight returns the current
+  `starting` view without starting a second Pod. A 5 s heartbeat keeps the row's `updated_at`
+  fresh; a `starting` row silent for 120 s is reaped as `opening_timeout`, and a late completion
+  never overwrites a row that was closed or reaped meanwhile.
+- The worker's reaper now sweeps dev containers on every tick (expired idle/max-lifetime rows,
+  abandoned `starting` rows and unverified teardowns), like it already does for interactive
+  sessions. Dev-container Pods carry `coding.io/dev-env`, not `coding.io/job`, so the job-Pod
+  reaper never saw them and an idle container held its kata VM until someone called
+  `POST /api/dev-envs/reap`.
 - Interactive session open is asynchronous: `POST /api/sessions/open` (and the `session.open`
   action) answers `201` immediately with the row in `opening` state; a detached task waits for
   the Pod (up to 480 s, covering a cold runner-image pull), materialises the pinned workspace

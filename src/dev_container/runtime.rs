@@ -46,6 +46,8 @@ use crate::workspace_store::{self, WorkspaceMeta};
 use super::git_checkout::{self, MirrorData};
 use super::store::{self, DevEnvRow, NewMirror};
 
+/// Heartbeat interval for an asynchronous open while the row is `starting`.
+const OPEN_HEARTBEAT_SECONDS: u64 = 5;
 /// Timeout for materialising the checkout archive into the Pod.
 const MATERIALIZE_TIMEOUT_SECONDS: u64 = 120;
 /// Timeout for reading the container checkout back for sync.
@@ -646,26 +648,28 @@ async fn materialize_checkout(
     })))
 }
 
-/// Create (or reconstruct) the container for one workspace.
+/// Start (or restart) the container for one workspace and return the `starting` view at once.
+///
+/// Any previous Pod is torn down and verified absent before the new Pod is recorded. The
+/// checkout preparation, Pod create, readiness wait (up to `SESSION_READY_TIMEOUT` — a cold
+/// runner-image pull on a kata node measured 3m32s on mf1, 2026-12-25) and checkout
+/// materialisation then run in a detached task, because HTTP callers have far shorter budgets
+/// (Envoy route timeouts, Cloudflare's first-byte cap, Claude Code's MCP tool-call limit).
+/// Callers poll [`status`] until `state` reads `running` or `failed`.
 ///
 /// # Errors
 ///
-/// Resource ceiling (`422`), mirror/archive caps (`413`/`400`), runtime unavailable (`503`),
-/// retryable Pod start/materialisation failures (`502`/`503`) and database failures.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: one sequential start protocol; order is the contract.
-async fn reconstruct(
+/// `dev_container_runtime_unavailable` (503), `dev_container_teardown_failed` (502) when a
+/// previous Pod could not be verified absent, and database failures.
+#[allow(clippy::too_many_arguments)] // reason: one start protocol over the open request's row, spec and flags.
+async fn start_container_open(
     state: &AppState,
     tenant: &str,
-    meta: &WorkspaceMeta,
-    tree: &Tree,
+    meta: WorkspaceMeta,
     row: &DevEnvRow,
     spec: &DevEnvSpec,
-    reconstructed: bool,
-    lost: bool,
+    flags: ViewFlags,
 ) -> Result<DevContainerView, AppError> {
-    let mirror = ensure_mirror(state, tenant, meta).await?;
-    let checkout =
-        git_checkout::build_checkout_archive(&mirror, tree, meta.revision, unix_now_u64())?;
     let kube = kube_from_env()?;
     if let Some(pod_name) = row.pod_name.as_deref() {
         let report = teardown_pod(&kube, pod_name).await;
@@ -697,9 +701,140 @@ async fn reconstruct(
         .started_at_epoch
         .unwrap_or(started.now_epoch)
         .saturating_add(DEV_CONTAINER_MAX_LIFETIME_SECONDS);
-    let settings = pod_settings(&kube);
+    let task = OpenCompletion {
+        state: state.clone(),
+        kube,
+        tenant: tenant.to_owned(),
+        meta,
+        spec: spec.clone(),
+        row_id: row.id.clone(),
+        pod_name: pod_name.clone(),
+        created_at,
+        max_expires_at,
+    };
+    tokio::spawn(async move {
+        if let Err(error) = complete_open(task).await {
+            tracing::warn!(error = %error, "dev container open completion failed");
+        }
+    });
+    Ok(build_view(&started, spec, PodPhase::Unknown, None, flags))
+}
+
+/// Everything the detached open completion needs; owned so it can move into the task.
+struct OpenCompletion {
+    state: AppState,
+    kube: SessionKube,
+    tenant: String,
+    meta: WorkspaceMeta,
+    spec: DevEnvSpec,
+    row_id: String,
+    pod_name: String,
+    created_at: u64,
+    max_expires_at: i64,
+}
+
+/// Finish an asynchronous dev-container open: prepare the checkout, create the Pod, wait for it
+/// to run, materialise the checkout and mark the row `running`. While this runs a heartbeat
+/// refreshes the row's `updated_at` so the reaper only treats a silent `starting` row as
+/// abandoned. Any failure tears the Pod down and records the row failed — except when the row
+/// was closed or reaped meanwhile, which [`store::mark_failed`] leaves untouched.
+async fn complete_open(task: OpenCompletion) -> Result<(), AppError> {
+    let OpenCompletion {
+        state,
+        kube,
+        tenant,
+        meta,
+        spec,
+        row_id,
+        pod_name,
+        created_at,
+        max_expires_at,
+    } = task;
+    let heartbeat = {
+        let pool = state.pool.clone();
+        let tenant = tenant.clone();
+        let id = row_id.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(OPEN_HEARTBEAT_SECONDS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match store::heartbeat_starting(&pool, &tenant, &id).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(dev_env = %id, error = %error, "dev container open heartbeat failed");
+                    }
+                }
+            }
+        })
+    };
+    let outcome = finish_open(
+        &state,
+        &kube,
+        &tenant,
+        &meta,
+        &spec,
+        &row_id,
+        &pod_name,
+        created_at,
+        max_expires_at,
+    )
+    .await;
+    heartbeat.abort();
+    match outcome {
+        Ok(()) => Ok(()),
+        Err((reason, error)) => {
+            let report = teardown_pod(&kube, &pod_name).await;
+            let _ = store::mark_failed(
+                &state.pool,
+                &tenant,
+                &row_id,
+                reason,
+                Some(&report),
+                report.verified_absent,
+            )
+            .await;
+            Err(*error)
+        }
+    }
+}
+
+/// The checkout-prepare + Pod-start + materialise + mark-running sequence, tagged with the
+/// `close_reason` a failure is recorded under.
+#[allow(clippy::too_many_arguments)] // reason: mirrors the open request's pinned inputs.
+async fn finish_open(
+    state: &AppState,
+    kube: &SessionKube,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+    spec: &DevEnvSpec,
+    row_id: &str,
+    pod_name: &str,
+    created_at: u64,
+    max_expires_at: i64,
+) -> Result<(), (&'static str, Box<AppError>)> {
+    let tree = load_tree_at(&state.pool, tenant, &meta.id, meta.revision)
+        .await
+        .map_err(|error| ("tree_load_failed", Box::new(error)))?;
+    let mirror = ensure_mirror(state, tenant, meta)
+        .await
+        .map_err(|error| ("mirror_failed", Box::new(error)))?;
+    let checkout =
+        git_checkout::build_checkout_archive(&mirror, &tree, meta.revision, unix_now_u64())
+            .map_err(|error| ("checkout_archive_failed", Box::new(error)))?;
+    let still_starting = store::find_by_id(&state.pool, tenant, row_id)
+        .await
+        .map_err(|error| ("open_state_check_failed", Box::new(error)))?
+        .is_some_and(|row| row.state == "starting");
+    if !still_starting {
+        // Closed or reaped while the checkout was being prepared; nothing to start.
+        return Ok(());
+    }
+    let settings = pod_settings(kube);
     let input = DevContainerPodInput {
-        dev_env_id: &row.id,
+        dev_env_id: row_id,
         tenant,
         workspace_id: &meta.id,
         revision: meta.revision,
@@ -714,128 +849,76 @@ async fn reconstruct(
     };
     let manifest = dev_container_pod_manifest(&settings, &input);
     if let Err(error) = kube
-        .create_labelled_pod(DEV_CONTAINER_LABEL, &row.id, &manifest)
+        .create_labelled_pod(DEV_CONTAINER_LABEL, row_id, &manifest)
         .await
     {
-        let report = TeardownReport {
-            deleted: false,
-            verified_absent: false,
-            pod_phase: "unknown".to_owned(),
-            error: Some(error.to_string()),
-        };
-        let _ = store::mark_failed(
-            &state.pool,
-            tenant,
-            &row.id,
+        return Err((
             "pod_create_failed",
-            Some(&report),
-            false,
-        )
-        .await;
-        return Err(pod_unavailable(
-            format!("dev container Pod could not be created: {error}"),
-            "unknown",
+            Box::new(pod_unavailable(
+                format!("dev container Pod could not be created: {error}"),
+                "unknown",
+            )),
         ));
     }
-    let phase = match kube.wait_running(&pod_name, SESSION_READY_TIMEOUT).await {
-        Ok(phase) => phase,
-        Err(error) => {
-            let report = teardown_pod(&kube, &pod_name).await;
-            let _ = store::mark_failed(
-                &state.pool,
-                tenant,
-                &row.id,
+    let phase = kube
+        .wait_running(pod_name, SESSION_READY_TIMEOUT)
+        .await
+        .map_err(|error| {
+            (
                 "pod_wait_failed",
-                Some(&report),
-                report.verified_absent,
+                Box::new(pod_unavailable(
+                    format!("dev container Pod did not start: {error}"),
+                    "unknown",
+                )),
             )
-            .await;
-            return Err(pod_unavailable(
-                format!("dev container Pod did not start: {error}"),
-                &report.pod_phase,
-            ));
-        }
-    };
+        })?;
     if phase != PodPhase::Running {
-        let report = teardown_pod(&kube, &pod_name).await;
-        let _ = store::mark_failed(
-            &state.pool,
-            tenant,
-            &row.id,
-            "pod_not_running",
-            Some(&report),
-            report.verified_absent,
-        )
-        .await;
         let phase_name = phase.as_str();
-        return Err(pod_unavailable(
-            format!("dev container Pod did not reach Running (phase {phase_name})"),
-            phase_name,
-        )
-        .with_details(json!({
-            "pod_phase": phase.as_str(),
-            "pod_name": pod_name,
-            "teardown": report,
-        })));
+        return Err((
+            "pod_not_running",
+            Box::new(pod_unavailable(
+                format!("dev container Pod did not reach Running (phase {phase_name})"),
+                phase_name,
+            )),
+        ));
     }
-    if let Err(error) = materialize_checkout(&kube, &pod_name, &checkout).await {
-        let report = teardown_pod(&kube, &pod_name).await;
-        let _ = store::mark_failed(
-            &state.pool,
-            tenant,
-            &row.id,
-            "checkout_materialize_failed",
-            Some(&report),
-            report.verified_absent,
-        )
-        .await;
-        return Err(error);
+    materialize_checkout(kube, pod_name, &checkout)
+        .await
+        .map_err(|error| ("checkout_materialize_failed", Box::new(error)))?;
+    let updated = store::mark_running(&state.pool, tenant, row_id)
+        .await
+        .map_err(|error| ("open_record_failed", Box::new(error)))?;
+    if updated.state != "running" {
+        tracing::info!(
+            dev_env = %row_id,
+            state = %updated.state,
+            "dev container open superseded before running"
+        );
     }
-    let running = match store::mark_running(&state.pool, tenant, &row.id).await {
-        Ok(updated) => updated,
-        Err(error) => {
-            let report = teardown_pod(&kube, &pod_name).await;
-            let _ = store::mark_failed(
-                &state.pool,
-                tenant,
-                &row.id,
-                "open_record_failed",
-                Some(&report),
-                report.verified_absent,
-            )
-            .await;
-            return Err(error);
-        }
-    };
-    Ok(build_view(
-        &running,
-        spec,
-        PodPhase::Running,
-        None,
-        ViewFlags {
-            reconstructed,
-            in_memory_state_lost: lost,
-            reused: false,
-        },
-    ))
+    Ok(())
 }
 
 /// Open or reuse the workspace's dev container at the current workspace revision.
 ///
+/// A container that is already `running` with a live Pod is reused (or reconstructed if the Pod
+/// is gone); otherwise the open is **asynchronous**: the row moves to `starting` and the
+/// response returns that view at once. Poll [`status`] until `state` reads `running` or
+/// `failed`. Calling `open` again while a start is in flight returns the current `starting`
+/// view without starting a second Pod.
+///
 /// # Errors
 ///
 /// `workspace_not_found` (404), `revision_conflict` (409), `dev_env_not_defined`/`dev_env_invalid`
-/// (400), `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503) and retryable
-/// Pod start failures (`503`).
-#[allow(clippy::too_many_lines)] // reason: one linear open protocol over reuse and reconstruct paths.
+/// (400), `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503) and
+/// `dev_container_teardown_failed` (502) when a previous Pod could not be verified absent.
+#[allow(clippy::too_many_lines)] // reason: one linear open protocol over reuse and start paths.
 pub async fn open(
     state: &AppState,
     tenant: &str,
     req: &OpenDevContainerRequest,
 ) -> Result<DevContainerView, AppError> {
     validate_uuid_field(&req.workspace_id, "workspace id")?;
-    let (meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant, &req.workspace_id).await?;
+    let meta = workspace_store::get(&state.pool, tenant, &req.workspace_id).await?;
     if let Some(expected) = req.expected_revision
         && expected != meta.revision
     {
@@ -870,22 +953,43 @@ pub async fn open(
                 },
             ));
         }
-        return reconstruct(state, tenant, &meta, &tree, &row, &spec, true, true).await;
+        return start_container_open(
+            state,
+            tenant,
+            meta,
+            &row,
+            &spec,
+            ViewFlags {
+                reconstructed: true,
+                in_memory_state_lost: true,
+                reused: false,
+            },
+        )
+        .await;
     }
     if active && row.state == "starting" {
-        return reconstruct(state, tenant, &meta, &tree, &row, &spec, true, true).await;
+        // An open is already in flight; callers poll status.
+        return Ok(build_view(
+            &row,
+            &spec,
+            PodPhase::Unknown,
+            None,
+            ViewFlags::default(),
+        ));
     }
     let had_container = matches!(row.state.as_str(), "closed" | "reaped" | "failed")
         || row.container_revision.is_some();
-    reconstruct(
+    start_container_open(
         state,
         tenant,
-        &meta,
-        &tree,
+        meta,
         &row,
         &spec,
-        had_container,
-        had_container,
+        ViewFlags {
+            reconstructed: had_container,
+            in_memory_state_lost: had_container,
+            reused: false,
+        },
     )
     .await
 }
@@ -1106,7 +1210,7 @@ async fn resolve_reopen_target(
     tenant: &str,
     id: Option<&str>,
     workspace_id: Option<&str>,
-) -> Result<(DevEnvRow, WorkspaceMeta, Tree), AppError> {
+) -> Result<(DevEnvRow, WorkspaceMeta), AppError> {
     validate_target(id, workspace_id)?;
     let workspace_id = if let Some(id) = id {
         let row = store::find_by_id(&state.pool, tenant, id)
@@ -1121,7 +1225,7 @@ async fn resolve_reopen_target(
     } else {
         workspace_id.unwrap_or_default().to_owned()
     };
-    let (meta, tree) = workspace_store::load_snapshot(&state.pool, tenant, &workspace_id).await?;
+    let meta = workspace_store::get(&state.pool, tenant, &workspace_id).await?;
     let row =
         if let Some(row) = store::find_by_workspace(&state.pool, tenant, &workspace_id).await? {
             row
@@ -1141,7 +1245,7 @@ async fn resolve_reopen_target(
                     AppError::Unavailable("resolved dev-environment row is missing".to_owned())
                 })?
         };
-    Ok((row, meta, tree))
+    Ok((row, meta))
 }
 
 /// Reconstruct the dev container from the current workspace tree and resolved spec; the previous
@@ -1157,7 +1261,7 @@ pub async fn reopen(
     tenant: &str,
     req: &ReopenDevContainerRequest,
 ) -> Result<DevContainerView, AppError> {
-    let (row, meta, tree) = resolve_reopen_target(
+    let (row, meta) = resolve_reopen_target(
         state,
         tenant,
         req.id.as_deref(),
@@ -1171,7 +1275,19 @@ pub async fn reopen(
     }
     let spec = row.spec()?;
     check_resource_ceiling(spec.resources)?;
-    reconstruct(state, tenant, &meta, &tree, &row, &spec, true, true).await
+    let flags = ViewFlags {
+        reconstructed: true,
+        in_memory_state_lost: true,
+        reused: false,
+    };
+    let active = matches!(row.state.as_str(), "starting" | "running")
+        && row
+            .expires_at_epoch
+            .is_some_and(|epoch| row.now_epoch < epoch);
+    if active && row.state == "starting" {
+        return Ok(build_view(&row, &spec, PodPhase::Unknown, None, flags));
+    }
+    start_container_open(state, tenant, meta, &row, &spec, flags).await
 }
 
 struct WorktreeArchive {
@@ -1755,12 +1871,36 @@ pub async fn reap(
         });
     }
     let kube = kube_from_env()?;
+    process_reap_rows(&state.pool, &kube, rows).await
+}
+
+/// Reap due dev containers across every tenant: expired containers, abandoned `starting` rows
+/// and rows whose Pod teardown was never verified. This is the hook the worker loop calls with
+/// its configured [`SessionKube`]; the HTTP route is tenant-scoped.
+///
+/// # Errors
+///
+/// `AppError::Database` on a query/update failure.
+pub async fn reap_all(
+    pool: &PgPool,
+    kube: &SessionKube,
+    limit: u32,
+) -> Result<ReapDevContainersResponse, AppError> {
+    let rows = store::due_for_reap(pool, None, limit).await?;
+    process_reap_rows(pool, kube, rows).await
+}
+
+async fn process_reap_rows(
+    pool: &PgPool,
+    kube: &SessionKube,
+    rows: Vec<DevEnvRow>,
+) -> Result<ReapDevContainersResponse, AppError> {
     let mut items = Vec::with_capacity(rows.len());
     let mut verified_absent: u32 = 0;
     let mut failed: u32 = 0;
     for row in rows {
         let report = match row.pod_name.as_deref() {
-            Some(pod_name) => teardown_pod(&kube, pod_name).await,
+            Some(pod_name) => teardown_pod(kube, pod_name).await,
             None => absent_report(),
         };
         let reason = reap_reason(&row);
@@ -1769,23 +1909,12 @@ pub async fn reap(
         } else {
             row.state.as_str()
         };
-        let updated = store::record_teardown(
-            &state.pool,
-            &row.tenant_id,
-            &row.id,
-            next_state,
-            reason,
-            &report,
-        )
-        .await?;
+        let updated =
+            store::record_teardown(pool, &row.tenant_id, &row.id, next_state, reason, &report)
+                .await?;
         if report.verified_absent
-            && let Err(error) = store::mark_runtime_stopped(
-                &state.pool,
-                &row.tenant_id,
-                &row.id,
-                "container_reaped",
-            )
-            .await
+            && let Err(error) =
+                store::mark_runtime_stopped(pool, &row.tenant_id, &row.id, "container_reaped").await
         {
             tracing::warn!(dev_env = %row.id, error = %error, "dev container: runtime records were not marked stopped");
         }

@@ -1420,19 +1420,28 @@ async fn run_inner(
     );
 
     let reaper = tokio::spawn(reap_loop(pool.clone(), settings.reap_interval));
-    // Interactive sessions are not job Pods (the sandbox reaper selects `coding.io/job`), so
-    // expired session Pods and abandoned `opening` rows need their own sweep on the worker.
-    let session_reaper = if sandbox.is_some() {
-        SessionKube::from_env().ok().map(|kube| {
-            tokio::spawn(session_reap_loop(
-                pool.clone(),
-                kube,
-                settings.reap_interval,
-            ))
-        })
+    // Interactive sessions and dev containers are not job Pods (the sandbox reaper selects
+    // `coding.io/job`), so expired session and dev-container Pods, abandoned `opening`/
+    // `starting` rows and unverified teardowns need their own sweeps on the worker.
+    let session_kube = if sandbox.is_some() {
+        SessionKube::from_env().ok()
     } else {
         None
     };
+    let session_reaper = session_kube.as_ref().map(|kube| {
+        tokio::spawn(session_reap_loop(
+            pool.clone(),
+            kube.clone(),
+            settings.reap_interval,
+        ))
+    });
+    let dev_container_reaper = session_kube.as_ref().map(|kube| {
+        tokio::spawn(dev_container_reap_loop(
+            pool.clone(),
+            kube.clone(),
+            settings.reap_interval,
+        ))
+    });
     let pod_reaper = sandbox.map(|sandbox| {
         tokio::spawn(pod_reap_loop(
             sandbox,
@@ -1496,6 +1505,9 @@ async fn run_inner(
     reaper.abort();
     if let Some(session_reaper) = session_reaper {
         session_reaper.abort();
+    }
+    if let Some(dev_container_reaper) = dev_container_reaper {
+        dev_container_reaper.abort();
     }
     if let Some(pod_reaper) = pod_reaper {
         pod_reaper.abort();
@@ -1886,6 +1898,30 @@ async fn session_reap_loop(pool: PgPool, kube: SessionKube, period: Duration) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: session sweep failed"),
+        }
+    }
+}
+
+/// Reap expired dev containers, abandoned `starting` rows and unverified teardowns on every
+/// tick. Dev-container Pods carry `coding.io/dev-env`, not `coding.io/job`, so the job Pod
+/// reaper never sees them: without this loop an idle/expired dev container would hold its kata
+/// VM until someone called `POST /api/dev-envs/reap`.
+async fn dev_container_reap_loop(pool: PgPool, kube: SessionKube, period: Duration) {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        match crate::dev_container::runtime::reap_all(&pool, &kube, 50).await {
+            Ok(report) if report.reaped > 0 || report.failed > 0 => {
+                tracing::info!(
+                    reaped = report.reaped,
+                    verified_absent = report.verified_absent,
+                    failed = report.failed,
+                    "reaper: swept dev containers"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: dev container sweep failed"),
         }
     }
 }

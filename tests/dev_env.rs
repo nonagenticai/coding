@@ -786,6 +786,23 @@ async fn workspace_revision(state: &AppState, workspace_id: &str) -> i64 {
         .expect("workspace revision")
 }
 
+/// Poll `dev-env status` until the detached open completes (or fails), returning the view.
+async fn wait_container_running(state: &AppState, id: &str) -> Value {
+    for _ in 0..1000 {
+        let resp = post_json(state, "/api/dev-envs/status", json!({"id": id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["state"].as_str() {
+            Some("running") => return body,
+            Some("starting") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            other => panic!("dev container did not open: state {other:?} {body}"),
+        }
+    }
+    panic!("dev container did not open in time");
+}
+
+/// Open the workspace's dev container and wait for the asynchronous start to finish. A reused
+/// running container answers `running` at once; a fresh start answers `starting` and is polled.
 async fn open_container(state: &AppState, workspace_id: &str) -> Value {
     let response = post_json(
         state,
@@ -796,7 +813,16 @@ async fn open_container(state: &AppState, workspace_id: &str) -> Value {
     let status = response.status();
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    body
+    if body["state"] == "running" {
+        return body;
+    }
+    assert_eq!(body["state"], "starting", "{body}");
+    let id = body["id"].as_str().expect("dev env id").to_owned();
+    let mut view = wait_container_running(state, &id).await;
+    view["reconstructed"] = body["reconstructed"].clone();
+    view["in_memory_state_lost"] = body["in_memory_state_lost"].clone();
+    view["reused"] = body["reused"].clone();
+    view
 }
 
 fn tar_base64(files: &[(&str, &str)]) -> String {
@@ -1066,9 +1092,11 @@ async fn dev_container_close_delete_and_reap_teardown() {
     .await;
     assert_eq!(reopened.status(), StatusCode::OK);
     let reopened_body = body_json(reopened).await;
-    assert_eq!(reopened_body["state"], "running");
+    assert_eq!(reopened_body["state"], "starting");
     assert_eq!(reopened_body["reconstructed"], true);
     assert_eq!(reopened_body["in_memory_state_lost"], true);
+    let reopened_body = wait_container_running(&state, id.as_str()).await;
+    assert_eq!(reopened_body["state"], "running");
     assert_eq!(mock.manifests().len(), 3);
     assert!(mock.pod_exists(&pod_name));
 

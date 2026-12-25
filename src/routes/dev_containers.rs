@@ -300,11 +300,16 @@ pub struct ReapDevContainersResponse {
 
 /// Open or reuse the workspace's dev container at the current workspace revision.
 ///
+/// A running container with a live Pod is reused and answers `running`. Otherwise the open is
+/// asynchronous: the response carries `state: "starting"` at once and the Pod is created, waited
+/// for (up to 480 s — a cold runner-image pull takes minutes) and materialised in the
+/// background; poll `POST /api/dev-envs/status` until `state` reads `running` or `failed`.
+///
 /// # Errors
 ///
 /// `dev_env_invalid`/`dev_env_not_defined` (400), `workspace_not_found` (404),
 /// `revision_conflict` (409), `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable`
-/// (503) or a retryable `dev_container_unavailable` when the Pod cannot start.
+/// (503) or `dev_container_teardown_failed` (502) when a previous Pod could not be verified absent.
 #[utoipa::path(
     post,
     path = "/api/dev-envs/open",
@@ -312,12 +317,13 @@ pub struct ReapDevContainersResponse {
     params(TenantHeader),
     request_body = OpenDevContainerRequest,
     responses(
-        (status = 200, description = "Dev container running or reused", body = DevContainerView),
+        (status = 200, description = "Dev container reused (running) or starting (poll status)", body = DevContainerView),
         (status = 400, description = "Invalid dev environment or workspace"),
         (status = 404, description = "Workspace not found"),
         (status = 409, description = "Workspace revision conflict"),
         (status = 422, description = "Resources exceed the deployment ceiling"),
-        (status = 503, description = "Dev container runtime unavailable or Pod did not start")
+        (status = 502, description = "Existing Pod deletion could not be verified"),
+        (status = 503, description = "Dev container runtime unavailable")
     )
 )]
 pub async fn open_dev_container(
@@ -385,11 +391,15 @@ pub async fn close_dev_container(
 
 /// Reconstruct the dev container from the current workspace tree and resolved spec.
 ///
+/// Asynchronous like `open`: the response carries `state: "starting"` and the previous Pod is
+/// torn down, the new Pod started and the checkout materialised in the background; poll
+/// `POST /api/dev-envs/status` until `state` reads `running` or `failed`.
+///
 /// # Errors
 ///
 /// `dev_env_not_found`/`workspace_not_found` (404), `revision_conflict` (409),
-/// `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503) or a retryable
-/// `dev_container_unavailable` when the Pod cannot start.
+/// `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503) or
+/// `dev_container_teardown_failed` (502) when the previous Pod could not be verified absent.
 #[utoipa::path(
     post,
     path = "/api/dev-envs/reopen",
