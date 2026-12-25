@@ -920,7 +920,7 @@ struct PreparedSpec {
 }
 
 #[derive(Debug, Clone)]
-struct BuildCacheEntry {
+pub(crate) struct BuildCacheEntry {
     content_hash: String,
     image_digest: String,
     base_image: String,

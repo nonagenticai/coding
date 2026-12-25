@@ -874,7 +874,7 @@ async fn complete_open(task: OpenCompletion) -> Result<(), AppError> {
                 failure.setup_results.as_deref(),
             )
             .await;
-            Err(failure.error)
+            Err(*failure.error)
         }
     }
 }
@@ -883,7 +883,7 @@ async fn complete_open(task: OpenCompletion) -> Result<(), AppError> {
 /// failed setup run, the per-command outcomes recorded on the row.
 struct OpenFailure {
     detail: String,
-    error: AppError,
+    error: Box<AppError>,
     setup_results: Option<Vec<DevSetupResult>>,
 }
 
@@ -891,7 +891,7 @@ impl OpenFailure {
     fn plain(reason: &'static str, error: AppError) -> Self {
         Self {
             detail: reason.to_owned(),
-            error,
+            error: Box::new(error),
             setup_results: None,
         }
     }
@@ -899,7 +899,7 @@ impl OpenFailure {
     fn setup(detail: String, results: Vec<DevSetupResult>, error: AppError) -> Self {
         Self {
             detail,
-            error,
+            error: Box::new(error),
             setup_results: Some(results),
         }
     }
