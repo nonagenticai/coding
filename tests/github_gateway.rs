@@ -459,7 +459,7 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
             .get(offset.min(matching.len())..end)
             .unwrap_or(&[])
             .iter()
-            .map(|thread| thread_for_node(*thread, number))
+            .map(|thread| thread_for_node(thread, number))
             .collect();
         let has_next = end < matching.len();
         let end_cursor = if has_next {
@@ -481,8 +481,7 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
             .threads
             .iter()
             .find(|thread| thread.get("id").and_then(Value::as_str) == Some(id))
-            .map(|thread| thread_for_node(thread, 7))
-            .unwrap_or(Value::Null);
+            .map_or(Value::Null, |thread| thread_for_node(thread, 7));
         return json!({"data": {"node": node}});
     }
     if query.contains("pullRequest(number") {
