@@ -548,6 +548,38 @@ async fn mirror_base_tree(
     Ok((fetched.tree, Some(fetched.commit)))
 }
 
+async fn store_mirror(
+    state: &AppState,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+    source_key: &str,
+    mirror: &MirrorData,
+    commit_ref: Option<&str>,
+) -> Result<(), AppError> {
+    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
+    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
+    let base_ref = meta.base_ref.as_deref().unwrap_or(mirror.branch.as_str());
+    store::upsert_mirror(
+        &state.pool,
+        tenant,
+        &meta.id,
+        &NewMirror {
+            source_key,
+            repo: meta.base_repo.as_deref(),
+            base_ref,
+            base_commit_meta: commit_ref,
+            branch: &mirror.branch,
+            base_commit: &mirror.base_commit,
+            tree_sha: &mirror.tree_sha,
+            entries,
+            size_bytes,
+            archive: &mirror.archive,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn ensure_mirror(
     state: &AppState,
     tenant: &str,
@@ -570,9 +602,57 @@ async fn ensure_mirror(
             size_bytes: u64::try_from(existing.size_bytes).unwrap_or(0),
         });
     }
+    let branch = base_branch_of(meta);
+    if base_kind == "git"
+        && let Some(repo) = meta.base_repo.as_deref()
+    {
+        let legacy = tenant_github::legacy_defaults_for_state(state);
+        let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+        if let Some(app) = resolved.app()
+            && crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo)
+        {
+            let git_ref = meta.base_ref.as_deref().unwrap_or("main");
+            match workspace_git::fetch_history(
+                Some(app),
+                &resolved.allowlists.source_repos,
+                repo,
+                git_ref,
+                meta.base_commit.as_deref(),
+            )
+            .await
+            {
+                Ok(history) => {
+                    let mirror = git_checkout::build_mirror_from_history(
+                        &branch,
+                        &history.commit,
+                        &history.tree_sha,
+                        &history.objects,
+                        &history.shallow,
+                    )?;
+                    store_mirror(
+                        state,
+                        tenant,
+                        meta,
+                        &source_key,
+                        &mirror,
+                        Some(&history.commit),
+                    )
+                    .await?;
+                    return Ok(mirror);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        workspace = %meta.id,
+                        repo,
+                        error = %error,
+                        "dev container: base history fetch failed; using the synthetic base mirror"
+                    );
+                }
+            }
+        }
+    }
     let stored_base = load_tree_at(&state.pool, tenant, &meta.id, 0).await?;
     let (base_tree, fetched_commit) = mirror_base_tree(state, tenant, meta, stored_base).await?;
-    let branch = base_branch_of(meta);
     let commit_ref = fetched_commit.as_deref().or(meta.base_commit.as_deref());
     let source_label = match (
         meta.base_repo.as_deref(),
@@ -584,28 +664,7 @@ async fn ensure_mirror(
         _ => format!("workspace {}", meta.id),
     };
     let mirror = git_checkout::build_mirror(&branch, &base_tree, &source_label, unix_now_u64())?;
-    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
-    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
-    let branch_name = branch.as_str();
-    let base_ref = meta.base_ref.as_deref().unwrap_or(branch_name);
-    store::upsert_mirror(
-        &state.pool,
-        tenant,
-        &meta.id,
-        &NewMirror {
-            source_key: &source_key,
-            repo: meta.base_repo.as_deref(),
-            base_ref,
-            base_commit_meta: commit_ref,
-            branch: &mirror.branch,
-            base_commit: &mirror.base_commit,
-            tree_sha: &mirror.tree_sha,
-            entries,
-            size_bytes,
-            archive: &mirror.archive,
-        },
-    )
-    .await?;
+    store_mirror(state, tenant, meta, &source_key, &mirror, commit_ref).await?;
     Ok(mirror)
 }
 
@@ -821,9 +880,17 @@ async fn finish_open(
     let mirror = ensure_mirror(state, tenant, meta)
         .await
         .map_err(|error| ("mirror_failed", Box::new(error)))?;
-    let checkout =
-        git_checkout::build_checkout_archive(&mirror, &tree, meta.revision, unix_now_u64())
-            .map_err(|error| ("checkout_archive_failed", Box::new(error)))?;
+    let commits = workspace_git::state::checkout_commits(&state.pool, tenant, meta)
+        .await
+        .map_err(|error| ("checkout_commits_failed", Box::new(error)))?;
+    let checkout = git_checkout::build_checkout_archive(
+        &mirror,
+        &tree,
+        &commits,
+        meta.revision,
+        unix_now_u64(),
+    )
+    .map_err(|error| ("checkout_archive_failed", Box::new(error)))?;
     let still_starting = store::find_by_id(&state.pool, tenant, row_id)
         .await
         .map_err(|error| ("open_state_check_failed", Box::new(error)))?
@@ -1816,6 +1883,30 @@ pub async fn sync(
         }
     } else {
         store::touch(&state.pool, tenant, &row.id).await?;
+    }
+    // Refresh the container checkout when the workspace revision moved and the container holds
+    // no unsynced edits (or its edits were just applied): the checkout history then matches the
+    // workspace commit graph on the next sync (ARCHITECTURE.md §8.6).
+    let container_clean = added.is_empty() && modified.is_empty() && deleted.is_empty();
+    if revision != base_revision && (container_clean || applied) {
+        let refresh_meta = WorkspaceMeta {
+            revision,
+            ..meta.clone()
+        };
+        let tree = load_tree_at(&state.pool, tenant, &row.workspace_id, revision).await?;
+        let mirror = ensure_mirror(state, tenant, &refresh_meta).await?;
+        let commits =
+            workspace_git::state::checkout_commits(&state.pool, tenant, &refresh_meta).await?;
+        let archive = git_checkout::build_checkout_archive(
+            &mirror,
+            &tree,
+            &commits,
+            revision,
+            unix_now_u64(),
+        )?;
+        materialize_checkout(&kube, &pod_name, &archive).await?;
+        let updated = store::mark_synced(&state.pool, tenant, &row.id, revision).await?;
+        revision = updated.synced_revision.unwrap_or(revision);
     }
     Ok(SyncDevContainerResponse {
         id: row.id.clone(),

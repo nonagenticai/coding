@@ -19,12 +19,16 @@ pub mod merge;
 #[path = "git/pr_validation.rs"]
 pub mod pr_validation;
 
+use std::collections::HashMap;
+use std::io::Read as _;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use reqwest::{Method, StatusCode as HttpStatus, redirect};
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 
+use crate::dev_container::git_checkout::{HistoryObject, object_sha_hex};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::limits;
@@ -33,6 +37,593 @@ use crate::workspace::{Tree, TreeFile, validate_path};
 
 /// The largest tarball accepted from GitHub (compressed), matching the upload archive cap.
 pub const MAX_GIT_TARBALL_BYTES: usize = limits::MAX_COMPRESSED_BYTES;
+
+/// Deepest base history fetched into the bounded mirror (commits).
+pub const MAX_HISTORY_DEPTH: u32 = 50;
+/// Largest framed `git-upload-pack` response accepted while fetching base history.
+pub const MAX_HISTORY_RESPONSE_BYTES: usize = 28 * 1024 * 1024;
+/// Most objects accepted in one fetched history pack.
+pub const MAX_HISTORY_OBJECTS: usize = 50_000;
+/// Largest total uncompressed object bytes decoded from one history pack.
+pub const MAX_HISTORY_UNCOMPRESSED_BYTES: u64 = limits::MAX_UNCOMPRESSED_BYTES;
+
+/// A base branch's real git history fetched into the bounded bare mirror.
+pub struct FetchedHistory {
+    /// Real base commit SHA-1 (the branch head or the recorded import commit).
+    pub commit: String,
+    /// Root tree SHA-1 of the base commit.
+    pub tree_sha: String,
+    /// Every real git object needed for the base commit and its bounded ancestry.
+    pub objects: Vec<HistoryObject>,
+    /// Boundary commits the server marked shallow when the history was deepened.
+    pub shallow: Vec<String>,
+}
+
+/// Derive the git smart-HTTP base URL from the GitHub API base.
+fn git_remote_base(api: &str) -> String {
+    let trimmed = api.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://api.github.com") {
+        return format!("https://github.com{rest}");
+    }
+    if let Some(rest) = trimmed.strip_suffix("/api/v3") {
+        return rest.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn pkt_line(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = format!("{:04x}", bytes.len() + 4).into_bytes();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn pack_error(message: impl Into<String>) -> AppError {
+    git_error(
+        "workspace_git_unavailable",
+        StatusCode::BAD_GATEWAY,
+        format!("base history pack: {}", message.into()),
+    )
+}
+
+/// Fetch a repository's base branch history (bounded depth/size) via the git smart-HTTP
+/// protocol (v2) with the tenant App installation token.
+///
+/// # Errors
+///
+/// The same classes as [`fetch_tree`], plus `workspace_too_large` when the bounded pack exceeds
+/// the history caps.
+#[allow(clippy::too_many_lines)] // reason: auth, request framing, bounded stream and pack decode in one flow.
+pub async fn fetch_history(
+    github_app: Option<&GitHubApp>,
+    allowlist: &[String],
+    repo: &str,
+    git_ref: &str,
+    commit: Option<&str>,
+) -> Result<FetchedHistory, AppError> {
+    validate_repo(repo)?;
+    if !crate::allowlist::repo_allowed(allowlist, repo) {
+        return Err(git_error(
+            "source_repo_not_allowed",
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{repo} is not on {}; a workspace may only import an allowlisted repository",
+                crate::allowlist::SOURCE_REPOS_ENV
+            ),
+        ));
+    }
+    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "input.from.ref must be 1..=255 non-whitespace characters",
+        ));
+    }
+    let app = github_app.ok_or_else(|| {
+        git_error(
+            "workspace_git_not_configured",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the GitHub App is not configured, so base history cannot be fetched",
+        )
+    })?;
+    let (token, api) = app
+        .token_and_api_for(repo)
+        .await
+        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let want = match commit
+        .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        Some(value) => value.to_ascii_lowercase(),
+        None => resolve_commit(&client, &api, &token, repo, git_ref).await?,
+    };
+    let mut body = Vec::new();
+    body.extend(pkt_line("command=fetch\n"));
+    body.extend(pkt_line("agent=coding/1.0\n"));
+    body.extend_from_slice(b"0001");
+    body.extend(pkt_line("no-progress\n"));
+    body.extend(pkt_line("ofs-delta\n"));
+    body.extend(pkt_line(&format!("want {want}\n")));
+    body.extend(pkt_line(&format!("deepen {MAX_HISTORY_DEPTH}\n")));
+    body.extend(pkt_line("done\n"));
+    body.extend_from_slice(b"0000");
+    let git_base = git_remote_base(&api);
+    let url = format!("{git_base}/{repo}.git/git-upload-pack");
+    let auth = format!(
+        "Basic {}",
+        crate::workspace::base64_encode(format!("x-access-token:{token}").as_bytes())
+    );
+    let response = client
+        .post(&url)
+        .header("Authorization", auth)
+        .header("Git-Protocol", "version=2")
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .header("Accept", "application/x-git-upload-pack-result")
+        .header("User-Agent", "coding-git")
+        .body(body)
+        .send()
+        .await
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not fetch base history for {repo}: {err}"),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GitHub answered {} for the history pack of {repo}",
+                response.status()
+            ),
+        ));
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("the history pack download for {repo} failed: {err}"),
+        )
+    })? {
+        if raw.len() + chunk.len() > MAX_HISTORY_RESPONSE_BYTES {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "workspace_too_large",
+                format!(
+                    "the history pack for {repo} is over the {MAX_HISTORY_RESPONSE_BYTES}-byte cap"
+                ),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let (pack, mut shallow) = parse_upload_pack_response(&raw)?;
+    let objects = parse_pack(&pack)?;
+    let Some(commit_object) = objects
+        .iter()
+        .find(|object| object.kind == "commit" && object.sha == want)
+    else {
+        return Err(pack_error(format!(
+            "the fetched pack does not contain commit {want}"
+        )));
+    };
+    let tree_sha = commit_tree_sha(&commit_object.data)
+        .ok_or_else(|| pack_error(format!("commit {want} carries no tree header")))?;
+    shallow.sort();
+    shallow.dedup();
+    Ok(FetchedHistory {
+        commit: want,
+        tree_sha,
+        objects,
+        shallow,
+    })
+}
+
+fn parse_upload_pack_response(raw: &[u8]) -> Result<(Vec<u8>, Vec<String>), AppError> {
+    let mut offset = 0usize;
+    let mut pack: Vec<u8> = Vec::new();
+    let mut shallow: Vec<String> = Vec::new();
+    while offset < raw.len() {
+        if offset + 4 > raw.len() {
+            return Err(pack_error("truncated pkt-line header"));
+        }
+        let header = std::str::from_utf8(&raw[offset..offset + 4])
+            .map_err(|_| pack_error("invalid pkt-line header"))?;
+        let len =
+            usize::from_str_radix(header, 16).map_err(|_| pack_error("invalid pkt-line length"))?;
+        offset += 4;
+        if len < 4 {
+            // flush (0), delimiter (1) and response-end (2) packets carry no payload.
+            continue;
+        }
+        let end = offset + (len - 4);
+        if end > raw.len() {
+            return Err(pack_error("truncated pkt-line payload"));
+        }
+        let payload = &raw[offset..end];
+        offset = end;
+        if let Some((&band, data)) = payload.split_first() {
+            match band {
+                1 => {
+                    if pack.len() + data.len() > MAX_HISTORY_RESPONSE_BYTES {
+                        return Err(AppError::coded(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "workspace_too_large",
+                            format!(
+                                "the history pack is over the {MAX_HISTORY_RESPONSE_BYTES}-byte cap"
+                            ),
+                        ));
+                    }
+                    pack.extend_from_slice(data);
+                    continue;
+                }
+                2 => continue,
+                3 => {
+                    return Err(pack_error(format!(
+                        "git upload-pack reported: {}",
+                        String::from_utf8_lossy(data).trim()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let text = String::from_utf8_lossy(payload);
+        let line = text.trim_end_matches('\n');
+        if let Some(rest) = line.strip_prefix("shallow ") {
+            shallow.push(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("ERR ") {
+            return Err(pack_error(rest.trim().to_owned()));
+        }
+    }
+    if pack.is_empty() {
+        return Err(pack_error("the upload-pack response carried no packfile"));
+    }
+    Ok((pack, shallow))
+}
+
+fn commit_tree_sha(commit: &[u8]) -> Option<String> {
+    let line_end = commit.iter().position(|&byte| byte == b'\n')?;
+    let line = std::str::from_utf8(&commit[..line_end]).ok()?;
+    let rest = line.strip_prefix("tree ")?;
+    (rest.len() == 40 && rest.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| rest.to_owned())
+}
+
+fn inflate_at(pack: &[u8], start: usize, budget: u64) -> Result<(Vec<u8>, usize), AppError> {
+    if start >= pack.len() {
+        return Err(pack_error("pack object starts past the end"));
+    }
+    let mut decoder = flate2::bufread::ZlibDecoder::new(&pack[start..]);
+    let mut out: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = decoder
+            .read(&mut buffer)
+            .map_err(|err| pack_error(format!("zlib: {err}")))?;
+        if read == 0 {
+            break;
+        }
+        let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
+        if u64::try_from(out.len()).unwrap_or(u64::MAX) + read_u64 > budget {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "workspace_too_large",
+                "the history pack decompresses over the uncompressed cap".to_owned(),
+            ));
+        }
+        out.extend_from_slice(&buffer[..read]);
+    }
+    let consumed =
+        usize::try_from(decoder.total_in()).map_err(|_| pack_error("invalid compressed length"))?;
+    if consumed == 0 || start + consumed > pack.len() {
+        return Err(pack_error("zlib stream did not consume pack bytes"));
+    }
+    Ok((out, consumed))
+}
+
+fn read_delta_varint(delta: &[u8], cursor: &mut usize) -> Result<u64, AppError> {
+    let mut value: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = delta.get(*cursor) else {
+            return Err(pack_error("truncated delta varint"));
+        };
+        *cursor += 1;
+        if shift > 60 {
+            return Err(pack_error("delta varint is too large"));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut cursor = 0usize;
+    let source_size = read_delta_varint(delta, &mut cursor)?;
+    let target_size = read_delta_varint(delta, &mut cursor)?;
+    if usize::try_from(source_size).ok() != Some(base.len()) {
+        return Err(pack_error("delta source size does not match its base"));
+    }
+    let target = usize::try_from(target_size).map_err(|_| pack_error("delta target too large"))?;
+    let mut out: Vec<u8> = Vec::with_capacity(target.min(1024 * 1024));
+    while cursor < delta.len() {
+        let op = delta[cursor];
+        cursor += 1;
+        if op & 0x80 != 0 {
+            let mut offset: u32 = 0;
+            let mut size: u32 = 0;
+            for (index, bit) in [0x01u8, 0x02, 0x04, 0x08].into_iter().enumerate() {
+                if op & bit != 0 {
+                    let Some(&byte) = delta.get(cursor) else {
+                        return Err(pack_error("truncated delta copy offset"));
+                    };
+                    cursor += 1;
+                    offset |= u32::from(byte) << (index * 8);
+                }
+            }
+            for (index, bit) in [0x10u8, 0x20, 0x40].into_iter().enumerate() {
+                if op & bit != 0 {
+                    let Some(&byte) = delta.get(cursor) else {
+                        return Err(pack_error("truncated delta copy size"));
+                    };
+                    cursor += 1;
+                    size |= u32::from(byte) << (index * 8);
+                }
+            }
+            if size == 0 {
+                size = 0x1_0000;
+            }
+            let start =
+                usize::try_from(offset).map_err(|_| pack_error("delta offset too large"))?;
+            let len = usize::try_from(size).map_err(|_| pack_error("delta size too large"))?;
+            let Some(end) = start.checked_add(len) else {
+                return Err(pack_error("delta copy overflows"));
+            };
+            let Some(slice) = base.get(start..end) else {
+                return Err(pack_error("delta copy is out of the base bounds"));
+            };
+            if out.len() + slice.len() > target {
+                return Err(pack_error("delta copy exceeds the target size"));
+            }
+            out.extend_from_slice(slice);
+        } else if op != 0 {
+            let count = usize::from(op);
+            let Some(end) = cursor.checked_add(count) else {
+                return Err(pack_error("delta insert overflows"));
+            };
+            let Some(slice) = delta.get(cursor..end) else {
+                return Err(pack_error("truncated delta literal"));
+            };
+            cursor = end;
+            if out.len() + slice.len() > target {
+                return Err(pack_error("delta insert exceeds the target size"));
+            }
+            out.extend_from_slice(slice);
+        } else {
+            return Err(pack_error("delta opcode 0 is reserved"));
+        }
+    }
+    if out.len() != target {
+        return Err(pack_error("delta output size does not match its header"));
+    }
+    Ok(out)
+}
+
+struct PendingDelta {
+    base_sha: String,
+    delta: Vec<u8>,
+}
+
+/// Decode a git packfile (version 2/3) into its git objects, resolving deltas.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` for malformed packs, `workspace_too_large` over the bounded caps.
+#[allow(clippy::too_many_lines)] // reason: one sequential pack parser with delta resolution.
+fn parse_pack(pack: &[u8]) -> Result<Vec<HistoryObject>, AppError> {
+    if pack.len() < 12 || &pack[..4] != b"PACK" {
+        return Err(pack_error("missing PACK header"));
+    }
+    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    if version != 2 && version != 3 {
+        return Err(pack_error(format!("unsupported pack version {version}")));
+    }
+    let count = usize::try_from(u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]))
+        .unwrap_or(usize::MAX);
+    if count > MAX_HISTORY_OBJECTS {
+        return Err(pack_error(format!(
+            "pack carries {count} objects, over the {MAX_HISTORY_OBJECTS}-object cap"
+        )));
+    }
+    let mut pos = 12usize;
+    let mut objects: Vec<HistoryObject> = Vec::with_capacity(count.min(4096));
+    let mut by_offset: HashMap<u64, usize> = HashMap::new();
+    let mut pending: Vec<PendingDelta> = Vec::new();
+    let mut total_uncompressed: u64 = 0;
+    for _ in 0..count {
+        let entry_offset = u64::try_from(pos).map_err(|_| pack_error("pack offset overflow"))?;
+        let Some(&first) = pack.get(pos) else {
+            return Err(pack_error("truncated object header"));
+        };
+        pos += 1;
+        let type_code = (first >> 4) & 7;
+        let mut size = u64::from(first & 0x0f);
+        let mut shift = 4u32;
+        let mut byte = first;
+        while byte & 0x80 != 0 {
+            let Some(&next) = pack.get(pos) else {
+                return Err(pack_error("truncated object size"));
+            };
+            pos += 1;
+            if shift > 60 {
+                return Err(pack_error("object size varint is too large"));
+            }
+            size |= u64::from(next & 0x7f) << shift;
+            shift += 7;
+            byte = next;
+        }
+        let remaining = MAX_HISTORY_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        match type_code {
+            1 | 2 | 3 | 4 => {
+                let (data, used) = inflate_at(pack, pos, remaining)?;
+                if u64::try_from(data.len()).ok() != Some(size) {
+                    return Err(pack_error("object size does not match its header"));
+                }
+                pos += used;
+                let kind = match type_code {
+                    1 => "commit",
+                    2 => "tree",
+                    3 => "blob",
+                    _ => "tag",
+                };
+                let sha = object_sha_hex(kind, &data);
+                total_uncompressed = total_uncompressed.saturating_add(size);
+                by_offset.insert(entry_offset, objects.len());
+                objects.push(HistoryObject { kind, sha, data });
+            }
+            6 => {
+                let Some(&first_offset) = pack.get(pos) else {
+                    return Err(pack_error("truncated delta offset"));
+                };
+                pos += 1;
+                let mut c = first_offset;
+                let mut ofs = u64::from(c & 0x7f);
+                while c & 0x80 != 0 {
+                    let Some(&next) = pack.get(pos) else {
+                        return Err(pack_error("truncated delta offset"));
+                    };
+                    pos += 1;
+                    ofs = ofs
+                        .checked_add(1)
+                        .and_then(|value| value.checked_shl(7))
+                        .map(|value| value | u64::from(next & 0x7f))
+                        .ok_or_else(|| pack_error("delta offset overflow"))?;
+                    c = next;
+                }
+                if ofs == 0 || ofs > entry_offset {
+                    return Err(pack_error("delta offset points before the pack"));
+                }
+                let (delta, used) = inflate_at(pack, pos, remaining)?;
+                if u64::try_from(delta.len()).ok() != Some(size) {
+                    return Err(pack_error("delta size does not match its header"));
+                }
+                pos += used;
+                let Some(&base_index) = by_offset.get(&(entry_offset - ofs)) else {
+                    return Err(pack_error("offset delta base is missing"));
+                };
+                let base_kind = objects[base_index].kind;
+                let data = apply_delta(&objects[base_index].data, &delta)?;
+                let sha = object_sha_hex(base_kind, &data);
+                total_uncompressed = total_uncompressed
+                    .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                if total_uncompressed > MAX_HISTORY_UNCOMPRESSED_BYTES {
+                    return Err(AppError::coded(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "workspace_too_large",
+                        "the history pack decompresses over the uncompressed cap".to_owned(),
+                    ));
+                }
+                by_offset.insert(entry_offset, objects.len());
+                objects.push(HistoryObject {
+                    kind: base_kind,
+                    sha,
+                    data,
+                });
+            }
+            7 => {
+                let end = pos
+                    .checked_add(20)
+                    .ok_or_else(|| pack_error("ref delta offset overflow"))?;
+                let Some(base_bytes) = pack.get(pos..end) else {
+                    return Err(pack_error("truncated ref delta base"));
+                };
+                pos = end;
+                let base_sha = hex_bytes(base_bytes);
+                let (delta, used) = inflate_at(pack, pos, remaining)?;
+                if u64::try_from(delta.len()).ok() != Some(size) {
+                    return Err(pack_error("delta size does not match its header"));
+                }
+                pos += used;
+                pending.push(PendingDelta { base_sha, delta });
+            }
+            _ => return Err(pack_error(format!("unknown pack object type {type_code}"))),
+        }
+    }
+    if pos + 20 != pack.len() {
+        return Err(pack_error("pack length does not match its trailer"));
+    }
+    let digest = Sha1::digest(&pack[..pos]);
+    if &digest[..] != &pack[pos..pos + 20] {
+        return Err(pack_error("pack checksum mismatch"));
+    }
+    if !pending.is_empty() {
+        let mut by_sha: HashMap<String, usize> = objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| (object.sha.clone(), index))
+            .collect();
+        while !pending.is_empty() {
+            let mut unresolved: Vec<PendingDelta> = Vec::new();
+            let mut progressed = false;
+            for delta in pending {
+                let Some(&base_index) = by_sha.get(&delta.base_sha) else {
+                    unresolved.push(delta);
+                    continue;
+                };
+                let base_kind = objects[base_index].kind;
+                let data = apply_delta(&objects[base_index].data, &delta.delta)?;
+                let sha = object_sha_hex(base_kind, &data);
+                total_uncompressed = total_uncompressed
+                    .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                if total_uncompressed > MAX_HISTORY_UNCOMPRESSED_BYTES {
+                    return Err(AppError::coded(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "workspace_too_large",
+                        "the history pack decompresses over the uncompressed cap".to_owned(),
+                    ));
+                }
+                let index = objects.len();
+                by_sha.insert(sha.clone(), index);
+                objects.push(HistoryObject {
+                    kind: base_kind,
+                    sha,
+                    data,
+                });
+                progressed = true;
+            }
+            if !progressed {
+                return Err(pack_error("ref delta base is missing"));
+            }
+            pending = unresolved;
+        }
+    }
+    Ok(objects)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 /// A validated repository tree with the entries skipped per entry (oversize, unsupported, or
 /// unsafe symlinks).
@@ -703,4 +1294,107 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
     skipped.sort_by(|left, right| left.path.cmp(&right.path));
     skipped.dedup_by(|left, right| left.path == right.path);
     Ok(ImportedTarball { tree, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    fn zlib_encode(data: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+        encoder.write_all(data).expect("zlib write");
+        encoder.finish().expect("zlib finish")
+    }
+
+    fn entry_header(type_code: u8, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut remaining = size;
+        let mut first = ((type_code & 7) << 4) | (remaining & 0x0f);
+        remaining >>= 4;
+        while remaining > 0 {
+            out.push(first | 0x80);
+            first = u8::try_from(remaining & 0x7f).unwrap_or(0);
+            remaining >>= 7;
+        }
+        out.push(first);
+        out
+    }
+
+    fn offset_varint(mut value: u64) -> Vec<u8> {
+        let mut bytes = vec![u8::try_from(value & 0x7f).unwrap_or(0)];
+        value >>= 7;
+        while value > 0 {
+            value -= 1;
+            bytes.push(0x80 | u8::try_from(value & 0x7f).unwrap_or(0));
+            value >>= 7;
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    #[test]
+    fn apply_delta_reconstructs_the_target() {
+        let base = b"hello world\n";
+        let mut delta = vec![12u8, 12u8];
+        delta.push(0x80 | 0x10);
+        delta.push(6);
+        delta.push(6);
+        delta.extend_from_slice(b"there\n");
+        let out = apply_delta(base, &delta).expect("delta");
+        assert_eq!(out, b"hello there\n");
+        let mut copy_all = vec![12u8, 12u8, 0x80 | 0x10, 12];
+        assert_eq!(apply_delta(base, &copy_all).expect("copy"), base);
+        copy_all.push(0);
+        assert!(apply_delta(base, &copy_all).is_err());
+    }
+
+    #[test]
+    fn parse_pack_resolves_offset_deltas() {
+        let base = b"hello world\n".to_vec();
+        let mut delta = vec![12u8, 12u8, 0x80 | 0x10, 6, 6];
+        delta.extend_from_slice(b"there\n");
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        let base_offset = pack.len();
+        pack.extend_from_slice(&entry_header(3, base.len()));
+        pack.extend_from_slice(&zlib_encode(&base));
+        let delta_offset = pack.len();
+        pack.extend_from_slice(&entry_header(6, delta.len()));
+        pack.extend_from_slice(&offset_varint(
+            u64::try_from(delta_offset - base_offset).expect("ofs"),
+        ));
+        pack.extend_from_slice(&zlib_encode(&delta));
+        let digest = Sha1::digest(&pack);
+        pack.extend_from_slice(&digest);
+        let objects = parse_pack(&pack).expect("pack");
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[1].kind, "blob");
+        assert_eq!(objects[1].data, b"hello there\n");
+        assert_eq!(objects[0].sha, object_sha_hex("blob", &base));
+        assert_eq!(objects[1].sha, object_sha_hex("blob", b"hello there\n"));
+    }
+
+    #[test]
+    fn git_remote_base_maps_api_and_stub_hosts() {
+        assert_eq!(
+            git_remote_base("https://api.github.com"),
+            "https://github.com"
+        );
+        assert_eq!(
+            git_remote_base("https://api.github.com/"),
+            "https://github.com"
+        );
+        assert_eq!(
+            git_remote_base("https://ghe.example/api/v3"),
+            "https://ghe.example"
+        );
+        assert_eq!(
+            git_remote_base("http://127.0.0.1:1234"),
+            "http://127.0.0.1:1234"
+        );
+    }
 }
