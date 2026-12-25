@@ -1092,10 +1092,11 @@ async fn execute_sandbox_with_context(
         .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
         .await
         .map_err(|error| sandbox_job_error(&error))?;
+    let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
 
-    let outcome = poll_pod(sandbox, pool, &claim, &pod).await;
+    let outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
 
-    if let Err(error) = sandbox.delete(&pod).await {
+    if let Err(error) = sandbox.delete_in(&pod_namespace, &pod).await {
         tracing::warn!(
             job_id = %claim.id,
             pod = %pod,
@@ -1212,6 +1213,7 @@ async fn poll_pod(
     sandbox: &Sandbox,
     pool: &PgPool,
     claim: &JobClaim,
+    namespace: &str,
     pod: &str,
 ) -> Result<Value, JobError> {
     let timeout_seconds = claim.timeout_seconds;
@@ -1245,9 +1247,9 @@ async fn poll_pod(
                 tracing::warn!(job_id = %claim.id, error = %error, "sandbox: cancel check failed");
             }
         }
-        match sandbox.state(pod).await {
+        match sandbox.state_in(namespace, pod).await {
             Ok(PodState::Succeeded { exit_code }) => {
-                let log = match read_log(sandbox, pod).await {
+                let log = match read_log(sandbox, namespace, pod).await {
                     Ok(log) => log,
                     Err(error) => {
                         // The Pod says it succeeded, but without its log the verdict line cannot
@@ -1283,7 +1285,7 @@ async fn poll_pod(
                 };
             }
             Ok(PodState::Failed { reason }) => {
-                let log = read_log(sandbox, pod).await.unwrap_or_default();
+                let log = read_log(sandbox, namespace, pod).await.unwrap_or_default();
                 return Err(JobError {
                     code: "runner_failed".to_owned(),
                     message: reason,
@@ -1354,9 +1356,9 @@ fn startup_extension(pending: Duration) -> Duration {
 /// A read failure never turns a *failed* Pod into a different verdict: the Pod already decided
 /// that, and the tail is only the explanation. On the success path the log IS the verdict, so the
 /// caller must classify a read failure as infrastructure rather than inventing `runner_failed`.
-async fn read_log(sandbox: &Sandbox, pod: &str) -> Result<String, String> {
+async fn read_log(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
     sandbox
-        .logs(pod, LOG_TAIL_LINES)
+        .logs_in(namespace, pod, LOG_TAIL_LINES)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1565,7 +1567,13 @@ async fn run_inner(
             settings.reap_interval,
         ))
     });
-    let dev_container_reaper = session_kube.as_ref().map(|kube| {
+    // Dev containers live in the dev namespace (`CODING_DEV_NAMESPACE`), not the job namespace.
+    let dev_kube = if sandbox.is_some() {
+        SessionKube::from_env_dev().ok()
+    } else {
+        None
+    };
+    let dev_container_reaper = dev_kube.as_ref().map(|kube| {
         tokio::spawn(dev_container_reap_loop(
             pool.clone(),
             kube.clone(),

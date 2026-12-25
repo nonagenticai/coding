@@ -1714,9 +1714,10 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     let security = &container["securityContext"];
     assert_eq!(security["runAsNonRoot"], true);
     assert_eq!(security["runAsUser"], 65_532);
-    assert_eq!(security["allowPrivilegeEscalation"], false);
+    assert_eq!(security["allowPrivilegeEscalation"], true);
     assert_eq!(security["readOnlyRootFilesystem"], true);
     assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+    assert_eq!(security["capabilities"]["add"], json!(["SETUID", "SETGID"]));
     assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
     assert_ne!(container["privileged"], true);
     let env = container["env"].as_array().expect("container env");
@@ -4030,7 +4031,9 @@ async fn builder_job_produces_oci_archive_without_credentials() {
         simulation.upload_body
     );
 
-    // Pod spec: digest-pinned published builder image, Restricted-PSS security, no credential.
+    // Pod spec: digest-pinned published builder image, non-root, read-only root, no credential;
+    // SETUID/SETGID are added inside the kata VM so rootlesskit's newuidmap can map the
+    // image's subordinate ID range.
     let manifest = kube.manifest().expect("builder Pod manifest");
     let spec = &manifest["spec"];
     let container = &spec["containers"][0];
@@ -4042,11 +4045,15 @@ async fn builder_job_produces_oci_archive_without_credentials() {
     assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
         container["securityContext"]["allowPrivilegeEscalation"],
-        false
+        true
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["drop"],
         json!(["ALL"])
+    );
+    assert_eq!(
+        container["securityContext"]["capabilities"]["add"],
+        json!(["SETUID", "SETGID"])
     );
     assert!(
         spec.get("imagePullSecrets").is_none(),
