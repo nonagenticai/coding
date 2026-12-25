@@ -87,15 +87,23 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 303 tools), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env`). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 359 tools: 52 fixed + 307 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
 
-`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 303 definitions (~324 KB of
-JSON, about 80k tokens a client loads before it can call anything), so a client that only needs
-the fixed workspace/edit/job tools sets `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52
-fixed definitions instead. A tool outside the filter is neither listed nor callable
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 359 definitions (52 fixed +
+307 generated, ~380 KB of compact JSON, about 95k tokens a client loads before it can call
+anything), so a client that only needs the fixed workspace/edit/job tools sets
+`CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
+about 9k tokens). The recommended Claude Code set is
+`fixed,github,workspace,execution,sessions,dev_env`: 237 tools (~243 KB, about 60k tokens) —
+the 52 fixed tools plus 185 generated tools: 173 `git.*`/`github.gateway.*`/`workspace.*`/
+`job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
+`job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
+(3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
+(`analysis`, `testing`, `contracts`, `security`, `packages`, `quality`, `annotations`,
+`projects`) when a session needs it. A tool outside the filter is neither listed nor callable
 (`unsupported`: `tool "<name>" is not exposed by this server`).
 
 ### Transport
@@ -626,10 +634,54 @@ Claude Code skills and the `coding mcp-hook` / git hooks keep using the licence-
 `CODING_TOKEN`; Keycloak sign-in is only for the browser console and does not change this
 configuration.
 
-`~/.claude/settings.json` and the `~/.claude` rule files are protected; this repository does
-not edit them. The owner applies the two entries below.
+`~/.claude.json`, `~/.claude/settings.json` and the `~/.claude` rule files are protected; this
+repository does not edit them. The owner applies the entries below. Register the MCP server
+under the name **`coding`** so its tools are `mcp__coding__*`.
 
-1. Register the MCP server under the name **`coding`** so its tools are `mcp__coding__*`:
+### Remote HTTP transport (what m4 runs)
+
+The remote Streamable HTTP endpoint needs no local binary and no journal. In Claude Code the
+server entry lives in the **top-level `mcpServers` object of `~/.claude.json`** (the user-scoped
+Claude Code config) — **not** in `~/.claude/settings.json`, which does not define MCP servers:
+
+```json
+{
+  "mcpServers": {
+    "coding": {
+      "type": "http",
+      "url": "https://api.nonagentic.ai/coding/mcp",
+      "headers": {
+        "Authorization": "Bearer <coding-licence-token>",
+        "X-Coding-Mcp-Tools": "fixed,github,workspace,execution,sessions,dev_env"
+      }
+    }
+  }
+}
+```
+
+- `type: "http"` selects the Streamable HTTP transport; `url` is the gateway path (`/coding/mcp`
+  reaches the app as `/mcp`; the service serves it only when `CODING_MCP_HTTP` is enabled).
+- `headers.Authorization` is the coding licence bearer — never commit or print it.
+- `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
+  `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
+  `fixed,github,workspace,execution,sessions,dev_env` — 237 tools (~243 KB, ~60k tokens): the 52
+  fixed tools plus 185 generated tools — 173 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
+  `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
+  13 group tokens are `execution`, `analysis`, `security`,
+  `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
+  `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
+  the server lists the full 359 tools (~380 KB, ~95k tokens).
+- Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
+  stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded
+  source instead.
+
+### Local stdio transport
+
+1. Register the stdio adapter (`coding-mcp`) under the name **`coding`** so its tools are
+   `mcp__coding__*` — the same top-level `mcpServers` object of `~/.claude.json` for user
+   scope, or a project `.mcp.json` / `--mcp-config` file as in
+   [`docs/CLAUDE-CODE-CI.md`](CLAUDE-CODE-CI.md):
 
 ```json
 {
@@ -647,8 +699,8 @@ not edit them. The owner applies the two entries below.
 }
 ```
 
-2. Register the fail-closed `PreToolUse` hook (and deny the built-in tools in permissions so the
-   agent can only reach the coding server):
+2. Register the fail-closed `PreToolUse` hook in `~/.claude/settings.json` (and deny the
+   built-in tools in permissions so the agent can only reach the coding server):
 
 ```json
 {
@@ -671,6 +723,19 @@ not edit them. The owner applies the two entries below.
 `coding mcp-hook` reads the PreToolUse JSON from stdin and writes a JSON decision:
 `mcp__coding__*` (with a non-empty suffix) is allowed; built-ins, other MCP servers, missing
 `tool_name` and malformed input are denied. It cannot read or write any config itself.
+
+### Fleet guard (`coding-tool-guard.py`)
+
+`coding mcp-hook` allows only `mcp__coding__*` — the right policy for a CI or coding-dedicated
+session. On the shared m4 fleet, sessions install the opt-in fleet guard
+`claude-fleet/hooks/coding-tool-guard.py` instead. It is inactive by default (exits 0 without
+reading stdin); it activates with `CODING_TOOL_GUARD=1` (truthy) or a
+`~/.claude/state/coding-tool-guard.json` file and then allows `mcp__coding__*` plus the
+non-mutating local tools a no-bash session still needs (`Read`, `Glob`, `Grep`, `LS`, `Skill`,
+`TodoWrite`, `Task`, `NotebookRead`), while denying `Bash`, `Write`, `Edit`, `NotebookEdit`,
+other MCP servers, malformed input and a missing `tool_name`. A single-use audited override is
+`FLEET_CODING_TOOL_GUARD` (sentinel file or env reason, 15 min TTL). Ordinary sessions are
+untouched while the guard is inactive.
 
 ## Verification
 
