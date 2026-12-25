@@ -69,6 +69,57 @@ pub const DOCKER_CONFIG_MEDIA_TYPE: &str = "application/vnd.docker.container.ima
 pub const BASE_DIGEST_ANNOTATION: &str = "org.opencontainers.image.base.digest";
 /// OCI annotation carrying the declared base image reference.
 pub const BASE_NAME_ANNOTATION: &str = "org.opencontainers.image.base.name";
+/// How many times the builder attempts its build-context fetch. A kata Pod is `Running` before
+/// its guest network is, so the first connect can be refused outright (measured live 2026-12-25
+/// on the deployed build, and the same race the runner solves in `src/runner/exec.rs`).
+pub const BUILDER_FETCH_ATTEMPTS: u32 = 6;
+/// The first wait between builder fetch attempts; each later wait doubles.
+pub const BUILDER_FETCH_BACKOFF: Duration = Duration::from_millis(500);
+
+/// One failed build-context fetch attempt: what happened and whether another attempt can help.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchAttemptError {
+    /// Bounded description of the failure (no token or URL credentials).
+    pub message: String,
+    /// `true` for transport failures, read failures, 5xx and 429; `false` for other responses.
+    pub retryable: bool,
+}
+
+/// Attempt the builder's build-context fetch until it succeeds or fails non-retryably: at most
+/// `attempts` attempts, `backoff` doubling between attempts, never sleeping past `deadline`.
+/// The error text names how many attempts were made.
+///
+/// # Errors
+///
+/// The last attempt's message with the attempt count when no attempt succeeds.
+pub async fn fetch_build_context_with_retry<T, F, Fut>(
+    attempts: u32,
+    backoff: Duration,
+    deadline: tokio::time::Instant,
+    mut attempt: F,
+) -> Result<T, String>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchAttemptError>>,
+{
+    let attempts = attempts.max(1);
+    let mut made = 0u32;
+    let mut wait = backoff;
+    loop {
+        made += 1;
+        match attempt(made).await {
+            Ok(value) => return Ok(value),
+            Err(error) if error.retryable && made < attempts => {
+                if tokio::time::Instant::now() + wait >= deadline {
+                    return Err(format!("{} (after {made} attempts)", error.message));
+                }
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2);
+            }
+            Err(error) => return Err(format!("{} (after {made} attempts)", error.message)),
+        }
+    }
+}
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.oci.image.index.v1+json, \
