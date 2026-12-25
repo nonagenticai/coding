@@ -47,8 +47,8 @@ fn layout_tar(entries: &[(String, bool, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Minimal valid raw OCI layout (no base digest annotation yet) holding one layer; optional
-/// extra directory entries mimic BuildKit's `blobs/` and `blobs/sha256/`, and `extra` appends
-/// caller-chosen entries (name, is_dir, data).
+/// extra directory entries mimic `BuildKit`'s `blobs/` and `blobs/sha256/` directories, and
+/// `extra` appends caller-chosen entries (name, is_dir, data).
 fn raw_oci_layout(
     with_buildkit_dirs: bool,
     extra: &[(&str, bool, &[u8])],
