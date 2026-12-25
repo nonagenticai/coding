@@ -1138,11 +1138,7 @@ impl Sandbox {
             self.config.runner_image.as_str()
         };
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
-        if kind == JobKind::DevEnvBuild {
-            // rootlesskit resolves the current user through $USER or /etc/passwd; the builder
-            // image carries the `app` (65532) entry and this env makes it independent of that.
-            env.push(json!({ "name": "USER", "value": "app" }));
-        } else {
+        if kind != JobKind::DevEnvBuild {
             env.extend(self.cache_env(spec_json));
             if let Some(jobs) = self.config.cargo_jobs {
                 env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));

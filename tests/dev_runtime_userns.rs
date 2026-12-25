@@ -64,13 +64,16 @@ fn builder_pod_runs_in_dev_namespace_with_setuid_for_rootlesskit() {
         builder["spec"]["securityContext"]["runAsNonRoot"], true,
         "still non-root inside the kata VM"
     );
-    assert!(
-        container["env"]
-            .as_array()
-            .expect("env")
-            .iter()
-            .any(|entry| entry["name"] == "USER" && entry["value"] == "app"),
-        "rootlesskit resolves the user through USER: {container}"
+    let env_names: Vec<&str> = container["env"]
+        .as_array()
+        .expect("env")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert_eq!(
+        env_names,
+        vec!["CODING_JOB_SPEC"],
+        "the builder Pod carries no credential env; USER=app comes from the image"
     );
 
     // Every other job kind keeps the Restricted profile in coding-runs.
