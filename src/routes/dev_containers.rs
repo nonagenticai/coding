@@ -156,10 +156,20 @@ pub struct DevContainerView {
     /// Why the Pod phase could not be read, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_error: Option<String>,
-    /// Effective digest-pinned image from the resolved spec.
-    pub image: String,
-    /// Effective image digest from the resolved spec.
-    pub image_digest: String,
+    /// Effective digest-pinned image from the resolved spec; absent while a Containerfile build
+    /// is pending/building or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Effective image digest from the resolved spec; absent while a build is pending/building.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Containerfile build state (`pending`, `building`, `completed`, `failed`), when the spec
+    /// builds an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_state: Option<String>,
+    /// Typed build failure reason, when the build failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<String>,
     /// Resolved spec provenance (`repository`, `caller` or `detected`).
     pub provenance: String,
     /// Workspace revision the container checkout is bound to.

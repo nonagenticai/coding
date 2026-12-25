@@ -394,8 +394,13 @@ fn build_view(
         pod_ref,
         pod_phase: phase.as_str().to_owned(),
         pod_error,
-        image: row.image.clone(),
-        image_digest: row.image_digest.clone(),
+        build_state: spec.build.as_ref().and_then(|build| build.state.clone()),
+        build_error: spec.build.as_ref().and_then(|build| build.error.clone()),
+        image: spec.image.clone().or_else(|| row.image.clone()),
+        image_digest: spec
+            .image_digest
+            .clone()
+            .or_else(|| row.image_digest.clone()),
         provenance: row.provenance.clone(),
         revision,
         spec_revision: row.revision,
@@ -422,6 +427,36 @@ fn build_view(
         setup_state: row.setup_state.clone(),
         setup_results: row.setup_results().unwrap_or_default(),
     }
+}
+
+/// Return a building view or typed failure when the resolved spec's build is not completed.
+fn build_gate_view(
+    row: &DevEnvRow,
+    resolved: &ResolvedEnv,
+) -> Result<Option<DevContainerView>, AppError> {
+    let Some(build) = resolved.spec.build.as_ref() else {
+        return Ok(None);
+    };
+    match build.state.as_deref() {
+        Some("completed") if resolved.spec.image.is_some() => Ok(None),
+        Some("pending" | "building") => Ok(Some(building_view(row, &resolved.spec))),
+        Some("failed") => Err(dev_env::dev_env_build_failed(
+            &build.content_hash,
+            build.error.as_deref().unwrap_or("build failed"),
+        )),
+        _ => Err(dev_env::dev_env_build_failed(
+            &build.content_hash,
+            "no completed build record exists for this content",
+        )),
+    }
+}
+
+fn building_view(row: &DevEnvRow, spec: &DevEnvSpec) -> DevContainerView {
+    let mut view = build_view(row, spec, PodPhase::Unknown, None, ViewFlags::default());
+    "building".clone_into(&mut view.state);
+    view.image = None;
+    view.image_digest = None;
+    view
 }
 
 fn validate_target(id: Option<&str>, workspace_id: Option<&str>) -> Result<(), AppError> {
@@ -549,6 +584,7 @@ async fn create_row(
         .ok_or_else(|| {
             AppError::Unavailable("resolved dev-environment row is missing".to_owned())
         })?;
+    let resolved = resolve_for_row(state, tenant, &row, revision, policy).await?;
     Ok((row, resolved))
 }
 
@@ -854,7 +890,7 @@ async fn start_container_open(
         }
     }
     let pod_name = dev_container_pod_name(&row.id);
-    dev_env::record_build_cache(&state.pool, tenant, resolved).await?;
+    dev_env::record_build_cache(&state.pool, tenant, &row.workspace_id, resolved).await?;
     let started = store::set_starting(
         &state.pool,
         tenant,
@@ -1037,12 +1073,21 @@ async fn finish_open(
         return Ok(());
     }
     let settings = pod_settings(kube);
+    let Some(image) = spec.image.as_deref() else {
+        return Err(OpenFailure::plain(
+            "image_missing",
+            dev_env::dev_env_build_failed(
+                "unknown",
+                "dev-env image reference is not present on the resolved spec",
+            ),
+        ));
+    };
     let input = DevContainerPodInput {
         dev_env_id: row_id,
         tenant,
         workspace_id: &meta.id,
         revision: meta.revision,
-        image: &spec.image,
+        image,
         workdir: &spec.workdir,
         cpu: spec.resources.cpu,
         memory_mi: spec.resources.memory_mi,
@@ -1363,6 +1408,9 @@ pub async fn open(
         }
         None => create_row(state, tenant, &meta.id, meta.revision, &policy).await?,
     };
+    if let Some(view) = build_gate_view(&row, &resolved)? {
+        return Ok(view);
+    }
     check_resource_ceiling(resolved.spec.resources)?;
     let stored_spec = row.spec()?;
     let spec = resolved.spec.clone();
@@ -1716,6 +1764,9 @@ pub async fn reopen(
         && expected != meta.revision
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
+    }
+    if let Some(view) = build_gate_view(&row, &resolved)? {
+        return Ok(view);
     }
     check_resource_ceiling(resolved.spec.resources)?;
     let spec = resolved.spec.clone();
