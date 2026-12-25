@@ -24,6 +24,7 @@ ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff4
 # Docker/BuildKit start; see images/dev-env/coding-proc-unmask.c. Compiled with the runner
 # image's toolchain (build-essential) so the binary matches the runtime's glibc.
 FROM ${RUNNER_IMAGE} AS proc-unmask
+USER root
 COPY images/dev-env/coding-proc-unmask.c /src/coding-proc-unmask.c
 RUN mkdir -p /out && cc -O2 -Wall -Wextra -Werror -o /out/coding-proc-unmask /src/coding-proc-unmask.c
 
