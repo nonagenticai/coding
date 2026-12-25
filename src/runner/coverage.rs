@@ -91,6 +91,12 @@ impl LineHitMap {
         self.covered.binary_search(&line).is_ok()
     }
 
+    /// Whether `line` is an executable line the report marked as missed.
+    #[must_use]
+    pub fn is_missing(&self, line: u32) -> bool {
+        self.missing.binary_search(&line).is_ok()
+    }
+
     /// Merge two maps, keeping the per-file cap and the truncation flag.
     fn merge(&mut self, other: &Self) {
         let covered_set: BTreeSet<u32> = self

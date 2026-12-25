@@ -9,9 +9,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::Command;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use tree_sitter::{Language, Node, Parser};
 
 use crate::domain::{
     AnalyzeScope, ChangedLineRange, ChangedSpec, CoverageFormat, CoverageInput, TestsOptions,
@@ -28,7 +30,6 @@ use crate::runner::result::{
     TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta, TestsEngine,
     TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
-use crate::symbols;
 use crate::workspace::Tree;
 
 /// Maximum eligible files the tests family reads from one tree.
@@ -47,16 +48,15 @@ static PY_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("py skip")
 });
 static PY_SKIP_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:pytest\.skip|unittest\.skipTest|self\.skipTest)\s*\(").expect("py skip call")
+    Regex::new(r"\b(?:pytest\.(?:skip|xfail)|unittest\.skipTest|self\.skipTest)\s*\(")
+        .expect("py skip call")
 });
-static JS_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
+static C_TEST_MACRO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\btest\.todo\s*\(",
+        r"^\s*(TEST_F|TEST_P|TEST_CASE_METHOD|TEST_CASE|SCENARIO|BOOST_FIXTURE_TEST_CASE|BOOST_AUTO_TEST_CASE|TYPED_TEST_P|TYPED_TEST|START_TEST|TEST)\s*\(",
     )
-    .expect("js skip")
+    .expect("c test macro")
 });
-static GO_SKIP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bt\.Skip(?:f|Now)?\s*\(").expect("go skip"));
 
 const ASSERTION_TOKENS: &[&str] = &[
     "assert",
@@ -71,6 +71,17 @@ const ASSERTION_TOKENS: &[&str] = &[
     "should",
     "require.",
     "Assert.",
+    "EXPECT_",
+    "ASSERT_",
+    "REQUIRE(",
+    "REQUIRE_FALSE",
+    "CHECK(",
+    "CHECK_FALSE",
+    "BOOST_CHECK",
+    "BOOST_REQUIRE",
+    "Should(",
+    "verify(",
+    "fail(",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +246,19 @@ fn evaluate_gate(
             metrics: Vec::new(),
         },
         CoverageEval::Computed(_) => {
+            let has_threshold = options.thresholds.lines_bp.is_some()
+                || options.thresholds.functions_bp.is_some()
+                || options.thresholds.branches_bp.is_some();
+            if !has_threshold {
+                return TestsGate {
+                    enforced,
+                    verdict: "indeterminate".to_owned(),
+                    reason: Some(
+                        "no coverage thresholds configured; gate cannot be evaluated".to_owned(),
+                    ),
+                    metrics: Vec::new(),
+                };
+            }
             let configured = [
                 ("lines", options.thresholds.lines_bp, observed.0),
                 ("functions", options.thresholds.functions_bp, observed.1),
@@ -315,11 +339,181 @@ fn paths_match(file_path: &str, changed_path: &str) -> bool {
         || changed.ends_with(&format!("/{file}"))
 }
 
+#[derive(Debug)]
+enum ChangedState {
+    Present,
+    NotSupplied,
+    Unavailable(String),
+}
+
+struct ResolvedChanged {
+    state: ChangedState,
+    ranges: Vec<ChangedLineRange>,
+    files: BTreeSet<String>,
+}
+
+impl ResolvedChanged {
+    fn not_supplied() -> Self {
+        Self {
+            state: ChangedState::NotSupplied,
+            ranges: Vec::new(),
+            files: BTreeSet::new(),
+        }
+    }
+
+    fn unavailable(reason: String) -> Self {
+        Self {
+            state: ChangedState::Unavailable(reason),
+            ranges: Vec::new(),
+            files: BTreeSet::new(),
+        }
+    }
+}
+
+fn resolve_changed(dir: &Path, changed: Option<&ChangedSpec>) -> ResolvedChanged {
+    let Some(spec) = changed else {
+        return ResolvedChanged::not_supplied();
+    };
+    if !spec.changed_lines.is_empty() {
+        let files = spec
+            .changed_lines
+            .iter()
+            .map(|range| range.path.clone())
+            .collect();
+        return ResolvedChanged {
+            state: ChangedState::Present,
+            ranges: spec.changed_lines.clone(),
+            files,
+        };
+    }
+    let Some(base) = spec.base_revision.as_deref() else {
+        return ResolvedChanged::not_supplied();
+    };
+    match diff_from_base(dir, base) {
+        Ok((ranges, files)) => ResolvedChanged {
+            state: ChangedState::Present,
+            ranges,
+            files,
+        },
+        Err(reason) => ResolvedChanged::unavailable(reason),
+    }
+}
+
+fn diff_from_base(
+    dir: &Path,
+    base: &str,
+) -> Result<(Vec<ChangedLineRange>, BTreeSet<String>), String> {
+    if base.starts_with('-') || base.chars().any(char::is_control) {
+        return Err("changed.base_revision is not a valid git ref".to_owned());
+    }
+    if !dir.join(".git").exists() {
+        return Err(format!(
+            "changed.base_revision {base} cannot be read: the materialised tree carries no git \
+             history; supply changed_lines"
+        ));
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--unified=0",
+            base,
+            "--",
+        ])
+        .output()
+        .map_err(|error| format!("git diff failed to start: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git diff {base} failed: {}", stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_git_diff(&stdout))
+}
+
+fn parse_git_diff(diff: &str) -> (Vec<ChangedLineRange>, BTreeSet<String>) {
+    let mut ranges = Vec::new();
+    let mut files = BTreeSet::new();
+    let mut current_path: Option<String> = None;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = rest.trim();
+            if path == "/dev/null" {
+                current_path = None;
+            } else {
+                let normalized = path.strip_prefix("b/").unwrap_or(path);
+                files.insert(normalized.to_owned());
+                current_path = Some(normalized.to_owned());
+            }
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let Some(path) = current_path.as_ref() else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        if parts.next().is_none() {
+            continue;
+        }
+        let Some(new_part) = parts.next().and_then(|part| part.strip_prefix('+')) else {
+            continue;
+        };
+        let (start_text, count_text) = new_part.split_once(',').unwrap_or((new_part, "1"));
+        let (Ok(start), Ok(count)) = (start_text.parse::<u32>(), count_text.parse::<u32>()) else {
+            continue;
+        };
+        if count > 0 {
+            let start_line = start.max(1);
+            let end_line = start_line.saturating_add(count - 1);
+            ranges.push(ChangedLineRange {
+                path: path.clone(),
+                start_line,
+                end_line,
+            });
+        }
+    }
+    (ranges, files)
+}
+
+fn line_is_executable(lang: Option<TestLang>, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("*/")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("<!--")
+    {
+        return false;
+    }
+    if matches!(trimmed, "{" | "}" | "};" | ");" | ")" | ",") {
+        return false;
+    }
+    if matches!(lang, Some(TestLang::Java | TestLang::CSharp))
+        && trimmed.starts_with('@')
+        && !trimmed.ends_with(';')
+    {
+        return false;
+    }
+    if lang == Some(TestLang::CSharp) && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one ordered evaluation over coverage, patch, delta and quality checks.
 fn evaluate_patch_coverage(
     options: &TestsOptions,
     eval: &CoverageEval,
-    ranges: &[ChangedLineRange],
+    resolved: &ResolvedChanged,
+    files: &BTreeMap<String, String>,
     findings: &mut Vec<FamilyFinding>,
 ) -> TestsPatchCoverage {
     let report = match eval {
@@ -335,8 +529,16 @@ fn evaluate_patch_coverage(
         }
         CoverageEval::Computed(report) => report,
     };
-    if ranges.is_empty() {
-        return TestsPatchCoverage::not_computed("changed_lines not supplied");
+    match &resolved.state {
+        ChangedState::NotSupplied => {
+            return TestsPatchCoverage::not_computed("changed_lines not supplied");
+        }
+        ChangedState::Unavailable(reason) => {
+            return TestsPatchCoverage::indeterminate(format!(
+                "changed set could not be derived: {reason}"
+            ));
+        }
+        ChangedState::Present => {}
     }
     if report.line_hit_capability == LineHitCapability::Unavailable {
         let format_label = options
@@ -358,38 +560,61 @@ fn evaluate_patch_coverage(
     if report.line_hits_truncated {
         return TestsPatchCoverage::indeterminate("line-hit map truncated at the per-file cap");
     }
-    let mut covered_lines: u64 = 0;
-    let mut total_lines: u64 = 0;
-    let mut patch_findings: Vec<FamilyFinding> = Vec::new();
-    let mut exceeded = false;
-    'ranges: for range in ranges {
-        let file = report
+    let mut file_indices = Vec::with_capacity(resolved.ranges.len());
+    for range in &resolved.ranges {
+        let Some(index) = report
             .files
             .iter()
-            .find(|file| paths_match(&file.path, &range.path));
+            .position(|file| paths_match(&file.path, &range.path))
+        else {
+            return TestsPatchCoverage::indeterminate(format!(
+                "changed file `{}` is absent from the coverage report",
+                range.path
+            ));
+        };
+        file_indices.push(index);
+    }
+    let mut covered_lines: u64 = 0;
+    let mut total_lines: u64 = 0;
+    let mut examined: u64 = 0;
+    let mut patch_findings: Vec<FamilyFinding> = Vec::new();
+    let mut exceeded = false;
+    'ranges: for (range, index) in resolved.ranges.iter().zip(file_indices) {
+        let source = files
+            .iter()
+            .find(|(path, _)| paths_match(path, &range.path))
+            .map(|(_, text)| text.as_str());
+        let lang = source_lang(&range.path);
+        let source_lines: Vec<&str> = source.map_or_else(Vec::new, |text| text.lines().collect());
+        let map = report.files[index].line_hits.as_ref();
         let mut line = range.start_line;
         loop {
-            if total_lines >= MAX_PATCH_LINES {
+            if examined >= MAX_PATCH_LINES {
                 exceeded = true;
                 break 'ranges;
             }
-            total_lines = total_lines.saturating_add(1);
-            let hit = file
-                .and_then(|file| file.line_hits.as_ref())
-                .is_some_and(|map| map.is_covered(line));
-            if hit {
-                covered_lines = covered_lines.saturating_add(1);
-            } else {
-                patch_findings.push(finding(
-                    "patch_coverage",
-                    "warning",
-                    format!("Changed line {}:{line} has no test hit", range.path),
-                    &range.path,
-                    line,
-                    line,
-                    None,
-                    format!("Add a test exercising line {line} of {}.", range.path),
-                ));
+            examined = examined.saturating_add(1);
+            let executable = usize::try_from(line.saturating_sub(1))
+                .ok()
+                .and_then(|line_index| source_lines.get(line_index))
+                .is_none_or(|text_line| line_is_executable(lang, text_line));
+            if executable && let Some(map) = map {
+                if map.is_missing(line) {
+                    total_lines = total_lines.saturating_add(1);
+                    patch_findings.push(finding(
+                        "patch_coverage",
+                        "warning",
+                        format!("Changed line {}:{line} has no test hit", range.path),
+                        &range.path,
+                        line,
+                        line,
+                        None,
+                        format!("Add a test exercising line {line} of {}.", range.path),
+                    ));
+                } else if map.is_covered(line) {
+                    covered_lines = covered_lines.saturating_add(1);
+                    total_lines = total_lines.saturating_add(1);
+                }
             }
             if line >= range.end_line || line == u32::MAX {
                 break;
@@ -487,68 +712,667 @@ fn stem_of(path: &str) -> String {
     stem
 }
 
-fn scan_skipped_tests(
-    path: &str,
-    lang: TestLang,
-    lines: &[&str],
-    findings: &mut Vec<FamilyFinding>,
-    metrics: &mut TestsMetrics,
-) {
-    for (index, raw) in lines.iter().copied().enumerate() {
-        let trimmed = raw.trim();
-        let skipped = match lang {
-            TestLang::Python => PY_SKIP_RE.is_match(trimmed) || PY_SKIP_CALL_RE.is_match(trimmed),
-            TestLang::Rust => trimmed.starts_with("#[ignore"),
-            TestLang::JavaScript | TestLang::TypeScript | TestLang::Tsx => {
-                JS_SKIP_RE.is_match(trimmed)
-            }
-            TestLang::Go => GO_SKIP_RE.is_match(trimmed),
-            TestLang::C | TestLang::Cpp | TestLang::Java | TestLang::CSharp => false,
-        };
-        if skipped {
-            let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
-            metrics.skipped_tests = metrics.skipped_tests.saturating_add(1);
-            findings.push(finding(
-                "skipped_test",
-                "warning",
-                format!(
-                    "Test is skipped or ignored ({})",
-                    trimmed.chars().take(60).collect::<String>()
-                ),
-                path,
-                line_no,
-                line_no,
-                Some(trimmed.to_owned()),
-                "Enable the test or delete it with a reason instead of skipping.".to_owned(),
-            ));
+struct TestUnit {
+    name: String,
+    start_line: u32,
+    end_line: u32,
+    body: String,
+    line_count: u32,
+    skipped: bool,
+}
+
+struct SkippedMarker {
+    line: u32,
+    snippet: String,
+}
+
+#[derive(Default)]
+struct TestScan {
+    units: Vec<TestUnit>,
+    skipped: Vec<SkippedMarker>,
+    skip_ranges: Vec<(u32, u32)>,
+}
+
+impl TestScan {
+    fn marker(&mut self, line: u32, snippet: String) {
+        if self.skipped.iter().all(|existing| existing.line != line) {
+            self.skipped.push(SkippedMarker { line, snippet });
         }
+    }
+
+    fn skip_range(&mut self, start_line: u32, end_line: u32) {
+        self.skip_ranges.push((start_line, end_line));
+    }
+
+    fn push_unit(
+        &mut self,
+        name: String,
+        start_line: u32,
+        end_line: u32,
+        body: String,
+        skipped: bool,
+    ) {
+        let line_count = end_line.saturating_sub(start_line).saturating_add(1);
+        self.units.push(TestUnit {
+            name,
+            start_line,
+            end_line,
+            body,
+            line_count,
+            skipped,
+        });
     }
 }
 
-fn is_test_function(lang: TestLang, lines: &[&str], name: &str, start_line: u32) -> bool {
+fn row_line(row: usize) -> u32 {
+    u32::try_from(row).unwrap_or(u32::MAX - 1).saturating_add(1)
+}
+
+fn node_start_line(node: Node<'_>) -> u32 {
+    row_line(node.start_position().row)
+}
+
+fn node_end_line(node: Node<'_>) -> u32 {
+    row_line(node.end_position().row)
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    node.utf8_text(source.as_bytes()).unwrap_or("")
+}
+
+fn field_text<'a>(node: Node<'_>, source: &'a str, field: &str) -> &'a str {
+    node.child_by_field_name(field)
+        .map_or("", |child| node_text(child, source))
+}
+
+fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let count = u32::try_from(node.named_child_count()).unwrap_or(u32::MAX);
+    (0..count).filter_map(move |index| node.named_child(index))
+}
+
+fn trimmed_line(lines: &[&str], line: u32) -> String {
+    usize::try_from(line.saturating_sub(1))
+        .ok()
+        .and_then(|index| lines.get(index))
+        .map_or_else(String::new, |text| (*text).trim().to_owned())
+}
+
+fn ts_language(lang: TestLang) -> Language {
     match lang {
-        TestLang::Python => name.starts_with("test_") || name == "test",
-        TestLang::Go => name.starts_with("Test"),
-        TestLang::Rust => {
-            let start = usize::try_from(start_line).unwrap_or(1).saturating_sub(1);
-            let from = start.saturating_sub(4);
-            lines[from..start.min(lines.len())].iter().any(|text_line| {
-                text_line.contains("#[test]")
-                    || text_line.contains("::test")
-                    || text_line.contains("test]")
-            })
-        }
-        TestLang::JavaScript
-        | TestLang::TypeScript
-        | TestLang::Tsx
-        | TestLang::C
-        | TestLang::Cpp
-        | TestLang::Java
-        | TestLang::CSharp => false,
+        TestLang::Rust => Language::new(tree_sitter_rust::LANGUAGE),
+        TestLang::Python => Language::new(tree_sitter_python::LANGUAGE),
+        TestLang::JavaScript => Language::new(tree_sitter_javascript::LANGUAGE),
+        TestLang::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        TestLang::Tsx => Language::new(tree_sitter_typescript::LANGUAGE_TSX),
+        TestLang::Go => Language::new(tree_sitter_go::LANGUAGE),
+        TestLang::C => Language::new(tree_sitter_c::LANGUAGE),
+        TestLang::Cpp => Language::new(tree_sitter_cpp::LANGUAGE),
+        TestLang::Java => Language::new(tree_sitter_java::LANGUAGE),
+        TestLang::CSharp => Language::new(tree_sitter_c_sharp::LANGUAGE),
     }
 }
 
-fn scan_assertion_free(
+fn parse_test_tree(lang: TestLang, text: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language(lang)).is_err() {
+        return None;
+    }
+    parser.parse(text, None)
+}
+
+fn walk_python(
+    node: Node<'_>,
+    source: &str,
+    lines: &[&str],
+    scan: &mut TestScan,
+    inside_function: bool,
+) {
+    match node.kind() {
+        "decorator" => {
+            let text = node_text(node, source).trim();
+            if PY_SKIP_RE.is_match(text) {
+                let line = node_start_line(node);
+                scan.marker(line, trimmed_line(lines, line));
+            }
+        }
+        "call" => {
+            if PY_SKIP_CALL_RE.is_match(node_text(node, source)) {
+                let line = node_start_line(node);
+                scan.marker(line, trimmed_line(lines, line));
+            }
+        }
+        "function_definition" | "async_function_definition" => {
+            if !inside_function {
+                let name = field_text(node, source, "name");
+                if name.starts_with("test_") || name == "test" {
+                    let mut skipped = false;
+                    if let Some(parent) = node.parent()
+                        && parent.kind() == "decorated_definition"
+                    {
+                        for child in named_children(parent) {
+                            if child.kind() == "decorator"
+                                && PY_SKIP_RE.is_match(node_text(child, source).trim())
+                            {
+                                skipped = true;
+                            }
+                        }
+                    }
+                    let body = field_text(node, source, "body");
+                    scan.push_unit(
+                        name.to_owned(),
+                        node_start_line(node),
+                        node_end_line(node),
+                        body.to_owned(),
+                        skipped,
+                    );
+                }
+            }
+            for child in named_children(node) {
+                walk_python(child, source, lines, scan, true);
+            }
+            return;
+        }
+        _ => {}
+    }
+    for child in named_children(node) {
+        walk_python(child, source, lines, scan, inside_function);
+    }
+}
+
+fn rust_attribute_inner(text: &str) -> &str {
+    let inner = text
+        .strip_prefix("#![")
+        .or_else(|| text.strip_prefix("#["))
+        .unwrap_or(text);
+    inner.strip_suffix(']').unwrap_or(inner).trim()
+}
+
+fn rust_attribute_is(inner: &str, name: &str) -> bool {
+    let head = inner
+        .split(['(', '=', ' ', '\t', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    head == name
+        || head
+            .strip_suffix(name)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+fn walk_rust(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
+    if node.kind() == "attribute_item" {
+        let inner = rust_attribute_inner(node_text(node, source).trim());
+        if rust_attribute_is(inner, "ignore") {
+            let line = node_start_line(node);
+            scan.marker(line, trimmed_line(lines, line));
+        }
+    }
+    if node.kind() == "function_item" {
+        let mut is_test = false;
+        let mut skipped = false;
+        let mut sibling = node.prev_named_sibling();
+        while let Some(previous) = sibling {
+            match previous.kind() {
+                "attribute_item" => {
+                    let inner = rust_attribute_inner(node_text(previous, source).trim());
+                    if rust_attribute_is(inner, "test") || rust_attribute_is(inner, "rstest") {
+                        is_test = true;
+                    }
+                    if rust_attribute_is(inner, "ignore") {
+                        skipped = true;
+                    }
+                    sibling = previous.prev_named_sibling();
+                }
+                "line_comment" | "block_comment" => {
+                    sibling = previous.prev_named_sibling();
+                }
+                _ => break,
+            }
+        }
+        if is_test {
+            let body = field_text(node, source, "body");
+            scan.push_unit(
+                field_text(node, source, "name").to_owned(),
+                node_start_line(node),
+                node_end_line(node),
+                body.to_owned(),
+                skipped,
+            );
+        }
+    }
+    for child in named_children(node) {
+        walk_rust(child, source, lines, scan);
+    }
+}
+
+fn walk_go(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
+    match node.kind() {
+        "function_declaration" => {
+            let name = field_text(node, source, "name");
+            if name.starts_with("Test") {
+                let body = field_text(node, source, "body");
+                scan.push_unit(
+                    name.to_owned(),
+                    node_start_line(node),
+                    node_end_line(node),
+                    body.to_owned(),
+                    false,
+                );
+            }
+        }
+        "call_expression" => {
+            if let Some(function) = node.child_by_field_name("function")
+                && function.kind() == "selector_expression"
+            {
+                let field = field_text(function, source, "field");
+                if matches!(field, "Skip" | "Skipf" | "SkipNow") {
+                    let line = node_start_line(node);
+                    scan.marker(line, trimmed_line(lines, line));
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in named_children(node) {
+        walk_go(child, source, lines, scan);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsCallRole {
+    Test,
+    SkippedTest,
+    SkippedSuite,
+    Other,
+}
+
+fn js_callee(node: Node<'_>, source: &str) -> String {
+    node.child_by_field_name("function")
+        .map_or_else(String::new, |function| {
+            node_text(function, source)
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect()
+        })
+}
+
+fn js_call_role(callee: &str) -> JsCallRole {
+    if matches!(callee, "xdescribe" | "xcontext" | "xsuite") {
+        return JsCallRole::SkippedSuite;
+    }
+    if matches!(callee, "xit" | "xtest") {
+        return JsCallRole::SkippedTest;
+    }
+    let parts: Vec<&str> = callee.split('.').collect();
+    let base = parts.first().copied().unwrap_or("");
+    let last = parts.last().copied().unwrap_or("");
+    if parts.iter().any(|part| matches!(*part, "skip" | "todo")) {
+        return if matches!(base, "describe" | "suite" | "context") {
+            JsCallRole::SkippedSuite
+        } else {
+            JsCallRole::SkippedTest
+        };
+    }
+    if matches!(base, "test" | "it")
+        && matches!(
+            last,
+            "test" | "it" | "only" | "concurrent" | "sequential" | "fails" | "each"
+        )
+    {
+        return JsCallRole::Test;
+    }
+    JsCallRole::Other
+}
+
+fn js_string_literal(text: &str) -> String {
+    text.trim()
+        .trim_matches(|ch| matches!(ch, '\'' | '"' | '`'))
+        .to_owned()
+}
+
+fn js_in_skipped_suite(node: Node<'_>, source: &str) -> bool {
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        if ancestor.kind() == "call_expression"
+            && js_call_role(&js_callee(ancestor, source)) == JsCallRole::SkippedSuite
+        {
+            return true;
+        }
+        current = ancestor.parent();
+    }
+    false
+}
+
+fn walk_js(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
+    if node.kind() == "call_expression" {
+        let callee = js_callee(node, source);
+        match js_call_role(&callee) {
+            JsCallRole::SkippedTest => {
+                let line = node_start_line(node);
+                scan.marker(line, trimmed_line(lines, line));
+            }
+            JsCallRole::SkippedSuite => {
+                let start = node_start_line(node);
+                scan.marker(start, trimmed_line(lines, start));
+                scan.skip_range(start, node_end_line(node));
+            }
+            JsCallRole::Test => {
+                if let Some(arguments) = node.child_by_field_name("arguments") {
+                    let mut name = String::from("<anonymous>");
+                    let mut callback: Option<Node<'_>> = None;
+                    for argument in named_children(arguments) {
+                        if matches!(argument.kind(), "string" | "template_string") {
+                            if name == "<anonymous>" {
+                                name = js_string_literal(node_text(argument, source));
+                            }
+                        } else if callback.is_none()
+                            && matches!(
+                                argument.kind(),
+                                "arrow_function"
+                                    | "function_expression"
+                                    | "function"
+                                    | "generator_function"
+                            )
+                        {
+                            callback = Some(argument);
+                        }
+                    }
+                    if let Some(callback) = callback {
+                        let body = node_text(callback, source);
+                        scan.push_unit(
+                            name,
+                            node_start_line(node),
+                            node_end_line(callback),
+                            body.to_owned(),
+                            js_in_skipped_suite(node, source),
+                        );
+                    }
+                }
+            }
+            JsCallRole::Other => {}
+        }
+    }
+    for child in named_children(node) {
+        walk_js(child, source, lines, scan);
+    }
+}
+
+fn collect_java_annotations(node: Node<'_>, source: &str, out: &mut Vec<(String, u32)>) {
+    match node.kind() {
+        "annotation" | "marker_annotation" => {
+            let name = field_text(node, source, "name");
+            let last = name.rsplit('.').next().unwrap_or(name).trim().to_owned();
+            out.push((last, node_start_line(node)));
+        }
+        _ => {
+            for child in named_children(node) {
+                collect_java_annotations(child, source, out);
+            }
+        }
+    }
+}
+
+fn java_annotations(node: Node<'_>, source: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for child in named_children(node) {
+        if child.kind() == "modifiers" || matches!(child.kind(), "annotation" | "marker_annotation")
+        {
+            collect_java_annotations(child, source, &mut out);
+        }
+    }
+    out
+}
+
+fn java_is_test_annotation(name: &str) -> bool {
+    matches!(
+        name,
+        "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory" | "TestTemplate"
+    )
+}
+
+fn walk_java(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
+    match node.kind() {
+        "method_declaration" => {
+            let annotations = java_annotations(node, source);
+            let mut is_test = false;
+            let mut skipped = false;
+            for (name, line) in &annotations {
+                if java_is_test_annotation(name) {
+                    is_test = true;
+                }
+                if matches!(name.as_str(), "Disabled" | "Ignore") {
+                    skipped = true;
+                    scan.marker(*line, trimmed_line(lines, *line));
+                }
+            }
+            if is_test && let Some(body) = node.child_by_field_name("body") {
+                let start = node
+                    .child_by_field_name("name")
+                    .map_or_else(|| node_start_line(node), node_start_line);
+                scan.push_unit(
+                    field_text(node, source, "name").to_owned(),
+                    start,
+                    node_end_line(node),
+                    node_text(body, source).to_owned(),
+                    skipped,
+                );
+            }
+        }
+        "class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "record_declaration" => {
+            for (name, line) in java_annotations(node, source) {
+                if matches!(name.as_str(), "Disabled" | "Ignore") {
+                    scan.marker(line, trimmed_line(lines, line));
+                    scan.skip_range(node_start_line(node), node_end_line(node));
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in named_children(node) {
+        walk_java(child, source, lines, scan);
+    }
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    let mut search = text;
+    while let Some(index) = search.find(word) {
+        let before = search[..index].chars().next_back();
+        let after = search[index + word.len()..].chars().next();
+        let boundary_before = before.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+        let boundary_after = after.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+        if boundary_before && boundary_after {
+            return true;
+        }
+        search = &search[index + word.len()..];
+    }
+    false
+}
+
+fn walk_csharp(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
+    if node.kind() == "method_declaration" {
+        let mut is_test = false;
+        let mut skipped = false;
+        for child in named_children(node) {
+            if child.kind() != "attribute_list" {
+                continue;
+            }
+            let text = node_text(child, source);
+            if [
+                "Fact",
+                "Theory",
+                "Test",
+                "TestCase",
+                "TestMethod",
+                "DataTestMethod",
+            ]
+            .iter()
+            .any(|name| contains_word(text, name))
+            {
+                is_test = true;
+            }
+            if contains_word(text, "Ignore") || contains_word(text, "Skip") {
+                skipped = true;
+                let line = node_start_line(child);
+                scan.marker(line, trimmed_line(lines, line));
+            }
+        }
+        if is_test && let Some(body) = node.child_by_field_name("body") {
+            let start = node
+                .child_by_field_name("name")
+                .map_or_else(|| node_start_line(node), node_start_line);
+            scan.push_unit(
+                field_text(node, source, "name").to_owned(),
+                start,
+                node_end_line(node),
+                node_text(body, source).to_owned(),
+                skipped,
+            );
+        }
+    }
+    for child in named_children(node) {
+        walk_csharp(child, source, lines, scan);
+    }
+}
+
+fn c_test_name(macro_name: &str, args: &str) -> String {
+    let trimmed = args.trim();
+    if matches!(
+        macro_name,
+        "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P"
+    ) && let Some((_, name)) = trimmed.split_once(',')
+    {
+        return name.trim().trim_matches('"').to_owned();
+    }
+    if let Some(start) = trimmed.find('"')
+        && let Some(relative_end) = trimmed[start + 1..].find('"')
+    {
+        return trimmed[start + 1..start + 1 + relative_end].to_owned();
+    }
+    trimmed.trim_matches('"').to_owned()
+}
+
+fn c_block_bounds(lines: &[&str], start_idx: usize, after_col: usize) -> Option<(usize, usize)> {
+    let mut depth: i32 = 0;
+    let mut started = false;
+    let mut first_line = start_idx;
+    let mut in_block_comment = false;
+    for (offset, raw) in lines[start_idx..].iter().enumerate() {
+        let index = start_idx + offset;
+        let bytes = raw.as_bytes();
+        let begin = if offset == 0 { after_col } else { 0 };
+        let mut position = begin;
+        let mut quote: Option<u8> = None;
+        while position < bytes.len() {
+            let byte = bytes[position];
+            if in_block_comment {
+                if byte == b'*' && bytes.get(position + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    position += 2;
+                    continue;
+                }
+                position += 1;
+                continue;
+            }
+            if let Some(delimiter) = quote {
+                if byte == b'\\' {
+                    position += 2;
+                    continue;
+                }
+                if byte == delimiter {
+                    quote = None;
+                }
+                position += 1;
+                continue;
+            }
+            if byte == b'/' && bytes.get(position + 1) == Some(&b'/') {
+                break;
+            }
+            if byte == b'/' && bytes.get(position + 1) == Some(&b'*') {
+                in_block_comment = true;
+                position += 2;
+                continue;
+            }
+            if byte == b'"' || byte == b'\'' {
+                quote = Some(byte);
+                position += 1;
+                continue;
+            }
+            if byte == b'{' {
+                if !started {
+                    started = true;
+                    first_line = index;
+                }
+                depth += 1;
+            } else if byte == b'}' && started {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((first_line, index));
+                }
+            }
+            position += 1;
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)] // reason: one structural scan of macro-based C/C++ test blocks.
+fn scan_c_family(lines: &[&str], scan: &mut TestScan) {
+    let mut index = 0usize;
+    while index < lines.len() {
+        let raw_line = lines[index];
+        if let Some(captures) = C_TEST_MACRO_RE.captures(raw_line)
+            && let Some(open) = raw_line.find('(')
+            && let Some(close) = raw_line[open + 1..]
+                .find(')')
+                .map(|offset| open + 1 + offset)
+        {
+            let macro_name = captures.get(1).map_or("", |matched| matched.as_str());
+            let args = &raw_line[open + 1..close];
+            let name = c_test_name(macro_name, args);
+            if let Some((body_start, body_end)) = c_block_bounds(lines, index, close) {
+                let macro_line = row_line(index);
+                let end_line = row_line(body_end);
+                let disabled = name.starts_with("DISABLED_") || args.contains("[.]");
+                let mut skipped = disabled;
+                if disabled {
+                    scan.marker(macro_line, trimmed_line(lines, macro_line));
+                }
+                for (offset, body_line) in lines
+                    .iter()
+                    .enumerate()
+                    .take(body_end.saturating_add(1))
+                    .skip(body_start)
+                {
+                    if body_line.contains("GTEST_SKIP(") || body_line.contains("SKIP(") {
+                        let line = row_line(offset);
+                        scan.marker(line, body_line.trim().to_owned());
+                        skipped = true;
+                    }
+                }
+                let body = if body_start == index {
+                    let offset = raw_line.find('{').map_or(0, |position| position + 1);
+                    let mut text = String::from(raw_line.get(offset..).unwrap_or(""));
+                    for line in &lines[index + 1..=body_end] {
+                        text.push('\n');
+                        text.push_str(line);
+                    }
+                    text
+                } else {
+                    lines[body_start..=body_end].join("\n")
+                };
+                scan.push_unit(name, macro_line, end_line, body, skipped);
+                index = body_end + 1;
+                continue;
+            }
+        }
+        index += 1;
+    }
+}
+
+fn scan_test_quality(
     path: &str,
     lang: TestLang,
     text: &str,
@@ -556,42 +1380,68 @@ fn scan_assertion_free(
     findings: &mut Vec<FamilyFinding>,
     metrics: &mut TestsMetrics,
 ) {
-    let mut outline = symbols::Outline::default();
-    symbols::parse_file_complete(path, text, &mut outline);
-    for symbol in &outline.symbols {
-        if !matches!(symbol.kind.as_str(), "function" | "method") {
+    let mut scan = TestScan::default();
+    if matches!(lang, TestLang::C | TestLang::Cpp) {
+        scan_c_family(lines, &mut scan);
+    } else if let Some(tree) = parse_test_tree(lang, text) {
+        let root = tree.root_node();
+        match lang {
+            TestLang::Python => walk_python(root, text, lines, &mut scan, false),
+            TestLang::Rust => walk_rust(root, text, lines, &mut scan),
+            TestLang::Go => walk_go(root, text, lines, &mut scan),
+            TestLang::JavaScript | TestLang::TypeScript | TestLang::Tsx => {
+                walk_js(root, text, lines, &mut scan);
+            }
+            TestLang::Java => walk_java(root, text, lines, &mut scan),
+            TestLang::CSharp => walk_csharp(root, text, lines, &mut scan),
+            TestLang::C | TestLang::Cpp => {}
+        }
+    }
+    for marker in &scan.skipped {
+        metrics.skipped_tests = metrics.skipped_tests.saturating_add(1);
+        findings.push(finding(
+            "skipped_test",
+            "warning",
+            format!(
+                "Test is skipped or ignored ({})",
+                marker.snippet.chars().take(60).collect::<String>()
+            ),
+            path,
+            marker.line,
+            marker.line,
+            Some(marker.snippet.clone()),
+            "Enable the test or delete it with a reason instead of skipping.".to_owned(),
+        ));
+    }
+    for unit in &scan.units {
+        let skipped = unit.skipped
+            || scan
+                .skipped
+                .iter()
+                .any(|marker| marker.line >= unit.start_line && marker.line <= unit.end_line)
+            || scan
+                .skip_ranges
+                .iter()
+                .any(|(start, end)| unit.start_line >= *start && unit.start_line <= *end);
+        if skipped {
             continue;
         }
-        if !is_test_function(lang, lines, &symbol.name, symbol.start_line) {
-            continue;
-        }
-        let start = usize::try_from(symbol.start_line)
-            .ok()
-            .and_then(|line| line.checked_sub(1))
-            .unwrap_or(0);
-        let end = usize::try_from(symbol.end_line)
-            .unwrap_or(lines.len())
-            .min(lines.len());
-        if start >= end {
-            continue;
-        }
-        let body = lines[start..end].join("\n");
-        if ASSERTION_TOKENS.iter().any(|token| body.contains(token)) {
+        if ASSERTION_TOKENS
+            .iter()
+            .any(|token| unit.body.contains(token))
+        {
             continue;
         }
         metrics.assertion_free_tests = metrics.assertion_free_tests.saturating_add(1);
         findings.push(finding(
             "assertion_free",
             "warning",
-            format!("Test function `{}` makes no assertion", symbol.name),
+            format!("Test function `{}` makes no assertion", unit.name),
             path,
-            symbol.start_line,
-            symbol.end_line,
-            Some(format!("{}: {} lines", symbol.name, end - start)),
-            format!(
-                "Add an assertion to `{}` so the test can fail.",
-                symbol.name
-            ),
+            unit.start_line,
+            unit.end_line,
+            Some(format!("{}: {} lines", unit.name, unit.line_count)),
+            format!("Add an assertion to `{}` so the test can fail.", unit.name),
         ));
     }
 }
@@ -690,8 +1540,7 @@ pub(crate) fn analyze(
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
-        scan_skipped_tests(path, lang, &lines, &mut findings, &mut metrics);
-        scan_assertion_free(path, lang, text, &lines, &mut findings, &mut metrics);
+        scan_test_quality(path, lang, text, &lines, &mut findings, &mut metrics);
     }
 
     // Coverage gate, patch coverage and delta.
@@ -707,9 +1556,9 @@ pub(crate) fn analyze(
     metrics.coverage_functions_bp = observed.1;
     metrics.coverage_branches_bp = observed.2;
     let gate = evaluate_gate(options, &eval, observed);
-    let changed_lines: &[ChangedLineRange] =
-        changed.map_or(&[], |spec| spec.changed_lines.as_slice());
-    let patch_coverage = evaluate_patch_coverage(options, &eval, changed_lines, &mut findings);
+    let resolved_changed = resolve_changed(dir, changed);
+    let patch_coverage =
+        evaluate_patch_coverage(options, &eval, &resolved_changed, &files, &mut findings);
     metrics.patch_covered_lines = patch_coverage.covered_lines;
     metrics.patch_total_lines = patch_coverage.total_lines;
     let coverage_delta = evaluate_delta(options, &eval, observed);
@@ -724,7 +1573,10 @@ pub(crate) fn analyze(
     } else {
         for name in &options.flaky_tests {
             let function = name.rsplit("::").next().unwrap_or(name);
-            let path_hint = name.split_once("::").map(|(path, _)| path);
+            let path_hint = name
+                .split_once("::")
+                .map(|(path, _)| path)
+                .filter(|path| !path.is_empty());
             let mut located: Option<(String, u32)> = None;
             'search: for (path, text) in &files {
                 for (index, line) in text.lines().enumerate() {
@@ -736,7 +1588,7 @@ pub(crate) fn analyze(
                 }
             }
             let (path, line) =
-                located.unwrap_or_else(|| (path_hint.unwrap_or(name.as_str()).to_owned(), 1));
+                located.unwrap_or_else(|| (path_hint.map_or_else(String::new, str::to_owned), 0));
             metrics.flaky_tests = metrics.flaky_tests.saturating_add(1);
             findings.push(finding(
                 "flaky_test",
@@ -757,109 +1609,121 @@ pub(crate) fn analyze(
     };
 
     // Source changed with no mapped test.
-    let untested_check = if changed_lines.is_empty() {
-        FamilyCheck {
+    let untested_check = match &resolved_changed.state {
+        ChangedState::NotSupplied => FamilyCheck {
             name: "untested_change".to_owned(),
             status: FamilyCheckStatus::NotComputed,
             reason: Some("changed_lines not supplied".to_owned()),
-        }
-    } else {
-        let mut changed_sources: BTreeMap<String, u32> = BTreeMap::new();
-        for range in changed_lines {
-            if is_test_path(&range.path) || !files.contains_key(&range.path) {
-                continue;
-            }
-            changed_sources
-                .entry(range.path.clone())
-                .or_insert(range.start_line);
-        }
-        if !changed_sources.is_empty() {
-            let graph_files: BTreeMap<&str, &str> = files
-                .iter()
-                .map(|(path, text)| (path.as_str(), text.as_str()))
-                .collect();
-            let tree = Tree::new();
-            let graph = graph::build(&tree, &graph_files);
-            let mut node_path: BTreeMap<&str, &str> = BTreeMap::new();
-            let mut test_nodes: BTreeSet<&str> = BTreeSet::new();
-            let mut test_stems: BTreeSet<String> = BTreeSet::new();
-            for node in &graph.nodes {
-                if let Some(path) = node.path.as_deref() {
-                    node_path.insert(node.id.as_str(), path);
+        },
+        ChangedState::Unavailable(reason) => FamilyCheck {
+            name: "untested_change".to_owned(),
+            status: FamilyCheckStatus::NotComputed,
+            reason: Some(reason.clone()),
+        },
+        ChangedState::Present => {
+            let mut changed_sources: BTreeMap<String, u32> = BTreeMap::new();
+            for range in &resolved_changed.ranges {
+                if is_test_path(&range.path) || !files.contains_key(&range.path) {
+                    continue;
                 }
-                if node.kind == NodeKind::Test {
-                    test_nodes.insert(node.id.as_str());
+                changed_sources
+                    .entry(range.path.clone())
+                    .or_insert(range.start_line);
+            }
+            for path in &resolved_changed.files {
+                if is_test_path(path) || !files.contains_key(path) {
+                    continue;
+                }
+                changed_sources.entry(path.clone()).or_insert(1);
+            }
+            if !changed_sources.is_empty() {
+                let graph_files: BTreeMap<&str, &str> = files
+                    .iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str()))
+                    .collect();
+                let tree = Tree::new();
+                let graph = graph::build(&tree, &graph_files);
+                let mut node_path: BTreeMap<&str, &str> = BTreeMap::new();
+                let mut test_nodes: BTreeSet<&str> = BTreeSet::new();
+                let mut test_stems: BTreeSet<String> = BTreeSet::new();
+                for node in &graph.nodes {
                     if let Some(path) = node.path.as_deref() {
-                        test_stems.insert(stem_of(path));
+                        node_path.insert(node.id.as_str(), path);
+                    }
+                    if node.kind == NodeKind::Test {
+                        test_nodes.insert(node.id.as_str());
+                        if let Some(path) = node.path.as_deref() {
+                            test_stems.insert(stem_of(path));
+                        }
                     }
                 }
-            }
-            let mut mapped: BTreeSet<String> = BTreeSet::new();
-            for source in changed_sources.keys() {
-                let stem = stem_of(source);
-                if test_stems.contains(&stem) {
-                    mapped.insert(source.clone());
+                let mut mapped: BTreeSet<String> = BTreeSet::new();
+                for source in changed_sources.keys() {
+                    let stem = stem_of(source);
+                    if test_stems.contains(&stem) {
+                        mapped.insert(source.clone());
+                    }
                 }
-            }
-            for edge in &graph.edges {
-                if !matches!(
-                    edge.kind,
-                    EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Verifies
-                ) {
-                    continue;
-                }
-                let from_test = test_nodes.contains(edge.from.as_str())
-                    || node_path
+                for edge in &graph.edges {
+                    if !matches!(
+                        edge.kind,
+                        EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Verifies
+                    ) {
+                        continue;
+                    }
+                    let from_test = test_nodes.contains(edge.from.as_str())
+                        || node_path
+                            .get(edge.from.as_str())
+                            .is_some_and(|path| is_test_path(path))
+                        || edge.from.strip_prefix("file:").is_some_and(is_test_path);
+                    let to_test = test_nodes.contains(edge.to.as_str())
+                        || node_path
+                            .get(edge.to.as_str())
+                            .is_some_and(|path| is_test_path(path))
+                        || edge.to.strip_prefix("file:").is_some_and(is_test_path);
+                    let from_path = node_path
                         .get(edge.from.as_str())
-                        .is_some_and(|path| is_test_path(path))
-                    || edge.from.strip_prefix("file:").is_some_and(is_test_path);
-                let to_test = test_nodes.contains(edge.to.as_str())
-                    || node_path
+                        .copied()
+                        .or_else(|| edge.from.strip_prefix("file:"));
+                    let to_path = node_path
                         .get(edge.to.as_str())
-                        .is_some_and(|path| is_test_path(path))
-                    || edge.to.strip_prefix("file:").is_some_and(is_test_path);
-                let from_path = node_path
-                    .get(edge.from.as_str())
-                    .copied()
-                    .or_else(|| edge.from.strip_prefix("file:"));
-                let to_path = node_path
-                    .get(edge.to.as_str())
-                    .copied()
-                    .or_else(|| edge.to.strip_prefix("file:"));
-                if from_test
-                    && let Some(path) = to_path
-                    && changed_sources.contains_key(path)
-                {
-                    mapped.insert(path.to_owned());
+                        .copied()
+                        .or_else(|| edge.to.strip_prefix("file:"));
+                    if from_test
+                        && let Some(path) = to_path
+                        && changed_sources.contains_key(path)
+                    {
+                        mapped.insert(path.to_owned());
+                    }
+                    if to_test
+                        && let Some(path) = from_path
+                        && changed_sources.contains_key(path)
+                    {
+                        mapped.insert(path.to_owned());
+                    }
                 }
-                if to_test
-                    && let Some(path) = from_path
-                    && changed_sources.contains_key(path)
-                {
-                    mapped.insert(path.to_owned());
+                for (source, line) in &changed_sources {
+                    if mapped.contains(source) {
+                        continue;
+                    }
+                    findings.push(finding(
+                        "untested_change",
+                        "warning",
+                        format!("Changed source file `{source}` has no mapped test"),
+                        source,
+                        *line,
+                        *line,
+                        None,
+                        "Add a test that verifies the changed code or map an existing test to it."
+                            .to_owned(),
+                    ));
                 }
             }
-            for (source, line) in &changed_sources {
-                if mapped.contains(source) {
-                    continue;
-                }
-                findings.push(finding(
-                    "untested_change",
-                    "warning",
-                    format!("Changed source file `{source}` has no mapped test"),
-                    source,
-                    *line,
-                    *line,
-                    None,
-                    "Add a test that verifies the changed code or map an existing test to it."
-                        .to_owned(),
-                ));
+            FamilyCheck {
+                name: "untested_change".to_owned(),
+                status: FamilyCheckStatus::Computed,
+                reason: None,
             }
-        }
-        FamilyCheck {
-            name: "untested_change".to_owned(),
-            status: FamilyCheckStatus::Computed,
-            reason: None,
         }
     };
 
