@@ -121,7 +121,10 @@ fn oci_layout_with_buildkit_directory_entries_finalises_and_parses() {
     let finalized = finalize_oci_archive(&raw, BASE_IMAGE, BASE_DIGEST)
         .expect("BuildKit's blobs/ directory entries must be accepted");
     let parsed = parse_oci_archive(&finalized, Some(BASE_DIGEST)).expect("final archive parses");
-    assert_eq!(parsed.manifest_digest, sha256_hex(&parsed.manifest_bytes));
+    assert_eq!(
+        parsed.manifest_digest,
+        format!("sha256:{}", sha256_hex(&parsed.manifest_bytes))
+    );
     assert_eq!(parsed.layers.len(), 1);
 }
 
