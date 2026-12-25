@@ -705,23 +705,13 @@ async fn prepare_analyze_base_snapshot(
         .await
         .map_err(app_to_job)?;
     let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
-    let mut blobs = workspace_store::load_blobs(pool, &claim.tenant_id, &shas)
+    let blobs = workspace_store::load_blobs(pool, &claim.tenant_id, &shas)
         .await
         .map_err(app_to_job)?;
-    let mut tree = Tree::new();
-    for file in files {
-        let Some(data) = blobs.remove(&file.sha256) else {
-            continue;
-        };
-        tree.insert(
-            file.path.clone(),
-            crate::workspace::TreeFile {
-                data,
-                executable: file.executable(),
-                symlink: file.is_symlink(),
-            },
-        );
-    }
+    // Blobs are content-addressed: files with identical content share one sha256. The shared
+    // builder clones a hash several files use and errors on a missing blob, so duplicate files
+    // stay in the base snapshot and a broken base fails instead of silently shrinking.
+    let tree = workspace_store::tree_from_files(&id, files, blobs).map_err(app_to_job)?;
     if tree.is_empty() {
         return Ok(());
     }
