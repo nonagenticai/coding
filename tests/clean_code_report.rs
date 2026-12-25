@@ -946,6 +946,7 @@ async fn run_analyze(
     result
 }
 
+#[derive(Clone)]
 struct CapturedUpload {
     token: String,
     body: serde_json::Value,
