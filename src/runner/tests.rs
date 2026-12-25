@@ -585,9 +585,7 @@ fn evaluate_patch_coverage(
             .find(|(path, _)| paths_match(path, &range.path))
             .map(|(_, text)| text.as_str());
         let lang = source_lang(&range.path);
-        let source_lines: Vec<&str> = source
-            .map(|text| text.lines().collect())
-            .unwrap_or_default();
+        let source_lines: Vec<&str> = source.map_or_else(Vec::new, |text| text.lines().collect());
         let map = report.files[index].line_hits.as_ref();
         let mut line = range.start_line;
         loop {
@@ -787,7 +785,7 @@ fn field_text<'a>(node: Node<'_>, source: &'a str, field: &str) -> &'a str {
         .map_or("", |child| node_text(child, source))
 }
 
-fn named_children<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tree>> {
+fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     let count = u32::try_from(node.named_child_count()).unwrap_or(u32::MAX);
     (0..count).filter_map(move |index| node.named_child(index))
 }
@@ -1342,8 +1340,12 @@ fn scan_c_family(lines: &[&str], scan: &mut TestScan) {
                 if disabled {
                     scan.marker(macro_line, trimmed_line(lines, macro_line));
                 }
-                for offset in body_start..=body_end {
-                    let body_line = lines[offset];
+                for (offset, body_line) in lines
+                    .iter()
+                    .enumerate()
+                    .take(body_end.saturating_add(1))
+                    .skip(body_start)
+                {
                     if body_line.contains("GTEST_SKIP(") || body_line.contains("SKIP(") {
                         let line = row_line(offset);
                         scan.marker(line, body_line.trim().to_owned());
