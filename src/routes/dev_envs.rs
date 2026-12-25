@@ -6,8 +6,9 @@
 //! (`open`/`status`/`close`/`reopen`) belongs to U10.
 
 use axum::Json;
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -16,6 +17,7 @@ use utoipa_axum::routes;
 
 use crate::AppState;
 use crate::dev_env::{self, DevEnvRecord};
+use crate::dev_env_build::{self, BuildError, RegistryPolicy};
 use crate::error::AppError;
 use crate::tenant::{TenantHeader, TenantId};
 
@@ -151,8 +153,178 @@ pub async fn resolve_dev_env(
     ))
 }
 
+/// What one accepted builder archive produced in the deployment registry.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DevEnvBuildUploaded {
+    /// Builder job id the capability token belonged to.
+    pub job_id: String,
+    /// Content-addressed build key (`(tenant_id, content_hash)`).
+    pub content_hash: String,
+    /// Pullable digest-pinned image reference under the tenant path.
+    pub image: String,
+    /// Manifest digest (`sha256:<64 hex>`).
+    pub image_digest: String,
+    /// Manifest digest as confirmed by the registry.
+    pub manifest_digest: String,
+    /// Number of layers validated and pushed.
+    pub layers: usize,
+    /// Uploaded archive size in bytes.
+    pub archive_bytes: usize,
+    /// SHA-256 of the uploaded archive bytes.
+    pub archive_sha256: String,
+}
+
+/// Validate and push a builder Pod's OCI archive.
+///
+/// Authenticated only by the per-job capability token in `x-build-token` (minted by the worker
+/// for one `dev_env_build` job). The service validates safe layout paths, digest/size/layer
+/// caps and the declared base digest, pushes to
+/// `<registry>/coding-dev-env/<tenant>/<content-hash>` with the service-held credential, reads
+/// back the manifest digest, and records the completed build row.
+///
+/// # Errors
+///
+/// `404` for a missing/wrong/expired token, `400` for an invalid archive, `413` when the archive
+/// exceeds the cap, `502` when the registry refuses the push, and `503` when the registry client
+/// or CA cannot be configured.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/dev-env-build/upload",
+    tag = "jobs",
+    request_body(content = String, content_type = "application/octet-stream",
+                 description = "OCI image layout tar produced by the builder Pod"),
+    responses(
+        (status = 200, description = "Archive validated, pushed and recorded", body = DevEnvBuildUploaded),
+        (status = 400, description = "Invalid OCI archive or builder job"),
+        (status = 404, description = "Unknown or expired capability token"),
+        (status = 413, description = "Archive over the size cap"),
+        (status = 502, description = "Registry refused the push"),
+        (status = 503, description = "Registry client or CA unavailable"),
+    )
+)]
+#[allow(clippy::too_many_lines)] // reason: one linear token-check/validate/push/record flow.
+pub async fn upload_dev_env_build(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Json<DevEnvBuildUploaded>, AppError> {
+    let token = headers
+        .get("x-build-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Err(AppError::NotFound("dev env build token".to_owned()));
+    }
+    let Some((job_id, tenant_id)) = crate::store::dev_env_build_token(&state.pool, token).await?
+    else {
+        return Err(AppError::NotFound("dev env build token".to_owned()));
+    };
+    let Some(spec) = dev_env_build::build_job_spec(&state.pool, &tenant_id, &job_id).await? else {
+        return Err(AppError::NotFound("dev env build job".to_owned()));
+    };
+    let limit = dev_env_build::MAX_OCI_ARCHIVE_BYTES;
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        axum::body::to_bytes(request.into_body(), limit + 1),
+    )
+    .await;
+    let body = match read {
+        Err(_) => {
+            return Err(AppError::RequestTimeout(
+                "the OCI archive did not arrive within 300s".to_owned(),
+            ));
+        }
+        Ok(Err(error)) => {
+            return Err(AppError::PayloadTooLarge(format!(
+                "the OCI archive could not be read in full, or is over the {limit}-byte cap: {error}"
+            )));
+        }
+        Ok(Ok(bytes)) => bytes,
+    };
+    if body.len() > limit {
+        return Err(AppError::PayloadTooLarge(format!(
+            "the OCI archive is {} bytes, over the {limit}-byte cap",
+            body.len()
+        )));
+    }
+    let Some((_, base_digest)) = spec.base_image.rsplit_once('@') else {
+        let message = "builder job base_image is not digest-pinned".to_owned();
+        let _ =
+            dev_env_build::mark_build_failed(&state.pool, &tenant_id, &spec.content_hash, &message)
+                .await;
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "dev_env_build_invalid",
+            message,
+        ));
+    };
+    let oci_image = match dev_env_build::parse_oci_archive(&body, Some(base_digest)) {
+        Ok(image) => image,
+        Err(error) => {
+            let message = error.to_string();
+            let _ = dev_env_build::mark_build_failed(
+                &state.pool,
+                &tenant_id,
+                &spec.content_hash,
+                &message,
+            )
+            .await;
+            let (status, code) = match error {
+                BuildError::TooLarge(_) => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "dev_env_build_too_large")
+                }
+                BuildError::Invalid(_) | BuildError::Io(_) => {
+                    (StatusCode::BAD_REQUEST, "dev_env_build_invalid")
+                }
+            };
+            return Err(AppError::coded(status, code, message));
+        }
+    };
+    let policy = RegistryPolicy::from_env()?;
+    let repository = dev_env_build::repository_for(&tenant_id, &spec.content_hash);
+    let manifest_digest =
+        match dev_env_build::push_oci_image(&policy, &repository, &oci_image).await {
+            Ok(digest) => digest,
+            Err(error) => {
+                let message = error.to_string();
+                let _ = dev_env_build::mark_build_failed(
+                    &state.pool,
+                    &tenant_id,
+                    &spec.content_hash,
+                    &message,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+    let image =
+        dev_env_build::image_reference(&policy, &tenant_id, &spec.content_hash, &manifest_digest);
+    dev_env_build::record_completed(
+        &state.pool,
+        &tenant_id,
+        &spec.content_hash,
+        &spec.base_image,
+        &spec.containerfile,
+        &image,
+        &manifest_digest,
+    )
+    .await?;
+    Ok(Json(DevEnvBuildUploaded {
+        content_hash: spec.content_hash,
+        image,
+        image_digest: manifest_digest.clone(),
+        manifest_digest,
+        layers: oci_image.layers.len(),
+        archive_bytes: body.len(),
+        archive_sha256: crate::workspace::sha256_hex(&body),
+        job_id,
+    }))
+}
+
 /// Dev-environment routes.
 #[must_use]
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(resolve_dev_env))
+    OpenApiRouter::new()
+        .routes(routes!(resolve_dev_env))
+        .routes(routes!(upload_dev_env_build))
 }

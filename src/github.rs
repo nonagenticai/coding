@@ -24,23 +24,12 @@ const MAX_PATCH_BYTES: usize = 4_096;
 /// Maximum list items returned per section.
 const MAX_ITEMS: usize = 100;
 
-/// Execute a `github` claim using the environment allowlists.
+/// Execute a `github` claim with the tenant's resolved read/write allowlists.
 ///
 /// # Errors
 ///
 /// `JobError` with `source_repo_not_allowed`, `output_repo_not_allowed`,
 /// `github_app_error`, `github_api_error` or `invalid_job_spec`.
-pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let read = crate::allowlist::configured_source_repos();
-    let write = crate::deliver::configured_output_repos();
-    execute_with_allowlist(github_app, claim, &read, &write).await
-}
-
-/// [`execute`] with the read/write allowlists supplied by the caller (the test seam).
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 pub async fn execute_with_allowlist(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,

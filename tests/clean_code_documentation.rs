@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use coding::domain::{
-    AnalyzeFamily, AnalyzeSpec, ChangedLineRange, ChangedSpec, DocumentationOptions, InlineFile,
-    JobInput, JobKind, Source,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, DocumentationOptions,
+    InlineFile, JobInput, JobKind, Source,
 };
 use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{
@@ -33,6 +33,16 @@ fn analyze_spec(
     options: DocumentationOptions,
     changed: Option<ChangedSpec>,
 ) -> RunnerSpec {
+    spec_with(source, options, changed, AnalyzeScope::default(), None)
+}
+
+fn spec_with(
+    source: Source,
+    options: DocumentationOptions,
+    changed: Option<ChangedSpec>,
+    scope: AnalyzeScope,
+    base_snapshot: Option<Source>,
+) -> RunnerSpec {
     RunnerSpec {
         job_id: "job-documentation".to_owned(),
         tenant_id: "tenant-test".to_owned(),
@@ -44,7 +54,9 @@ fn analyze_spec(
             source: Some(source),
             analyze: Some(AnalyzeSpec {
                 families: vec![AnalyzeFamily::Documentation],
+                scope,
                 changed,
+                base_snapshot,
                 documentation: options,
                 ..AnalyzeSpec::default()
             }),
@@ -52,6 +64,7 @@ fn analyze_spec(
         },
         files_upload: None,
         artifact_upload: None,
+        build_upload: None,
     }
 }
 
@@ -366,5 +379,183 @@ async fn documentation_docs_sync_flags_changed_public_symbol_without_doc_change(
             .findings
             .iter()
             .all(|finding| finding.rule != "docs_out_of_sync")
+    );
+}
+
+/// @verify=CC-U25-01
+#[tokio::test]
+async fn docs_links_and_stale_refs_resolve_against_full_tree() {
+    use std::fmt::Write as _;
+
+    // The narrowed scope analyses docs/guide.md only; src/outside.py sits outside it. The link,
+    // the path token and the symbol name must still resolve against the full workspace tree,
+    // and the stale-validation budget must scale beyond the old 64-token cap.
+    let outside =
+        "def outside_symbol():\n    \"\"\"Defined outside the scan scope.\"\"\"\n    return 1\n";
+    let mut guide = String::from(
+        "# Guide\n\n\
+         See [module](../src/outside.py) and `src/outside.py` and `outside_symbol`.\n\
+         Missing target [broken](../src/missing.py).\n\n\
+         Stale names:\n",
+    );
+    for index in 0..80 {
+        let _ = writeln!(guide, "- `stale_symbol_{index}`");
+    }
+    let work = WorkDir::new("full-tree");
+    let scope = AnalyzeScope {
+        include: vec!["docs/**".to_owned()],
+        ..AnalyzeScope::default()
+    };
+    let spec = spec_with(
+        inline(&[
+            ("docs/guide.md", guide.as_str()),
+            ("src/outside.py", outside),
+        ]),
+        DocumentationOptions::default(),
+        None,
+        scope,
+        None,
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = documentation(&result);
+    let broken: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == "broken_relative_link")
+        .collect();
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert!(
+        broken[0].message.contains("missing.py"),
+        "{}",
+        broken[0].message
+    );
+    assert!(
+        report.findings.iter().all(|finding| {
+            !finding.message.contains("outside_symbol")
+                && !finding.message.contains("src/outside.py")
+        }),
+        "{:?}",
+        report.findings
+    );
+    let stale_references = report
+        .checks
+        .iter()
+        .find(|check| check.name == "stale_references")
+        .expect("stale_references check");
+    assert_eq!(
+        stale_references.status,
+        FamilyCheckStatus::Computed,
+        "{stale_references:?}"
+    );
+    assert!(stale_references.reason.is_none(), "{stale_references:?}");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "stale_reference"
+                && finding.message.contains("stale_symbol_0")),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "stale_reference"
+                && finding.message.contains("stale_symbol_79")),
+        "{:?}",
+        report.findings
+    );
+}
+
+/// @verify=CC-U25-02
+#[tokio::test]
+async fn docs_sync_uses_base_revision() {
+    let base_source = "def stable():\n    \"\"\"Stable.\"\"\"\n    return 1\n\n\ndef changed_api(value: int) -> int:\n    \"\"\"Original doc.\"\"\"\n    return value\n";
+    let current_source = "def stable():\n    \"\"\"Stable.\"\"\"\n    return 1\n\n\ndef changed_api(value: int, extra: int = 0) -> int:\n    \"\"\"Original doc.\"\"\"\n    return value + extra\n";
+    let changed = ChangedSpec {
+        base_revision: Some("0".to_owned()),
+        changed_lines: Vec::new(),
+    };
+    let work = WorkDir::new("docs-sync-base");
+    let spec = spec_with(
+        inline(&[("app.py", current_source)]),
+        DocumentationOptions::default(),
+        Some(changed),
+        AnalyzeScope::default(),
+        Some(inline(&[("app.py", base_source)])),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = documentation(&result);
+    let docs_sync = report
+        .checks
+        .iter()
+        .find(|check| check.name == "docs_sync")
+        .expect("docs_sync check");
+    assert_eq!(
+        docs_sync.status,
+        FamilyCheckStatus::Computed,
+        "{docs_sync:?}"
+    );
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "docs_out_of_sync")
+        .expect("docs_out_of_sync finding for the changed public API");
+    assert_eq!(finding.path, "app.py");
+    assert!(
+        finding.message.contains("changed_api"),
+        "{}",
+        finding.message
+    );
+    assert!(!finding.heuristic);
+    assert_ne!(finding.hint, "");
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| !finding.message.contains("stable")),
+        "{:?}",
+        report.findings
+    );
+
+    // A documentation change alongside the API change satisfies docs-sync.
+    let synced_source = "def stable():\n    \"\"\"Stable.\"\"\"\n    return 1\n\n\ndef changed_api(value: int, extra: int = 0) -> int:\n    \"\"\"Updated doc for the new parameter.\"\"\"\n    return value + extra\n";
+    let work = WorkDir::new("docs-sync-base-synced");
+    let spec = spec_with(
+        inline(&[("app.py", synced_source)]),
+        DocumentationOptions::default(),
+        Some(ChangedSpec {
+            base_revision: Some("0".to_owned()),
+            changed_lines: Vec::new(),
+        }),
+        AnalyzeScope::default(),
+        Some(inline(&[("app.py", base_source)])),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = documentation(&result);
+    let docs_sync = report
+        .checks
+        .iter()
+        .find(|check| check.name == "docs_sync")
+        .expect("docs_sync check");
+    assert_eq!(
+        docs_sync.status,
+        FamilyCheckStatus::Computed,
+        "{docs_sync:?}"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| finding.rule != "docs_out_of_sync"),
+        "{:?}",
+        report.findings
     );
 }

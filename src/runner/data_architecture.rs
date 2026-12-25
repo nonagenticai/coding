@@ -17,15 +17,16 @@ use regex::Regex;
 
 use crate::domain::{AnalyzeScope, ChangedSpec, DataArchitectureOptions};
 use crate::intelligence::analysis_ext;
-use crate::intelligence::graph::{self, parse_sql_tables};
+use crate::intelligence::graph;
 use crate::runner::analysis::{
     MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
 };
+use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::postgres;
 use crate::runner::result::{
     DATA_ARCHITECTURE_CONTRACT, DATA_ARCHITECTURE_ENGINE_NAME, DATA_ARCHITECTURE_ENGINE_VERSION,
     DataArchitectureEngine, DataArchitectureMetrics, DataArchitectureReport, FamilyCheck,
-    FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding,
+    FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding, ReportArtifact,
 };
 use crate::workspace::{Tree, sha256_hex};
 
@@ -82,11 +83,21 @@ static SNAKE_CASE_RE: LazyLock<Regex> =
 #[derive(Debug, Clone)]
 struct ColumnDef {
     name: String,
+    type_hint: String,
     line: u32,
     not_null: bool,
     is_pk: bool,
     is_unique: bool,
     references: Option<String>,
+}
+
+/// One column declared by a model SQL DDL file, with its real source location.
+#[derive(Debug, Clone)]
+struct DeclaredColumn {
+    name: String,
+    type_hint: String,
+    path: String,
+    line: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +255,90 @@ fn leading_ws_len(text: &str) -> usize {
     text.len() - text.trim_start().len()
 }
 
+/// Keywords that end a column's declared type inside a `CREATE TABLE` / `ADD COLUMN` entry.
+const TYPE_STOP_WORDS: &[&str] = &[
+    "not",
+    "null",
+    "default",
+    "primary",
+    "unique",
+    "references",
+    "check",
+    "constraint",
+    "generated",
+    "collate",
+    "autoincrement",
+    "auto_increment",
+];
+
+/// The SQL type declared in the remainder of a column entry, e.g. `TEXT`, `SERIAL`,
+/// `VARCHAR(255)`, `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`; stops at a constraint word.
+fn column_type_hint(text: &str) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        let cleaned = word.trim_end_matches([',', ';']);
+        let lower = cleaned.to_ascii_lowercase();
+        if cleaned.is_empty()
+            || TYPE_STOP_WORDS.iter().any(|stop| *stop == lower)
+            || cleaned.starts_with('(')
+        {
+            break;
+        }
+        words.push(cleaned);
+        if words.len() >= 4 {
+            break;
+        }
+    }
+    words.join(" ").to_ascii_uppercase()
+}
+
+/// [`column_type_hint`] for a full `CREATE TABLE` column entry whose first word is the name.
+fn column_type_hint_for_entry(entry: &str) -> String {
+    let mut words = entry.split_whitespace();
+    if words.next().is_none() {
+        return String::new();
+    }
+    let rest: Vec<&str> = words.collect();
+    column_type_hint(&rest.join(" "))
+}
+
+/// Canonical type family shared by a declared SQL type and PostgreSQL's `data_type` spelling, so
+/// aliases (`SERIAL`/`integer`, `VARCHAR`/`character varying`) are not reported as drift. `None`
+/// when the type is unknown and therefore not comparable.
+fn type_family(raw: &str) -> Option<&'static str> {
+    let base = raw
+        .trim()
+        .trim_matches('"')
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let family = match base.as_str() {
+        "serial" | "serial4" | "int" | "int4" | "integer" => "integer",
+        "bigserial" | "serial8" | "bigint" | "int8" => "bigint",
+        "smallserial" | "serial2" | "smallint" | "int2" => "smallint",
+        "text" | "varchar" | "character varying" | "char" | "character" | "bpchar" | "citext" => {
+            "text"
+        }
+        "bool" | "boolean" => "boolean",
+        "real" | "float4" => "real",
+        "double precision" | "float8" => "double precision",
+        "numeric" | "decimal" => "numeric",
+        "timestamptz" | "timestamp with time zone" => "timestamp with time zone",
+        "timestamp" | "timestamp without time zone" => "timestamp without time zone",
+        "time" | "time without time zone" => "time without time zone",
+        "timetz" | "time with time zone" => "time with time zone",
+        "date" => "date",
+        "uuid" => "uuid",
+        "json" => "json",
+        "jsonb" => "jsonb",
+        "bytea" => "bytea",
+        _ => return None,
+    };
+    Some(family)
+}
+
 #[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear SQL DDL scanner over tables, keys and indexes.
 fn parse_sql(path: &str, text: &str) -> (Vec<TableDef>, Vec<FkDef>, Vec<IndexDef>) {
     let mut tables: Vec<TableDef> = Vec::new();
@@ -346,8 +441,10 @@ fn parse_sql(path: &str, text: &str) -> (Vec<TableDef>, Vec<FkDef>, Vec<IndexDef
             if is_pk {
                 created_table.has_pk = true;
             }
+            let type_hint = column_type_hint_for_entry(entry);
             created_table.columns.push(ColumnDef {
                 name: column_name,
+                type_hint,
                 line: entry_line,
                 not_null,
                 is_pk,
@@ -423,6 +520,7 @@ fn parse_sql(path: &str, text: &str) -> (Vec<TableDef>, Vec<FkDef>, Vec<IndexDef
             && let Some(column_match) = ADD_COLUMN_RE.captures(statement).and_then(|cap| cap.get(1))
         {
             let column = column_match.as_str().to_owned();
+            let type_hint = column_type_hint(&statement[column_match.end()..]);
             let references = REF_RE
                 .captures(statement)
                 .and_then(|cap| cap.get(1))
@@ -437,6 +535,7 @@ fn parse_sql(path: &str, text: &str) -> (Vec<TableDef>, Vec<FkDef>, Vec<IndexDef
             if let Some(existing) = tables.iter_mut().find(|table| table.name == table_name) {
                 existing.columns.push(ColumnDef {
                     name: column,
+                    type_hint,
                     line: statement_line,
                     not_null,
                     is_pk: false,
@@ -504,8 +603,9 @@ pub(crate) async fn analyze(
     scope: &AnalyzeScope,
     options: &DataArchitectureOptions,
     changed: Option<&ChangedSpec>,
+    base_dir: Option<&Path>,
     scratch_root: &Path,
-) -> Result<DataArchitectureReport, String> {
+) -> Result<(DataArchitectureReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
@@ -586,6 +686,9 @@ pub(crate) async fn analyze(
 
     let mut referenced_tables: BTreeSet<String> = BTreeSet::new();
     let mut model_locations: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    // Columns (with types and real source lines) declared by model SQL DDL files, keyed by
+    // lowercased table name; used for column/type-level drift against the replayed schema.
+    let mut declared_columns: BTreeMap<String, Vec<DeclaredColumn>> = BTreeMap::new();
     for model in &models_report.models {
         if let Some(table_name) = &model.table {
             let normalized = normalize_table(table_name);
@@ -597,12 +700,30 @@ pub(crate) async fn analyze(
     }
     for (path, text) in &files {
         if is_sql(path) && !is_migration_path(path) {
-            for table in parse_sql_tables(path, text) {
+            let (model_tables, _, _) = parse_sql(path, text);
+            for table in model_tables {
                 let normalized = normalize_table(&table.name);
                 referenced_tables.insert(normalized.clone());
                 model_locations
-                    .entry(normalized)
+                    .entry(normalized.clone())
                     .or_insert_with(|| (path.clone(), table.line));
+                let entry = declared_columns
+                    .entry(normalized.to_ascii_lowercase())
+                    .or_default();
+                for column in table.columns {
+                    if entry
+                        .iter()
+                        .any(|existing| existing.name.eq_ignore_ascii_case(&column.name))
+                    {
+                        continue;
+                    }
+                    entry.push(DeclaredColumn {
+                        name: column.name,
+                        type_hint: column.type_hint,
+                        path: path.clone(),
+                        line: column.line,
+                    });
+                }
             }
         }
     }
@@ -832,7 +953,7 @@ pub(crate) async fn analyze(
             }
         }
     } else if let Some(base) = changed.and_then(|spec| spec.base_revision.as_deref()) {
-        match compare_with_base(dir, base, &files, &mut findings, &mut metrics) {
+        match compare_with_base(base_dir, dir, base, &files, &mut findings, &mut metrics) {
             Ok(()) => {}
             Err(reason) => immutability_reason = Some(reason),
         }
@@ -861,6 +982,7 @@ pub(crate) async fn analyze(
         has_model_source,
         &referenced_tables,
         &model_locations,
+        &declared_columns,
         &tables,
         scratch_root,
     )
@@ -886,6 +1008,16 @@ pub(crate) async fn analyze(
     });
     let findings_total = findings.len();
     let findings_truncated = findings_total > MAX_DATA_ARCHITECTURE_FINDINGS;
+    let severity_counts =
+        severity_histogram(findings.iter().map(|finding| finding.severity.as_str()));
+    let artifact = if findings_truncated {
+        findings_artifact(
+            "data_architecture",
+            &canonical_family_findings(None, &findings),
+        )
+    } else {
+        None
+    };
     findings.truncate(MAX_DATA_ARCHITECTURE_FINDINGS);
 
     let scan_complete = partition.files_skipped.cap == 0
@@ -938,39 +1070,51 @@ pub(crate) async fn analyze(
         drift_check,
     ];
 
-    Ok(DataArchitectureReport {
-        engine: DataArchitectureEngine {
-            name: DATA_ARCHITECTURE_ENGINE_NAME,
-            version: DATA_ARCHITECTURE_ENGINE_VERSION,
-            contract: DATA_ARCHITECTURE_CONTRACT,
+    Ok((
+        DataArchitectureReport {
+            engine: DataArchitectureEngine {
+                name: DATA_ARCHITECTURE_ENGINE_NAME,
+                version: DATA_ARCHITECTURE_ENGINE_VERSION,
+                contract: DATA_ARCHITECTURE_CONTRACT,
+            },
+            metrics,
+            findings,
+            findings_total,
+            findings_truncated,
+            coverage: FamilyCoverage {
+                complete: scan_complete,
+                partition,
+            },
+            checks,
+            severity_counts,
+            findings_artifact: None,
         },
-        metrics,
-        findings,
-        findings_total,
-        findings_truncated,
-        coverage: FamilyCoverage {
-            complete: scan_complete,
-            partition,
-        },
-        checks,
-    })
+        artifact,
+    ))
 }
 
-#[allow(clippy::too_many_lines)] // reason: one ordered git base comparison.
+#[allow(clippy::too_many_lines)] // reason: snapshot comparison plus the git-ref fallback.
 fn compare_with_base(
+    base_dir: Option<&Path>,
     dir: &Path,
     base: &str,
     files: &BTreeMap<String, String>,
     findings: &mut Vec<FamilyFinding>,
     metrics: &mut DataArchitectureMetrics,
 ) -> Result<(), String> {
+    if let Some(base_root) = base_dir
+        && base_root.is_dir()
+    {
+        return compare_with_base_tree(base_root, base, files, findings, metrics);
+    }
     if base.starts_with('-') || base.chars().any(char::is_control) {
         return Err("changed.base_revision is not a valid git ref".to_owned());
     }
     if !dir.join(".git").exists() {
         return Err(format!(
-            "changed.base_revision {base} cannot be read: the materialised tree carries no git \
-             history; supply applied manifest entries"
+            "changed.base_revision {base} cannot be read: no base revision snapshot was \
+             supplied to the runner and the materialised tree carries no git history; supply \
+             applied manifest entries or a workspace base revision snapshot"
         ));
     }
     let output = std::process::Command::new("git")
@@ -1034,6 +1178,92 @@ fn compare_with_base(
     Ok(())
 }
 
+/// Compare the current migrations with the materialised workspace base-revision snapshot (no
+/// `.git` required): a migration present at the base whose content changed or that was removed
+/// is `migration_changed_after_base`.
+fn compare_with_base_tree(
+    base_root: &Path,
+    base: &str,
+    files: &BTreeMap<String, String>,
+    findings: &mut Vec<FamilyFinding>,
+    metrics: &mut DataArchitectureMetrics,
+) -> Result<(), String> {
+    let (paths, walk_truncated) = collect_source_files(base_root, MAX_ANALYSIS_WALK_FILES);
+    if walk_truncated {
+        return Err(format!(
+            "changed.base_revision {base} snapshot walk hit the file cap; immutability is not \
+             computed"
+        ));
+    }
+    let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut base_migrations: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut bytes_read: u64 = 0;
+    for relative in paths {
+        if !is_migration_path(&relative) {
+            continue;
+        }
+        let path = base_root.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return Err(format!(
+                "changed.base_revision {base}: base migration {relative} is unreadable"
+            ));
+        };
+        if metadata.len() > file_byte_cap {
+            return Err(format!(
+                "changed.base_revision {base}: base migration {relative} exceeds the file size \
+                 cap"
+            ));
+        }
+        if bytes_read.saturating_add(metadata.len()) > MAX_DATA_ARCHITECTURE_BYTES {
+            return Err(format!(
+                "changed.base_revision {base}: base migrations exceed the byte budget"
+            ));
+        }
+        let Ok(data) = std::fs::read(&path) else {
+            return Err(format!(
+                "changed.base_revision {base}: base migration {relative} is unreadable"
+            ));
+        };
+        bytes_read = bytes_read.saturating_add(metadata.len());
+        base_migrations.push((relative, data));
+    }
+    base_migrations.sort_by(|left, right| left.0.cmp(&right.0));
+    for (path, data) in base_migrations {
+        metrics.immutability_compared = metrics.immutability_compared.saturating_add(1);
+        let base_checksum = sha256_hex(&data);
+        match files.get(&path) {
+            Some(current) => {
+                let current_checksum = sha256_hex(current.as_bytes());
+                if current_checksum != base_checksum {
+                    findings.push(finding(
+                        "migration_changed_after_base",
+                        "warning",
+                        format!("Migration `{path}` changed after base {base}"),
+                        &path,
+                        1,
+                        1,
+                        Some(format!("base {base_checksum}; current {current_checksum}")),
+                        "Do not edit migrations already present at the base; add a forward \
+                         migration instead."
+                            .to_owned(),
+                    ));
+                }
+            }
+            None => findings.push(finding(
+                "migration_changed_after_base",
+                "warning",
+                format!("Migration `{path}` present at base {base} was removed"),
+                &path,
+                1,
+                1,
+                Some(base_checksum),
+                "Restore the migration or add a forward migration that supersedes it.".to_owned(),
+            )),
+        }
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1045,6 +1275,7 @@ async fn replay_and_diff(
     has_model_source: bool,
     referenced_tables: &BTreeSet<String>,
     model_locations: &BTreeMap<String, (String, u32)>,
+    declared_columns: &BTreeMap<String, Vec<DeclaredColumn>>,
     tables: &[TableDef],
     scratch_root: &Path,
 ) -> (FamilyCheck, Vec<FamilyFinding>, u64) {
@@ -1104,6 +1335,17 @@ async fn replay_and_diff(
             return not_computed(format!("PostgreSQL replay schema query failed: {error}"));
         }
     };
+    let column_query = "SELECT table_name, column_name, data_type FROM \
+                        information_schema.columns WHERE table_schema = 'public' \
+                        ORDER BY table_name, ordinal_position";
+    let column_lines = match cluster.query_lines(column_query, REPLAY_STEP_TIMEOUT).await {
+        Ok(lines) => lines,
+        Err(error) => {
+            drop(cluster);
+            let _ = std::fs::remove_dir_all(&scratch);
+            return not_computed(format!("PostgreSQL replay column query failed: {error}"));
+        }
+    };
     drop(cluster);
     let _ = std::fs::remove_dir_all(&scratch);
 
@@ -1112,6 +1354,19 @@ async fn replay_and_diff(
         .into_iter()
         .map(|line| line.to_ascii_lowercase())
         .collect();
+    let mut db_columns: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for line in &column_lines {
+        let mut parts = line.split('|');
+        let (Some(table), Some(column), Some(data_type)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        db_columns
+            .entry(table.to_ascii_lowercase())
+            .or_default()
+            .insert(column.to_ascii_lowercase(), data_type.to_owned());
+    }
     let declared: BTreeSet<String> = referenced_tables
         .iter()
         .map(|table| table.to_ascii_lowercase())
@@ -1163,6 +1418,94 @@ async fn replay_and_diff(
             None,
             format!("Add a model for `{table}` or remove the table in a migration."),
         ));
+    }
+    // Column/type-level drift for tables whose model declares columns.
+    for (table, columns) in declared_columns {
+        if !db_tables.contains(table) {
+            continue;
+        }
+        let Some(actual_columns) = db_columns.get(table) else {
+            continue;
+        };
+        let model_location = model_locations
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(table));
+        for column in columns {
+            let actual_type = actual_columns
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+                .map(|(_, data_type)| data_type.as_str());
+            let Some(actual_type) = actual_type else {
+                findings.push(finding(
+                    "schema_drift",
+                    "warning",
+                    format!(
+                        "Declared column `{table}.{}` ({}) is missing from the replayed schema",
+                        column.name, column.type_hint
+                    ),
+                    &column.path,
+                    column.line,
+                    column.line,
+                    Some(format!("declared {} {}", column.name, column.type_hint)),
+                    format!(
+                        "Write a migration that adds column `{table}.{}` or update the model.",
+                        column.name
+                    ),
+                ));
+                continue;
+            };
+            let declared_family = type_family(&column.type_hint);
+            let actual_family = type_family(actual_type);
+            if let (Some(declared_family), Some(actual_family)) = (declared_family, actual_family)
+                && declared_family != actual_family
+            {
+                findings.push(finding(
+                    "schema_drift",
+                    "warning",
+                    format!(
+                        "Column `{table}.{}` is declared as {} but the replayed schema has \
+                         {actual_type}",
+                        column.name, column.type_hint
+                    ),
+                    &column.path,
+                    column.line,
+                    column.line,
+                    Some(format!(
+                        "declared {}; actual {actual_type}",
+                        column.type_hint
+                    )),
+                    format!(
+                        "Align column `{table}.{}` between the model and the migrations.",
+                        column.name
+                    ),
+                ));
+            }
+        }
+        for (name, data_type) in actual_columns {
+            if columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let (path, line) = model_location.map_or_else(
+                || (first_migration.to_owned(), 1u32),
+                |(_, loc)| (loc.0.clone(), loc.1),
+            );
+            findings.push(finding(
+                "schema_drift",
+                "warning",
+                format!(
+                    "Column `{table}.{name}` ({data_type}) exists in the replayed schema but is \
+                     not declared by any model"
+                ),
+                &path,
+                line,
+                line,
+                None,
+                format!("Add `{name}` to the model for `{table}` or drop it in a migration."),
+            ));
+        }
     }
     (
         FamilyCheck {

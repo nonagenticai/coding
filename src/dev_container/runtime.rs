@@ -394,8 +394,13 @@ fn build_view(
         pod_ref,
         pod_phase: phase.as_str().to_owned(),
         pod_error,
-        image: row.image.clone(),
-        image_digest: row.image_digest.clone(),
+        build_state: spec.build.as_ref().and_then(|build| build.state.clone()),
+        build_error: spec.build.as_ref().and_then(|build| build.error.clone()),
+        image: spec.image.clone().or_else(|| row.image.clone()),
+        image_digest: spec
+            .image_digest
+            .clone()
+            .or_else(|| row.image_digest.clone()),
         provenance: row.provenance.clone(),
         revision,
         spec_revision: row.revision,
@@ -422,6 +427,36 @@ fn build_view(
         setup_state: row.setup_state.clone(),
         setup_results: row.setup_results().unwrap_or_default(),
     }
+}
+
+/// Return a building view or typed failure when the resolved spec's build is not completed.
+fn build_gate_view(
+    row: &DevEnvRow,
+    resolved: &ResolvedEnv,
+) -> Result<Option<DevContainerView>, AppError> {
+    let Some(build) = resolved.spec.build.as_ref() else {
+        return Ok(None);
+    };
+    match build.state.as_deref() {
+        Some("completed") if resolved.spec.image.is_some() => Ok(None),
+        Some("pending" | "building") => Ok(Some(building_view(row, &resolved.spec))),
+        Some("failed") => Err(dev_env::dev_env_build_failed(
+            &build.content_hash,
+            build.error.as_deref().unwrap_or("build failed"),
+        )),
+        _ => Err(dev_env::dev_env_build_failed(
+            &build.content_hash,
+            "no completed build record exists for this content",
+        )),
+    }
+}
+
+fn building_view(row: &DevEnvRow, spec: &DevEnvSpec) -> DevContainerView {
+    let mut view = build_view(row, spec, PodPhase::Unknown, None, ViewFlags::default());
+    "building".clone_into(&mut view.state);
+    view.image = None;
+    view.image_digest = None;
+    view
 }
 
 fn validate_target(id: Option<&str>, workspace_id: Option<&str>) -> Result<(), AppError> {
@@ -549,6 +584,7 @@ async fn create_row(
         .ok_or_else(|| {
             AppError::Unavailable("resolved dev-environment row is missing".to_owned())
         })?;
+    let resolved = resolve_for_row(state, tenant, &row, revision, policy).await?;
     Ok((row, resolved))
 }
 
@@ -593,17 +629,83 @@ async fn mirror_base_tree(
     }
     let legacy = tenant_github::legacy_defaults_for_state(state);
     let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+    if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
+        let error = AppError::coded(
+            StatusCode::FORBIDDEN,
+            tenant_github::SOURCE_REPO_NOT_ALLOWED_CODE,
+            format!(
+                "{repo} is not on the tenant source allowlist; mirror refresh is refused before \
+                 any GitHub call"
+            ),
+        );
+        tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+        return Err(error);
+    }
     let Some(app) = resolved.app() else {
+        // No active installation: materialise the checkout from the stored workspace tree; no
+        // GitHub call and no credential is used.
         return Ok((stored_base_tree, meta.base_commit.clone()));
     };
-    if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
-        return Ok((stored_base_tree, meta.base_commit.clone()));
-    }
     let git_ref = meta.base_ref.as_deref().unwrap_or("main");
-    let fetched =
-        workspace_git::fetch_tree(Some(app), &resolved.allowlists.source_repos, repo, git_ref)
-            .await?;
-    Ok((fetched.tree, Some(fetched.commit)))
+    match workspace_git::fetch_tree(Some(app), &resolved.allowlists.source_repos, repo, git_ref)
+        .await
+    {
+        Ok(fetched) => {
+            tenant_github::record_audit(
+                &state.pool,
+                tenant,
+                "mirror_fetch",
+                repo,
+                tenant_github::AuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            tenant_github::trace_audit(
+                tenant,
+                "mirror_fetch",
+                repo,
+                tenant_github::AuditOutcome::Allowed,
+                None,
+            );
+            Ok((fetched.tree, Some(fetched.commit)))
+        }
+        Err(error) => {
+            tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+            Err(error)
+        }
+    }
+}
+
+async fn store_mirror(
+    state: &AppState,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+    source_key: &str,
+    mirror: &MirrorData,
+    commit_ref: Option<&str>,
+) -> Result<(), AppError> {
+    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
+    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
+    let base_ref = meta.base_ref.as_deref().unwrap_or(mirror.branch.as_str());
+    store::upsert_mirror(
+        &state.pool,
+        tenant,
+        &meta.id,
+        &NewMirror {
+            source_key,
+            repo: meta.base_repo.as_deref(),
+            base_ref,
+            base_commit_meta: commit_ref,
+            branch: &mirror.branch,
+            base_commit: &mirror.base_commit,
+            tree_sha: &mirror.tree_sha,
+            entries,
+            size_bytes,
+            archive: &mirror.archive,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn ensure_mirror(
@@ -628,9 +730,57 @@ async fn ensure_mirror(
             size_bytes: u64::try_from(existing.size_bytes).unwrap_or(0),
         });
     }
+    let branch = base_branch_of(meta);
+    if base_kind == "git"
+        && let Some(repo) = meta.base_repo.as_deref()
+    {
+        let legacy = tenant_github::legacy_defaults_for_state(state);
+        let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+        if let Some(app) = resolved.app()
+            && crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo)
+        {
+            let git_ref = meta.base_ref.as_deref().unwrap_or("main");
+            match workspace_git::fetch_history(
+                Some(app),
+                &resolved.allowlists.source_repos,
+                repo,
+                git_ref,
+                meta.base_commit.as_deref(),
+            )
+            .await
+            {
+                Ok(history) => {
+                    let mirror = git_checkout::build_mirror_from_history(
+                        &branch,
+                        &history.commit,
+                        &history.tree_sha,
+                        &history.objects,
+                        &history.shallow,
+                    )?;
+                    store_mirror(
+                        state,
+                        tenant,
+                        meta,
+                        &source_key,
+                        &mirror,
+                        Some(&history.commit),
+                    )
+                    .await?;
+                    return Ok(mirror);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        workspace = %meta.id,
+                        repo,
+                        error = %error,
+                        "dev container: base history fetch failed; using the synthetic base mirror"
+                    );
+                }
+            }
+        }
+    }
     let stored_base = load_tree_at(&state.pool, tenant, &meta.id, 0).await?;
     let (base_tree, fetched_commit) = mirror_base_tree(state, tenant, meta, stored_base).await?;
-    let branch = base_branch_of(meta);
     let commit_ref = fetched_commit.as_deref().or(meta.base_commit.as_deref());
     let source_label = match (
         meta.base_repo.as_deref(),
@@ -642,28 +792,7 @@ async fn ensure_mirror(
         _ => format!("workspace {}", meta.id),
     };
     let mirror = git_checkout::build_mirror(&branch, &base_tree, &source_label, unix_now_u64())?;
-    let entries = i32::try_from(mirror.entries).unwrap_or(i32::MAX);
-    let size_bytes = i64::try_from(mirror.size_bytes).unwrap_or(i64::MAX);
-    let branch_name = branch.as_str();
-    let base_ref = meta.base_ref.as_deref().unwrap_or(branch_name);
-    store::upsert_mirror(
-        &state.pool,
-        tenant,
-        &meta.id,
-        &NewMirror {
-            source_key: &source_key,
-            repo: meta.base_repo.as_deref(),
-            base_ref,
-            base_commit_meta: commit_ref,
-            branch: &mirror.branch,
-            base_commit: &mirror.base_commit,
-            tree_sha: &mirror.tree_sha,
-            entries,
-            size_bytes,
-            archive: &mirror.archive,
-        },
-    )
-    .await?;
+    store_mirror(state, tenant, meta, &source_key, &mirror, commit_ref).await?;
     Ok(mirror)
 }
 
@@ -744,7 +873,7 @@ async fn start_container_open(
         }
     }
     let pod_name = dev_container_pod_name(&row.id);
-    dev_env::record_build_cache(&state.pool, tenant, resolved).await?;
+    dev_env::record_build_cache(&state.pool, tenant, &row.workspace_id, resolved).await?;
     let started = store::set_starting(
         &state.pool,
         tenant,
@@ -907,9 +1036,17 @@ async fn finish_open(
     let mirror = ensure_mirror(state, tenant, meta)
         .await
         .map_err(|error| OpenFailure::plain("mirror_failed", error))?;
-    let checkout =
-        git_checkout::build_checkout_archive(&mirror, &tree, meta.revision, unix_now_u64())
-            .map_err(|error| OpenFailure::plain("checkout_archive_failed", error))?;
+    let commits = workspace_git::state::checkout_commits(&state.pool, tenant, meta)
+        .await
+        .map_err(|error| OpenFailure::plain("checkout_commits_failed", error))?;
+    let checkout = git_checkout::build_checkout_archive(
+        &mirror,
+        &tree,
+        &commits,
+        meta.revision,
+        unix_now_u64(),
+    )
+    .map_err(|error| OpenFailure::plain("checkout_archive_failed", error))?;
     let still_starting = store::find_by_id(&state.pool, tenant, row_id)
         .await
         .map_err(|error| OpenFailure::plain("open_state_check_failed", error))?
@@ -919,12 +1056,21 @@ async fn finish_open(
         return Ok(());
     }
     let settings = pod_settings(kube);
+    let Some(image) = spec.image.as_deref() else {
+        return Err(OpenFailure::plain(
+            "image_missing",
+            dev_env::dev_env_build_failed(
+                "unknown",
+                "dev-env image reference is not present on the resolved spec",
+            ),
+        ));
+    };
     let input = DevContainerPodInput {
         dev_env_id: row_id,
         tenant,
         workspace_id: &meta.id,
         revision: meta.revision,
-        image: &spec.image,
+        image,
         workdir: &spec.workdir,
         cpu: spec.resources.cpu,
         memory_mi: spec.resources.memory_mi,
@@ -1217,6 +1363,26 @@ pub async fn open(
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
+    // The mirror materialises from the tenant's rows and fetch uses its allowlist: refuse an
+    // unallowlisted base repository synchronously, before any Pod or GitHub call.
+    if meta.base_kind == "git"
+        && let Some(repo) = meta.base_repo.as_deref()
+    {
+        let legacy = tenant_github::legacy_defaults_for_state(state);
+        let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+        if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
+            let error = AppError::coded(
+                StatusCode::FORBIDDEN,
+                tenant_github::SOURCE_REPO_NOT_ALLOWED_CODE,
+                format!(
+                    "{repo} is not on the tenant source allowlist; mirror refresh is refused \
+                     before any GitHub call"
+                ),
+            );
+            tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+            return Err(error);
+        }
+    }
     let policy = DevEnvPolicy::from_env();
     let (row, resolved) = match store::find_by_workspace(&state.pool, tenant, &meta.id).await? {
         Some(row) => {
@@ -1225,6 +1391,9 @@ pub async fn open(
         }
         None => create_row(state, tenant, &meta.id, meta.revision, &policy).await?,
     };
+    if let Some(view) = build_gate_view(&row, &resolved)? {
+        return Ok(view);
+    }
     check_resource_ceiling(resolved.spec.resources)?;
     let stored_spec = row.spec()?;
     let spec = resolved.spec.clone();
@@ -1578,6 +1747,9 @@ pub async fn reopen(
         && expected != meta.revision
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
+    }
+    if let Some(view) = build_gate_view(&row, &resolved)? {
+        return Ok(view);
     }
     check_resource_ceiling(resolved.spec.resources)?;
     let spec = resolved.spec.clone();
@@ -2132,6 +2304,30 @@ pub async fn sync(
         }
     } else {
         store::touch(&state.pool, tenant, &row.id).await?;
+    }
+    // Refresh the container checkout when the workspace revision moved and the container holds
+    // no unsynced edits (or its edits were just applied): the checkout history then matches the
+    // workspace commit graph on the next sync (ARCHITECTURE.md §8.6).
+    let container_clean = added.is_empty() && modified.is_empty() && deleted.is_empty();
+    if revision != base_revision && (container_clean || applied) {
+        let refresh_meta = WorkspaceMeta {
+            revision,
+            ..meta.clone()
+        };
+        let tree = load_tree_at(&state.pool, tenant, &row.workspace_id, revision).await?;
+        let mirror = ensure_mirror(state, tenant, &refresh_meta).await?;
+        let commits =
+            workspace_git::state::checkout_commits(&state.pool, tenant, &refresh_meta).await?;
+        let archive = git_checkout::build_checkout_archive(
+            &mirror,
+            &tree,
+            &commits,
+            revision,
+            unix_now_u64(),
+        )?;
+        materialize_checkout(&kube, &pod_name, &archive).await?;
+        let updated = store::mark_synced(&state.pool, tenant, &row.id, revision).await?;
+        revision = updated.synced_revision.unwrap_or(revision);
     }
     Ok(SyncDevContainerResponse {
         id: row.id.clone(),

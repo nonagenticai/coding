@@ -94,6 +94,9 @@ pub enum JobKind {
     Hunt,
     /// Deterministic audit of closed GitHub work against a source tree (worker-side; no Pod).
     ClosureAudit,
+    /// Build one dev-environment Containerfile in a sandboxed builder Pod (rootless `BuildKit`)
+    /// and upload the bounded OCI archive to the coding API for service-side registry push.
+    DevEnvBuild,
 }
 
 impl JobKind {
@@ -135,6 +138,7 @@ impl JobKind {
             Self::CiWait => "ci_wait",
             Self::Hunt => "hunt",
             Self::ClosureAudit => "closure_audit",
+            Self::DevEnvBuild => "dev_env_build",
         }
     }
 
@@ -177,6 +181,7 @@ impl JobKind {
             "ci_wait" => Self::CiWait,
             "hunt" => Self::Hunt,
             "closure_audit" => Self::ClosureAudit,
+            "dev_env_build" => Self::DevEnvBuild,
             _ => return None,
         })
     }
@@ -603,6 +608,30 @@ pub struct JobInput {
     /// The closure-audit settings for `closure_audit`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_audit: Option<crate::closure_audit::ClosureAuditSpec>,
+    /// The Containerfile build settings for `dev_env_build`. Only that kind may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_env_build: Option<DevEnvBuildSpec>,
+}
+
+/// The bounded Containerfile build request for one `dev_env_build` job.
+///
+/// The builder Pod receives the context and Containerfile through the existing uploaded-source
+/// capability transport; this spec names the declared base digest and content hash the archive
+/// must reference. No registry, GitHub or tenant credential is part of the spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DevEnvBuildSpec {
+    /// Content hash of the base image, Containerfile, context and args (`64` lowercase hex).
+    pub content_hash: String,
+    /// Digest-pinned base image reference (`name@sha256:<64 hex>`).
+    pub base_image: String,
+    /// Workspace-relative Containerfile path.
+    pub containerfile: String,
+    /// Workspace-relative build context directory (`"."` for the root).
+    pub context: String,
+    /// Build arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<crate::dev_env::BuildArg>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -1402,6 +1431,12 @@ pub struct AnalyzeSpec {
     /// coverage). Absent means those checks are `not_computed`, never clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<ChangedSpec>,
+    /// Server-prepared snapshot of the tree at `changed.base_revision` (a workspace revision).
+    /// The worker materialises the workspace revision tree from the workspace store and sets
+    /// this at claim time, so the runner can diff against it without `.git`; a client request
+    /// must not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot: Option<Source>,
     /// Documentation-family options (valid only when `families` is empty or includes
     /// `documentation`).
     #[serde(default, skip_serializing_if = "DocumentationOptions::is_default")]
@@ -2898,7 +2933,7 @@ pub struct NamedSource {
 
 /// Where the code under test comes from. Tagged by `kind`, so a typo is a parse error rather than
 /// a source the runner silently cannot materialise.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// Files carried inline with the request; written to the work dir before the plan runs.
@@ -2945,7 +2980,7 @@ pub enum Source {
 }
 
 /// One file of an inline source. `path` is relative and checked by [`JobInput::validate`].
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InlineFile {
     pub path: String,
     pub text: String,
@@ -3000,6 +3035,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Redundancy
             | JobKind::Contract
             | JobKind::Hunt
+            | JobKind::DevEnvBuild
     )
 }
 
@@ -3190,10 +3226,21 @@ impl JobInput {
         }
         self.validate_upgrade(kind)?;
         self.validate_analyze(kind)?;
+        if self
+            .analyze
+            .as_ref()
+            .is_some_and(|analyze| analyze.base_snapshot.is_some())
+        {
+            return Err(InputError::new(
+                "input.analyze.base_snapshot is prepared by the worker; a request must not set \
+                 it",
+            ));
+        }
         self.validate_contract(kind)?;
         self.validate_ci_wait(kind)?;
         self.validate_hunt(kind)?;
         self.validate_closure_audit(kind)?;
+        self.validate_dev_env_build(kind)?;
         if kind == JobKind::Github {
             let Some(spec) = &self.github else {
                 return Err(InputError::new(
@@ -3616,6 +3663,86 @@ impl JobInput {
             crate::runner::command::validate_build_args(&profiles, &self.options.build_args)
                 .map_err(InputError::new)?;
         }
+        Ok(())
+    }
+
+    /// `input.dev_env_build` is only for `dev_env_build`: one bounded Containerfile build over
+    /// an uploaded capability-token source, with a declared content hash and base digest.
+    fn validate_dev_env_build(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::DevEnvBuild {
+            if self.dev_env_build.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.dev_env_build; only dev_env_build builds a \
+                     Containerfile",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(spec) = &self.dev_env_build else {
+            return Err(InputError::new(
+                "kind dev_env_build requires input.dev_env_build {content_hash, base_image, \
+                 containerfile, context, args?}",
+            ));
+        };
+        if !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind dev_env_build runs against one source: input.sources is not supported; send \
+                 input.source",
+            ));
+        }
+        match &self.source {
+            Some(Source::Upload { .. }) => {}
+            Some(_) => {
+                return Err(InputError::new(
+                    "kind dev_env_build requires an upload source: the worker snapshots the \
+                     bounded build context into the capability-token transport, and a git source \
+                     would place a GitHub credential in the builder Pod",
+                ));
+            }
+            None => {
+                return Err(InputError::new(
+                    "kind dev_env_build requires input.source (an upload source carrying the \
+                     bounded build context)",
+                ));
+            }
+        }
+        let hash_ok = spec.content_hash.len() == 64
+            && spec
+                .content_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !hash_ok {
+            return Err(InputError::new(
+                "input.dev_env_build.content_hash must be 64 lowercase hex characters",
+            ));
+        }
+        let Some((base_name, base_digest)) = spec.base_image.split_once('@') else {
+            return Err(InputError::new(
+                "input.dev_env_build.base_image must be digest-pinned as name@sha256:<64 hex>",
+            ));
+        };
+        let digest_hex = base_digest.strip_prefix("sha256:").unwrap_or_default();
+        let base_ok = !base_name.is_empty()
+            && digest_hex.len() == 64
+            && digest_hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !base_ok {
+            return Err(InputError::new(
+                "input.dev_env_build.base_image must be digest-pinned as name@sha256:<64 hex>",
+            ));
+        }
+        crate::workspace::validate_path(&spec.containerfile).map_err(|error| {
+            InputError::new(format!("input.dev_env_build.containerfile: {error}"))
+        })?;
+        if spec.context != "." {
+            crate::workspace::validate_path(&spec.context).map_err(|error| {
+                InputError::new(format!("input.dev_env_build.context: {error}"))
+            })?;
+        }
+        crate::dev_env::validate_build_args_for_job(&spec.args)
+            .map_err(|message| InputError::new(format!("input.dev_env_build.args: {message}")))?;
         Ok(())
     }
 
@@ -5486,6 +5613,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5519,6 +5647,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5761,6 +5890,7 @@ mod tests {
                 ci_wait: None,
                 hunt: None,
                 closure_audit: None,
+                dev_env_build: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -5795,6 +5925,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5843,6 +5974,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -6018,6 +6150,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -6198,6 +6331,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -6288,6 +6422,7 @@ mod tests {
             ci_wait: None,
             hunt: None,
             closure_audit: None,
+            dev_env_build: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),

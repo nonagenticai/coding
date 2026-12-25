@@ -75,20 +75,17 @@ pub(crate) async fn create_execution_job(
             ));
         }
     }
-    for url in req.input.git_source_urls() {
-        if let Some(repo) = crate::github_app::github_repo_from_url(url)
-            && !crate::allowlist::repo_allowed(&state.source_repos, &repo)
-        {
-            return Err(AppError::coded(
-                axum::http::StatusCode::BAD_REQUEST,
-                "source_repo_not_allowed",
-                format!(
-                    "{repo} is not on {}; a job may only read or clone an allowlisted repository",
-                    crate::allowlist::SOURCE_REPOS_ENV
-                ),
-            ));
-        }
-    }
+    // The same rows-only tenant GitHub resolver every job-create path uses: an unallowlisted
+    // repository or a missing installation is refused (and audited) before a job row exists.
+    let legacy = crate::tenant_github::legacy_defaults_for_state(state);
+    crate::tenant_github::precheck_job_input(
+        &state.pool,
+        tenant.as_str(),
+        req.kind,
+        &req.input,
+        &legacy,
+    )
+    .await?;
     let input = serde_json::to_value(&req.input)
         .map_err(|error| AppError::BadRequest(format!("input is not serializable: {error}")))?;
     let workspace_id = match &req.input.source {

@@ -1636,7 +1636,11 @@ pub async fn execute(
     validate_spec(&spec).map_err(invalid_spec)?;
     let mode = spec.mode.clone().unwrap_or_else(|| "audit".to_owned());
     if mode == "snapshot" {
-        let snapshot = crate::closure_snapshot::fetch(github_app, &spec).await?;
+        let allowlist = crate::tenant_github::source_allowlist(pool, &claim.tenant_id)
+            .await
+            .map_err(app_to_job)?;
+        let snapshot =
+            crate::closure_snapshot::fetch_with_allowlist(github_app, &spec, &allowlist).await?;
         let mut canonical = snapshot.clone();
         canonicalize(&mut canonical);
         let snapshot_digest = digest_value(&canonical)
@@ -1724,7 +1728,9 @@ async fn materialize_source(
                  repository URL, not {url:?}"
             )));
         };
-        let allowlist = crate::allowlist::configured_source_repos();
+        let allowlist = crate::tenant_github::source_allowlist(pool, &claim.tenant_id)
+            .await
+            .map_err(app_to_job)?;
         let content_paths: Vec<String> = snapshot
             .pulls
             .iter()

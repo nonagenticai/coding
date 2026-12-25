@@ -19,6 +19,9 @@ use coding::mcp::filter::ToolFilter;
 use coding::mcp::http::McpHttpConfig;
 use coding::{AppState, app, db, openapi};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const READ_REPO: &str = "fixture/read";
 const TASK_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 const TASK_VERSION: &str = "2026-07-28";
@@ -45,6 +48,13 @@ async fn test_pool() -> PgPool {
     pool
 }
 
+/// Shared test key root for per-tenant generated keys (tenant ids are unique per test).
+fn shared_key_root() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("http-mcp-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("create shared key root");
+    path
+}
+
 fn state_with(pool: &PgPool, mcp_http: Option<Arc<McpHttpConfig>>) -> AppState {
     AppState {
         pool: pool.clone(),
@@ -55,7 +65,7 @@ fn state_with(pool: &PgPool, mcp_http: Option<Arc<McpHttpConfig>>) -> AppState {
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
         mcp_http,
-        github_key_root: None,
+        github_key_root: Some(shared_key_root()),
     }
 }
 
@@ -505,6 +515,11 @@ async fn sync_tools_call_runs_against_the_callers_tenant() {
     let pool = test_pool().await;
     let replica = spawn_replica(&pool, false).await;
     let tenant = unique_tenant("sync");
+    // Strict tenant-scoped job creation needs the tenant's own active rows.
+    let key_root = shared_key_root();
+    let key_ref = tenant_seed::write_test_key(&key_root, &tenant, "private-key.pem");
+    tenant_seed::seed_tenant_app(&pool, &tenant, "1", "2", &key_ref).await;
+    tenant_seed::seed_tenant_allowlists(&pool, &tenant, &[READ_REPO], &[], None, &[]).await;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 4,
@@ -535,6 +550,7 @@ async fn sync_tools_call_runs_against_the_callers_tenant() {
             .await
             .expect("count jobs");
     assert_eq!(rows, 1);
+    tenant_seed::cleanup_config(&pool, &tenant).await;
 }
 
 #[derive(Clone, Default)]

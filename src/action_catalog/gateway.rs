@@ -633,7 +633,8 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::WorkflowsEnable | GithubOp::WorkflowsDisable => {
             vec![repo().required(), workflow_id().required()]
         }
-        GithubOp::ReposGet | GithubOp::RulesetsList => vec![repo().required()],
+        GithubOp::ReposGet => vec![repo().required()],
+        GithubOp::RulesetsList => vec![repo().required(), page(), per_page()],
         GithubOp::ReposList => vec![owner().required(), page(), per_page()],
         GithubOp::RepoTree => vec![repo().required(), sha(), op_ref()],
         GithubOp::RepoContents => vec![repo().required(), path_field(), op_ref(), sha()],
@@ -657,7 +658,11 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             comment_id(),
         ],
         GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
-            vec![repo().required(), thread_id().required(), pull_number()]
+            vec![
+                repo().required(),
+                pull_number().required(),
+                thread_id().required(),
+            ]
         }
         GithubOp::PullsReviewersRequest => {
             vec![

@@ -1,10 +1,12 @@
-// Consolidated clean-code summary (`coding.clean_code/1`) derived from an analyze job result's
-// `analysis[]`. Pure shaping over the five clean-code aspects — no store, no fixture data.
-// An aspect absent from the run is `not_run` (never clean), an aspect that did not complete is
-// `degraded`, and an artifact-mode aspect carries its bounded inline counts plus an artifact
-// pointer.
+// Canonical consolidated clean-code summary (`coding.clean_code/1`).
+//
+// The document is produced once by the Rust worker into the analyze job result's `clean_code`
+// field (`src/runner/clean_code.rs`). This module does not re-derive it from `analysis[]`: it
+// validates the document against the shared JSON Schema (`clean-code.v1.schema.json`, kept in
+// sync with `clean_code::schema()` by a Rust test) and normalizes it for the console view.
 
-import { asNullableNumber, asNullableString, asString, fileLine, isRecord, records } from './model';
+import cleanCodeSchema from './clean-code.v1.schema.json';
+import { asNullableNumber, asNullableString, asNumber, asString, fileLine, isRecord, records } from './model';
 
 export const CLEAN_CODE_SCHEMA = 'coding.clean_code/1';
 
@@ -32,12 +34,13 @@ export interface CleanCodeFinding {
 	severity: string;
 	message: string;
 	path: string;
-	line: number | null;
+	start_line: number | null;
 	end_line: number | null;
 	file_line: string;
 	evidence: string | null;
 	heuristic: boolean;
 	hint: string | null;
+	source: string | null;
 }
 
 export interface CleanCodeSeverityCounts {
@@ -56,66 +59,57 @@ export interface CleanCodeCheck {
 }
 
 export interface CleanCodeGateMetric {
-	metric: string;
+	id: string;
+	verdict: string;
 	value_bp: number | null;
 	threshold_bp: number | null;
-	passed: boolean | null;
-	verdict: string | null;
 	advisory: boolean;
 }
 
 export interface CleanCodeGate {
 	verdict: string;
-	passed: boolean | null;
 	enforced: boolean;
 	reason: string | null;
 	metrics: CleanCodeGateMetric[];
 }
 
 export interface CleanCodeArtifactPointer {
-	format: string | null;
-	encoding: string | null;
-	sha256: string | null;
+	kind: string;
+	format: string;
+	encoding: string;
+	sha256: string;
+	compressed_bytes: number;
+	uncompressed_bytes: number;
+	source: string | null;
+	complete: boolean;
 	clusters: number | null;
 	locations: number | null;
-	complete: boolean | null;
-	pointer: string | null;
-}
-
-export interface CleanCodeCoverage {
-	complete: boolean | null;
-	files_walked: number | null;
-	files_eligible: number | null;
-	files_outside_scope: number | null;
-	files_analyzed: number | null;
+	findings: number | null;
 }
 
 export interface CleanCodeAspect {
 	aspect: CleanCodeAspectName;
 	label: string;
 	status: CleanCodeAspectStatus;
-	complete: boolean | null;
 	reason: string | null;
-	report_mode: 'inline' | 'artifact';
-	artifact: CleanCodeArtifactPointer | null;
-	counts: CleanCodeSeverityCounts;
-	/** Severity counts keyed by severity name (mirrors the Rust `severity_counts` map). */
-	severity_counts: Record<string, number>;
 	findings_total: number;
 	findings_truncated: boolean;
+	severity_counts: Record<string, number>;
+	counts: CleanCodeSeverityCounts;
 	findings: CleanCodeFinding[];
 	metrics: Record<string, number>;
 	gate: CleanCodeGate | null;
 	checks: CleanCodeCheck[];
-	coverage: CleanCodeCoverage | null;
+	artifacts: CleanCodeArtifactPointer[];
+	/** First complete-list artifact pointer, when the aspect carries one. */
+	artifact: CleanCodeArtifactPointer | null;
 }
 
 export interface CleanCodeSummary {
-	schema: typeof CLEAN_CODE_SCHEMA;
 	contract: typeof CLEAN_CODE_SCHEMA;
 	complete: boolean;
-	aspects_present: CleanCodeAspectName[];
 	aspects: CleanCodeAspect[];
+	aspects_present: CleanCodeAspectName[];
 }
 
 export interface CleanCodeMetricRow {
@@ -152,6 +146,108 @@ export interface CleanCodeInsightsData {
 	rows: CleanCodeRow[];
 	scan?: CleanCodeScanInfo;
 }
+
+// ── Shared JSON Schema validation (the subset the contract schema uses) ─────────────────────────
+
+type JsonSchema = {
+	$ref?: string;
+	type?: string;
+	const?: unknown;
+	enum?: unknown[];
+	required?: string[];
+	properties?: Record<string, JsonSchema>;
+	additionalProperties?: boolean | JsonSchema;
+	items?: JsonSchema;
+	minItems?: number;
+	maxItems?: number;
+	minimum?: number;
+	maximum?: number;
+	$defs?: Record<string, JsonSchema>;
+};
+
+const SCHEMA = cleanCodeSchema as unknown as JsonSchema;
+
+function resolveSchema(schema: JsonSchema): JsonSchema {
+	if (!schema.$ref) return schema;
+	const match = /^#\/\$defs\/(.+)$/.exec(schema.$ref);
+	const target = match ? SCHEMA.$defs?.[match[1] ?? ''] : undefined;
+	return target ? resolveSchema(target) : schema;
+}
+
+function actualType(value: unknown): string {
+	if (value === null) return 'null';
+	if (Array.isArray(value)) return 'array';
+	return typeof value;
+}
+
+function typeMatches(expected: string, value: unknown): boolean {
+	const actual = actualType(value);
+	if (expected === 'integer') return actual === 'number' && Number.isInteger(value);
+	if (expected === 'number') return actual === 'number' && Number.isFinite(value);
+	return actual === expected;
+}
+
+function validateNode(schema: JsonSchema, value: unknown, path: string, errors: string[]): void {
+	const resolved = resolveSchema(schema);
+	if (resolved.type && !typeMatches(resolved.type, value)) {
+		errors.push(`${path}: expected ${resolved.type}, got ${actualType(value)}`);
+		return;
+	}
+	if ('const' in resolved && value !== resolved.const) {
+		errors.push(`${path}: must equal ${String(resolved.const)}`);
+		return;
+	}
+	if (resolved.enum && !resolved.enum.some((allowed) => allowed === value)) {
+		errors.push(`${path}: must be one of ${resolved.enum.map(String).join(', ')}`);
+		return;
+	}
+	if (typeof value === 'number') {
+		if (resolved.minimum !== undefined && value < resolved.minimum) {
+			errors.push(`${path}: below minimum ${resolved.minimum}`);
+		}
+		if (resolved.maximum !== undefined && value > resolved.maximum) {
+			errors.push(`${path}: above maximum ${resolved.maximum}`);
+		}
+	}
+	if (Array.isArray(value)) {
+		if (resolved.minItems !== undefined && value.length < resolved.minItems) {
+			errors.push(`${path}: fewer than ${resolved.minItems} items`);
+		}
+		if (resolved.maxItems !== undefined && value.length > resolved.maxItems) {
+			errors.push(`${path}: more than ${resolved.maxItems} items`);
+		}
+		if (resolved.items) {
+			value.forEach((item, index) =>
+				validateNode(resolved.items as JsonSchema, item, `${path}[${index}]`, errors),
+			);
+		}
+	}
+	if (isRecord(value)) {
+		for (const key of resolved.required ?? []) {
+			if (!(key in value)) errors.push(`${path}: missing required property ${key}`);
+		}
+		const properties = resolved.properties ?? {};
+		for (const [key, child] of Object.entries(value)) {
+			const childSchema = properties[key];
+			if (childSchema) {
+				validateNode(childSchema, child, `${path}.${key}`, errors);
+			} else if (resolved.additionalProperties === false) {
+				errors.push(`${path}: unexpected property ${key}`);
+			} else if (isRecord(resolved.additionalProperties)) {
+				validateNode(resolved.additionalProperties as JsonSchema, child, `${path}.${key}`, errors);
+			}
+		}
+	}
+}
+
+/** Validate a value against the shared `coding.clean_code/1` JSON Schema. Returns error strings. */
+export function cleanCodeContractErrors(value: unknown): string[] {
+	const errors: string[] = [];
+	validateNode(SCHEMA, value, 'clean_code', errors);
+	return errors;
+}
+
+// ── View normalization (over an already contract-valid canonical document) ─────────────────────
 
 type MetricSpec = { key: string; label: string; bp?: boolean };
 
@@ -231,413 +327,127 @@ export function aspectMetricRows(aspect: CleanCodeAspect): CleanCodeMetricRow[] 
 	return rows;
 }
 
-function emptyCounts(): CleanCodeSeverityCounts {
-	return { total: 0, error: 0, warning: 0, low: 0, info: 0, by_severity: {} };
-}
-
-function normalizeSeverity(value: string): string {
-	const lower = value.trim().toLowerCase();
-	if (['critical', 'high', 'error', 'fail', 'failed'].includes(lower)) return 'error';
-	if (['medium', 'warn', 'warning'].includes(lower)) return 'warning';
-	if (lower === 'low') return 'low';
-	if (lower === 'info' || lower === 'information') return 'info';
-	return lower || 'unknown';
-}
-
-function countSeverities(findings: CleanCodeFinding[]): CleanCodeSeverityCounts {
-	const counts = emptyCounts();
-	for (const finding of findings) {
-		const severity = normalizeSeverity(finding.severity);
-		counts.by_severity[severity] = (counts.by_severity[severity] ?? 0) + 1;
-		counts.total += 1;
+function normalizeSeverityCounts(raw: Record<string, unknown>): CleanCodeSeverityCounts {
+	const bySeverity: Record<string, number> = {};
+	let total = 0;
+	for (const [severity, count] of Object.entries(raw)) {
+		const value = asNullableNumber(count) ?? 0;
+		bySeverity[severity] = value;
+		total += value;
 	}
-	counts.error = counts.by_severity.error ?? 0;
-	counts.warning = counts.by_severity.warning ?? 0;
-	counts.low = counts.by_severity.low ?? 0;
-	counts.info = counts.by_severity.info ?? 0;
-	return counts;
-}
-
-function normalizeFinding(raw: Record<string, unknown>): CleanCodeFinding {
-	const path = asString(raw.path, asString(raw.file));
-	const line = asNullableNumber(raw.line) ?? asNullableNumber(raw.start_line);
-	const endLine = asNullableNumber(raw.end_line);
 	return {
-		rule: asString(raw.rule, asString(raw.rule_id, asString(raw.id, 'finding'))),
-		severity: asString(raw.severity, 'unknown'),
-		message: asString(raw.message, asString(raw.title)),
-		path,
-		line,
-		end_line: endLine,
-		file_line: fileLine(path, line),
-		evidence: asNullableString(raw.evidence),
-		heuristic: raw.heuristic === true,
-		hint: asNullableString(raw.hint),
+		total,
+		error: bySeverity.error ?? 0,
+		warning: bySeverity.warning ?? 0,
+		low: bySeverity.low ?? 0,
+		info: bySeverity.info ?? 0,
+		by_severity: bySeverity,
 	};
 }
 
-function duplicationFindings(payload: Record<string, unknown>): CleanCodeFinding[] {
-	return records(payload.items).map((item) => {
-		const locations = records(item.locations);
-		const first = locations[0];
-		const path = first ? asString(first.path) : '';
-		const line = first ? asNullableNumber(first.start_line) : null;
-		const endLine = first ? asNullableNumber(first.end_line) : null;
-		const kind = asString(item.kind, 'duplication');
-		const granularity = asNullableString(item.granularity);
-		const lines = asNullableNumber(item.lines);
-		const similarity = asNullableNumber(item.similarity);
-		const parts = [`${kind}${granularity ? ` ${granularity}` : ''} duplication cluster`];
-		if (lines !== null) parts.push(`${lines} lines`);
-		if (similarity !== null) parts.push(`similarity ${formatBasisPoints(similarity)}`);
-		const evidence =
-			locations.length > 0
-				? locations.map((loc) => fileLine(asString(loc.path), asNullableNumber(loc.start_line))).join('; ')
-				: null;
-		return {
-			rule: 'duplication_cluster',
-			// Duplication clusters carry no severity of their own; treat each inline cluster as a
-			// warning finding so severity counts remain populated without hiding it.
-			severity: 'warning',
-			message: parts.join(' · '),
-			path,
-			line,
-			end_line: endLine,
-			file_line: fileLine(path, line),
-			evidence,
-			heuristic: false,
-			hint: 'see the full cluster list in the job artifact or the listed locations',
-		};
-	});
-}
-
-function normalizeReportFindings(
-	aspect: CleanCodeAspectName,
-	payload: Record<string, unknown>,
-	report: Record<string, unknown>,
-): { findings: CleanCodeFinding[]; total: number; truncated: boolean } {
-	const payloadFindings = Array.isArray(payload.findings) ? records(payload.findings) : [];
-	const genericFindings = isRecord(report.findings) ? report.findings : null;
-	const genericItems = genericFindings ? records(genericFindings.items) : [];
-	const raw = payloadFindings.length > 0 ? payloadFindings : genericItems;
-	let findings = raw.map(normalizeFinding);
-	if (findings.length === 0 && aspect === 'duplication') {
-		findings = duplicationFindings(payload);
-	}
-	const total =
-		asNullableNumber(payload.findings_total) ??
-		(aspect === 'duplication' ? asNullableNumber(payload.clusters) : null) ??
-		(genericFindings ? asNullableNumber(genericFindings.count) : null) ??
-		findings.length;
-	const truncated =
-		payload.findings_truncated === true ||
-		(aspect === 'duplication' && payload.truncated === true) ||
-		genericFindings?.truncated === true;
-	return { findings, total, truncated };
+function normalizeFinding(raw: Record<string, unknown>): CleanCodeFinding {
+	const path = asString(raw.path);
+	const startLine = asNullableNumber(raw.start_line);
+	const endLine = asNullableNumber(raw.end_line);
+	return {
+		rule: asString(raw.rule),
+		severity: asString(raw.severity, 'unknown'),
+		message: asString(raw.message),
+		path,
+		start_line: startLine,
+		end_line: endLine,
+		file_line: asNullableString(raw.file_line) ?? fileLine(path, startLine),
+		evidence: asNullableString(raw.evidence),
+		heuristic: raw.heuristic === true,
+		hint: asNullableString(raw.hint),
+		source: asNullableString(raw.source),
+	};
 }
 
 function normalizeGate(raw: unknown): CleanCodeGate | null {
 	if (!isRecord(raw)) return null;
 	const metrics: CleanCodeGateMetric[] = records(raw.metrics).map((entry) => ({
-		metric: asString(entry.metric, asString(entry.id, 'metric')),
+		id: asString(entry.id, 'metric'),
+		verdict: asString(entry.verdict, 'unknown'),
 		value_bp: asNullableNumber(entry.value_bp),
 		threshold_bp: asNullableNumber(entry.threshold_bp),
-		passed: typeof entry.passed === 'boolean' ? entry.passed : null,
-		verdict: asNullableString(entry.verdict),
 		advisory: entry.advisory === true,
 	}));
-	let verdict = asNullableString(raw.verdict);
-	let passed = typeof raw.passed === 'boolean' ? raw.passed : null;
-	if (!verdict) {
-		const first = metrics[0];
-		if (first?.verdict) verdict = first.verdict;
-		else if (passed !== null) verdict = passed ? 'pass' : 'fail';
-	}
-	if (passed === null && metrics.length > 0 && typeof metrics[0]?.passed === 'boolean') {
-		passed = metrics[0].passed;
-	}
 	return {
-		verdict: verdict ?? 'not_reported',
-		passed,
+		verdict: asString(raw.verdict, 'not_reported'),
 		enforced: raw.enforced === true,
-		reason: asNullableString(raw.reason) ?? asNullableString(raw.indeterminate_reason),
+		reason: asNullableString(raw.reason),
 		metrics,
 	};
 }
 
-function normalizeCoverage(raw: unknown): CleanCodeCoverage | null {
-	if (!isRecord(raw)) return null;
-	const partition = isRecord(raw.partition) ? raw.partition : raw;
+function normalizeArtifact(raw: Record<string, unknown>): CleanCodeArtifactPointer {
 	return {
-		complete: typeof raw.complete === 'boolean' ? raw.complete : null,
-		files_walked: asNullableNumber(partition.files_walked),
-		files_eligible: asNullableNumber(partition.files_eligible),
-		files_outside_scope: asNullableNumber(partition.files_outside_scope),
-		files_analyzed: asNullableNumber(partition.files_analyzed),
+		kind: asString(raw.kind),
+		format: asString(raw.format),
+		encoding: asString(raw.encoding),
+		sha256: asString(raw.sha256),
+		compressed_bytes: asNumber(raw.compressed_bytes),
+		uncompressed_bytes: asNumber(raw.uncompressed_bytes),
+		source: asNullableString(raw.source),
+		complete: raw.complete === true,
+		clusters: asNullableNumber(raw.clusters),
+		locations: asNullableNumber(raw.locations),
+		findings: asNullableNumber(raw.findings),
 	};
 }
 
-function normalizeArtifact(
-	payload: Record<string, unknown>,
-	report: Record<string, unknown>,
-): CleanCodeArtifactPointer | null {
-	const raw = isRecord(payload.artifact)
-		? payload.artifact
-		: isRecord(report.artifact)
-			? report.artifact
-			: null;
-	const pointer = asNullableString(payload.artifact_pointer) ?? asNullableString(report.artifact_pointer);
-	if (!raw && !pointer) return null;
-	const record = raw ?? {};
-	return {
-		format: asNullableString(record.format),
-		encoding: asNullableString(record.encoding),
-		sha256: asNullableString(record.sha256),
-		clusters: asNullableNumber(record.clusters),
-		locations: asNullableNumber(record.locations),
-		complete: typeof record.complete === 'boolean' ? record.complete : null,
-		pointer,
-	};
+function normalizeChecks(raw: unknown): CleanCodeCheck[] {
+	return records(raw).map((check) => ({
+		name: asString(check.name, 'check'),
+		status: asString(check.status, 'not_computed'),
+		reason: asNullableString(check.reason),
+	}));
 }
 
-function normalizeChecks(
-	payload: Record<string, unknown>,
-	report: Record<string, unknown>,
-	jobChecks: Record<string, unknown>[],
-	aspect: CleanCodeAspectName,
-): CleanCodeCheck[] {
-	const out: CleanCodeCheck[] = [];
-	const seen = new Map<string, number>();
-	const push = (check: CleanCodeCheck) => {
-		const existing = seen.get(check.name);
-		if (existing === undefined) {
-			seen.set(check.name, out.length);
-			out.push(check);
-		}
-	};
-	for (const check of jobChecks) {
-		if (asString(check.name) !== `analysis:${aspect}`) continue;
-		push({
-			name: asString(check.name, `analysis:${aspect}`),
-			status: asString(check.status, 'unknown'),
-			reason: asNullableString(check.reason),
-		});
+function normalizeMetrics(raw: unknown): Record<string, number> {
+	const metrics: Record<string, number> = {};
+	if (!isRecord(raw)) return metrics;
+	for (const [key, value] of Object.entries(raw)) {
+		if (typeof value === 'number' && Number.isFinite(value)) metrics[key] = value;
 	}
-	const reportChecks = Array.isArray(payload.checks)
-		? records(payload.checks)
-		: Array.isArray(report.checks)
-			? records(report.checks)
-			: [];
-	for (const check of reportChecks) {
-		push({
-			name: asString(check.name, asString(check.id, 'check')),
-			status: asString(check.status, 'not_computed'),
-			reason: asNullableString(check.reason),
-		});
-	}
-	return out;
+	return metrics;
 }
 
-function payloadFor(aspect: CleanCodeAspectName, report: Record<string, unknown>): Record<string, unknown> {
-	const nested =
-		aspect === 'duplication'
-			? report.duplication
-			: aspect === 'design'
-				? report.design
-				: aspect === 'documentation'
-					? report.documentation
-					: aspect === 'tests'
-						? report.tests
-						: report.data_architecture;
-	if (isRecord(nested)) return nested;
-	return report;
-}
-
-function collectMetrics(
-	aspect: CleanCodeAspectName,
-	payloads: Record<string, unknown>[],
-): Record<string, number> {
-	const out: Record<string, number> = {};
-	for (const payload of payloads) {
-		const metrics = isRecord(payload.metrics) ? payload.metrics : null;
-		for (const spec of HEADLINE_METRICS[aspect]) {
-			const candidate = asNullableNumber(payload[spec.key]) ?? asNullableNumber(metrics?.[spec.key]);
-			if (candidate === null) continue;
-			// Basis-point ratios are not summable across sources; keep the first reported value.
-			if (spec.bp) {
-				if (out[spec.key] === undefined) out[spec.key] = candidate;
-			} else {
-				out[spec.key] = (out[spec.key] ?? 0) + candidate;
-			}
-		}
-	}
-	return out;
-}
-
-function buildAspect(
-	aspect: CleanCodeAspectName,
-	reports: Record<string, unknown>[],
-	jobChecks: Record<string, unknown>[],
-): CleanCodeAspect {
-	const label = CLEAN_CODE_ASPECT_LABELS[aspect];
-	if (reports.length === 0) {
-		return {
-			aspect,
-			label,
-			status: 'not_run',
-			complete: null,
-			reason: null,
-			report_mode: 'inline',
-			artifact: null,
-			counts: emptyCounts(),
-			severity_counts: {},
-			findings_total: 0,
-			findings_truncated: false,
-			findings: [],
-			metrics: {},
-			gate: null,
-			checks: [],
-			coverage: null,
-		};
-	}
-
-	const payloads = reports.map((report) => payloadFor(aspect, report));
-	const findings: CleanCodeFinding[] = [];
-	let findingsTotal = 0;
-	let findingsTruncated = false;
-	const checks: CleanCodeCheck[] = [];
-	const gateCandidates: CleanCodeGate[] = [];
-	const artifacts: CleanCodeArtifactPointer[] = [];
-	const reasons: string[] = [];
-	let reportMode: 'inline' | 'artifact' = 'inline';
-	const statuses: string[] = [];
-	const completeFlags: boolean[] = [];
-	let coverage: CleanCodeCoverage | null = null;
-
-	for (let index = 0; index < reports.length; index += 1) {
-		const report = reports[index];
-		const payload = payloads[index];
-		if (!report || !payload) continue;
-		const status = asString(report.status, 'ran');
-		statuses.push(status);
-		const reason = asNullableString(report.reason) ?? asNullableString(payload.reason);
-		if (reason && !reasons.includes(reason)) reasons.push(reason);
-
-		const modeRaw = asString(payload.report, asString(report.report, '')).toLowerCase();
-		if (modeRaw === 'artifact') reportMode = 'artifact';
-		const artifact = normalizeArtifact(payload, report);
-		if (artifact) artifacts.push(artifact);
-
-		const reportFindings = normalizeReportFindings(aspect, payload, report);
-		findings.push(...reportFindings.findings);
-		findingsTotal += reportFindings.total;
-		findingsTruncated = findingsTruncated || reportFindings.truncated;
-
-		const gate = normalizeGate(payload.gate) ?? normalizeGate(report.gate);
-		if (gate) gateCandidates.push(gate);
-
-		checks.push(...normalizeChecks(payload, report, index === 0 ? jobChecks : [], aspect));
-
-		const cov = normalizeCoverage(payload.coverage);
-		if (cov) {
-			if (!coverage) coverage = cov;
-			else {
-				coverage = {
-					complete:
-						coverage.complete === true && cov.complete === true
-							? true
-							: coverage.complete === false || cov.complete === false
-								? false
-								: null,
-					files_walked: (coverage.files_walked ?? 0) + (cov.files_walked ?? 0),
-					files_eligible: (coverage.files_eligible ?? 0) + (cov.files_eligible ?? 0),
-					files_outside_scope: (coverage.files_outside_scope ?? 0) + (cov.files_outside_scope ?? 0),
-					files_analyzed: (coverage.files_analyzed ?? 0) + (cov.files_analyzed ?? 0),
-				};
-			}
-		}
-
-		const explicitComplete =
-			typeof payload.complete === 'boolean'
-				? payload.complete
-				: typeof cov?.complete === 'boolean'
-					? cov.complete
-					: null;
-		if (explicitComplete !== null) completeFlags.push(explicitComplete);
-	}
-
-	const complete: boolean | null =
-		completeFlags.length === 0
-			? null
-			: completeFlags.some((flag) => flag === false)
-				? false
-				: completeFlags.length === reports.length
-					? true
-					: null;
-
-	const degraded = complete !== true || statuses.some((status) => status !== 'ran') || reasons.length > 0;
-
-	// Merge checks by name, keeping the least-clean status when sources repeat a check.
-	const mergedChecks: CleanCodeCheck[] = [];
-	const indexByName = new Map<string, number>();
-	const rank: Record<string, number> = { computed: 0, passed: 0, unverified: 1, not_computed: 2, failed: 2 };
-	for (const check of checks) {
-		const existingIndex = indexByName.get(check.name);
-		if (existingIndex === undefined) {
-			indexByName.set(check.name, mergedChecks.length);
-			mergedChecks.push(check);
-		} else {
-			const existing = mergedChecks[existingIndex];
-			if (!existing) continue;
-			const existingRank = rank[existing.status] ?? 1;
-			const nextRank = rank[check.status] ?? 1;
-			if (nextRank > existingRank) mergedChecks[existingIndex] = check;
-		}
-	}
-
-	const gate = gateCandidates.find((candidate) => candidate.verdict === 'fail') ?? gateCandidates[0] ?? null;
-	const counts = countSeverities(findings);
-
+function normalizeAspect(raw: Record<string, unknown>): CleanCodeAspect {
+	const aspect = asString(raw.aspect) as CleanCodeAspectName;
+	const severityCounts = isRecord(raw.severity_counts) ? raw.severity_counts : {};
+	const artifacts = records(raw.artifacts).map(normalizeArtifact);
 	return {
 		aspect,
-		label,
-		status: degraded ? 'degraded' : 'complete',
-		complete,
-		reason: reasons.length > 0 ? reasons.join('; ') : complete === null ? 'completeness not reported' : null,
-		report_mode: reportMode,
+		label: CLEAN_CODE_ASPECT_LABELS[aspect] ?? aspect,
+		status: asString(raw.status, 'degraded') as CleanCodeAspectStatus,
+		reason: asNullableString(raw.reason),
+		findings_total: asNullableNumber(raw.findings_total) ?? 0,
+		findings_truncated: raw.findings_truncated === true,
+		severity_counts: normalizeSeverityCounts(severityCounts).by_severity,
+		counts: normalizeSeverityCounts(severityCounts),
+		findings: records(raw.findings).map(normalizeFinding),
+		metrics: normalizeMetrics(raw.metrics),
+		gate: normalizeGate(raw.gate),
+		checks: normalizeChecks(raw.checks),
+		artifacts,
 		artifact: artifacts[0] ?? null,
-		counts,
-		severity_counts: counts.by_severity,
-		findings_total: findingsTotal,
-		findings_truncated: findingsTruncated,
-		findings,
-		metrics: collectMetrics(aspect, payloads),
-		gate,
-		checks: mergedChecks,
-		coverage,
 	};
 }
 
-/** Derive the five-aspect `coding.clean_code/1` summary from an analyze job result. */
-export function deriveCleanCodeSummary(result: unknown): CleanCodeSummary {
-	const record = isRecord(result) ? result : {};
-	const analysis = records(record.analysis);
-	const jobChecks = records(record.checks);
-	const aspects = CLEAN_CODE_ASPECTS.map((aspect) => {
-		const reports: Record<string, unknown>[] = [];
-		for (const item of analysis) {
-			for (const family of records(item.families)) {
-				if (asString(family.family) === aspect) reports.push(family);
-			}
-		}
-		return buildAspect(aspect, reports, jobChecks);
-	});
+/**
+ * Parse and validate the canonical `coding.clean_code/1` document from an analyze job result's
+ * `clean_code` field. Returns null when the document violates the shared contract.
+ */
+export function parseCleanCodeSummary(value: unknown): CleanCodeSummary | null {
+	if (cleanCodeContractErrors(value).length > 0 || !isRecord(value)) return null;
+	const aspects = records(value.aspects).map(normalizeAspect);
 	return {
-		schema: CLEAN_CODE_SCHEMA,
 		contract: CLEAN_CODE_SCHEMA,
-		complete: aspects.every((aspect) => aspect.status === 'complete'),
-		aspects_present: aspects.filter((aspect) => aspect.status !== 'not_run').map((aspect) => aspect.aspect),
+		complete: value.complete === true,
 		aspects,
+		aspects_present: aspects.filter((aspect) => aspect.status !== 'not_run').map((aspect) => aspect.aspect),
 	};
 }
 

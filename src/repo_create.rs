@@ -33,24 +33,13 @@ fn parse_orgs(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Execute one `repo_create` claim using the environment allowlist.
+/// Execute one `repo_create` claim with the tenant's resolved organisation allowlist.
 ///
 /// # Errors
 ///
 /// `JobError` with `repo_create_not_configured`, `create_org_not_allowed`, `github_app_error`,
 /// `repo_create_conflict` (422: the repository already exists or the name is refused) or
 /// `github_api_error`.
-pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let allow = configured_create_orgs();
-    execute_with_allowlist(github_app, claim, &allow).await
-}
-
-/// [`execute`] with the organisation allowlist supplied by the caller (the test seam; the
-/// environment is read in exactly one place, [`execute`]).
-///
-/// # Errors
-///
-/// The same classes as [`execute`].
 #[allow(clippy::too_many_lines)] // reason: one linear create-then-fetch sequence; the order matters.
 pub async fn execute_with_allowlist(
     github_app: Option<&GitHubApp>,

@@ -426,13 +426,28 @@ impl FamilyRun {
 /// Run `analyze` over one materialised tree. `spec` is the caller's analyze request (families,
 /// scope, duplication options); an absent spec or empty family list selects every family
 /// applicable to the detected ecosystem.
-#[allow(clippy::too_many_lines)] // reason: one analyze run assembles every family check/report.
 pub async fn run(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
     spec: Option<&AnalyzeSpec>,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> security::Verdict {
+    run_with_base(tools, dir, source, target_dir, spec, None, deadline, cancel).await
+}
+
+/// [`run`] with the materialised base-revision snapshot (`analyze.base_snapshot`), when the
+/// worker delivered one; families that diff against `changed.base_revision` read it.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // reason: one analyze run assembles every family check/report.
+pub async fn run_with_base(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    spec: Option<&AnalyzeSpec>,
+    base_dir: Option<&Path>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> security::Verdict {
@@ -461,12 +476,12 @@ pub async fn run(
     let scope_requested = !spec.scope.is_empty();
     let mut checks = Vec::new();
     let mut reports = Vec::new();
-    let mut artifact: Option<Box<ReportArtifact>> = None;
+    let mut artifacts: Vec<ReportArtifact> = Vec::new();
     for family in families {
         let started = Instant::now();
         let run = if ecosystem.supports(family) {
             match run_family(
-                tools, family, ecosystem, dir, source, target_dir, spec, deadline, cancel,
+                tools, family, ecosystem, dir, source, target_dir, spec, base_dir, deadline, cancel,
             )
             .await
             {
@@ -600,7 +615,7 @@ pub async fn run(
         if let Some(mut report_artifact) = run.artifact {
             report_artifact.source_key.clear();
             report_artifact.source_key.push_str(source.unwrap_or(""));
-            artifact = Some(Box::new(report_artifact));
+            artifacts.push(report_artifact);
         }
         checks.push(Check {
             source: source.map(str::to_owned),
@@ -635,7 +650,7 @@ pub async fn run(
         ecosystem: ecosystem.as_str().to_owned(),
         checks,
         families: reports,
-        artifact,
+        artifacts,
     }
 }
 
@@ -667,6 +682,7 @@ async fn run_family(
     source: Option<&str>,
     target_dir: &Path,
     spec: &AnalyzeSpec,
+    base_dir: Option<&Path>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<FamilyRun, security::Verdict> {
@@ -681,25 +697,29 @@ async fn run_family(
         AnalyzeFamily::Hunts => {
             run_hunts(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
         }
-        AnalyzeFamily::Documentation => run_documentation(dir, spec),
+        AnalyzeFamily::Documentation => run_documentation(dir, spec, base_dir),
         AnalyzeFamily::Design => run_design(dir, spec),
         AnalyzeFamily::Tests => run_tests(dir, spec),
-        AnalyzeFamily::DataArchitecture => run_data_architecture(dir, spec, target_dir).await,
+        AnalyzeFamily::DataArchitecture => {
+            run_data_architecture(dir, spec, target_dir, base_dir).await
+        }
     })
 }
 
 /// Run the `documentation` family over `dir`. An incomplete scan is reported as
 /// `FamilyStatus::Degraded` with a reason and its top-level check is not clean.
-fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
+fn run_documentation(dir: &Path, spec: &AnalyzeSpec, base_dir: Option<&Path>) -> FamilyRun {
     let report = match crate::runner::documentation::analyze(
         dir,
         &spec.scope,
         &spec.documentation,
         spec.changed.as_ref(),
+        base_dir,
     ) {
-        Ok(report) => report,
+        Ok((report, artifact)) => (report, artifact),
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
     };
+    let (report, artifact) = report;
     let degraded = !report.coverage.complete;
     let items: Vec<Finding> = report
         .findings
@@ -745,7 +765,7 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: None,
         tests: None,
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -761,9 +781,10 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let report =
         match crate::runner::design::analyze(dir, &spec.scope, &spec.design, spec.changed.as_ref())
         {
-            Ok(report) => report,
+            Ok((report, artifact)) => (report, artifact),
             Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
         };
+    let (report, artifact) = report;
     let degraded = !report.coverage.complete;
     let items: Vec<Finding> = report
         .findings
@@ -808,7 +829,7 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: Some(report),
         tests: None,
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -823,9 +844,10 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
 fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let report =
         match crate::runner::tests::analyze(dir, &spec.scope, &spec.tests, spec.changed.as_ref()) {
-            Ok(report) => report,
+            Ok((report, artifact)) => (report, artifact),
             Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
         };
+    let (report, artifact) = report;
     let degraded_reason = if !report.coverage.complete {
         Some(format!(
             "tests coverage incomplete: {} of {} eligible files were not analyzed",
@@ -890,7 +912,7 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         design: None,
         tests: Some(report),
         data_architecture: None,
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -902,20 +924,27 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
 
 /// Run the `data_architecture` family over `dir`. Rules without an input, a missing immutability
 /// basis and a replay that did not run are reported as `FamilyStatus::Degraded`, never clean.
-async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path) -> FamilyRun {
+async fn run_data_architecture(
+    dir: &Path,
+    spec: &AnalyzeSpec,
+    target_dir: &Path,
+    base_dir: Option<&Path>,
+) -> FamilyRun {
     let scratch_root = target_dir.join("data-architecture");
     let report = match crate::runner::data_architecture::analyze(
         dir,
         &spec.scope,
         &spec.data_architecture,
         spec.changed.as_ref(),
+        base_dir,
         &scratch_root,
     )
     .await
     {
-        Ok(report) => report,
+        Ok((report, artifact)) => (report, artifact),
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
     };
+    let (report, artifact) = report;
     let degraded_reason = if report.coverage.complete {
         report
             .checks
@@ -974,7 +1003,7 @@ async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path
         design: None,
         tests: None,
         data_architecture: Some(report),
-        artifact: None,
+        artifact,
         scope_applied: if spec.scope.is_empty() {
             None
         } else {
@@ -2337,6 +2366,15 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let mut options = resolved.options;
     outcome.near_metric.clone_into(&mut options.near_metric);
     options.min_similarity_bp_lowered = outcome.min_similarity_bp_lowered;
+    let mut severity_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for cluster in &retained {
+        let severity = crate::runner::clean_code::cluster_severity(cluster).to_owned();
+        *severity_counts.entry(severity).or_insert(0) += 1;
+    }
+    if clusters_omitted > 0 {
+        *severity_counts.entry("unknown".to_owned()).or_insert(0) +=
+            u64::try_from(clusters_omitted).unwrap_or(u64::MAX);
+    }
     let mut report = DuplicationReport {
         engine: DuplicationEngine::default(),
         mode,
@@ -2372,6 +2410,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         gate,
         items,
         artifact: None,
+        severity_counts,
     };
     report.refresh_counts();
     let mut artifact = None;
@@ -2430,11 +2469,15 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
                 artifact = Some(ReportArtifact {
                     kind: "duplication_report",
                     format: crate::runner::result::DUPLICATION_CONTRACT,
-                    engine: report.engine.clone(),
+                    engine: Some(report.engine.clone()),
                     source_key: String::new(),
                     bytes,
                     clusters: retained.len(),
                     locations: outcome.locations,
+                    findings: 0,
+                    complete: crate::runner::result::duplication_artifact_complete(
+                        &report.truncation_reasons,
+                    ),
                 });
             }
             Err(error) => {

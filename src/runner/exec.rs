@@ -25,8 +25,8 @@ use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
     CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
-    FamilyStatus, MAX_CHECK_OUTPUT_BYTES, RunnerResult, SourceInfo, Status,
-    duplication_artifact_complete,
+    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES, ReportArtifact,
+    RunnerResult, SourceInfo, Status,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -676,6 +676,25 @@ pub async fn run_in_with(
     }
     attach_sources(&mut result, multi, &mut infos);
 
+    // The server-prepared base-revision snapshot (`analyze.changed.base_revision`), when the
+    // worker delivered one: materialise it beside the source tree so the analysis families can
+    // diff against it without `.git`.
+    let mut base_dir: Option<PathBuf> = None;
+    if spec.kind == JobKind::Analyze
+        && let Some(base_source) = spec
+            .input
+            .analyze
+            .as_ref()
+            .and_then(|analyze| analyze.base_snapshot.as_ref())
+    {
+        let dir = work_dir.join("base");
+        let target = target_dir_for(&dir);
+        match materialise(base_source, &dir, &target, deadline, cancel).await {
+            Ok(_) => base_dir = Some(dir),
+            Err(failure) => return failure.into_result(result, None),
+        }
+    }
+
     // `contract` runs its pure-Rust evaluator over the materialised tree(s) in-process.
     if spec.kind == JobKind::Contract {
         let Some(contract) = spec.input.contract.as_ref() else {
@@ -1005,6 +1024,7 @@ pub async fn run_in_with(
                     unit.name,
                     &target_dir,
                     spec.input.analyze.as_ref(),
+                    base_dir.as_deref(),
                     deadline,
                     cancel,
                 )
@@ -1030,72 +1050,15 @@ pub async fn run_in_with(
                     ecosystem,
                     mut checks,
                     mut families,
-                    artifact,
+                    artifacts,
                 } => {
-                    if let Some(artifact) = &artifact {
-                        let complete = families
-                            .iter()
-                            .filter_map(|family| family.duplication.as_ref())
-                            .all(|dup| duplication_artifact_complete(&dup.truncation_reasons));
-                        match upload_report_artifact(
-                            spec.artifact_upload.as_ref(),
-                            artifact,
-                            complete,
-                        )
-                        .await
-                        {
-                            Ok(manifest) => {
-                                for family in &mut families {
-                                    if let Some(duplication) = family.duplication.as_mut() {
-                                        duplication.artifact = Some(manifest.clone());
-                                    }
-                                }
-                            }
-                            Err(ArtifactUploadError::Cap(reason)) => {
-                                // The artifact exceeded the transport cap: degrade the report
-                                // (record `artifact_cap`, mark it truncated/incomplete) instead
-                                // of failing the family or its check.
-                                let message = format!(
-                                    "duplication artifact not uploaded (transport cap): {reason}"
-                                );
-                                for family in &mut families {
-                                    if let Some(duplication) = family.duplication.as_mut() {
-                                        duplication.add_truncation_reason(
-                                            DuplicationTruncationReason::ArtifactCap,
-                                        );
-                                        duplication.refresh_counts();
-                                    }
-                                }
-                                for check in &mut checks {
-                                    if check.name == "analysis:duplication" {
-                                        let note = message.clone();
-                                        let existing = check.reason.take();
-                                        check.reason = Some(match existing {
-                                            Some(existing) if !existing.is_empty() => {
-                                                format!("{existing}; {note}")
-                                            }
-                                            _ => note,
-                                        });
-                                    }
-                                }
-                            }
-                            Err(ArtifactUploadError::Other(reason)) => {
-                                let message = format!("report artifact upload failed: {reason}");
-                                for family in &mut families {
-                                    if family.family == "duplication" {
-                                        family.status = FamilyStatus::Failed;
-                                        family.reason = Some(message.clone());
-                                    }
-                                }
-                                for check in &mut checks {
-                                    if check.name == "analysis:duplication" {
-                                        check.status = CheckStatus::Failed;
-                                        check.reason = Some(message.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handle_analysis_artifacts(
+                        spec.artifact_upload.as_ref(),
+                        artifacts,
+                        &mut families,
+                        &mut checks,
+                    )
+                    .await;
                     result.checks.extend(checks);
                     result.analysis.push(crate::runner::result::AnalysisReport {
                         source,
@@ -2416,6 +2379,14 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
         result.summary =
             first_reason.unwrap_or_else(|| "no analyzer could run on this tree".to_owned());
     }
+    let includes_clean_code = result
+        .analysis
+        .iter()
+        .flat_map(|report| report.families.iter())
+        .any(|family| crate::runner::clean_code::is_clean_code_aspect(&family.family));
+    if includes_clean_code {
+        result.clean_code = Some(crate::runner::clean_code::summarise(&result.analysis));
+    }
     result
 }
 
@@ -2488,9 +2459,8 @@ impl From<String> for ArtifactUploadError {
 /// the upload answers a non-success status.
 async fn upload_report_artifact(
     upload: Option<&ArtifactUpload>,
-    artifact: &crate::runner::result::ReportArtifact,
-    complete: bool,
-) -> Result<DuplicationArtifactManifest, ArtifactUploadError> {
+    artifact: &ReportArtifact,
+) -> Result<UploadedArtifact, ArtifactUploadError> {
     let Some(upload) = upload else {
         return Err(ArtifactUploadError::Other(
             "this job has no report artifact upload configured".to_owned(),
@@ -2570,17 +2540,198 @@ async fn upload_report_artifact(
             "the report artifact upload answered {status}: {tail}"
         )));
     }
-    Ok(DuplicationArtifactManifest {
+    let is_duplication = artifact.kind == "duplication_report";
+    Ok(UploadedArtifact {
+        kind: artifact.kind.to_owned(),
         format: artifact.format.to_owned(),
         encoding: "gzip+json".to_owned(),
         sha256,
         compressed_bytes: u64::try_from(compressed_bytes).unwrap_or(u64::MAX),
         uncompressed_bytes: u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX),
-        clusters: artifact.clusters,
-        locations: artifact.locations,
-        engine: artifact.engine.clone(),
-        complete,
+        complete: artifact.complete,
+        clusters: is_duplication.then_some(artifact.clusters),
+        locations: is_duplication.then_some(artifact.locations),
+        findings: (!is_duplication).then_some(u64::try_from(artifact.findings).unwrap_or(u64::MAX)),
     })
+}
+
+/// What one successful artifact upload recorded, before projection onto the family contracts.
+#[derive(Debug)]
+struct UploadedArtifact {
+    kind: String,
+    format: String,
+    encoding: String,
+    sha256: String,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    complete: bool,
+    clusters: Option<usize>,
+    locations: Option<usize>,
+    findings: Option<u64>,
+}
+
+/// Upload every report artifact an analyze run staged and attach the resulting manifests to the
+/// matching family reports (duplication report manifests and complete finding-list artifacts).
+async fn handle_analysis_artifacts(
+    upload: Option<&ArtifactUpload>,
+    artifacts: Vec<ReportArtifact>,
+    families: &mut [FamilyReport],
+    checks: &mut [Check],
+) {
+    for artifact in artifacts {
+        let is_duplication = artifact.kind == "duplication_report";
+        if !is_duplication && upload.is_none() {
+            let message = format!(
+                "{} not uploaded (no artifact transport configured); full finding list unavailable",
+                artifact.kind
+            );
+            degrade_artifact_family(families, checks, &artifact, &message, true);
+            continue;
+        }
+        match upload_report_artifact(upload, &artifact).await {
+            Ok(uploaded) => attach_uploaded_artifact(families, &artifact, uploaded),
+            Err(ArtifactUploadError::Cap(reason)) => {
+                if is_duplication {
+                    let message =
+                        format!("duplication artifact not uploaded (transport cap): {reason}");
+                    for family in families.iter_mut() {
+                        if let Some(duplication) = family.duplication.as_mut() {
+                            duplication
+                                .add_truncation_reason(DuplicationTruncationReason::ArtifactCap);
+                            duplication.refresh_counts();
+                        }
+                    }
+                    append_check_reason(checks, "analysis:duplication", &message);
+                } else {
+                    let message =
+                        format!("{} not uploaded (transport cap): {reason}", artifact.kind);
+                    degrade_artifact_family(families, checks, &artifact, &message, true);
+                }
+            }
+            Err(ArtifactUploadError::Other(reason)) => {
+                let message = format!("report artifact upload failed: {reason}");
+                if is_duplication {
+                    for family in families.iter_mut() {
+                        if family.family == "duplication" {
+                            family.status = FamilyStatus::Failed;
+                            family.reason = Some(message.clone());
+                        }
+                    }
+                    if let Some(check) = checks
+                        .iter_mut()
+                        .find(|check| check.name == "analysis:duplication")
+                    {
+                        check.status = CheckStatus::Failed;
+                        check.reason = Some(message);
+                    }
+                } else {
+                    degrade_artifact_family(families, checks, &artifact, &message, false);
+                }
+            }
+        }
+    }
+}
+
+fn attach_uploaded_artifact(
+    families: &mut [FamilyReport],
+    artifact: &ReportArtifact,
+    uploaded: UploadedArtifact,
+) {
+    if artifact.kind == "duplication_report" {
+        let manifest = DuplicationArtifactManifest {
+            format: uploaded.format,
+            encoding: uploaded.encoding,
+            sha256: uploaded.sha256,
+            compressed_bytes: uploaded.compressed_bytes,
+            uncompressed_bytes: uploaded.uncompressed_bytes,
+            clusters: uploaded.clusters.unwrap_or(artifact.clusters),
+            locations: uploaded.locations.unwrap_or(artifact.locations),
+            engine: artifact.engine.clone().unwrap_or_default(),
+            complete: uploaded.complete,
+        };
+        for family in families.iter_mut() {
+            if let Some(duplication) = family.duplication.as_mut() {
+                duplication.artifact = Some(manifest.clone());
+            }
+        }
+        return;
+    }
+    let Some(aspect) = artifact.kind.strip_prefix("clean_code_findings_") else {
+        return;
+    };
+    let manifest = FindingsArtifactManifest {
+        kind: uploaded.kind,
+        format: uploaded.format,
+        encoding: uploaded.encoding,
+        sha256: uploaded.sha256,
+        compressed_bytes: uploaded.compressed_bytes,
+        uncompressed_bytes: uploaded.uncompressed_bytes,
+        findings: uploaded
+            .findings
+            .unwrap_or_else(|| u64::try_from(artifact.findings).unwrap_or(u64::MAX)),
+        complete: uploaded.complete,
+    };
+    for family in families.iter_mut() {
+        if family.family != aspect {
+            continue;
+        }
+        if let Some(report) = family.design.as_mut() {
+            report.findings_artifact = Some(manifest.clone());
+        }
+        if let Some(report) = family.documentation.as_mut() {
+            report.findings_artifact = Some(manifest.clone());
+        }
+        if let Some(report) = family.tests.as_mut() {
+            report.findings_artifact = Some(manifest.clone());
+        }
+        if let Some(report) = family.data_architecture.as_mut() {
+            report.findings_artifact = Some(manifest.clone());
+        }
+    }
+}
+
+fn degrade_artifact_family(
+    families: &mut [FamilyReport],
+    checks: &mut [Check],
+    artifact: &ReportArtifact,
+    message: &str,
+    degraded: bool,
+) {
+    let aspect = artifact
+        .kind
+        .strip_prefix("clean_code_findings_")
+        .unwrap_or_default();
+    for family in families.iter_mut() {
+        if family.family != aspect {
+            continue;
+        }
+        if degraded {
+            family.status = FamilyStatus::Degraded;
+            let existing = family.reason.take();
+            family.reason = Some(match existing {
+                Some(existing) if !existing.is_empty() => format!("{existing}; {message}"),
+                _ => message.to_owned(),
+            });
+        } else {
+            family.status = FamilyStatus::Failed;
+            family.reason = Some(message.to_owned());
+        }
+    }
+    let name = format!("analysis:{aspect}");
+    if !degraded && let Some(check) = checks.iter_mut().find(|check| check.name == name) {
+        check.status = CheckStatus::Failed;
+    }
+    append_check_reason(checks, &name, message);
+}
+
+fn append_check_reason(checks: &mut [Check], name: &str, message: &str) {
+    if let Some(check) = checks.iter_mut().find(|check| check.name == name) {
+        let existing = check.reason.take();
+        check.reason = Some(match existing {
+            Some(existing) if !existing.is_empty() => format!("{existing}; {message}"),
+            _ => message.to_owned(),
+        });
+    }
 }
 
 /// How many times a step is run when one of its services dies under it. Two, not a loop: the first
@@ -4135,13 +4286,15 @@ mod tests {
         let artifact = crate::runner::result::ReportArtifact {
             kind: "duplication_report",
             format: crate::runner::result::DUPLICATION_CONTRACT,
-            engine: crate::runner::result::DuplicationEngine::default(),
+            engine: Some(crate::runner::result::DuplicationEngine::default()),
             source_key: String::new(),
             bytes: vec![b' '; MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES + 1],
             clusters: 0,
             locations: 0,
+            findings: 0,
+            complete: true,
         };
-        let error = upload_report_artifact(Some(&upload), &artifact, true)
+        let error = upload_report_artifact(Some(&upload), &artifact)
             .await
             .expect_err("over cap");
         assert!(
@@ -4194,13 +4347,15 @@ mod tests {
         let artifact = crate::runner::result::ReportArtifact {
             kind: "duplication_report",
             format: crate::runner::result::DUPLICATION_CONTRACT,
-            engine: crate::runner::result::DuplicationEngine::default(),
+            engine: Some(crate::runner::result::DuplicationEngine::default()),
             source_key: String::new(),
             bytes: br#"{"format":"coding.duplication/6"}"#.to_vec(),
             clusters: 0,
             locations: 0,
+            findings: 0,
+            complete: true,
         };
-        let manifest = upload_report_artifact(Some(&upload), &artifact, true)
+        let manifest = upload_report_artifact(Some(&upload), &artifact)
             .await
             .expect("the upload retries a broken first connection");
         assert_eq!(manifest.sha256, artifact_sha256_hex(&artifact.bytes));

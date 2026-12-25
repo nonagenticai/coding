@@ -11,7 +11,13 @@ import { clearIdTokenCookie, clearSessionCookie, requireSession, resolveSession 
 import { errorResponse } from '$lib/helpers';
 import { artifactFileName } from '$lib/jobs/history-artifacts';
 
-const KNOWN_ARTIFACT_KINDS = new Set(['duplication_report']);
+const KNOWN_ARTIFACT_KINDS = new Set([
+	'duplication_report',
+	'clean_code_findings_design',
+	'clean_code_findings_documentation',
+	'clean_code_findings_data_architecture',
+	'clean_code_findings_tests',
+]);
 const KIND_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_SOURCE_NAME_BYTES = 128;
 const UPSTREAM_TIMEOUT_MS = 30_000;

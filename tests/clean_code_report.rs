@@ -6,8 +6,14 @@
 #![allow(clippy::similar_names)] // reason: binding names mirror the five wire aspect names.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use coding::domain::{AnalyzeFamily, AnalyzeSpec, InlineFile, JobInput, JobKind, Source};
 use coding::runner::clean_code::{self, ASPECTS, Aspect, AspectStatus, Metrics, Summary};
+use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{
     AnalysisReport, DataArchitectureEngine, DataArchitectureMetrics, DataArchitectureReport,
     DesignEngine, DesignMetrics, DesignReport, DocumentationCoverage,
@@ -16,9 +22,10 @@ use coding::runner::result::{
     DuplicationDelivery, DuplicationEngine, DuplicationGate, DuplicationGateMetric,
     DuplicationLocation, DuplicationReport, DuplicationTruncationReason, FamilyCheck,
     FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding, FamilyReport,
-    FamilyStatus, TestsCoverageDelta, TestsEngine, TestsGate, TestsGateMetric, TestsMetrics,
-    TestsPatchCoverage, TestsReport,
+    FamilyStatus, FindingsArtifactManifest, RunnerResult, Status, TestsCoverageDelta, TestsEngine,
+    TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
+use coding::runner::spec::{ArtifactUpload, RunnerSpec};
 
 fn family_finding(
     rule: &str,
@@ -176,6 +183,8 @@ fn full_report() -> AnalysisReport {
         cluster("c2", "exact", true, "src/beta.py", 12, 18),
         cluster("c3", "near", false, "src/gamma.py", 42, 46),
     ];
+    duplication.severity_counts =
+        BTreeMap::from([("warning".to_owned(), 2), ("low".to_owned(), 1)]);
     duplication.gate = Some(DuplicationGate {
         metric: "exact-normalized-duplicated-lines/v1".to_owned(),
         basis: "removable-lines-union/v1".to_owned(),
@@ -258,6 +267,8 @@ fn full_report() -> AnalysisReport {
                 Some("graph truncated"),
             ),
         ],
+        severity_counts: BTreeMap::from([("error".to_owned(), 1), ("warning".to_owned(), 1)]),
+        findings_artifact: None,
     };
 
     let documentation = DocumentationReport {
@@ -292,6 +303,8 @@ fn full_report() -> AnalysisReport {
                 Some("changed_lines not supplied"),
             ),
         ],
+        severity_counts: BTreeMap::from([("warning".to_owned(), 2), ("low".to_owned(), 1)]),
+        findings_artifact: None,
     };
 
     let mut data_metrics = DataArchitectureMetrics::default();
@@ -341,6 +354,8 @@ fn full_report() -> AnalysisReport {
                 Some("no executable migration path"),
             ),
         ],
+        severity_counts: BTreeMap::from([("warning".to_owned(), 1), ("low".to_owned(), 1)]),
+        findings_artifact: None,
     };
 
     let tests = TestsReport {
@@ -423,6 +438,8 @@ fn full_report() -> AnalysisReport {
             functions_delta_bp: None,
             branches_delta_bp: None,
         },
+        severity_counts: BTreeMap::from([("warning".to_owned(), 1), ("low".to_owned(), 1)]),
+        findings_artifact: None,
     };
 
     AnalysisReport {
@@ -750,6 +767,8 @@ fn clean_code_summary_marks_not_run_and_artifact_aspects() {
         cluster("c2", "near", false, "src/beta.py", 12, 16),
     ];
     duplication.artifact = Some(manifest.clone());
+    duplication.severity_counts =
+        BTreeMap::from([("warning".to_owned(), 20), ("low".to_owned(), 20)]);
 
     let report = AnalysisReport {
         source: None,
@@ -778,16 +797,26 @@ fn clean_code_summary_marks_not_run_and_artifact_aspects() {
     assert_eq!(duplication.findings.len(), 2, "inline list stays bounded");
     assert_eq!(duplication.findings_total, 40, "true total is preserved");
     assert!(duplication.findings_truncated, "truncation marker is set");
-    assert_eq!(duplication.severity_counts.get("warning"), Some(&1));
-    assert_eq!(duplication.severity_counts.get("low"), Some(&1));
+    assert_eq!(duplication.severity_counts.get("warning"), Some(&20));
+    assert_eq!(duplication.severity_counts.get("low"), Some(&20));
+    let counts_total: u64 = duplication.severity_counts.values().sum();
+    assert_eq!(counts_total, duplication.findings_total);
     assert_eq!(duplication.findings[0].location(), "src/alpha.py:10");
     assert_eq!(
         duplication.artifacts.len(),
         1,
         "artifact pointer is carried"
     );
-    assert_eq!(duplication.artifacts[0], manifest);
-    assert_eq!(duplication.artifact(), Some(&manifest));
+    let pointer = duplication.artifact().expect("artifact pointer");
+    assert_eq!(pointer.kind, "duplication_report");
+    assert_eq!(pointer.format, "coding.duplication/6");
+    assert_eq!(pointer.encoding, "gzip+json");
+    assert_eq!(pointer.sha256, manifest.sha256);
+    assert_eq!(pointer.clusters, Some(40));
+    assert_eq!(pointer.locations, Some(80));
+    assert_eq!(pointer.findings, None);
+    assert_eq!(pointer.source, None);
+    assert!(pointer.complete);
     match duplication.metrics.as_ref().expect("duplication metrics") {
         Metrics::Duplication(metrics) => {
             assert_eq!(metrics.clusters, 40);
@@ -833,4 +862,376 @@ fn clean_code_summary_marks_not_run_and_artifact_aspects() {
         2
     );
     assert_eq!(value["aspects"][3]["status"], "not_run");
+}
+
+/// @verify=CC-U22-01
+/// The contract schema document the Rust code owns equals the committed web copy.
+#[test]
+fn clean_code_schema_file_matches_rust_definition() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/web/src/lib/insights/clean-code.v1.schema.json"
+    );
+    let text = std::fs::read_to_string(path).expect("web schema document");
+    let on_disk: serde_json::Value = serde_json::from_str(&text).expect("valid JSON schema");
+    assert_eq!(on_disk, clean_code::schema());
+    assert_eq!(
+        on_disk["properties"]["contract"]["const"],
+        "coding.clean_code/1"
+    );
+}
+
+fn inline_source(files: &[(&str, &str)]) -> Source {
+    Source::Inline {
+        files: files
+            .iter()
+            .map(|(path, text)| InlineFile {
+                path: (*path).to_owned(),
+                text: (*text).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+fn analyze_spec(files: &[(&str, &str)], families: Vec<AnalyzeFamily>) -> RunnerSpec {
+    RunnerSpec {
+        job_id: "job-clean-code".to_owned(),
+        tenant_id: "tenant-test".to_owned(),
+        kind: JobKind::Analyze,
+        attempt: 1,
+        workspace_id: None,
+        deadline_seconds: 120,
+        input: JobInput {
+            source: Some(inline_source(files)),
+            analyze: Some(AnalyzeSpec {
+                families,
+                ..AnalyzeSpec::default()
+            }),
+            ..JobInput::default()
+        },
+        files_upload: None,
+        artifact_upload: None,
+        build_upload: None,
+    }
+}
+
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("coding-cc-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    fn source(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run_analyze(
+    name: &str,
+    files: &[(&str, &str)],
+    families: Vec<AnalyzeFamily>,
+) -> RunnerResult {
+    let work = WorkDir::new(name);
+    let spec = analyze_spec(files, families);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    let _ = std::fs::remove_dir_all(work.source());
+    result
+}
+
+#[derive(Clone)]
+struct CapturedUpload {
+    token: String,
+    body: serde_json::Value,
+}
+
+/// Accept one artifact upload, capture its header token and JSON body, and answer 200 `{}`.
+fn start_upload_stub() -> (String, Arc<Mutex<Vec<CapturedUpload>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind upload stub");
+    let address = listener.local_addr().expect("stub address");
+    let captured: Arc<Mutex<Vec<CapturedUpload>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        while let Ok(count) = stream.read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..count]);
+            if let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&received[..head_end]);
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if received.len() >= head_end + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return;
+        };
+        let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
+        let token = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("x-artifact-token:")
+                    .map(|value| value.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let body_bytes = received.get(head_end + 4..).unwrap_or(&[]);
+        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+            sink.lock()
+                .expect("capture lock")
+                .push(CapturedUpload { token, body });
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        let _ = stream.flush();
+    });
+    (
+        format!("http://{address}/api/jobs/artifacts/upload"),
+        captured,
+    )
+}
+
+/// @verify=CC-U22-01
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one scenario asserts every aspect's canonical fields and the wire shape.
+#[allow(clippy::assert_is_empty)] // reason: emptiness assertions keep the not_run scenario readable.
+async fn analyze_result_carries_canonical_summary() {
+    let files = [
+        (
+            "app.py",
+            "def undocumented(value):\n    return value + 1\n\n\n\
+             def typed(value: int) -> int:\n    return value + 2\n",
+        ),
+        ("tests/test_app.py", "def test_one():\n    assert True\n"),
+        (
+            "migrations/0001_init.sql",
+            "CREATE TABLE widgets (\n    name TEXT\n);\n",
+        ),
+    ];
+    let result = run_analyze(
+        "canonical-summary",
+        &files,
+        vec![
+            AnalyzeFamily::Duplication,
+            AnalyzeFamily::Design,
+            AnalyzeFamily::Documentation,
+            AnalyzeFamily::DataArchitecture,
+            AnalyzeFamily::Tests,
+        ],
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let summary = result
+        .clean_code
+        .as_ref()
+        .expect("analyze result carries the canonical clean-code summary");
+    assert_eq!(summary.contract, "coding.clean_code/1");
+    assert_eq!(summary.aspects.len(), 5);
+    let names: Vec<&str> = summary.aspects.iter().map(|a| a.aspect.as_str()).collect();
+    assert_eq!(names, ASPECTS.to_vec());
+    for aspect in &summary.aspects {
+        assert_ne!(
+            aspect.status,
+            AspectStatus::NotRun,
+            "{} aspect must be reported",
+            aspect.aspect
+        );
+        let severity_total: u64 = aspect.severity_counts.values().sum();
+        assert_eq!(
+            severity_total, aspect.findings_total,
+            "{} severity counts must cover the full finding total",
+            aspect.aspect
+        );
+        assert!(
+            u64::try_from(aspect.findings.len()).unwrap_or(u64::MAX) <= aspect.findings_total,
+            "{} inline list must not exceed the total",
+            aspect.aspect
+        );
+        for finding in &aspect.findings {
+            assert!(!finding.path.is_empty(), "{}", aspect.aspect);
+            assert!(finding.start_line >= 1, "{}", aspect.aspect);
+            assert_eq!(
+                finding.file_line,
+                format!("{}:{}", finding.path, finding.start_line),
+                "{} file:line",
+                aspect.aspect
+            );
+            assert_eq!(finding.location(), finding.file_line);
+        }
+    }
+    let documentation = aspect(summary, "documentation");
+    assert_eq!(documentation.status, AspectStatus::Complete);
+    assert_eq!(documentation.findings_total, 3);
+    assert_eq!(documentation.severity_counts.get("low"), Some(&3));
+    let tests = aspect(summary, "tests");
+    assert_eq!(
+        tests.status,
+        AspectStatus::Degraded,
+        "the tests gate is indeterminate without coverage input"
+    );
+    assert!(
+        tests
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()),
+        "a degraded aspect carries its reason"
+    );
+    assert!(!summary.complete);
+
+    let wire = serde_json::to_value(&result).expect("result serialises");
+    assert_eq!(wire["clean_code"]["contract"], "coding.clean_code/1");
+    assert_eq!(wire["clean_code"]["complete"], false);
+    let wire_aspects = wire["clean_code"]["aspects"]
+        .as_array()
+        .expect("wire aspects");
+    assert_eq!(wire_aspects.len(), 5);
+    assert_eq!(wire_aspects[0]["aspect"], "duplication");
+    assert_eq!(wire_aspects[2]["aspect"], "documentation");
+    assert_eq!(wire_aspects[2]["status"], "complete");
+    let finding = &wire_aspects[2]["findings"][0];
+    assert_eq!(finding["path"], "app.py");
+    assert_eq!(finding["file_line"], "app.py:1");
+
+    // A subset run still carries the summary; unselected aspects are `not_run`, never clean.
+    let subset = run_analyze(
+        "subset-summary",
+        &files,
+        vec![
+            AnalyzeFamily::Duplication,
+            AnalyzeFamily::Design,
+            AnalyzeFamily::Documentation,
+            AnalyzeFamily::Tests,
+        ],
+    )
+    .await;
+    let summary = subset.clean_code.as_ref().expect("subset summary");
+    let data_architecture = aspect(summary, "data_architecture");
+    assert_eq!(data_architecture.status, AspectStatus::NotRun);
+    assert_eq!(data_architecture.status.as_str(), "not_run");
+    assert_eq!(data_architecture.findings_total, 0);
+    assert!(data_architecture.findings.is_empty());
+    assert!(data_architecture.checks.is_empty());
+    assert!(data_architecture.reason.is_some());
+    assert!(!summary.complete);
+    assert_ne!(aspect(summary, "duplication").status, AspectStatus::NotRun);
+}
+
+/// @verify=CC-U22-04
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one scenario drives upload capture, summary bounds, counts and artifact resolution.
+async fn artifact_carries_full_findings_with_inline_bound() {
+    let mut source = String::new();
+    for index in 0..150 {
+        let _ = write!(
+            source,
+            "def public_fn_{index}(value):\n    return value + {index}\n\n"
+        );
+    }
+    let files = [("app.py", source.as_str())];
+    let (url, captured) = start_upload_stub();
+    let token = "ab".repeat(16);
+    let work = WorkDir::new("full-findings-artifact");
+    let mut spec = analyze_spec(&files, vec![AnalyzeFamily::Documentation]);
+    spec.artifact_upload = Some(ArtifactUpload {
+        url,
+        token: token.clone(),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    let _ = std::fs::remove_dir_all(work.source());
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let summary = result.clean_code.as_ref().expect("clean-code summary");
+    let documentation = aspect(summary, "documentation");
+    assert_eq!(documentation.findings_total, 150);
+    assert!(documentation.findings_truncated);
+    assert_eq!(
+        documentation.findings.len(),
+        clean_code::MAX_INLINE_FINDINGS
+    );
+    assert_eq!(documentation.severity_counts.get("low"), Some(&150));
+    let total: u64 = documentation.severity_counts.values().sum();
+    assert_eq!(total, documentation.findings_total);
+    assert_eq!(documentation.status, AspectStatus::Complete);
+    let pointer = documentation
+        .artifact()
+        .expect("finding-list artifact pointer");
+    assert_eq!(pointer.kind, "clean_code_findings_documentation");
+    assert_eq!(pointer.format, "coding.clean_code/1");
+    assert_eq!(pointer.encoding, "gzip+json");
+    assert_eq!(pointer.findings, Some(150));
+    assert!(pointer.complete);
+    assert_eq!(pointer.source, None);
+
+    let persisted = result.analysis[0].families[0]
+        .documentation
+        .as_ref()
+        .and_then(|report| report.findings_artifact.clone())
+        .expect("family report carries the findings artifact manifest");
+    assert_eq!(
+        persisted,
+        FindingsArtifactManifest {
+            kind: pointer.kind.clone(),
+            format: pointer.format.clone(),
+            encoding: pointer.encoding.clone(),
+            sha256: pointer.sha256.clone(),
+            compressed_bytes: pointer.compressed_bytes,
+            uncompressed_bytes: pointer.uncompressed_bytes,
+            findings: 150,
+            complete: true,
+        }
+    );
+
+    let captured = captured.lock().expect("capture lock").clone();
+    assert_eq!(captured.len(), 1, "one finding-list artifact uploaded");
+    assert_eq!(captured[0].token, token);
+    let body = &captured[0].body;
+    assert_eq!(body["kind"], "clean_code_findings_documentation");
+    assert_eq!(body["format"], "coding.clean_code/1");
+    assert_eq!(body["encoding"], "gzip+json");
+    assert!(body.get("source").is_none());
+    let encoded = body["data"].as_str().expect("artifact data");
+    let compressed = coding::workspace::base64_decode(encoded).expect("valid base64");
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut payload_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut payload_bytes)
+        .expect("gzip payload");
+    assert_eq!(
+        coding::workspace::sha256_hex(&payload_bytes),
+        pointer.sha256,
+        "artifact pointer resolves to the uploaded complete finding list"
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("artifact JSON");
+    assert_eq!(payload["format"], "coding.clean_code/1");
+    assert_eq!(payload["aspect"], "documentation");
+    assert_eq!(payload["findings_total"], 150);
+    let findings = payload["findings"].as_array().expect("payload findings");
+    assert_eq!(findings.len(), 150);
+    assert_eq!(findings[0]["rule"], "missing_doc");
+    assert_eq!(findings[0]["severity"], "low");
+    assert_eq!(findings[0]["file_line"], "app.py:1");
+    assert_eq!(findings[149]["file_line"], "app.py:448");
 }

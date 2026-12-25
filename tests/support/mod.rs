@@ -21,6 +21,8 @@ use coding::sandbox::{Sandbox, SandboxConfig};
 
 /// A digest-pinned image; the tag itself is irrelevant, the `@sha256:` is not.
 pub const IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// A digest-pinned builder image (rootless `BuildKit` + `coding-builder`).
+pub const BUILDER_IMAGE: &str = "example.com/coding/builder@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
 #[derive(Clone, Default)]
 pub struct Stub {
@@ -152,6 +154,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
     SandboxConfig {
         namespace: "coding-runs".to_owned(),
         runner_image: IMAGE.to_owned(),
+        builder_image: Some(BUILDER_IMAGE.to_owned()),
         profiles: vec![
             coding::domain::Profile::Rust,
             coding::domain::Profile::Python,

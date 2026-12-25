@@ -1,0 +1,105 @@
+# The dev-env builder image: rootless BuildKit + `coding-builder`, the ENTRYPOINT of every
+# `dev_env_build` Pod (U16).
+#
+# It is its own workflow for the same reasons as `runner-image.yml`: a public repository cannot
+# use the private ARC pools or the estate's private reusable workflow, and the image is large
+# enough that every ordinary PR must not pay for it.
+#
+# The image is pinned BY DIGEST in gitops (`CODING_BUILDER_IMAGE=…@sha256:…`): the worker's
+# sandbox refuses a tag-only value, so a bad pin is a CrashLoop, never a silent downgrade. Read
+# the digest from this run's summary, or `docker buildx imagetools inspect`.
+name: builder image
+
+on:
+  pull_request:
+    paths:
+      - "images/builder/**"
+      - "src/bin/builder.rs"
+      - "src/dev_env_build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/builder-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "images/builder/**"
+      - "src/bin/builder.rs"
+      - "src/dev_env_build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/builder-image.yml"
+  workflow_dispatch: {}
+
+# A PR build must never cancel the main build that publishes the digest.
+concurrency:
+  group: builder-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMG: coding-builder:ci
+      REF: ghcr.io/${{ github.repository }}-builder
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: log in to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Built on every matching run, pushed only from main. Gating the build on the push
+      # condition is how a Dockerfile stops being compiled at all until release day.
+      - name: build
+        env:
+          PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          args=(
+            --file images/builder/Dockerfile
+            --tag "$IMG"
+            --cache-from "type=registry,ref=$REF:buildcache"
+            --load
+            .
+          )
+          if [ "$PUSH_MAIN" = "true" ]; then
+            args=(--cache-to "type=registry,ref=$REF:buildcache,mode=max" "${args[@]}")
+          fi
+          docker buildx build "${args[@]}"
+
+      # The only property this image must have at build time: it execs. The real proof is a
+      # kata Pod running a builder job, which no docker step can substitute for.
+      - name: smoke
+        run: docker run --rm "$IMG" --version
+
+      - name: push to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          sha="sha-${GITHUB_SHA::7}"
+          run="$(printf 'main-%06d' "${{ github.run_number }}")"
+          for tag in "$sha" "$run" latest; do
+            docker tag "$IMG" "$REF:$tag"
+            docker push "$REF:$tag"
+          done
+          # The digest the deployment must pin. RepoDigests is what the registry served,
+          # not a locally computed hash.
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$REF:$sha")"
+          {
+            echo "### builder image pushed"
+            echo ""
+            echo "- \`$REF:$sha\`"
+            echo "- \`$REF:$run\`"
+            echo "- \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
