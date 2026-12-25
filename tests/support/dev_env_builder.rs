@@ -332,9 +332,16 @@ async fn handle_registry(
                 let Some(digest) = digest else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
-                let Some((media_type, bytes)) =
-                    state.manifests.get(&(repository, digest.clone())).cloned()
-                else {
+                let manifest = state.manifests.get(&(repository, digest.clone())).cloned();
+                if method == Method::HEAD && manifest.is_none() {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("docker-content-digest", digest)
+                        .header("content-length", "0")
+                        .body(axum::body::Body::empty())
+                        .expect("tag head response");
+                }
+                let Some((media_type, bytes)) = manifest else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
                 let builder = Response::builder()

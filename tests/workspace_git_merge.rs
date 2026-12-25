@@ -7,6 +7,7 @@
 #![allow(clippy::too_many_lines)] // reason: end-to-end scenario tests read as linear flows.
 
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,10 +24,17 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use tower::ServiceExt;
 
+use coding::dev_env::MANIFEST_PATH;
 use coding::github_app::GitHubApp;
+use coding::source_archive;
 use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db};
+
+#[path = "support/dev_kube.rs"]
+mod dev_kube;
+#[path = "support/git_fake.rs"]
+mod git_fake;
 
 type Requests = Arc<Mutex<Vec<String>>>;
 type Bodies = Arc<Mutex<Vec<Value>>>;
@@ -304,98 +312,22 @@ async fn serve_fetch_stub(files: &[(&str, &str)]) -> (String, Arc<Mutex<Vec<Stri
     (format!("http://{address}"), requests)
 }
 
-#[derive(Clone)]
-struct PushStub {
-    requests: Arc<Mutex<Vec<String>>>,
-    bodies: Arc<Mutex<Vec<Value>>>,
-    remote_refs: Arc<Mutex<BTreeMap<String, String>>>,
-    commit_sha: String,
-}
-
-async fn push_stub_api(AxumState(stub): AxumState<PushStub>, request: Request<Body>) -> Response {
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
-    let body_value = match request.into_body().collect().await {
-        Ok(collected) => serde_json::from_slice::<Value>(&collected.to_bytes()).ok(),
-        Err(_) => None,
-    };
-    stub.requests
-        .lock()
-        .expect("stub")
-        .push(format!("{method} {path}"));
-    if let Some(body) = &body_value {
-        stub.bodies.lock().expect("bodies").push(body.clone());
-    }
-    if path.starts_with("/app/installations/") {
-        return Json(json!({"token": "ghs_push_stub"})).into_response();
-    }
-    if method == Method::GET && path == "/repos/write/repo" {
-        return Json(json!({"private": false, "default_branch": "main"})).into_response();
-    }
-    if method == Method::GET
-        && let Some(branch) = path.strip_prefix("/repos/write/repo/git/ref/heads/")
-    {
-        let refs = stub.remote_refs.lock().expect("refs");
-        return match refs.get(branch) {
-            Some(sha) => Json(json!({"object": {"sha": sha}})).into_response(),
-            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
-        };
-    }
-    if method == Method::GET
-        && let Some(sha) = path.strip_prefix("/repos/write/repo/git/commits/")
-    {
-        return Json(json!({"tree": {"sha": format!("tree-{sha}")}})).into_response();
-    }
-    if method == Method::GET && path.starts_with("/repos/write/repo/git/trees/") {
-        return Json(json!({
-            "truncated": false,
-            "tree": [{"path": "old.txt", "mode": "100644", "type": "blob", "sha": "oldblob"}]
-        }))
-        .into_response();
-    }
-    if method == Method::POST && path == "/repos/write/repo/git/blobs" {
-        return Json(json!({"sha": "blobnew"})).into_response();
-    }
-    if method == Method::POST && path == "/repos/write/repo/git/trees" {
-        return Json(json!({"sha": "treenew"})).into_response();
-    }
-    if method == Method::POST && path == "/repos/write/repo/git/commits" {
-        return Json(json!({"sha": stub.commit_sha})).into_response();
-    }
-    if method == Method::POST && path == "/repos/write/repo/git/refs" {
-        return Json(json!({"ref": "refs/heads/feature/x"})).into_response();
-    }
-    if method == Method::PATCH && path.starts_with("/repos/write/repo/git/refs/heads/") {
-        return Json(json!({"ref": "refs/heads/feature/x"})).into_response();
-    }
+async fn serve_push_stub() -> (
+    String,
+    Requests,
+    Bodies,
+    RemoteRefs,
+    Arc<Mutex<Option<u16>>>,
+) {
+    let refs = BTreeMap::from([("main".to_owned(), BASE_COMMIT.to_owned())]);
+    let (remote, api) = git_fake::PushRemote::spawn("write/repo", refs).await;
     (
-        StatusCode::NOT_FOUND,
-        Json(json!({"message": "unexpected push stub path"})),
+        api,
+        remote.requests,
+        remote.bodies,
+        remote.refs,
+        remote.patch_status,
     )
-        .into_response()
-}
-
-async fn serve_push_stub() -> (String, Requests, Bodies, RemoteRefs) {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let remote_refs = Arc::new(Mutex::new(BTreeMap::from([(
-        "main".to_owned(),
-        BASE_COMMIT.to_owned(),
-    )])));
-    let router = Router::new().fallback(push_stub_api).with_state(PushStub {
-        requests: Arc::clone(&requests),
-        bodies: Arc::clone(&bodies),
-        remote_refs: Arc::clone(&remote_refs),
-        commit_sha: "commitnew".to_owned(),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind push stub");
-    let address = listener.local_addr().expect("address");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    (format!("http://{address}"), requests, bodies, remote_refs)
 }
 
 fn app_for(api: &str) -> Arc<GitHubApp> {
@@ -846,7 +778,8 @@ async fn rebase_and_non_fast_forward_recovery() {
     let mut fetch_state = state_for(&pool);
     fetch_state.source_repos = vec!["read/repo".to_owned()];
     fetch_state.github_app = Some(app_for(&fetch_api));
-    let (push_api, push_requests, push_bodies, remote_refs) = serve_push_stub().await;
+    let (push_api, push_requests, push_bodies, remote_refs, _patch_status) =
+        serve_push_stub().await;
     let mut push_state = state_for(&pool);
     push_state.output_repos = vec!["write/repo".to_owned()];
     push_state.github_app = Some(app_for(&push_api));
@@ -978,7 +911,7 @@ async fn rebase_and_non_fast_forward_recovery() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "push: {pushed}");
-    assert_eq!(pushed["commit"], "commitnew");
+    assert_eq!(pushed["commit"], rebased_head.as_str());
     assert_eq!(pushed["branch_created"], true);
     {
         let requests = push_requests.lock().expect("requests");
@@ -1043,7 +976,7 @@ async fn rebase_and_non_fast_forward_recovery() {
     let details = &refused["error"]["details"];
     assert_eq!(details["reason"], "non_fast_forward");
     assert_eq!(details["remote_head"], moved);
-    assert_eq!(details["recorded_base"], "commitnew");
+    assert_eq!(details["recorded_base"], rebased_head.as_str());
     let recovery = details["recovery"].as_array().expect("recovery");
     for step in ["fetch", "merge", "rebase", "push"] {
         assert!(
@@ -1069,7 +1002,7 @@ async fn protected_branch_push_refused() {
     let db = TestDb::new().await;
     let pool = db.pool.clone();
     let workspace_id = seed_workspace(&pool, TENANT, &[("src/lib.rs", "base\n")]).await;
-    let (api, requests, _bodies, _refs) = serve_push_stub().await;
+    let (api, requests, _bodies, _refs, _patch_status) = serve_push_stub().await;
     let mut state = state_for(&pool);
     state.output_repos = vec!["write/repo".to_owned()];
     state.github_app = Some(app_for(&api));
@@ -1241,6 +1174,475 @@ async fn commit_trailers_and_branch_delete() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "delete main: {refused}");
     assert_eq!(refused["error"]["code"], "branch_is_current");
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U18 — real git history in the dev container and faithful push
+// ─────────────────────────────────────────────────────────────────────────────
+
+const IMAGE_A: &str =
+    "ghcr.io/example/dev-a@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const KUBE_RUNNER_IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static DEV_CONTAINER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn configure_kube_env(api_url: &str) {
+    // reason: the dev-container runtime reads process environment; DEV_CONTAINER_LOCK serializes
+    // the tests in this binary while it is written.
+    unsafe {
+        std::env::set_var("CODING_RUNS_NAMESPACE", "coding-runs");
+        std::env::set_var("CODING_RUNNER_IMAGE", KUBE_RUNNER_IMAGE);
+        std::env::set_var("CODING_RUNS_PULL_SECRET", "registry-pull-secret");
+        std::env::set_var("CODING_KATA_RUNTIME_CLASS", "coding-kata");
+        std::env::set_var("SANDBOX_TOKEN", "test-token");
+        std::env::remove_var("SANDBOX_CA_PATH");
+        std::env::set_var("SANDBOX_API_URL", api_url);
+        std::env::remove_var("CODING_DEV_ENV_HTTP_PROXY");
+        std::env::remove_var("CODING_DEV_ENV_HTTPS_PROXY");
+        std::env::remove_var("CODING_DEV_ENV_NO_PROXY");
+    }
+}
+
+fn manifest_for(resources: &Value) -> String {
+    json!({"image": IMAGE_A, "resources": resources}).to_string()
+}
+
+fn tar_base64(files: &[(&str, &str)]) -> String {
+    let pack: Vec<source_archive::PackFile> = files
+        .iter()
+        .map(|(path, text)| source_archive::PackFile {
+            path: (*path).to_owned(),
+            data: text.as_bytes().to_vec(),
+            executable: false,
+            symlink: false,
+        })
+        .collect();
+    let blob = source_archive::pack(&pack).expect("pack tar");
+    coding::workspace::base64_encode(&blob)
+}
+
+async fn open_dev_container(state: &AppState, workspace_id: &str) -> Value {
+    let (status, body) = post_json_at(
+        state,
+        TENANT,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    if body["state"] == "running" {
+        return body;
+    }
+    assert_eq!(body["state"], "starting", "{body}");
+    let id = body["id"].as_str().expect("dev env id").to_owned();
+    for _ in 0..1000 {
+        let (status, view) =
+            post_json_at(state, TENANT, "/api/dev-envs/status", json!({"id": id})).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        match view["state"].as_str() {
+            Some("running") => return view,
+            Some("starting") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            other => panic!("dev container did not open: state {other:?} {view}"),
+        }
+    }
+    panic!("dev container did not open in time");
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", dir)
+        .output()
+        .expect("run git");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), text)
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let (ok, output) = run_git(dir, args);
+    assert!(ok, "git {args:?} failed: {output}");
+    output
+}
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("git-merge-{tag}-{pid}-{nanos}"))
+}
+
+/// @verify=CC-U18-02
+#[tokio::test]
+async fn dev_container_git_log_shows_workspace_commits() {
+    let _guard = DEV_CONTAINER_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = manifest_for(&json!({}));
+    let workspace_id = seed_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            (MANIFEST_PATH, manifest.as_str()),
+            ("README.md", "# base\n"),
+            ("src/main.py", "print('base')\n"),
+        ],
+    )
+    .await;
+
+    let revision = apply_write(&state, &workspace_id, 1, "src/first.txt", "first\n").await;
+    let (status, first) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "first workspace commit",
+            "author": "Alice <alice@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first commit: {first}");
+    let c1 = first["commit"]["commit_id"]
+        .as_str()
+        .expect("first commit id")
+        .to_owned();
+    assert_eq!(c1.len(), 40, "workspace commit carries a git SHA-1: {c1}");
+
+    let opened = open_dev_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    assert_eq!(opened["state"], "running");
+    let opened_revision = opened["revision"].as_i64().expect("opened revision");
+
+    let revision = apply_write(
+        &state,
+        &workspace_id,
+        opened_revision,
+        "src/second.txt",
+        "second\n",
+    )
+    .await;
+    let trailer = "Signed-off-by: Alice <alice@example.com>";
+    let (status, second) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "second workspace commit",
+            "author": "Alice <alice@example.com>",
+            "committer": "Bob <bob@example.com>",
+            "trailers": [trailer],
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second commit: {second}");
+    let c2 = second["commit"]["commit_id"]
+        .as_str()
+        .expect("second commit id")
+        .to_owned();
+    assert_eq!(second["commit"]["parents"], json!([c1.clone()]));
+    let workspace_revision = second["revision"].as_i64().expect("workspace revision");
+
+    // The container holds the revision at open; sync refreshes its checkout from the moved
+    // workspace revision and materialises the new commit chain.
+    mock.push_exec(dev_kube::ExecReply::success(tar_base64(&[
+        (MANIFEST_PATH, manifest.as_str()),
+        ("README.md", "# base\n"),
+        ("src/main.py", "print('base')\n"),
+        ("src/first.txt", "first\n"),
+    ])));
+    let (status, synced) =
+        post_json_at(&state, TENANT, "/api/dev-envs/sync", json!({"id": id})).await;
+    assert_eq!(status, StatusCode::OK, "sync: {synced}");
+    assert_eq!(synced["revision"], workspace_revision);
+    assert_eq!(synced["added"], json!([]));
+    assert_eq!(synced["modified"], json!([]));
+    assert_eq!(synced["deleted"], json!([]));
+
+    let archives = mock.stdins();
+    assert_eq!(
+        archives.len(),
+        2,
+        "open and sync both materialise the checkout archive"
+    );
+    let dir = unique_temp_dir("checkout-u18-02");
+    source_archive::unpack(&archives[1], &dir).expect("unpack refreshed checkout");
+    assert_eq!(git_ok(&dir, &["rev-parse", "HEAD"]).trim(), c2.as_str());
+    assert_eq!(
+        git_ok(&dir, &["log", "-1", "--format=%P"]).trim(),
+        c1.as_str()
+    );
+    let log = git_ok(&dir, &["log", "--format=%H %s"]);
+    assert!(
+        log.contains(&format!("{c2} second workspace commit")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("{c1} first workspace commit")),
+        "{log}"
+    );
+    assert_eq!(
+        git_ok(&dir, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Alice <alice@example.com>"
+    );
+    assert_eq!(
+        git_ok(&dir, &["log", "-1", "--format=%cn <%ce>"]).trim(),
+        "Bob <bob@example.com>"
+    );
+    let message = git_ok(&dir, &["log", "-1", "--format=%B"]);
+    assert!(message.contains(trailer), "trailer missing: {message}");
+    std::fs::remove_dir_all(&dir).expect("remove temp checkout");
+    db.finish().await;
+}
+
+/// @verify=CC-U18-03
+#[tokio::test]
+async fn push_preserves_commit_chain() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, &[("README.md", "# base\n")]).await;
+    let (api, _requests, bodies, refs, _patch_status) = serve_push_stub().await;
+    let mut state = state_for(&pool);
+    state.output_repos = vec!["write/repo".to_owned()];
+    state.github_app = Some(app_for(&api));
+
+    let revision = apply_write(&state, &workspace_id, 1, "src/one.txt", "one\n").await;
+    let (status, first) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "first change",
+            "author": "Alice <alice@example.com>",
+            "committer": "Bob <bob@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 1: {first}");
+    let c1 = first["commit"]["commit_id"]
+        .as_str()
+        .expect("first commit id")
+        .to_owned();
+    let revision = first["revision"].as_i64().expect("revision 1");
+
+    let revision = apply_write(&state, &workspace_id, revision, "src/two.txt", "two\n").await;
+    let trailer = "Signed-off-by: Carol <carol@example.com>";
+    let (status, second) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "second change",
+            "author": "Carol <carol@example.com>",
+            "committer": "Dave <dave@example.com>",
+            "trailers": [trailer],
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 2: {second}");
+    let c2 = second["commit"]["commit_id"]
+        .as_str()
+        .expect("second commit id")
+        .to_owned();
+    assert_eq!(second["commit"]["parents"], json!([c1.clone()]));
+    let revision = second["revision"].as_i64().expect("revision 2");
+
+    let (status, pushed) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/push",
+        json!({
+            "workspace_id": workspace_id,
+            "branch": "main",
+            "repo": "write/repo",
+            "remote_branch": "feature/chain"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "push: {pushed}");
+    assert_eq!(pushed["commit"], c2.as_str());
+    assert_eq!(pushed["branch_created"], true);
+    assert_eq!(pushed["unchanged"], false);
+    assert_eq!(pushed["pushed_revision"], revision);
+    assert!(pushed["files_written"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(
+        refs.lock()
+            .expect("refs")
+            .get("feature/chain")
+            .map(String::as_str),
+        Some(c2.as_str()),
+        "remote head equals the workspace head commit"
+    );
+
+    let recorded = bodies.lock().expect("bodies").clone();
+    let commits: Vec<&Value> = recorded
+        .iter()
+        .filter(|body| body.get("parents").is_some() && body.get("tree").is_some())
+        .collect();
+    assert_eq!(
+        commits.len(),
+        2,
+        "both workspace commits on the remote: {recorded:?}"
+    );
+    assert_eq!(commits[0]["parents"], json!([]));
+    assert_eq!(commits[0]["message"], "first change\n");
+    assert_eq!(commits[0]["author"]["name"], "Alice");
+    assert_eq!(commits[0]["author"]["email"], "alice@example.com");
+    assert_eq!(commits[0]["committer"]["name"], "Bob");
+    assert_eq!(commits[0]["committer"]["email"], "bob@example.com");
+    assert_eq!(commits[1]["parents"], json!([c1.clone()]));
+    let second_message = commits[1]["message"].as_str().unwrap_or_default();
+    assert!(second_message.contains(trailer), "{second_message}");
+    assert_eq!(commits[1]["author"]["name"], "Carol");
+    assert_eq!(commits[1]["author"]["email"], "carol@example.com");
+    assert_eq!(commits[1]["committer"]["name"], "Dave");
+    assert_eq!(commits[1]["committer"]["email"], "dave@example.com");
+    assert!(
+        commits[0]["author"]["date"]
+            .as_str()
+            .is_some_and(|d| d.ends_with('Z'))
+    );
+
+    db.finish().await;
+}
+
+/// @verify=CC-U18-04
+#[tokio::test]
+async fn ref_race_maps_to_non_fast_forward() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, &[("README.md", "# base\n")]).await;
+    let (api, requests, _bodies, refs, patch_status) = serve_push_stub().await;
+    let mut state = state_for(&pool);
+    state.output_repos = vec!["write/repo".to_owned()];
+    state.github_app = Some(app_for(&api));
+
+    let revision = apply_write(&state, &workspace_id, 1, "src/one.txt", "one\n").await;
+    let (status, first) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "first change",
+            "author": "Alice <alice@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 1: {first}");
+    let c1 = first["commit"]["commit_id"]
+        .as_str()
+        .expect("first commit id")
+        .to_owned();
+    let revision = first["revision"].as_i64().expect("revision 1");
+
+    let (status, pushed) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/push",
+        json!({
+            "workspace_id": workspace_id,
+            "branch": "main",
+            "repo": "write/repo",
+            "remote_branch": "feature/race"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first push: {pushed}");
+    assert_eq!(pushed["commit"], c1.as_str());
+    assert_eq!(
+        refs.lock()
+            .expect("refs")
+            .get("feature/race")
+            .map(String::as_str),
+        Some(c1.as_str())
+    );
+
+    let revision = apply_write(&state, &workspace_id, revision, "src/two.txt", "two\n").await;
+    let (status, second) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "second change",
+            "author": "Alice <alice@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 2: {second}");
+    let c2 = second["commit"]["commit_id"]
+        .as_str()
+        .expect("second commit id")
+        .to_owned();
+    assert_ne!(c2, c1);
+
+    // GitHub answers 422 on the ref update because the branch moved between read and update.
+    *patch_status.lock().expect("patch status") = Some(422);
+    let (status, refused) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/push",
+        json!({
+            "workspace_id": workspace_id,
+            "branch": "main",
+            "repo": "write/repo",
+            "remote_branch": "feature/race"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "ref race: {refused}");
+    assert_eq!(refused["error"]["code"], "non_fast_forward");
+    let details = &refused["error"]["details"];
+    assert_eq!(details["reason"], "non_fast_forward");
+    assert_eq!(details["branch"], "feature/race");
+    let recovery = details["recovery"].as_array().expect("recovery");
+    for step in ["fetch", "merge", "rebase", "push"] {
+        assert!(
+            recovery.iter().any(|value| value == step),
+            "recovery names {step}: {refused}"
+        );
+    }
+    let hint = details["recovery_hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("POST /api/git/fetch"), "{hint}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("fetch") && message.contains("merge") && message.contains("rebase"),
+        "{message}"
+    );
+    assert_eq!(
+        refs.lock()
+            .expect("refs")
+            .get("feature/race")
+            .map(String::as_str),
+        Some(c1.as_str()),
+        "remote ref is unchanged after the refused update"
+    );
+    let recorded = requests.lock().expect("requests").clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line.starts_with("PATCH /repos/write/repo/git/refs/heads/feature/race")),
+        "{recorded:?}"
+    );
 
     db.finish().await;
 }
