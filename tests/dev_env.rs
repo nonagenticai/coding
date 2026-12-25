@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use axum::response::Response;
+use axum::extract::State as AxumState;
+use axum::http::{Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -30,6 +32,8 @@ use coding::{AppState, app, db};
 
 #[path = "support/dev_kube.rs"]
 mod dev_kube;
+#[path = "support/git_fake.rs"]
+mod git_fake;
 
 const TENANT: &str = "dev-env-test";
 const DIGEST_A: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -3097,6 +3101,178 @@ async fn dev_container_reap_reaps_abandoned_starting_row() {
     assert_eq!(reason.as_deref(), Some("opening_timeout"));
 
     db.finish().await;
+}
+
+// @verify=CC-U18-01
+#[tokio::test]
+async fn dev_container_checkout_has_real_base_history() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let mut state = state_for(&db.pool);
+    let fixture = git_fake::FixtureRepo::linear(3);
+    let base_sha = fixture.head();
+    let stub_url = serve_history_stub(&base_sha, fixture.pack()).await;
+    state.github_app = Some(std::sync::Arc::new(
+        coding::github_app::GitHubApp::with_signer("1", "2", &stub_url, |_| Ok(vec![1u8; 256])),
+    ));
+    state.source_repos = vec!["fixture/repo".to_owned()];
+
+    let manifest = manifest_for(&json!({}));
+    let mut tree = Tree::new();
+    for (path, text) in fixture.head_files() {
+        tree.insert(path, TreeFile::regular(text.into_bytes(), false));
+    }
+    tree.insert(
+        MANIFEST_PATH.to_owned(),
+        TreeFile::regular(manifest.into_bytes(), false),
+    );
+    let meta = workspace_store::create(
+        &db.pool,
+        TENANT,
+        Some("dev-container-real-history"),
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some("fixture/repo"),
+            git_ref: Some("main"),
+            commit: Some(base_sha.as_str()),
+        },
+        &tree,
+    )
+    .await
+    .expect("create git workspace");
+    let workspace_id = meta.id;
+    let revision = apply_write(
+        &db.pool,
+        &workspace_id,
+        meta.revision,
+        "README.md",
+        "# base\nworkspace edit\n",
+    )
+    .await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+    assert_eq!(opened["revision"], revision);
+
+    let (mirror_base, mirror_tree): (String, String) = sqlx::query_as(
+        "SELECT base_commit, tree_sha FROM workspace_dev_mirrors \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("mirror row");
+    assert_eq!(
+        mirror_base, base_sha,
+        "mirror records the real base commit SHA"
+    );
+    assert_eq!(mirror_tree.len(), 40, "{mirror_tree}");
+    assert_ne!(mirror_base, GIT_BASE_COMMIT);
+
+    let archives = mock.stdins();
+    assert_eq!(archives.len(), 1);
+    let dir = unique_temp_dir("real-history");
+    source_archive::unpack(&archives[0], &dir).expect("unpack checkout archive");
+    let origin_main = git_ok(&dir, &["rev-parse", "origin/main"])
+        .trim()
+        .to_owned();
+    assert_eq!(
+        origin_main, base_sha,
+        "origin/main is the real GitHub base commit SHA"
+    );
+    let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(head, origin_main, "the workspace edit is a child commit");
+    let merge_base = git_ok(&dir, &["merge-base", "HEAD", "origin/main"])
+        .trim()
+        .to_owned();
+    assert_eq!(
+        merge_base, base_sha,
+        "HEAD descends from the real base commit"
+    );
+    let log = git_ok(&dir, &["log", "--format=%H", "origin/main"]);
+    for ancestor in &fixture.commits {
+        assert!(
+            log.contains(ancestor.as_str()),
+            "log missing ancestor {ancestor}: {log}"
+        );
+    }
+    assert_eq!(fixture.commits.len(), 3);
+    let show = git_ok(&dir, &["show", "--stat", "--format=%s", "origin/main"]);
+    assert!(show.contains("fixture commit 2"), "{show}");
+    assert!(show.contains("src/main.py"), "{show}");
+    let ancestor_type = git_ok(&dir, &["cat-file", "-t", &fixture.commits[0]])
+        .trim()
+        .to_owned();
+    assert_eq!(ancestor_type, "commit");
+    assert_eq!(
+        git_ok(&dir, &["show", "origin/main:src/main.py"]),
+        "print(2)\n"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove temp checkout");
+    db.finish().await;
+}
+
+#[derive(Clone)]
+struct HistoryStub {
+    pack: Vec<u8>,
+    want: String,
+}
+
+async fn history_stub_api(
+    AxumState(stub): AxumState<HistoryStub>,
+    request: Request<Body>,
+) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let body = request
+        .into_body()
+        .collect()
+        .await
+        .map_or_else(|_| Vec::new(), |collected| collected.to_bytes().to_vec());
+    if path.starts_with("/app/installations/") {
+        return Json(json!({"token": "ghs_history_stub"})).into_response();
+    }
+    if method == Method::POST && path.ends_with(".git/git-upload-pack") {
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains(&format!("want {}", stub.want)) || !text.contains("deepen 50") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"message": "missing want or deepen in fetch request"})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            [("content-type", "application/x-git-upload-pack-result")],
+            git_fake::upload_pack_response(&stub.pack),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"message": "unexpected history stub path"})),
+    )
+        .into_response()
+}
+
+async fn serve_history_stub(want: &str, pack: Vec<u8>) -> String {
+    let router = Router::new()
+        .fallback(history_stub_api)
+        .with_state(HistoryStub {
+            pack,
+            want: want.to_owned(),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind history stub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{address}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
