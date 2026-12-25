@@ -69,16 +69,28 @@ pub struct FileCheckOutcome {
     pub test_execution: TestExecutionHint,
     /// Whether more breaking sites existed than were listed.
     pub truncated: bool,
+    /// Whether the breaking-site check abstained because the workspace selection or graph
+    /// was truncated.
+    pub breaking_truncated: bool,
 }
 
 /// Compare `code` as a proposed replacement for `target_path` in `tree`; read-only.
-#[must_use]
+///
+/// # Errors
+///
+/// A message naming `target_path` when it does not exist at the workspace revision; no
+/// symbol diff or breaking-site list is fabricated for an absent file.
 pub fn check_file_mode(
     language: &str,
     code: &str,
     tree: &Tree,
     target_path: &str,
-) -> FileCheckOutcome {
+) -> Result<FileCheckOutcome, String> {
+    if !tree.contains_key(target_path) {
+        return Err(format!(
+            "target file `{target_path}` does not exist at the workspace revision"
+        ));
+    }
     let old_unreadable = tree
         .get(target_path)
         .is_some_and(|file| file.symlink || std::str::from_utf8(&file.data).is_err());
@@ -121,10 +133,13 @@ pub fn check_file_mode(
         };
         let paired = old_list.len().min(new_list.len());
         for (&old, &new) in old_list.iter().zip(new_list.iter()) {
-            let old_line = line_at(&old_lines, old.start_line);
-            let new_line = line_at(&new_lines, new.start_line);
-            let comparison = compare_signature(old_line, new_line, python_file);
-            let body_changed = body_text(&old_lines, old) != body_text(&new_lines, new);
+            if symbol_source(&old_lines, old) == symbol_source(&new_lines, new) {
+                unchanged = unchanged.saturating_add(1);
+                continue;
+            }
+            let comparison = compare_signature(&old_lines, old, &new_lines, new, python_file);
+            let body_changed =
+                body_text(&old_lines, old, python_file) != body_text(&new_lines, new, python_file);
             let signature_changed = comparison == SignatureComparison::Changed;
             if comparison == SignatureComparison::Unchanged && !body_changed {
                 unchanged = unchanged.saturating_add(1);
@@ -141,6 +156,8 @@ pub fn check_file_mode(
                 SignatureComparison::Changed => "changed",
                 SignatureComparison::Unverified => "unverified",
             };
+            let old_signature = signature_display(&old_lines, old, python_file);
+            let new_signature = signature_display(&new_lines, new, python_file);
             changed.push(ChangedSymbol {
                 name: old.name.clone(),
                 kind: old.kind.clone(),
@@ -151,8 +168,8 @@ pub fn check_file_mode(
                 signature_changed,
                 signature_status: signature_status.to_owned(),
                 body_changed,
-                before_signature: super::truncate(old_line, MAX_SIGNATURE_DISPLAY_BYTES),
-                after_signature: super::truncate(new_line, MAX_SIGNATURE_DISPLAY_BYTES),
+                before_signature: super::truncate(&old_signature, MAX_SIGNATURE_DISPLAY_BYTES),
+                after_signature: super::truncate(&new_signature, MAX_SIGNATURE_DISPLAY_BYTES),
             });
         }
         for &old in &old_list[paired..] {
@@ -194,7 +211,7 @@ pub fn check_file_mode(
         &signature_unverified,
         old_unreadable,
     );
-    FileCheckOutcome {
+    Ok(FileCheckOutcome {
         symbol_diff,
         symbol_diff_status,
         symbol_diff_reason,
@@ -203,7 +220,8 @@ pub fn check_file_mode(
         issues: breaking.issues,
         test_execution: test_execution_hint(),
         truncated: breaking.truncated,
-    }
+        breaking_truncated: breaking.cap_truncated,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -217,21 +235,52 @@ enum SignatureComparison {
     Unverified,
 }
 
-fn compare_signature(old_line: &str, new_line: &str, python_file: bool) -> SignatureComparison {
+fn compare_signature(
+    old_lines: &[&str],
+    old: &Symbol,
+    new_lines: &[&str],
+    new: &Symbol,
+    python_file: bool,
+) -> SignatureComparison {
     if !python_file {
         return SignatureComparison::Unverified;
     }
-    let Some(old) = symbols::signature_tokens(old_line) else {
+    let Some(old_tokens) = symbols::signature_tokens_from_lines(old_lines, old.start_line) else {
         return SignatureComparison::Unverified;
     };
-    let Some(new) = symbols::signature_tokens(new_line) else {
+    let Some(new_tokens) = symbols::signature_tokens_from_lines(new_lines, new.start_line) else {
         return SignatureComparison::Unverified;
     };
-    if old.name == new.name && old.parameters == new.parameters && old.returns == new.returns {
+    if old_tokens.name == new_tokens.name
+        && old_tokens.parameters == new_tokens.parameters
+        && old_tokens.returns == new_tokens.returns
+    {
         SignatureComparison::Unchanged
     } else {
         SignatureComparison::Changed
     }
+}
+
+fn signature_display(lines: &[&str], symbol: &Symbol, python_file: bool) -> String {
+    if python_file
+        && let Some((header, _)) = symbols::python_signature_header(lines, symbol.start_line)
+    {
+        return header.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    line_at(lines, symbol.start_line).to_owned()
+}
+
+fn symbol_source(lines: &[&str], symbol: &Symbol) -> String {
+    let start = usize::try_from(symbol.start_line)
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let end = usize::try_from(symbol.end_line).unwrap_or(0);
+    if end <= start {
+        return line_at(lines, symbol.start_line).to_owned();
+    }
+    lines
+        .get(start..end.min(lines.len()))
+        .map_or_else(String::new, |slice| slice.join("\n"))
 }
 
 fn outline_map(outline: &Outline) -> BTreeMap<(String, String), Vec<&Symbol>> {
@@ -272,8 +321,13 @@ fn line_at<'a>(lines: &[&'a str], line: u32) -> &'a str {
     lines.get(index).copied().unwrap_or("")
 }
 
-fn body_text(lines: &[&str], symbol: &Symbol) -> String {
-    let start = usize::try_from(symbol.start_line).unwrap_or(0);
+fn body_text(lines: &[&str], symbol: &Symbol, python_file: bool) -> String {
+    let header_end = if python_file {
+        symbols::python_signature_end_line(lines, symbol.start_line).unwrap_or(symbol.start_line)
+    } else {
+        symbol.start_line
+    };
+    let start = usize::try_from(header_end).unwrap_or(0);
     let end = usize::try_from(symbol.end_line).unwrap_or(0);
     if end <= start {
         return line_at(lines, symbol.start_line).to_owned();
@@ -301,6 +355,7 @@ struct BreakingOutcome {
     reason: Option<String>,
     issues: Vec<SyntaxIssue>,
     truncated: bool,
+    cap_truncated: bool,
 }
 
 fn breaking_call_sites(
@@ -311,14 +366,18 @@ fn breaking_call_sites(
     signature_unverified: &[String],
     old_unreadable: bool,
 ) -> BreakingOutcome {
-    let Ok(selected) = Scope::default().select(tree) else {
+    let Ok(selection) = Scope::default().select_reported(tree) else {
         return BreakingOutcome {
             status: "not_computed".to_owned(),
             reason: Some("workspace selection failed".to_owned()),
             issues: Vec::new(),
             truncated: false,
+            cap_truncated: false,
         };
     };
+    let selection_truncated = selection.truncated;
+    let selection_reason = selection.reason;
+    let selected = selection.files;
     let graph = super::graph::build(tree, &selected);
     let nodes_by_id: BTreeMap<&str, &GraphNode> = graph
         .nodes
@@ -527,6 +586,8 @@ fn breaking_call_sites(
                 "signature of `{name}` could not be compared; its call sites were not verified"
             )),
         )
+    } else if let Some(reason) = selection_reason {
+        ("unverified".to_owned(), Some(reason))
     } else if graph.truncated {
         (
             "unverified".to_owned(),
@@ -575,6 +636,7 @@ fn breaking_call_sites(
         reason,
         issues,
         truncated,
+        cap_truncated: selection_truncated || graph.truncated,
     }
 }
 
