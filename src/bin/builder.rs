@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use coding::dev_env_build::{MAX_OCI_ARCHIVE_BYTES, finalize_oci_archive, parse_oci_archive};
+use coding::dev_env_build::{
+    BUILDER_FETCH_ATTEMPTS, BUILDER_FETCH_BACKOFF, FetchAttemptError, MAX_OCI_ARCHIVE_BYTES,
+    fetch_build_context_with_retry, finalize_oci_archive, parse_oci_archive,
+};
 use coding::domain::{JobKind, Source};
 use coding::runner::spec::{RunnerSpec, SPEC_ENV};
 use coding::source_archive::sha256_hex;
@@ -130,23 +133,46 @@ async fn run(spec: &RunnerSpec) -> Result<Value, String> {
         .build()
         .map_err(|error| format!("could not build the HTTP client: {error}"))?;
 
-    // 1. Download and unpack the bounded build context with the capability token.
-    let response = client
-        .get(&source_url)
-        .header("x-source-token", &source_token)
-        .send()
-        .await
-        .map_err(|error| format!("could not fetch the build context: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "build context fetch answered {}",
-            response.status()
-        ));
-    }
-    let archive = response
-        .bytes()
-        .await
-        .map_err(|error| format!("build context download failed: {error}"))?;
+    // 1. Download and unpack the bounded build context with the capability token. A kata Pod is
+    // `Running` before its guest network is, so the first connect can be refused outright; retry
+    // with backoff inside the job deadline.
+    let remaining = deadline_seconds.saturating_sub(started.elapsed().as_secs());
+    let fetch_deadline = tokio::time::Instant::now() + Duration::from_secs(remaining.max(1));
+    let archive = fetch_build_context_with_retry(
+        BUILDER_FETCH_ATTEMPTS,
+        BUILDER_FETCH_BACKOFF,
+        fetch_deadline,
+        |_attempt| {
+            let client = client.clone();
+            let source_url = source_url.clone();
+            let source_token = source_token.clone();
+            async move {
+                let response = client
+                    .get(&source_url)
+                    .header("x-source-token", &source_token)
+                    .send()
+                    .await
+                    .map_err(|error| FetchAttemptError {
+                        message: format!("could not fetch the build context: {error}"),
+                        retryable: true,
+                    })?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(FetchAttemptError {
+                        message: format!("build context fetch answered {status}"),
+                        retryable: status.is_server_error()
+                            || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    });
+                }
+                let bytes = response.bytes().await.map_err(|error| FetchAttemptError {
+                    message: format!("build context download failed: {error}"),
+                    retryable: true,
+                })?;
+                Ok(bytes.to_vec())
+            }
+        },
+    )
+    .await?;
     let actual_sha = sha256_hex(&archive);
     if !actual_sha.eq_ignore_ascii_case(&source_sha256) {
         return Err("build context archive sha256 does not match the job spec".to_owned());
