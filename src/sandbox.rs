@@ -437,7 +437,7 @@ pub struct SandboxConfig {
     /// be added without changing the wire contract because a payload can never name an image.
     pub runner_image: String,
     /// The digest-pinned builder image (`CODING_BUILDER_IMAGE`) used only for `dev_env_build`:
-    /// rootless BuildKit plus the `coding-builder` entrypoint. `None` refuses that kind before a
+    /// rootless `BuildKit` plus the `coding-builder` entrypoint. `None` refuses that kind before a
     /// Pod exists.
     pub builder_image: Option<String>,
     /// The toolchain profiles that image can execute. `rust` unless `CODING_RUNNER_PROFILES`

@@ -946,7 +946,7 @@ pub async fn execute_sandbox(
 /// [`execute_sandbox`] with the resolved source allowlist and tenant-scoping flag supplied by
 /// the worker loop (so tenant-scoped jobs use the tenant's allowlist and never put an
 /// installation token in the Pod).
-#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the sandbox handles.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
 async fn execute_sandbox_with_context(
     sandbox: &Sandbox,
     pool: &PgPool,

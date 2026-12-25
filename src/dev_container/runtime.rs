@@ -501,7 +501,7 @@ async fn apply_build_gate(
 
 fn building_view(row: &DevEnvRow, spec: &DevEnvSpec) -> DevContainerView {
     let mut view = build_view(row, spec, PodPhase::Unknown, None, ViewFlags::default());
-    view.state = "building".to_owned();
+    "building".clone_into(&mut view.state);
     view.image = None;
     view.image_digest = None;
     view

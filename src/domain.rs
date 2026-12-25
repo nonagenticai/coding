@@ -94,7 +94,7 @@ pub enum JobKind {
     Hunt,
     /// Deterministic audit of closed GitHub work against a source tree (worker-side; no Pod).
     ClosureAudit,
-    /// Build one dev-environment Containerfile in a sandboxed builder Pod (rootless BuildKit)
+    /// Build one dev-environment Containerfile in a sandboxed builder Pod (rootless `BuildKit`)
     /// and upload the bounded OCI archive to the coding API for service-side registry push.
     DevEnvBuild,
 }

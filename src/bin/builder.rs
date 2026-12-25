@@ -1,7 +1,7 @@
 //! `coding-builder` — the in-pod dev-environment Containerfile builder (U16).
 //!
 //! ENTRYPOINT of `images/builder/Dockerfile`. It reads `CODING_JOB_SPEC`, downloads the bounded
-//! build context with its per-job capability token, runs rootless BuildKit (`buildkitd` +
+//! build context with its per-job capability token, runs rootless `BuildKit` (`buildkitd` +
 //! `buildctl`) to an OCI layout, injects the declared base image digest into the manifest/config,
 //! enforces the archive caps and uploads the archive to the coding API with the per-job
 //! `x-build-token` capability. The Pod holds no registry, GitHub or tenant credential: the
@@ -248,7 +248,7 @@ fn build_args(build: &coding::domain::DevEnvBuildSpec) -> Vec<String> {
         .collect()
 }
 
-/// Start rootless BuildKit if it is not already listening and return its address.
+/// Start rootless `BuildKit` if it is not already listening and return its address.
 async fn ensure_buildkit(started: Instant, deadline_seconds: u64) -> Result<String, String> {
     if Path::new(BUILDKIT_SOCKET).exists() {
         return Ok(BUILDKIT_ADDR.to_owned());

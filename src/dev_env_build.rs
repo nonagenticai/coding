@@ -3,7 +3,7 @@
 //! A dev-environment definition with `build` is content-addressed by its base image, Containerfile,
 //! bounded build context and build arguments. The coding service enqueues one sandboxed
 //! `dev_env_build` job (`JobKind::DevEnvBuild`) which runs the published builder image (rootless
-//! BuildKit) in a kata Pod with **no registry, GitHub or tenant credential**. The Pod builds an OCI
+//! `BuildKit`) in a kata Pod with **no registry, GitHub or tenant credential**. The Pod builds an OCI
 //! archive and uploads it to the coding API with its per-job capability token. The service then:
 //!
 //! 1. validates the archive (safe layout paths, digest/size/layer caps, declared base digest);
@@ -32,7 +32,7 @@ use crate::source_archive::{self, PackFile};
 use crate::store;
 use crate::workspace::{self, Tree, path_under_root, sha256_hex};
 
-/// `CODING_BUILDER_IMAGE`: the digest-pinned builder image (rootless BuildKit + `coding-builder`).
+/// `CODING_BUILDER_IMAGE`: the digest-pinned builder image (rootless `BuildKit` + `coding-builder`).
 pub const BUILDER_IMAGE_ENV: &str = "CODING_BUILDER_IMAGE";
 /// `CODING_DEV_ENV_REGISTRY_URL`: deployment registry base URL (default
 /// [`DEFAULT_REGISTRY_URL`]).
@@ -1218,7 +1218,7 @@ pub fn parse_oci_archive(
 /// Inject the declared base image reference/digest into an OCI layout and repack it as a bounded
 /// deterministic tar archive.
 ///
-/// The builder image runs this after BuildKit writes the OCI layout: the manifest annotations and
+/// The builder image runs this after `BuildKit` writes the OCI layout: the manifest annotations and
 /// the image config labels carry `org.opencontainers.image.base.digest`/`.name`, and the config,
 /// manifest and index digests/sizes are recomputed before repacking.
 ///
