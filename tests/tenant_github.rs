@@ -1227,15 +1227,17 @@ async fn tenant_without_rows_fails_closed() {
 
     // The bootstrap materialises the deployment env App + allowlists as the default tenant rows.
     let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
-    assert!(
-        coding::tenant_github::bootstrap_default_tenant(&db.pool, &defaults)
+    assert_eq!(
+        coding::tenant_github::bootstrap_deployment_tenants(&db.pool, &defaults)
             .await
-            .expect("bootstrap default tenant")
+            .expect("bootstrap default tenant"),
+        vec!["default".to_owned()]
     );
     assert!(
-        !coding::tenant_github::bootstrap_default_tenant(&db.pool, &defaults)
+        coding::tenant_github::bootstrap_deployment_tenants(&db.pool, &defaults)
             .await
-            .expect("idempotent bootstrap"),
+            .expect("idempotent bootstrap")
+            .is_empty(),
         "a second bootstrap must not overwrite existing rows"
     );
     let row: (
@@ -1339,6 +1341,330 @@ async fn tenant_without_rows_fails_closed() {
                 && auth.as_deref() == Some("Bearer ghs_tenant_installation")
         }));
     }
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// @verify=CC-U26-01..04 — deployment env GitHub credential bootstrap for configured tenants
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn bootstrap_tenant_list_parses_and_defaults() {
+    let default = vec!["default".to_owned()];
+    assert_eq!(coding::tenant_github::parse_bootstrap_tenants(""), default);
+    assert_eq!(
+        coding::tenant_github::parse_bootstrap_tenants(" , "),
+        default
+    );
+    assert_eq!(
+        coding::tenant_github::parse_bootstrap_tenants(
+            "default, conveyor 8ab28c8e-6fe6-49e4-905a-164c122e9640"
+        ),
+        vec![
+            "default".to_owned(),
+            "conveyor".to_owned(),
+            "8ab28c8e-6fe6-49e4-905a-164c122e9640".to_owned(),
+        ]
+    );
+    assert_eq!(
+        coding::tenant_github::parse_bootstrap_tenants("bad/tenant,ok,ok"),
+        vec!["ok".to_owned()]
+    );
+    assert_eq!(
+        coding::tenant_github::parse_bootstrap_tenants("bad/tenant"),
+        default
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: linear fixture + row assertions.
+async fn bootstrap_materialises_configured_tenants() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u26-multi");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.source_repos = vec!["tenant-a/private".to_owned()];
+    state.output_repos = vec!["tenant-a/private".to_owned()];
+    state.create_orgs = vec!["tenant-a".to_owned()];
+
+    let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
+    let tenants = vec!["default".to_owned(), TENANT_A.to_owned()];
+    assert_eq!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &tenants)
+            .await
+            .expect("bootstrap configured tenants"),
+        tenants
+    );
+    for tenant in &tenants {
+        let row: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT app_id, installation_id, private_key_ref, user_token_ref \
+             FROM tenant_github_apps WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&db.pool)
+        .await
+        .expect("bootstrapped app row");
+        assert_eq!(
+            row,
+            (
+                Some("1111".to_owned()),
+                Some("2222".to_owned()),
+                Some("legacy:".to_owned()),
+                None
+            ),
+            "tenant {tenant}"
+        );
+        let lists: (Vec<String>, Vec<String>, Option<Vec<String>>, Vec<String>) = sqlx::query_as(
+            "SELECT source_repos, output_repos, admin_repos, create_orgs \
+             FROM tenant_github_allowlists WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&db.pool)
+        .await
+        .expect("bootstrapped allowlist row");
+        assert!(lists.0.contains(&"tenant-a/private".to_owned()));
+        assert!(lists.1.contains(&"tenant-a/private".to_owned()));
+        assert!(lists.2.is_none(), "unset admin inherits output");
+        assert!(lists.3.contains(&"tenant-a".to_owned()));
+    }
+    assert!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &tenants)
+            .await
+            .expect("repeat bootstrap")
+            .is_empty(),
+        "a second bootstrap inserts nothing"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn bootstrapped_non_default_tenant_resolves_legacy_credential() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u26-non-default");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.source_repos = vec!["tenant-a/private".to_owned()];
+    state.output_repos = vec!["tenant-a/private".to_owned()];
+    state.create_orgs = vec!["tenant-a".to_owned()];
+
+    let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
+    assert_eq!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &[TENANT_A.to_owned()])
+            .await
+            .expect("bootstrap tenant-a"),
+        vec![TENANT_A.to_owned()]
+    );
+    let default_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM tenant_github_apps WHERE tenant_id = 'default') \
+              + (SELECT count(*) FROM tenant_github_allowlists WHERE tenant_id = 'default')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("default row count");
+    assert_eq!(
+        default_rows, 0,
+        "only the configured tenant is bootstrapped"
+    );
+
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints, vec!["2222".to_owned()]);
+        assert!(inner.requests.iter().any(|(method, path, auth)| {
+            method == "GET"
+                && path == "/repos/tenant-a/private"
+                && auth.as_deref() == Some("Bearer ghs_tenant_installation")
+        }));
+    }
+
+    // The bootstrapped tenant still obeys its allowlist.
+    let before = stub.inner.lock().expect("stub lock").requests.len();
+    let resp = post_json(
+        &state,
+        Some(TENANT_A),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-b/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "github_permission_denied");
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").requests.len(),
+        before,
+        "no GitHub call for an unallowlisted repository"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn unlisted_tenant_fails_closed_and_api_refuses_legacy() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u26-unlisted");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.source_repos = vec!["tenant-a/private".to_owned()];
+    state.output_repos = vec!["tenant-a/private".to_owned()];
+    let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
+    assert_eq!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &[TENANT_A.to_owned()])
+            .await
+            .expect("bootstrap tenant-a"),
+        vec![TENANT_A.to_owned()]
+    );
+
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/github",
+        json!({"op": "repos_get", "repo": "tenant-a/private"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_not_installed"
+    );
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(
+            inner.requests.is_empty(),
+            "no GitHub call: {:?}",
+            inner.requests
+        );
+        assert!(inner.mints.is_empty(), "no token mint: {:?}", inner.mints);
+    }
+
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/github/config/save",
+        json!({
+            "app_id": "2333879",
+            "installation_id": INSTALLATION_ID,
+            "private_key_ref": "legacy:",
+            "state": "active",
+            "source_repos": ["tenant-a/private"],
+            "output_repos": ["tenant-a/private"]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_config_invalid"
+    );
+    let resp = post_json(
+        &state,
+        Some("tenant-ghost"),
+        "/api/github/config/save",
+        json!({"user_token_ref": "legacy:", "state": "active"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_app_config_invalid"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn bootstrap_is_idempotent_and_keeps_saved_rows() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u26-keep");
+    let mut state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    state.source_repos = vec!["tenant-a/private".to_owned()];
+    state.output_repos = vec!["tenant-a/private".to_owned()];
+    let key_path = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    save_tenant_config(
+        &state,
+        TENANT_A,
+        &key_path,
+        "active",
+        &["tenant-a/private"],
+        &["tenant-a/private"],
+    )
+    .await;
+
+    let defaults = coding::tenant_github::bootstrap_defaults_for_state(&state);
+    let tenants = vec!["default".to_owned(), TENANT_A.to_owned()];
+    assert_eq!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &tenants)
+            .await
+            .expect("bootstrap around saved rows"),
+        vec!["default".to_owned()],
+        "a tenant with API-saved rows is never given a legacy row"
+    );
+    let row: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT app_id, installation_id, private_key_ref, user_token_ref \
+         FROM tenant_github_apps WHERE tenant_id = $1",
+    )
+    .bind(TENANT_A)
+    .fetch_one(&db.pool)
+    .await
+    .expect("saved app row");
+    assert_eq!(
+        row,
+        (
+            Some("2333879".to_owned()),
+            Some(INSTALLATION_ID.to_owned()),
+            Some(key_path),
+            None
+        ),
+        "API-saved row is preserved"
+    );
+    let default_ref: Option<String> = sqlx::query_scalar(
+        "SELECT private_key_ref FROM tenant_github_apps WHERE tenant_id = 'default'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("default row");
+    assert_eq!(default_ref.as_deref(), Some("legacy:"));
+    assert!(
+        coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &tenants)
+            .await
+            .expect("repeat bootstrap")
+            .is_empty()
+    );
 
     db.finish().await;
 }
