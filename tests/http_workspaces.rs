@@ -2108,7 +2108,10 @@ async fn job_cancel_with_malformed_id_is_a_400() {
 #[tokio::test]
 async fn job_submit_rejects_invalid_ci_wait_and_hunt_specs() {
     let db = TestDb::new().await;
-    let state = state_for(&db.pool);
+    let mut state = state_for(&db.pool);
+    // A valid ci_wait submit needs the tenant's active installation and its source allowlist.
+    let root = tenant_seed::seed_tenant(&db.pool, TENANT, "1", "2", &["o/r"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     let inline = json!({"kind": "inline", "files": [{"path": "src/a.rs", "text": "fn f() {}\n"}]});
     for (label, body) in [
         (
