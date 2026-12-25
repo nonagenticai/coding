@@ -206,8 +206,10 @@ remote HTTP MCP endpoint instead of the CI stdio adapter. The owner-applied entr
 The 13 groups are `execution`, `analysis`, `security`, `github`, `workspace`, `contracts`,
 `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env`. The
 recommended set `fixed,github,workspace,execution,sessions,dev_env` lists 237 tools (~243 KB,
-~60k tokens): the 52 fixed tools plus the generated `git.*`/`github.gateway.*`/`workspace.*`/
-`job.*`/`session.*`/`dev_env.*` recipes. Without the header the server lists the full 359 tools
+~60k tokens): the 52 fixed tools plus 185 generated tools — 173 `git.*`/`github.gateway.*`/
+`workspace.*`/`job.*`/`session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions
+(`github.pr_*` 5, `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`,
+`webhooks.list`). Without the header the server lists the full 359 tools
 (52 fixed + 307 generated, ~380 KB, ~95k tokens); `fixed` alone is 52. A filtered-out tool is
 neither listed nor callable (`unsupported`); the `coding_action_session_*` /
 `coding_action_dev_env_*` tools need the `sessions` / `dev_env` groups.
@@ -278,8 +280,9 @@ running past the 45 s wait of `run_*`/`job_wait` returns `wait_timed_out: true` 
 A session and a dev container each pin the workspace revision they were opened at. Workspace
 edits made after `open` are **not** in the Pod: `reopen` (or `close` + `open`) reconstructs from
 the current workspace tree (in-memory state is lost and reported), and `sync` goes container →
-workspace only (with `apply: true`). To run edited code, reopen the container/session at the new
-revision or run the gate job (`run_check`/`run_test`) on the workspace.
+workspace only (with `apply: true`). To run edited code, reopen the dev container (`dev_env.reopen`)
+or close and open a new session at the new revision — sessions have no `reopen` action — or run
+the gate job (`run_check`/`run_test`) on the workspace.
 
 ## 5. Claude Code session workflow (MCP.md + this file)
 
@@ -298,10 +301,11 @@ recommended header `fixed,github,workspace,execution,sessions,dev_env`; registra
    verdict comes from the service's own runner Pods, not from a local shell.
 4. **Toolchain / shell** — `dev_env.resolve` → `dev_env.open` → poll `dev_env.status` until
    `running` → `dev_env.exec` (bash) / `dev_env.command_*` / `dev_env.service_*`; or the
-   ephemeral `session.open` → `session.status` → `session.exec` → `session.close`. `sync` /
-   `reopen` move edits between the container and the workspace (pinned revision).
+   ephemeral `session.open` → `session.status` → `session.exec` → `session.close`. `dev_env.sync` /
+   `dev_env.reopen` move edits between the container and the workspace (pinned revision).
 5. **Deliver** — `deliver` (or `job_submit` kind `github_op`) creates the branch and PR from the
-   workspace; set `output.branch` to keep one branch + PR per unit.
+   workspace; pass `branch` (the `github_op` job input uses `output.branch`) to keep one branch
+   + PR per unit.
 6. **CI** — read the PR and checks via `github_call` (`pulls_get`, `pulls_checks`,
    `pulls_commits_list`) or a `ci_wait` job (`job_submit` kind `ci_wait`, then `job_wait`);
    comment/review via `pulls_comment`/`pulls_review`.

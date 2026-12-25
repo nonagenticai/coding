@@ -98,11 +98,13 @@ anything), so a client that only needs the fixed workspace/edit/job tools sets
 `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
 about 9k tokens). The recommended Claude Code set is
 `fixed,github,workspace,execution,sessions,dev_env`: 237 tools (~243 KB, about 60k tokens) —
-the fixed tools plus the generated `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/`session.*`
-and `dev_env.*` recipes (the `git.*` actions live in the `github` group; `job.*` in
-`execution`). Add a group token (`analysis`, `testing`, `contracts`, `security`, `packages`,
-`quality`, `annotations`, `projects`) when a session needs it. A tool outside the filter is
-neither listed nor callable (`unsupported`: `tool "<name>" is not exposed by this server`).
+the 52 fixed tools plus 185 generated tools: 173 `git.*`/`github.gateway.*`/`workspace.*`/
+`job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
+`job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
+(3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
+(`analysis`, `testing`, `contracts`, `security`, `packages`, `quality`, `annotations`,
+`projects`) when a session needs it. A tool outside the filter is neither listed nor callable
+(`unsupported`: `tool "<name>" is not exposed by this server`).
 
 ### Transport
 
@@ -663,8 +665,10 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
 - `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
   `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
   `fixed,github,workspace,execution,sessions,dev_env` — 237 tools (~243 KB, ~60k tokens): the 52
-  fixed tools plus the generated `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/`session.*`
-  and `dev_env.*` recipes. The 13 group tokens are `execution`, `analysis`, `security`,
+  fixed tools plus 185 generated tools — 173 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
+  `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
+  13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
   `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
   the server lists the full 359 tools (~380 KB, ~95k tokens).
