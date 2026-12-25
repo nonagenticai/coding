@@ -3018,3 +3018,59 @@ async fn dev_exec_and_service_limits_are_typed() {
 
     db.finish().await;
 }
+
+// An abandoned `starting` row (its 5 s heartbeat silent past the 120 s stale bound) is reaped as
+// `opening_timeout` by the same sweep the worker runs every tick.
+#[tokio::test]
+async fn dev_container_reap_reaps_abandoned_starting_row() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert!(mock.pod_exists(&pod_name));
+
+    // Simulate an API replica that died mid-start: the row is `starting` and its heartbeat is
+    // older than the 120 s stale bound.
+    sqlx::query(
+        "UPDATE workspace_dev_envs \
+         SET state = 'starting', updated_at = now() - interval '10 minutes' \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .expect("age starting row");
+
+    let reaped = post_json(&state, "/api/dev-envs/reap", json!({})).await;
+    assert_eq!(reaped.status(), StatusCode::OK);
+    let reaped_body = body_json(reaped).await;
+    assert_eq!(reaped_body["reaped"], 1);
+    assert_eq!(reaped_body["verified_absent"], 1);
+    assert_eq!(reaped_body["containers"][0]["previous_state"], "starting");
+    assert_eq!(reaped_body["containers"][0]["state"], "reaped");
+    assert!(
+        !mock.pod_exists(&pod_name),
+        "reaper deleted the abandoned Pod"
+    );
+    let (state_row, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, close_reason FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("reaped row");
+    assert_eq!(state_row, "reaped");
+    assert_eq!(reason.as_deref(), Some("opening_timeout"));
+
+    db.finish().await;
+}
