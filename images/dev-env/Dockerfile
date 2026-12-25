@@ -60,9 +60,11 @@ RUN curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
     && tar -xzf /tmp/buildkit.tar.gz -C /tmp \
     && install -D -m 0755 /tmp/bin/buildkitd /usr/local/bin/buildkitd \
     && install -D -m 0755 /tmp/bin/buildctl /usr/local/bin/buildctl \
-    && rm -rf /tmp/buildkit.tar.gz /tmp/bin \
-    && install -D -m 0755 /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask \
-    && chown root:root /usr/local/libexec/coding-proc-unmask \
+    && rm -rf /tmp/buildkit.tar.gz /tmp/bin
+
+COPY --from=proc-unmask /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask
+
+RUN chown root:root /usr/local/libexec/coding-proc-unmask \
     && chmod 4755 /usr/local/libexec/coding-proc-unmask
 
 # Rootless entrypoints tuned to the kata guest (U32): it has no /dev/net/tun and no ip binary,

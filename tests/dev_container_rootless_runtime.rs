@@ -99,7 +99,7 @@ fn dev_env_image_definitions_are_kata_compatible() {
     assert!(dockerfile.contains("FROM ${RUNNER_IMAGE} AS proc-unmask"));
     assert!(dockerfile.contains("images/dev-env/coding-proc-unmask.c"));
     assert!(dockerfile.contains(
-        "install -D -m 0755 /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask"
+        "COPY --from=proc-unmask /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask"
     ));
     assert!(dockerfile.contains("chmod 4755 /usr/local/libexec/coding-proc-unmask"));
     assert!(
