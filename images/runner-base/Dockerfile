@@ -68,9 +68,12 @@ RUN apt-get update \
         build-essential ca-certificates cmake curl perl pkg-config \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+# llvm-tools-preview: cargo-llvm-cov's coverage driver. rustfmt + clippy: the components
+# rust-toolchain.toml names -- the thin runner's compile in /src would pull them through that
+# file, so the base installs them explicitly and is complete on its own.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
-    && rustup component add llvm-tools-preview --toolchain "${RUST_TOOLCHAIN}" \
+    && rustup component add llvm-tools-preview rustfmt clippy --toolchain "${RUST_TOOLCHAIN}" \
     && rustc --version
 
 # sqlx-cli: the migration runner the `command` allowlist names. Installed here so the runtime
