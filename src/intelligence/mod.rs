@@ -215,6 +215,17 @@ pub struct Scope {
     pub languages: Vec<String>,
 }
 
+/// Result of selecting workspace files for an intelligence request, with cap truth.
+#[derive(Debug, Clone)]
+pub struct ScopeSelection<'a> {
+    /// The selected files, keyed by workspace-relative path.
+    pub files: BTreeMap<&'a str, &'a str>,
+    /// True when a file-count or byte cap excluded at least one eligible file.
+    pub truncated: bool,
+    /// Why the selection was truncated, when it was.
+    pub reason: Option<String>,
+}
+
 impl Scope {
     /// Read `tree` into a filtered, size-bounded set of UTF-8 text files.
     ///
@@ -222,6 +233,16 @@ impl Scope {
     ///
     /// A message when a glob or prefix is invalid.
     pub fn select<'a>(&self, tree: &'a Tree) -> Result<BTreeMap<&'a str, &'a str>, String> {
+        Ok(self.select_reported(tree)?.files)
+    }
+
+    /// Read `tree` like [`Scope::select`], and report whether the file or byte cap excluded
+    /// at least one eligible file.
+    ///
+    /// # Errors
+    ///
+    /// A message when a glob or prefix is invalid.
+    pub fn select_reported<'a>(&self, tree: &'a Tree) -> Result<ScopeSelection<'a>, String> {
         let filter = PathFilter::new(self.path_prefix.as_deref(), &self.include, &self.exclude)
             .map_err(|error| error.to_string())?;
         let wanted: BTreeSet<String> = self
@@ -232,10 +253,9 @@ impl Scope {
             .collect();
         let mut selected = BTreeMap::new();
         let mut total_bytes: u64 = 0;
+        let mut files_truncated = false;
+        let mut bytes_truncated = false;
         for (path, file) in tree {
-            if selected.len() >= MAX_INTELLIGENCE_FILES {
-                break;
-            }
             if file.symlink || !filter.matches(path) {
                 continue;
             }
@@ -248,17 +268,44 @@ impl Scope {
             if !wanted.is_empty() && !language_matches(path, &wanted) {
                 continue;
             }
-            let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
-            if selected.is_empty() && bytes > MAX_INTELLIGENCE_BYTES {
-                continue;
+            if selected.len() >= MAX_INTELLIGENCE_FILES {
+                files_truncated = true;
+                break;
             }
+            let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
             if total_bytes.saturating_add(bytes) > MAX_INTELLIGENCE_BYTES {
+                bytes_truncated = true;
                 continue;
             }
             total_bytes = total_bytes.saturating_add(bytes);
             selected.insert(path.as_str(), text);
         }
-        Ok(selected)
+        let (truncated, reason) = match (files_truncated, bytes_truncated) {
+            (false, false) => (false, None),
+            (true, false) => (
+                true,
+                Some(format!(
+                    "workspace selection was truncated at the {MAX_INTELLIGENCE_FILES}-file cap; some files were not read"
+                )),
+            ),
+            (false, true) => (
+                true,
+                Some(format!(
+                    "workspace selection was truncated at the {MAX_INTELLIGENCE_BYTES}-byte cap; some files were not read"
+                )),
+            ),
+            (true, true) => (
+                true,
+                Some(format!(
+                    "workspace selection was truncated at the {MAX_INTELLIGENCE_FILES}-file and {MAX_INTELLIGENCE_BYTES}-byte caps; some files were not read"
+                )),
+            ),
+        };
+        Ok(ScopeSelection {
+            files: selected,
+            truncated,
+            reason,
+        })
     }
 }
 

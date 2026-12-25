@@ -87,13 +87,22 @@ pub enum SnippetMode {
 /// One tri-state check reported in a snippet response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnippetCheck {
-    /// Stable check id (`syntax`, `import_binding`).
+    /// Stable check id (`syntax`, `import_binding`, `references`, `symbol_diff`,
+    /// `breaking_call_sites`).
     pub id: String,
     /// `computed`, `unverified` or `not_computed`.
     pub status: String,
     /// Why a check abstained or was not computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Whether a workspace-index or issue cap truncated what this check reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde skip_serializing_if takes &bool
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One validation issue: a tree-sitter syntax problem or a check-level finding.
@@ -542,6 +551,7 @@ fn apply_snippet_checks(
             id: "syntax".to_owned(),
             status: "computed".to_owned(),
             reason: None,
+            truncated: false,
         });
     } else {
         let reason = match report.status.as_str() {
@@ -554,6 +564,7 @@ fn apply_snippet_checks(
             id: "syntax".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason),
+            truncated: false,
         });
     }
     let python = snippet_binding::is_python_language(language)
@@ -568,6 +579,7 @@ fn apply_snippet_checks(
             id: "import_binding".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason),
+            truncated: false,
         });
     } else {
         report.execution = Some(ExecutionStatus {
@@ -595,6 +607,7 @@ fn apply_snippet_checks(
                 id: "import_binding".to_owned(),
                 status: "not_computed".to_owned(),
                 reason: Some(reason),
+                truncated: false,
             });
         } else if report.status == "valid" {
             let analysis = snippet_binding::analyze_python_imports(code, tree, path);
@@ -644,12 +657,14 @@ fn apply_snippet_checks(
                             .not_computed_reason
                             .clone()
                             .or_else(|| Some("some imports could not be checked".to_owned())),
+                        truncated: false,
                     }
                 } else {
                     SnippetCheck {
                         id: "import_binding".to_owned(),
                         status: "computed".to_owned(),
                         reason: None,
+                        truncated: false,
                     }
                 }
             } else {
@@ -657,6 +672,7 @@ fn apply_snippet_checks(
                     id: "import_binding".to_owned(),
                     status: "not_computed".to_owned(),
                     reason: analysis.not_computed_reason.clone(),
+                    truncated: false,
                 }
             };
             report.checks.push(import_check);
@@ -670,6 +686,7 @@ fn apply_snippet_checks(
                 id: "import_binding".to_owned(),
                 status: "not_computed".to_owned(),
                 reason: Some(reason),
+                truncated: false,
             });
         }
     }
@@ -694,11 +711,13 @@ fn apply_file_checks(
             id: "symbol_diff".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason.clone()),
+            truncated: false,
         });
         report.checks.push(SnippetCheck {
             id: "breaking_call_sites".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason),
+            truncated: false,
         });
         return;
     };
@@ -711,15 +730,34 @@ fn apply_file_checks(
             id: "symbol_diff".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason.clone()),
+            truncated: false,
         });
         report.checks.push(SnippetCheck {
             id: "breaking_call_sites".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason),
+            truncated: false,
         });
         return;
     }
-    let outcome = super::snippet_file::check_file_mode(language, code, tree, path);
+    let outcome = match super::snippet_file::check_file_mode(language, code, tree, path) {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            report.checks.push(SnippetCheck {
+                id: "symbol_diff".to_owned(),
+                status: "unverified".to_owned(),
+                reason: Some(reason.clone()),
+                truncated: false,
+            });
+            report.checks.push(SnippetCheck {
+                id: "breaking_call_sites".to_owned(),
+                status: "unverified".to_owned(),
+                reason: Some(reason),
+                truncated: false,
+            });
+            return;
+        }
+    };
     report.symbol_diff = Some(outcome.symbol_diff);
     report.test_execution = Some(outcome.test_execution);
     report.issues.extend(outcome.issues);
@@ -727,15 +765,20 @@ fn apply_file_checks(
         report.truncated = true;
         report.issues_truncated = true;
     }
+    if outcome.breaking_truncated {
+        report.truncated = true;
+    }
     report.checks.push(SnippetCheck {
         id: "symbol_diff".to_owned(),
         status: outcome.symbol_diff_status,
         reason: outcome.symbol_diff_reason,
+        truncated: false,
     });
     report.checks.push(SnippetCheck {
         id: "breaking_call_sites".to_owned(),
         status: outcome.breaking_status,
         reason: outcome.breaking_reason,
+        truncated: outcome.breaking_truncated || outcome.truncated,
     });
 }
 
@@ -757,6 +800,7 @@ fn apply_reference_check(
             id: "references".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(format!("no reference resolver for {canonical}")),
+            truncated: false,
         });
         return;
     }
@@ -774,6 +818,7 @@ fn apply_reference_check(
             id: "references".to_owned(),
             status: "not_computed".to_owned(),
             reason: Some(reason.to_owned()),
+            truncated: false,
         });
         return;
     }
@@ -785,6 +830,7 @@ fn apply_reference_check(
             reason: Some(format!(
                 "syntax status {status} was not recognised; references were not checked"
             )),
+            truncated: false,
         });
         return;
     }
@@ -793,6 +839,7 @@ fn apply_reference_check(
             id: "references".to_owned(),
             status: "unverified".to_owned(),
             reason: Some("no workspace supplied; workspace references were not checked".to_owned()),
+            truncated: false,
         });
         return;
     };
@@ -802,10 +849,14 @@ fn apply_reference_check(
         report.truncated = true;
         report.issues_truncated = true;
     }
+    if outcome.index_truncated {
+        report.truncated = true;
+    }
     report.checks.push(SnippetCheck {
         id: "references".to_owned(),
         status: outcome.status,
         reason: outcome.reason,
+        truncated: outcome.truncated || outcome.index_truncated,
     });
 }
 

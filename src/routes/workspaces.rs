@@ -1515,6 +1515,7 @@ pub async fn workspace_delete(
                     &state,
                     tenant.as_str(),
                     &req.id,
+                    "workspace_deleted",
                 )
                 .await;
                 if workspace_store::delete(&state.pool, tenant.as_str(), &req.id).await? {
@@ -1617,6 +1618,16 @@ pub async fn workspace_restore(
                     paths,
                 )
                 .await?;
+                // A restore rebinds the workspace tree to an older revision; any active dev
+                // container holds a checkout of the discarded tree, so tear it down and verify
+                // the Pod is gone.
+                crate::dev_container::runtime::teardown_for_workspace(
+                    &state,
+                    tenant.as_str(),
+                    &req.id,
+                    "workspace_restored",
+                )
+                .await;
                 serde_json::to_value(RestoreWorkspaceResponse {
                     id: req.id.clone(),
                     revision: outcome.revision,

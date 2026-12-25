@@ -1500,6 +1500,75 @@ fn truncate_line(line: &str, limit: usize) -> String {
     format!("{}…", &line[..cut])
 }
 
+/// The most lines a Python definition header (multi-line signature) is scanned for.
+const MAX_SIGNATURE_HEADER_LINES: usize = 200;
+
+/// The Python definition header of the symbol starting at `start_line`, through the
+/// terminating `:` at bracket depth zero, and its inclusive 1-based end line.
+///
+/// Comments after `#`, quotes and nested brackets are respected so a colon in an annotation,
+/// default value or slice does not end the header early.
+#[must_use]
+pub fn python_signature_header(lines: &[&str], start_line: u32) -> Option<(String, u32)> {
+    let start = usize::try_from(start_line).ok()?.checked_sub(1)?;
+    let mut header = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (offset, line) in lines
+        .iter()
+        .skip(start)
+        .enumerate()
+        .take(MAX_SIGNATURE_HEADER_LINES)
+    {
+        let mut ended = false;
+        for ch in line.chars() {
+            if let Some(active) = quote {
+                header.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == active {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '#' {
+                break;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                header.push(ch);
+                continue;
+            }
+            if depth == 0 && ch == ':' {
+                header.push(ch);
+                ended = true;
+                break;
+            }
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            header.push(ch);
+        }
+        if ended {
+            let end_line = start_line.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+            return Some((header, end_line));
+        }
+        header.push('\n');
+    }
+    None
+}
+
+/// The inclusive 1-based end line of the Python definition header starting at `start_line`.
+#[must_use]
+pub fn python_signature_end_line(lines: &[&str], start_line: u32) -> Option<u32> {
+    python_signature_header(lines, start_line).map(|(_, end_line)| end_line)
+}
+
 /// Parsed parameter and return tokens of a Python function or class signature line.
 ///
 /// Compared by the snippet file-mode symbol diff so signature changes past the 200-byte
@@ -1514,11 +1583,16 @@ pub struct SignatureTokens {
     pub returns: Option<String>,
 }
 
-/// Extract parameter and return tokens from the full first line of a Python `def` or `class`
-/// definition; `None` when the line is not a comparable single-line signature.
+/// Extract parameter and return tokens from a Python `def` or `class` definition header
+/// (single-line or multi-line); `None` when the header is not comparable.
 #[must_use]
 pub fn signature_tokens(first_line: &str) -> Option<SignatureTokens> {
-    let line = strip_python_comment(first_line).trim();
+    let cleaned = first_line
+        .lines()
+        .map(strip_python_comment)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = cleaned.trim();
     if let Some(rest) = line.strip_prefix("class ") {
         return class_signature_tokens(rest);
     }
@@ -1526,6 +1600,14 @@ pub fn signature_tokens(first_line: &str) -> Option<SignatureTokens> {
         .strip_prefix("async def ")
         .or_else(|| line.strip_prefix("def "))?;
     function_signature_tokens(rest)
+}
+
+/// Extract parameter and return tokens from the full Python `def` or `class` header starting
+/// at `start_line`, including multi-line signatures.
+#[must_use]
+pub fn signature_tokens_from_lines(lines: &[&str], start_line: u32) -> Option<SignatureTokens> {
+    let (header, _) = python_signature_header(lines, start_line)?;
+    signature_tokens(&header)
 }
 
 fn class_signature_tokens(rest: &str) -> Option<SignatureTokens> {
