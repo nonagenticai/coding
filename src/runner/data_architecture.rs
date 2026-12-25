@@ -1077,7 +1077,6 @@ pub(crate) async fn analyze(
     })
 }
 
-#[allow(clippy::too_many_lines)] // reason: one ordered git base comparison.
 #[allow(clippy::too_many_lines)] // reason: snapshot comparison plus the git-ref fallback.
 fn compare_with_base(
     base_dir: Option<&Path>,

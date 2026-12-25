@@ -1019,7 +1019,8 @@ fn clean_source(lang: DesignLang, text: &str) -> CleanSource {
 }
 
 fn blank(chars: &mut [char], start: usize, end: usize) {
-    for ch in chars.iter_mut().take(end.min(chars.len())).skip(start) {
+    let limit = end.min(chars.len());
+    for ch in chars.iter_mut().take(limit).skip(start) {
         if *ch != '\n' {
             *ch = ' ';
         }

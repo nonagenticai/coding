@@ -1744,13 +1744,13 @@ fn docs_sync_from_base(
         let Some(lang) = doc_lang(&symbol.path) else {
             continue;
         };
-        let base_analysis = base_analyses.entry(symbol.path.clone()).or_insert_with(|| {
+        let base_file_analysis = base_analyses.entry(symbol.path.clone()).or_insert_with(|| {
             let file = base_tree.get(&symbol.path)?;
             let text = std::str::from_utf8(&file.data).ok()?;
             Some(analyze_file_symbols(&symbol.path, lang, text))
         });
         let current_span = span_text(tree, &symbol.path, symbol.start_line, symbol.end_line);
-        let base_symbol = base_analysis.as_ref().and_then(|analysis| {
+        let base_symbol = base_file_analysis.as_ref().and_then(|analysis| {
             analysis
                 .public_symbols
                 .iter()
