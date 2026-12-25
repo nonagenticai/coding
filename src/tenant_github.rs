@@ -970,8 +970,7 @@ pub fn repo_from_input(input: &serde_json::Value) -> String {
         .and_then(|sources| {
             sources
                 .iter()
-                .filter_map(|entry| entry.get("source").and_then(url_repo))
-                .next()
+                .find_map(|entry| entry.get("source").and_then(url_repo))
         })
     {
         return repo;
@@ -1061,11 +1060,10 @@ pub async fn precheck_job_input<'a>(
     }
     if matches!(kind, JobKind::RepoTree | JobKind::RepoFile)
         && let Some(read) = input.read.as_ref()
+        && let Err(error) = resolved.require_source_repo(&read.repo)
     {
-        if let Err(error) = resolved.require_source_repo(&read.repo) {
-            audit_denial(pool, tenant, "job_create", &read.repo, &error).await;
-            return Err(error);
-        }
+        audit_denial(pool, tenant, "job_create", &read.repo, &error).await;
+        return Err(error);
     }
     for repo in &github_source {
         if let Err(error) = resolved.require_source_repo(repo) {

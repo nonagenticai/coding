@@ -908,6 +908,7 @@ fn parse_allowlist(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn allowlist_from(raw: &str) -> Result<Vec<String>, JobError> {
     let repos = parse_allowlist(raw);
     if repos.is_empty() {

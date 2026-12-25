@@ -915,13 +915,9 @@ fn valid_tenant_key_component(tenant: &str) -> bool {
 /// Hex-encodes the tenant id, so the derivation is injective: distinct tenant ids, including
 /// case variants such as `acme` and `Acme`, map to distinct variable names. An `env:`
 /// reference can never probe another tenant's or the deployment's environment.
+#[cfg(test)]
 fn tenant_key_env_name(tenant: &str) -> String {
     tenant_secret_env_name("CODING_TENANT_GITHUB_KEY_", tenant)
-}
-
-/// The single environment variable a tenant's user-token reference may read.
-fn tenant_token_env_name(tenant: &str) -> String {
-    tenant_secret_env_name("CODING_TENANT_GITHUB_TOKEN_", tenant)
 }
 
 /// Hex-encode the tenant id into a per-tenant environment variable name, so the derivation is

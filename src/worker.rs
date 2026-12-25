@@ -146,6 +146,7 @@ const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// The pool rides along for one reason: a cancel must delete the running Pod while the job
 /// runs, not after it finishes. The identity for that check is the claim's own fencing token,
 /// never the process `worker_id`: a stale slot must not read the cancel flag of a re-lease.
+#[allow(clippy::too_many_lines)] // reason: one linear tenant-resolve and kind-dispatch table.
 pub fn sandbox_executor(
     sandbox: Sandbox,
     pool: PgPool,
