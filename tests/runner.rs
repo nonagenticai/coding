@@ -1385,7 +1385,7 @@ fn tools_with(
         tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("images/runner/betterleaks-fleet.toml")
+                .join("images/runner-base/betterleaks-fleet.toml")
                 .to_string_lossy()
                 .into_owned()
                 .into_boxed_str(),
@@ -2361,7 +2361,7 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("images/runner/betterleaks-fleet.toml")
+                .join("images/runner-base/betterleaks-fleet.toml")
                 .to_string_lossy()
                 .into_owned()
                 .into_boxed_str(),

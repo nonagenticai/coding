@@ -1,0 +1,202 @@
+# The runner toolchain base image: postgres:19 + every OS dependency, language toolchain and
+# scanner the job Pod needs, WITHOUT the `coding-runner` binary.
+#
+# `images/runner/Dockerfile` (thin per-merge runner) and `images/dev-env/Dockerfile` both build
+# `FROM ${RUNNER_BASE_IMAGE}` with the base digest pinned in their `ARG RUNNER_BASE_IMAGE`
+# defaults. This workflow rebuilds the base only when `images/runner-base/**`,
+# `rust-toolchain.toml` or this workflow changes; an ordinary src/** merge rebuilds only the
+# thin runner image (`runner-image.yml`), so a kata node that already has the base pulls just
+# the ~10.8 MB coding-runner layer instead of the whole ~1.8 GB image.
+#
+# ⛔ Why this is its own workflow and not a job in `ci-public.yml`:
+#   1. The base is several GB and needs the full toolchain build; an ordinary PR must not pay
+#      for it. It triggers only on `images/runner-base/**`, `rust-toolchain.toml` and this
+#      workflow.
+#   2. Like `runner-image.yml`, the build runs on GitHub-hosted `ubuntu-latest`: the workflow
+#      pushes to ghcr.io on main and prints the manifest digest the Dockerfiles pin.
+#
+# The digest is pinned in the repo (`ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:…`
+# in images/runner/Dockerfile and images/dev-env/Dockerfile), never by tag. On main the
+# `pin check` step compares the pushed manifest digest with both pins: a base rebuild whose
+# digest is not bumped in both Dockerfiles fails the run with the exact lines to change.
+name: runner base image
+
+on:
+  pull_request:
+    paths:
+      - "images/runner-base/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/runner-base-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "images/runner-base/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/runner-base-image.yml"
+  workflow_dispatch: {}
+
+# A PR build must never cancel the main build that publishes the digest.
+concurrency:
+  group: runner-base-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMG: coding-runner-base:ci
+      REF: ghcr.io/${{ github.repository }}-runner-base
+    steps:
+      - uses: actions/checkout@v7
+
+      # The base carries the Rust toolchain plus the language toolchains; these preinstalled
+      # toolchains on the runner are never used by this job.
+      - name: free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: log in to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # ⛔ Built on every matching run, pushed only from main. Gating the build on the push
+      #   condition is how a Dockerfile stops being compiled at all until release day.
+      # `cache-from`/`cache-to` use a registry cache so unchanged toolchain stages are cache
+      # hits; `cache-to` writes only from main (a PR's token is read-only).
+      - name: build
+        env:
+          PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          args=(
+            --file images/runner-base/Dockerfile
+            --tag "$IMG"
+            --cache-from "type=registry,ref=$REF:buildcache"
+            --load
+            .
+          )
+          if [ "$PUSH_MAIN" = "true" ]; then
+            args=(--cache-to "type=registry,ref=$REF:buildcache,mode=max" "${args[@]}")
+          fi
+          docker buildx build "${args[@]}"
+
+      # The base has no ENTRYPOINT of its own, so smoke it through bash: every toolchain the
+      # runner image relies on must answer --version, and the coding-runner binary must be absent.
+      - name: smoke
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash "$IMG" -c '
+            set -euo pipefail
+            /opt/cargo/bin/rustc --version
+            /opt/cargo/bin/cargo --version
+            /opt/cargo/bin/cargo fmt --version
+            /opt/cargo/bin/cargo clippy --version
+            /opt/cargo/bin/cargo llvm-cov --version
+            node --version
+            npm --version
+            pnpm --version
+            eslint --version
+            prettier --version
+            tsc --version
+            bun --version
+            go version
+            test -x /usr/local/go/bin/gofmt
+            java -version
+            mvn --version
+            gradle --version
+            google-java-format --version
+            dotnet --version
+            cmake --version
+            ctest --version
+            clang-format --version
+            uv --version
+            python --version
+            pytest --version
+            gcovr --version
+            ruff --version
+            sqlx --version
+            initdb --version
+            pg_ctl --version
+            redis-server --version
+            sccache --version
+            cargo-nextest --version
+            betterleaks --version
+            cargo-audit --version
+            cargo-deny --version
+            trivy --version
+            syft --version
+            grype --version
+            test -f /opt/betterleaks/fleet.toml
+            test -d /opt/semgrep-rules/typescript
+            test -f /usr/share/postgresql/19/postgres.bki
+            test ! -e /usr/local/bin/coding-runner
+          '
+
+      - name: push to ghcr.io (main only)
+        id: push
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          sha="sha-${GITHUB_SHA::7}"
+          run="$(printf 'main-%06d' "${{ github.run_number }}")"
+          for tag in "$sha" "$run" latest; do
+            docker tag "$IMG" "$REF:$tag"
+            docker push "$REF:$tag"
+          done
+          # The digest the Dockerfiles must pin. RepoDigests is what the registry served,
+          # not a locally computed hash.
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$REF:$sha")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### runner base image pushed"
+            echo ""
+            echo "- \`$REF:$sha\`"
+            echo "- \`$REF:$run\`"
+            echo "- \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The same-digest test in tests/runner_image_split.rs proves runner == dev-env; this step
+      # proves the pin is the NEWEST base. A base rebuild whose digest is not bumped in both
+      # Dockerfiles fails here with the exact lines to change.
+      - name: pin check (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        env:
+          PUSHED: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ github.repository }}-runner-base@${PUSHED#*@}"
+          stale=0
+          for file in images/runner/Dockerfile images/dev-env/Dockerfile; do
+            have="$(sed -n 's/^ARG RUNNER_BASE_IMAGE=//p' "$file" | head -n1)"
+            if [ "$have" != "$ref" ]; then
+              echo "::error file=$file::ARG RUNNER_BASE_IMAGE does not pin the pushed base digest"
+              echo "$file: ARG RUNNER_BASE_IMAGE=${have:-<missing>}"
+              stale=1
+            fi
+          done
+          if [ "$stale" -ne 0 ]; then
+            {
+              echo "### stale runner base pin"
+              echo ""
+              echo "The base was rebuilt and pushed; bump BOTH Dockerfiles to:"
+              echo ""
+              echo '```'
+              echo "ARG RUNNER_BASE_IMAGE=$ref"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "bump both Dockerfiles to: ARG RUNNER_BASE_IMAGE=$ref" >&2
+            exit 1
+          fi
+          echo "both Dockerfiles pin $ref"

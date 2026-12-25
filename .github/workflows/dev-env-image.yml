@@ -1,10 +1,11 @@
-# The dev-env image: the runner image's toolchains plus rootless Docker/buildkit, `docker
+# The dev-env image: the runner toolchain base image plus rootless Docker/buildkit, `docker
 # compose` and the PostgreSQL 19 / Redis binaries the dev-container built-in services start.
 #
 # ⛔ Why this is its own workflow and not a job in `ci-public.yml`:
-#   1. It builds from the digest-pinned runner image and is several GB; an ordinary PR must not
-#      pay for it. It triggers only on changes under `images/dev-env/**` or this workflow, so a
-#      change to the runner image alone does not rebuild it (bump RUNNER_IMAGE when rotating).
+#   1. It builds from the digest-pinned runner base image and is several GB; an ordinary PR
+#      must not pay for it. It triggers only on changes under `images/dev-env/**` or this
+#      workflow, so a change to the runner image alone does not rebuild it (bump
+#      RUNNER_BASE_IMAGE in both Dockerfiles when the base rotates).
 #   2. Like `runner-image.yml`, the build runs on GitHub-hosted `ubuntu-latest`: the workflow
 #      pushes to ghcr.io on main and prints the digest the deployment pins in
 #      `CODING_DEV_ENV_IMAGE`.

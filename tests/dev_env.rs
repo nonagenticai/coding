@@ -3742,33 +3742,39 @@ fn repo_file(relative: &str) -> String {
 #[test]
 fn real_dev_image_tooling() {
     let dockerfile = repo_file("images/dev-env/Dockerfile");
-    let runner_line = dockerfile
+    let base_line = dockerfile
         .lines()
         .find(|line| {
-            line.trim_start()
-                .starts_with("ARG RUNNER_IMAGE=ghcr.io/nonagenticai/coding-runner@sha256:")
+            line.trim_start().starts_with(
+                "ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:",
+            )
         })
         .expect("dev-env Dockerfile pins the runner base image by digest");
-    let digest = runner_line
+    let digest = base_line
         .rsplit("sha256:")
         .next()
-        .expect("runner image digest")
+        .expect("runner base image digest")
         .trim();
     assert_eq!(
         digest.len(),
         64,
-        "runner digest is sha256:<64 hex>: {runner_line}"
+        "base digest is sha256:<64 hex>: {base_line}"
     );
     assert!(
         digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "{runner_line}"
+        "{base_line}"
     );
-    assert!(dockerfile.contains("FROM ${RUNNER_IMAGE}"));
+    assert!(dockerfile.contains("FROM ${RUNNER_BASE_IMAGE}"));
+    assert!(
+        !dockerfile.contains("/usr/local/bin/coding-runner"),
+        "the dev-env image carries no coding-runner binary"
+    );
 
-    // Base runner image carries PostgreSQL 19 and Redis.
-    let runner_dockerfile = repo_file("images/runner/Dockerfile");
-    assert!(runner_dockerfile.contains("FROM postgres:19"));
-    assert!(runner_dockerfile.contains("redis-server"));
+    // The runner toolchain base image carries PostgreSQL 19 and Redis; the thin runner image
+    // only adds the coding-runner binary on top of that base.
+    let base_dockerfile = repo_file("images/runner-base/Dockerfile");
+    assert!(base_dockerfile.contains("FROM postgres:19@sha256:"));
+    assert!(base_dockerfile.contains("redis-server"));
 
     // Rootless Docker, buildx, compose plugin and BuildKit are installed and on PATH.
     for package in [
