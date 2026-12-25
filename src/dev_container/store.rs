@@ -319,7 +319,7 @@ pub async fn mark_running(pool: &PgPool, tenant: &str, id: &str) -> Result<DevEn
                 COALESCE(started_at, now()) + interval '7 days'
             ),
             updated_at = now()
-        WHERE tenant_id = $1 AND id = $2::uuid
+        WHERE tenant_id = $1 AND id = $2::uuid AND state = 'starting'
         ",
     )
     .bind(tenant)
@@ -356,6 +356,30 @@ pub async fn touch(pool: &PgPool, tenant: &str, id: &str) -> Result<DevEnvRow, A
     row_by_id(pool, tenant, id).await
 }
 
+/// Refresh the heartbeat (`updated_at`) of a `starting` row. Returns `true` while the row is
+/// still starting, `false` once it moved on (opened, closed, reaped or failed) — the detached
+/// open completion stops its heartbeat and abandons the start.
+///
+/// # Errors
+///
+/// `dev_env_not_found` (404), `AppError::BadRequest` for a malformed id and
+/// `AppError::Database` on failure.
+pub async fn heartbeat_starting(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppError> {
+    let result = sqlx::query(
+        r"
+        UPDATE workspace_dev_envs
+        SET updated_at = now()
+        WHERE tenant_id = $1 AND id = $2::uuid AND state = 'starting'
+        ",
+    )
+    .bind(tenant)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|error| map_uuid(error, "dev environment", id))?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Mark a container `failed` with an error and optional teardown report.
 ///
 /// # Errors
@@ -379,7 +403,7 @@ pub async fn mark_failed(
             teardown_verified = $5,
             closed_at = COALESCE(closed_at, now()),
             updated_at = now()
-        WHERE tenant_id = $1 AND id = $2::uuid
+        WHERE tenant_id = $1 AND id = $2::uuid AND state IN ('starting', 'running')
         ",
     )
     .bind(tenant)
@@ -488,6 +512,9 @@ pub async fn due_for_reap(
         WHERE ($1::text IS NULL OR tenant_id = $1)
           AND (
               (state IN ('starting', 'running') AND expires_at IS NOT NULL AND expires_at <= now())
+              -- A `starting` row whose 5 s heartbeat has been silent for 120 s is an abandoned
+              -- open (the API replica died mid-start): reap it like a session's `opening` row.
+              OR (state = 'starting' AND updated_at <= now() - interval '120 seconds')
               OR (state IN ('closed', 'reaped', 'failed')
                   AND teardown_verified = false
                   AND pod_name IS NOT NULL)

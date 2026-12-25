@@ -426,6 +426,12 @@ async fn dev_env_caller_definition_used_without_repository_manifest() {
 // @verify=CC-U9-04
 #[tokio::test]
 async fn dev_env_detection_selects_profile_and_refuses_unknown() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    // reason: detection resolves the configured built-in profile image from the process env.
+    unsafe {
+        std::env::set_var("CODING_DEV_ENV_IMAGE", IMAGE_B);
+        std::env::remove_var("CODING_RUNNER_IMAGE");
+    }
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
     let (python_workspace, python_revision) = create_workspace(
@@ -447,9 +453,8 @@ async fn dev_env_detection_selects_profile_and_refuses_unknown() {
     assert_eq!(body["provenance"], "detected");
     assert_eq!(body["profile"], "python");
     assert_eq!(body["toolchains"], json!(["python"]));
-    let digest = body["image_digest"].as_str().expect("detected digest");
-    assert!(digest.starts_with("sha256:"), "{digest}");
-    assert_eq!(digest.len(), 7 + 64, "{digest}");
+    assert_eq!(body["image"], IMAGE_B);
+    assert_eq!(body["image_digest"], DIGEST_B);
     assert_eq!(body["revision"], python_revision);
 
     let (unknown_workspace, _unknown_revision) = create_workspace(
@@ -462,6 +467,29 @@ async fn dev_env_detection_selects_profile_and_refuses_unknown() {
     let unknown_body = body_json(unknown).await;
     assert_eq!(error_code(&unknown_body), "dev_env_not_defined");
     assert_eq!(dev_env_rows(&db.pool, &unknown_workspace).await, 0);
+
+    // Detection without any configured built-in image fails closed instead of naming an image
+    // that does not exist.
+    unsafe {
+        std::env::remove_var("CODING_DEV_ENV_IMAGE");
+    }
+    let (unconfigured_workspace, unconfigured_revision) = create_workspace(
+        &db.pool,
+        &[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("uv.lock", "version = 1\n"),
+        ],
+    )
+    .await;
+    let unconfigured = resolve(
+        &state,
+        json!({"workspace_id": unconfigured_workspace, "revision": unconfigured_revision}),
+    )
+    .await;
+    assert_eq!(unconfigured.status(), StatusCode::BAD_REQUEST);
+    let unconfigured_body = body_json(unconfigured).await;
+    assert_eq!(error_code(&unconfigured_body), "dev_env_not_defined");
+    assert_eq!(dev_env_rows(&db.pool, &unconfigured_workspace).await, 0);
 
     db.finish().await;
 }
@@ -758,6 +786,23 @@ async fn workspace_revision(state: &AppState, workspace_id: &str) -> i64 {
         .expect("workspace revision")
 }
 
+/// Poll `dev-env status` until the detached open completes (or fails), returning the view.
+async fn wait_container_running(state: &AppState, id: &str) -> Value {
+    for _ in 0..1000 {
+        let resp = post_json(state, "/api/dev-envs/status", json!({"id": id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["state"].as_str() {
+            Some("running") => return body,
+            Some("starting") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            other => panic!("dev container did not open: state {other:?} {body}"),
+        }
+    }
+    panic!("dev container did not open in time");
+}
+
+/// Open the workspace's dev container and wait for the asynchronous start to finish. A reused
+/// running container answers `running` at once; a fresh start answers `starting` and is polled.
 async fn open_container(state: &AppState, workspace_id: &str) -> Value {
     let response = post_json(
         state,
@@ -768,7 +813,16 @@ async fn open_container(state: &AppState, workspace_id: &str) -> Value {
     let status = response.status();
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    body
+    if body["state"] == "running" {
+        return body;
+    }
+    assert_eq!(body["state"], "starting", "{body}");
+    let id = body["id"].as_str().expect("dev env id").to_owned();
+    let mut view = wait_container_running(state, &id).await;
+    view["reconstructed"] = body["reconstructed"].clone();
+    view["in_memory_state_lost"] = body["in_memory_state_lost"].clone();
+    view["reused"] = body["reused"].clone();
+    view
 }
 
 fn tar_base64(files: &[(&str, &str)]) -> String {
@@ -1038,9 +1092,11 @@ async fn dev_container_close_delete_and_reap_teardown() {
     .await;
     assert_eq!(reopened.status(), StatusCode::OK);
     let reopened_body = body_json(reopened).await;
-    assert_eq!(reopened_body["state"], "running");
+    assert_eq!(reopened_body["state"], "starting");
     assert_eq!(reopened_body["reconstructed"], true);
     assert_eq!(reopened_body["in_memory_state_lost"], true);
+    let reopened_body = wait_container_running(&state, id.as_str()).await;
+    assert_eq!(reopened_body["state"], "running");
     assert_eq!(mock.manifests().len(), 3);
     assert!(mock.pod_exists(&pod_name));
 
@@ -1530,12 +1586,18 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(container["workingDir"], "/workspace");
     assert_eq!(container["command"][0], "/bin/sh");
     assert_eq!(container["command"][1], "-c");
+    let keepalive = container["command"][2].as_str().expect("keepalive script");
     assert!(
-        container["command"][2]
-            .as_str()
-            .expect("keepalive script")
-            .contains("dockerd-rootless.sh"),
+        keepalive.contains("dockerd-rootless.sh"),
         "rootless Docker init is present"
+    );
+    assert!(
+        keepalive.contains("export PATH=%s"),
+        "login shells re-export the image toolchain PATH"
+    );
+    assert!(
+        keepalive.contains("[safe]") && keepalive.contains("directory = /workspace"),
+        "git trusts the root-owned /workspace mount"
     );
     let security = &container["securityContext"];
     assert_eq!(security["runAsNonRoot"], true);
@@ -2953,6 +3015,62 @@ async fn dev_exec_and_service_limits_are_typed() {
         0,
         "no process was started for a refused request"
     );
+
+    db.finish().await;
+}
+
+// An abandoned `starting` row (its 5 s heartbeat silent past the 120 s stale bound) is reaped as
+// `opening_timeout` by the same sweep the worker runs every tick.
+#[tokio::test]
+async fn dev_container_reap_reaps_abandoned_starting_row() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert!(mock.pod_exists(&pod_name));
+
+    // Simulate an API replica that died mid-start: the row is `starting` and its heartbeat is
+    // older than the 120 s stale bound.
+    sqlx::query(
+        "UPDATE workspace_dev_envs \
+         SET state = 'starting', updated_at = now() - interval '10 minutes' \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .expect("age starting row");
+
+    let reaped = post_json(&state, "/api/dev-envs/reap", json!({})).await;
+    assert_eq!(reaped.status(), StatusCode::OK);
+    let reaped_body = body_json(reaped).await;
+    assert_eq!(reaped_body["reaped"], 1);
+    assert_eq!(reaped_body["verified_absent"], 1);
+    assert_eq!(reaped_body["containers"][0]["previous_state"], "starting");
+    assert_eq!(reaped_body["containers"][0]["state"], "reaped");
+    assert!(
+        !mock.pod_exists(&pod_name),
+        "reaper deleted the abandoned Pod"
+    );
+    let (state_row, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, close_reason FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("reaped row");
+    assert_eq!(state_row, "reaped");
+    assert_eq!(reason.as_deref(), Some("opening_timeout"));
 
     db.finish().await;
 }

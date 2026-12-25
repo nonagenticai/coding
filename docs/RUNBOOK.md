@@ -27,8 +27,10 @@ built for.
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
-| `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
-| `CODING_RUNNER_IMAGE` | worker | the pinned runner digest |
+| `CODING_RUNS_NAMESPACE` | api, worker | where job, session and dev-container Pods are created (`coding-runs`); the API needs it (with `CODING_RUNNER_IMAGE`, `CODING_KATA_RUNTIME_CLASS` and `CODING_RUNS_PULL_SECRET`) for the session and dev-env routes |
+| `CODING_RUNNER_IMAGE` | api, worker | the pinned runner digest; on the API it is also the built-in dev-env profile image when `CODING_DEV_ENV_IMAGE` is unset |
+| `CODING_DEV_ENV_IMAGE` | api | digest-pinned image ecosystem detection resolves to for a repository with no `.coding/dev-env.json`; unset falls back to `CODING_RUNNER_IMAGE`; with neither set detection answers `dev_env_not_defined` instead of naming an image that does not exist |
+| `CODING_DEV_ENV_REGISTRIES` | api | comma- or space-separated registry allowlist for dev-env images; unset uses `ghcr.io`, `docker.io`, `index.docker.io`, `registry-1.docker.io`, `public.ecr.aws`, `mcr.microsoft.com`, `quay.io` |
 | `CODING_RUNNER_PROFILES` | worker | e.g. `rust,python,js,go,c,java,csharp` (unset means `rust`) |
 | `CODING_RUNNER_MULTI_SOURCE` | worker | `1` enables `input.sources` |
 | `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
