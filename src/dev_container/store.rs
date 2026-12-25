@@ -11,9 +11,9 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres};
 
-use crate::dev_env::DevEnvSpec;
+use crate::dev_env::{DevEnvSpec, ResolvedEnv};
 use crate::error::AppError;
-use crate::routes::dev_containers::{DevBackgroundCommand, DevService};
+use crate::routes::dev_containers::{DevBackgroundCommand, DevService, DevSetupResult};
 use crate::routes::sessions::engine::model::{TeardownReport, format_utc_timestamp};
 
 const DEV_ENV_COLUMNS: &str = r#"
@@ -26,6 +26,9 @@ const DEV_ENV_COLUMNS: &str = r#"
     manifest_path,
     manifest_hash,
     override_reason,
+    definition,
+    setup_state,
+    setup_result,
     image,
     image_digest,
     state,
@@ -65,7 +68,15 @@ pub struct DevEnvRow {
     pub manifest_path: Option<String>,
     pub manifest_hash: Option<String>,
     pub override_reason: Option<String>,
+    /// Caller-supplied definition JSON when provenance is `caller`.
+    pub definition: Option<Value>,
+    /// Setup execution state (`pending`, `completed`, `failed`).
+    pub setup_state: String,
+    /// Recorded setup command outcomes, when a start ran setup.
+    pub setup_result: Option<Value>,
+    /// Effective digest-pinned image; absent while a build is pending/building/failed.
     pub image: Option<String>,
+    /// Effective image digest; absent while a build is pending/building/failed.
     pub image_digest: Option<String>,
     pub state: String,
     pub pod_name: Option<String>,
@@ -148,6 +159,23 @@ impl DevEnvRow {
             let id = &self.id;
             AppError::Unavailable(format!(
                 "dev environment {id} services state is corrupt: {error}"
+            ))
+        })
+    }
+
+    /// Decode the recorded setup command outcomes (empty before the first start).
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unavailable` when the stored setup jsonb does not match the result list.
+    pub fn setup_results(&self) -> Result<Vec<DevSetupResult>, AppError> {
+        let Some(value) = self.setup_result.clone() else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value::<Vec<DevSetupResult>>(value).map_err(|error| {
+            let id = &self.id;
+            AppError::Unavailable(format!(
+                "dev environment {id} setup results are corrupt: {error}"
             ))
         })
     }
@@ -255,12 +283,16 @@ async fn row_by_id(pool: &PgPool, tenant: &str, id: &str) -> Result<DevEnvRow, A
         .ok_or_else(|| dev_env_not_found(id))
 }
 
-/// Record that a container Pod is starting for `revision`.
+/// Record that a container Pod is starting for `revision` and write the resolved spec it runs.
+///
+/// The spec columns and the `starting` transition happen in one statement, after any previous
+/// Pod has been verified absent, so the row spec and the running Pod can never disagree. Setup
+/// state resets to `pending` with no results: a new Pod starts a fresh setup run.
 ///
 /// # Errors
 ///
-/// `dev_env_not_found` (404), `AppError::BadRequest` for a malformed id and
-/// `AppError::Database` on failure.
+/// `dev_env_not_found` (404), `AppError::BadRequest` for a malformed id,
+/// `AppError::Unavailable` for an unserialisable spec and `AppError::Database` on failure.
 pub async fn set_starting(
     pool: &PgPool,
     tenant: &str,
@@ -268,11 +300,26 @@ pub async fn set_starting(
     revision: i64,
     pod_name: &str,
     pod_namespace: &str,
+    resolved: &ResolvedEnv,
 ) -> Result<DevEnvRow, AppError> {
+    let spec_json = resolved.spec_json()?;
+    let resource_profile = resolved.resource_profile_json()?;
     sqlx::query(
         r"
         UPDATE workspace_dev_envs
         SET state = 'starting',
+            revision = $6,
+            spec = $7::jsonb,
+            provenance = $8,
+            manifest_path = $9,
+            manifest_hash = $10,
+            override_reason = $11,
+            definition = $12::jsonb,
+            image = $13,
+            image_digest = $14,
+            resource_profile = $15::jsonb,
+            setup_state = 'pending',
+            setup_result = NULL,
             container_revision = $3,
             synced_revision = $3,
             pod_name = $4,
@@ -296,6 +343,16 @@ pub async fn set_starting(
     .bind(revision)
     .bind(pod_name)
     .bind(pod_namespace)
+    .bind(resolved.revision)
+    .bind(spec_json)
+    .bind(resolved.provenance_str())
+    .bind(resolved.manifest_path.as_deref())
+    .bind(resolved.manifest_hash.as_deref())
+    .bind(resolved.override_reason.as_deref())
+    .bind(resolved.definition.clone())
+    .bind(resolved.spec.image.as_deref())
+    .bind(resolved.spec.image_digest.as_deref())
+    .bind(resource_profile)
     .execute(pool)
     .await
     .map_err(|error| map_uuid(error, "dev environment", id))?;
@@ -380,7 +437,39 @@ pub async fn heartbeat_starting(pool: &PgPool, tenant: &str, id: &str) -> Result
     Ok(result.rows_affected() == 1)
 }
 
-/// Mark a container `failed` with an error and optional teardown report.
+/// Record the successful setup command outcomes for a container that just started.
+///
+/// # Errors
+///
+/// `dev_env_not_found` (404), and serialisation/database failures.
+pub async fn record_setup_completed(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    results: &[DevSetupResult],
+) -> Result<DevEnvRow, AppError> {
+    let value = serde_json::to_value(results).map_err(|error| {
+        AppError::Unavailable(format!("setup results could not be serialised: {error}"))
+    })?;
+    sqlx::query(
+        r"
+        UPDATE workspace_dev_envs
+        SET setup_state = 'completed',
+            setup_result = $3::jsonb,
+            updated_at = now()
+        WHERE tenant_id = $1 AND id = $2::uuid AND state = 'starting'
+        ",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(|error| map_uuid(error, "dev environment", id))?;
+    row_by_id(pool, tenant, id).await
+}
+
+/// Mark a container `failed` with an error, optional teardown report and setup outcomes.
 ///
 /// # Errors
 ///
@@ -392,8 +481,15 @@ pub async fn mark_failed(
     error: &str,
     teardown: Option<&TeardownReport>,
     verified: bool,
+    setup_results: Option<&[DevSetupResult]>,
 ) -> Result<DevEnvRow, AppError> {
     let teardown_value = teardown.map(teardown_json).transpose()?;
+    let setup_value = setup_results
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| {
+            AppError::Unavailable(format!("setup results could not be serialised: {error}"))
+        })?;
     sqlx::query(
         r"
         UPDATE workspace_dev_envs
@@ -401,6 +497,8 @@ pub async fn mark_failed(
             last_error = $3,
             teardown = $4::jsonb,
             teardown_verified = $5,
+            setup_state = CASE WHEN $6::jsonb IS NOT NULL THEN 'failed' ELSE setup_state END,
+            setup_result = COALESCE($6::jsonb, setup_result),
             closed_at = COALESCE(closed_at, now()),
             updated_at = now()
         WHERE tenant_id = $1 AND id = $2::uuid AND state IN ('starting', 'running')
@@ -411,6 +509,7 @@ pub async fn mark_failed(
     .bind(error)
     .bind(teardown_value)
     .bind(verified)
+    .bind(setup_value)
     .execute(pool)
     .await
     .map_err(|error| map_uuid(error, "dev environment", id))?;

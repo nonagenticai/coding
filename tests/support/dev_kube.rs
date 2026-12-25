@@ -422,6 +422,10 @@ struct LocalOutput {
 
 async fn run_local(local: &LocalExec, commands: &[String], stdin: &[u8]) -> LocalOutput {
     let joined = commands.join(" ");
+    // CONTRACT-ONLY: these two short-circuits stand in for the built-in PostgreSQL 19 / Redis
+    // start scripts so the U11 service tests can run without those binaries on the test host.
+    // They prove the DSN/script contract only; the real image definition and CI smoke are
+    // asserted by tests/dev_env.rs::real_dev_image_tooling and `.github/workflows/dev-env-image.yml`.
     if joined.contains("# coding-dev-builtin:postgres") {
         return LocalOutput {
             stdout: b"{\"ok\":true,\"pid\":4242,\"port\":5432,\"version\":\"19\"}\n".to_vec(),

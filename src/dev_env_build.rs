@@ -629,12 +629,55 @@ pub async fn mark_job_succeeded_without_archive(
 ///
 /// Database, job-creation and context-packing failures.
 #[allow(clippy::too_many_lines)] // reason: one linear cache-or-enqueue state machine.
+/// A packed bounded build context ready to become a capability-token source.
+#[derive(Debug, Clone)]
+pub struct PackedBuildContext {
+    /// Gzip tar bytes produced by [`pack_build_context`].
+    pub blob: Vec<u8>,
+    /// Number of entries packed (regular files and safe symlinks).
+    pub files: usize,
+}
+
+/// Pack the bounded build context for one resolved build request.
+///
+/// # Errors
+///
+/// `dev_env_invalid` naming `build.context` when the context cannot be packed.
+pub fn pack_context_for_request(
+    tree: &Tree,
+    request: &BuildRequest,
+) -> Result<PackedBuildContext, AppError> {
+    let (blob, files) = pack_build_context(tree, &request.containerfile, &request.context)?;
+    Ok(PackedBuildContext { blob, files })
+}
+
+/// Ensure a build is enqueued for a request, packing its context from `tree` when needed.
+///
+/// # Errors
+///
+/// Database, job-creation and context-packing failures.
 pub async fn ensure_build(
     pool: &PgPool,
     tenant: &str,
     workspace_id: &str,
     tree: &Tree,
     request: &BuildRequest,
+) -> Result<BuildStatus, AppError> {
+    let context = pack_context_for_request(tree, request)?;
+    ensure_build_with_context(pool, tenant, workspace_id, request, &context).await
+}
+
+/// Ensure a build is enqueued using an already-packed bounded context archive.
+///
+/// # Errors
+///
+/// Database, job-creation and source-storage failures.
+pub async fn ensure_build_with_context(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    request: &BuildRequest,
+    context: &PackedBuildContext,
 ) -> Result<BuildStatus, AppError> {
     if let Some(status) = refresh_status(pool, tenant, &request.content_hash).await? {
         match &status {
@@ -652,11 +695,11 @@ pub async fn ensure_build(
         }
     }
 
-    let (blob, file_count) = pack_build_context(tree, &request.containerfile, &request.context)?;
-    let sha256 = source_archive::sha256_hex(&blob);
+    let blob = &context.blob;
+    let sha256 = source_archive::sha256_hex(blob);
     let bytes = i64::try_from(blob.len()).unwrap_or(i64::MAX);
-    let files = i32::try_from(file_count).unwrap_or(i32::MAX);
-    let source_id = store::create_source(pool, tenant, &sha256, bytes, files, &blob).await?;
+    let files = i32::try_from(context.files).unwrap_or(i32::MAX);
+    let source_id = store::create_source(pool, tenant, &sha256, bytes, files, blob).await?;
     let spec = DevEnvBuildSpec {
         content_hash: request.content_hash.clone(),
         base_image: request.base_image.clone(),
