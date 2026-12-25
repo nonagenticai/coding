@@ -988,7 +988,7 @@ async fn build_diff_metrics(ctx: &EvidenceContext<'_>) -> Result<DiffMetrics, Ap
     for meta in &base_meta {
         let Some(data) = blobs.get(&meta.sha256) else {
             return Err(workspace_store::blob_missing(
-                &ctx.workspace_id,
+                ctx.workspace_id,
                 Some(&meta.sha256),
                 &meta.path,
             ));
