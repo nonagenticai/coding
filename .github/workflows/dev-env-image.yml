@@ -94,6 +94,8 @@ jobs:
             rootlesskit --version
             command -v dockerd-rootless.sh buildkitd-rootless buildkitd buildctl \
               newuidmap newgidmap slirp4netns fuse-overlayfs
+            test -u /usr/local/libexec/coding-proc-unmask
+            /usr/local/libexec/coding-proc-unmask --version
             test -x /usr/lib/postgresql/19/bin/postgres
             test "$(id -u)" = "65532"
             test -f /etc/subuid && grep -qx "app:100000:65536" /etc/subuid
