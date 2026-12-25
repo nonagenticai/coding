@@ -366,17 +366,14 @@ fn breaking_call_sites(
     signature_unverified: &[String],
     old_unreadable: bool,
 ) -> BreakingOutcome {
-    let selection = match Scope::default().select_reported(tree) {
-        Ok(selection) => selection,
-        Err(_) => {
-            return BreakingOutcome {
-                status: "not_computed".to_owned(),
-                reason: Some("workspace selection failed".to_owned()),
-                issues: Vec::new(),
-                truncated: false,
-                cap_truncated: false,
-            };
-        }
+    let Ok(selection) = Scope::default().select_reported(tree) else {
+        return BreakingOutcome {
+            status: "not_computed".to_owned(),
+            reason: Some("workspace selection failed".to_owned()),
+            issues: Vec::new(),
+            truncated: false,
+            cap_truncated: false,
+        };
     };
     let selection_truncated = selection.truncated;
     let selection_reason = selection.reason;
