@@ -32,6 +32,12 @@ use crate::domain::{JobKind, Profile};
 
 /// `CODING_RUNS_NAMESPACE`: the namespace runner Pods are created in. Required.
 pub const NAMESPACE_ENV: &str = "CODING_RUNS_NAMESPACE";
+/// `CODING_DEV_NAMESPACE`: the namespace dev-container Pods and `dev_env_build` builder Pods are
+/// created in. Optional; unset falls back to [`NAMESPACE_ENV`]. The deployment sets it to a
+/// dedicated kata namespace whose PodSecurity profile allows the `SETUID`/`SETGID` capabilities
+/// rootless Docker and BuildKit need (`newuidmap` maps a subordinate ID range inside the VM)
+/// without weakening the Restricted profile that guards untrusted job Pods.
+pub const DEV_NAMESPACE_ENV: &str = "CODING_DEV_NAMESPACE";
 /// `CODING_RUNNER_IMAGE`: the runner image, `image@sha256:<digest>`. Required.
 pub const RUNNER_IMAGE_ENV: &str = "CODING_RUNNER_IMAGE";
 /// `CODING_RUNNER_MULTI_SOURCE`: whether the pinned runner image executes a job's `sources` list.
@@ -433,6 +439,9 @@ impl CacheConfig {
 pub struct SandboxConfig {
     /// The namespace runner Pods are created in.
     pub namespace: String,
+    /// The namespace dev-container Pods and `dev_env_build` builder Pods are created in
+    /// (`CODING_DEV_NAMESPACE`, falling back to `namespace`).
+    pub dev_namespace: String,
     /// The digest-pinned runner image. One image for every kind at M1; per-kind overrides can
     /// be added without changing the wire contract because a payload can never name an image.
     pub runner_image: String,
@@ -561,6 +570,7 @@ impl SandboxConfig {
         };
 
         let namespace = get(NAMESPACE_ENV).ok_or(SandboxError::Missing(NAMESPACE_ENV))?;
+        let dev_namespace = get(DEV_NAMESPACE_ENV).unwrap_or_else(|| namespace.clone());
         let runner_image = get(RUNNER_IMAGE_ENV).ok_or(SandboxError::Missing(RUNNER_IMAGE_ENV))?;
         if !runner_image.contains("@sha256:") {
             return Err(SandboxError::Invalid {
@@ -725,6 +735,7 @@ impl SandboxConfig {
 
         Ok(Self {
             namespace,
+            dev_namespace,
             runner_image,
             builder_image,
             profiles,
@@ -1000,6 +1011,18 @@ impl Sandbox {
         &self.config.namespace
     }
 
+    /// The namespace a Pod of this kind is created in: `dev_env_build` builders run in the
+    /// dedicated dev namespace (`CODING_DEV_NAMESPACE`); every other kind runs in
+    /// `CODING_RUNS_NAMESPACE`.
+    #[must_use]
+    pub fn namespace_for(&self, kind: JobKind) -> &str {
+        if kind == JobKind::DevEnvBuild {
+            &self.config.dev_namespace
+        } else {
+            &self.config.namespace
+        }
+    }
+
     /// The `RuntimeClass` a Pod of this kind runs under.
     ///
     /// The compile kinds and `lint` use the large profile when one is configured: their VM has to
@@ -1113,7 +1136,11 @@ impl Sandbox {
             self.config.runner_image.as_str()
         };
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
-        if kind != JobKind::DevEnvBuild {
+        if kind == JobKind::DevEnvBuild {
+            // rootlesskit resolves the current user through $USER or /etc/passwd; the builder
+            // image carries the `app` (65532) entry and this env makes it independent of that.
+            env.push(json!({ "name": "USER", "value": "app" }));
+        } else {
             env.extend(self.cache_env(spec_json));
             if let Some(jobs) = self.config.cargo_jobs {
                 env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
@@ -1125,12 +1152,27 @@ impl Sandbox {
         } else {
             "runner"
         };
+        // The builder runs rootless BuildKit inside the kata VM: rootlesskit's `newuidmap` needs
+        // CAP_SETUID/CAP_SETGID (and an exec that honours the setuid bit) to map the image's
+        // subordinate ID range. A Restricted-PSS Pod has an empty bounding set, so its
+        // newuidmap cannot write a multi-ID map at all; the builder therefore runs in the
+        // dedicated dev namespace with exactly these two capabilities added, still non-root,
+        // read-only root and no privilege beyond the VM. Every other job kind keeps the
+        // Restricted profile unchanged.
+        let (allow_privilege_escalation, capabilities) = if kind == JobKind::DevEnvBuild {
+            (
+                true,
+                json!({ "drop": ["ALL"], "add": ["SETUID", "SETGID"] }),
+            )
+        } else {
+            (false, json!({ "drop": ["ALL"] }))
+        };
         let mut manifest = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
                 "name": name,
-                "namespace": self.config.namespace,
+                "namespace": self.namespace_for(kind),
                 "labels": { "coding.io/job": job_id },
                 "annotations": annotations,
             },
@@ -1157,9 +1199,9 @@ impl Sandbox {
                         "runAsNonRoot": true,
                         "runAsUser": RUN_AS_ID,
                         "runAsGroup": RUN_AS_ID,
-                        "allowPrivilegeEscalation": false,
+                        "allowPrivilegeEscalation": allow_privilege_escalation,
                         "readOnlyRootFilesystem": true,
-                        "capabilities": { "drop": ["ALL"] },
+                        "capabilities": capabilities,
                         "seccompProfile": { "type": "RuntimeDefault" },
                     },
                     "volumeMounts": [{ "name": "scratch", "mountPath": "/tmp" }],
@@ -1396,7 +1438,8 @@ impl Sandbox {
         }
         let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
         let name = Self::pod_name(job_id);
-        let path = format!("/api/v1/namespaces/{}/pods", self.config.namespace);
+        let namespace = self.namespace_for(kind);
+        let path = format!("/api/v1/namespaces/{namespace}/pods");
         let response = self
             .client
             .post(self.url(&path))
@@ -1408,7 +1451,7 @@ impl Sandbox {
         let status = response.status();
 
         if status == StatusCode::CONFLICT {
-            return self.reattach(job_id, &name).await;
+            return self.reattach_in(namespace, job_id, &name).await;
         }
         if !status.is_success() {
             return Err(SandboxError::Api {
@@ -1436,7 +1479,16 @@ impl Sandbox {
     /// `SandboxError::Transport` when the request does not reach the API, and
     /// `SandboxError::Api` when it answers a non-success status other than `404`.
     pub async fn state(&self, name: &str) -> Result<PodState, SandboxError> {
-        let pod = match self.get_pod(name).await {
+        self.state_in(&self.config.namespace, name).await
+    }
+
+    /// Read one Pod's state in an explicit namespace (the dev namespace for builder Pods).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::state`].
+    pub async fn state_in(&self, namespace: &str, name: &str) -> Result<PodState, SandboxError> {
+        let pod = match self.get_pod_in(namespace, name).await {
             Ok(pod) => pod,
             Err(SandboxError::NotFound(_)) => return Ok(PodState::Gone),
             Err(error) => return Err(error),
@@ -1466,10 +1518,21 @@ impl Sandbox {
     /// request or the streamed body fails, and `SandboxError::Api` for any other non-success
     /// status.
     pub async fn logs(&self, name: &str, tail_lines: u32) -> Result<String, SandboxError> {
-        let path = format!(
-            "/api/v1/namespaces/{}/pods/{name}/log?tailLines={tail_lines}",
-            self.config.namespace
-        );
+        self.logs_in(&self.config.namespace, name, tail_lines).await
+    }
+
+    /// Read a Pod's log in an explicit namespace (the dev namespace for builder Pods).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::logs`].
+    pub async fn logs_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        tail_lines: u32,
+    ) -> Result<String, SandboxError> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log?tailLines={tail_lines}");
         let mut response = self
             .client
             .get(self.url(&path))
@@ -1518,7 +1581,16 @@ impl Sandbox {
     /// `SandboxError::Transport` when the request fails, and `SandboxError::Api` for a
     /// non-success status other than `404`.
     pub async fn delete(&self, name: &str) -> Result<(), SandboxError> {
-        let path = format!("/api/v1/namespaces/{}/pods/{name}", self.config.namespace);
+        self.delete_in(&self.config.namespace, name).await
+    }
+
+    /// Delete a Pod in an explicit namespace (the dev namespace for builder Pods).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`].
+    pub async fn delete_in(&self, namespace: &str, name: &str) -> Result<(), SandboxError> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
         let response = self
             .client
             .delete(self.url(&path))
@@ -1546,11 +1618,21 @@ impl Sandbox {
     /// `SandboxError::Api` when the list answers a non-success status. A failed delete of one
     /// Pod is logged and not returned.
     pub async fn reap(&self, older_than: Duration) -> Result<usize, SandboxError> {
+        let mut namespaces: Vec<&str> = vec![self.config.namespace.as_str()];
+        if self.config.dev_namespace != self.config.namespace {
+            namespaces.push(self.config.dev_namespace.as_str());
+        }
+        let mut deleted = 0;
+        for namespace in namespaces {
+            deleted += self.reap_in(namespace, older_than).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Reap expired runner Pods in one namespace.
+    async fn reap_in(&self, namespace: &str, older_than: Duration) -> Result<usize, SandboxError> {
         // An existence selector on the label; `%2F` is the encoded `/` in `coding.io/job`.
-        let path = format!(
-            "/api/v1/namespaces/{}/pods?labelSelector=coding.io%2Fjob",
-            self.config.namespace
-        );
+        let path = format!("/api/v1/namespaces/{namespace}/pods?labelSelector=coding.io%2Fjob");
         let response = self
             .client
             .get(self.url(&path))
@@ -1597,10 +1679,10 @@ impl Sandbox {
             if !expired {
                 continue;
             }
-            match self.delete(name).await {
+            match self.delete_in(namespace, name).await {
                 Ok(()) => deleted += 1,
                 Err(error) => {
-                    tracing::warn!(pod = %name, error = %error, "sandbox: reaper delete failed");
+                    tracing::warn!(pod = %name, namespace = %namespace, error = %error, "sandbox: reaper delete failed");
                 }
             }
         }
@@ -1611,8 +1693,13 @@ impl Sandbox {
         format!("{}{}", self.config.api_url.trim_end_matches('/'), path)
     }
 
-    async fn reattach(&self, job_id: &str, name: &str) -> Result<String, SandboxError> {
-        let pod = self.get_pod(name).await?;
+    async fn reattach_in(
+        &self,
+        namespace: &str,
+        job_id: &str,
+        name: &str,
+    ) -> Result<String, SandboxError> {
+        let pod = self.get_pod_in(namespace, name).await?;
         let found = pod["metadata"]["labels"]["coding.io/job"]
             .as_str()
             .map(str::to_owned);
@@ -1627,7 +1714,11 @@ impl Sandbox {
     }
 
     async fn get_pod(&self, name: &str) -> Result<Value, SandboxError> {
-        let path = format!("/api/v1/namespaces/{}/pods/{name}", self.config.namespace);
+        self.get_pod_in(&self.config.namespace, name).await
+    }
+
+    async fn get_pod_in(&self, namespace: &str, name: &str) -> Result<Value, SandboxError> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
         let response = self
             .client
             .get(self.url(&path))
@@ -1833,11 +1924,14 @@ pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
 
 /// The Pod manifest for one workspace-bound dev container.
 ///
-/// The Pod is Restricted-PSS and kata-isolated: non-root, read-only root filesystem, no
-/// privilege escalation, all capabilities dropped, no service-account token, no host mounts and
-/// only two bounded `emptyDir` volumes (`/workspace` and `/tmp`). No credential of any kind is
-/// placed in the Pod: the environment holds fixed non-secret values, the resolved spec's
-/// validated non-secret entries and the deployment proxy when one is configured.
+/// The Pod runs in the dedicated dev namespace (`CODING_DEV_NAMESPACE`) inside the kata VM:
+/// non-root, read-only root filesystem, no service-account token, no host mounts and only two
+/// bounded `emptyDir` volumes (`/workspace` and `/tmp`). It carries exactly the `SETUID` and
+/// `SETGID` capabilities (with privilege escalation allowed for the setuid `newuidmap` helper)
+/// so rootless Docker and BuildKit can map their subordinate ID range; every other capability
+/// is dropped. No credential of any kind is placed in the Pod: the environment holds fixed
+/// non-secret values, the resolved spec's validated non-secret entries and the deployment proxy
+/// when one is configured.
 #[allow(clippy::too_many_lines)] // reason: one declarative Pod manifest literal.
 #[must_use]
 pub fn dev_container_pod_manifest(
@@ -1923,9 +2017,12 @@ pub fn dev_container_pod_manifest(
                     "runAsNonRoot": true,
                     "runAsUser": RUN_AS_ID,
                     "runAsGroup": RUN_AS_ID,
-                    "allowPrivilegeEscalation": false,
+                    // rootlesskit's setuid `newuidmap` needs CAP_SETUID/CAP_SETGID to map the
+                    // image's subordinate ID range; a Restricted-PSS pod has an empty bounding
+                    // set and cannot create a multi-ID user namespace at all.
+                    "allowPrivilegeEscalation": true,
                     "readOnlyRootFilesystem": true,
-                    "capabilities": { "drop": ["ALL"] },
+                    "capabilities": { "drop": ["ALL"], "add": ["SETUID", "SETGID"] },
                     "seccompProfile": { "type": "RuntimeDefault" },
                 },
                 "volumeMounts": [
