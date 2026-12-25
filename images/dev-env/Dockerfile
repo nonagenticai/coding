@@ -26,7 +26,10 @@ ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff4
 FROM ${RUNNER_IMAGE} AS proc-unmask
 USER root
 COPY images/dev-env/coding-proc-unmask.c /src/coding-proc-unmask.c
-RUN mkdir -p /out && cc -O2 -Wall -Wextra -Werror -o /out/coding-proc-unmask /src/coding-proc-unmask.c
+COPY images/dev-env/coding-rk-info.c /src/coding-rk-info.c
+RUN mkdir -p /out \
+    && cc -O2 -Wall -Wextra -Werror -o /out/coding-proc-unmask /src/coding-proc-unmask.c \
+    && cc -O2 -Wall -Wextra -Werror -o /out/coding-rk-info /src/coding-rk-info.c
 
 FROM ${RUNNER_IMAGE}
 
@@ -64,9 +67,11 @@ RUN curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
     && rm -rf /tmp/buildkit.tar.gz /tmp/bin
 
 COPY --from=proc-unmask /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask
+COPY --from=proc-unmask /out/coding-rk-info /usr/local/libexec/coding-rk-info
 
-RUN chown root:root /usr/local/libexec/coding-proc-unmask \
-    && chmod 4755 /usr/local/libexec/coding-proc-unmask
+RUN chown root:root /usr/local/libexec/coding-proc-unmask /usr/local/libexec/coding-rk-info \
+    && chmod 4755 /usr/local/libexec/coding-proc-unmask \
+    && chmod 0755 /usr/local/libexec/coding-rk-info
 
 # Rootless entrypoints tuned to the kata guest (U32): it has no /dev/net/tun and no ip binary,
 # so rootlesskit's slirp4netns driver cannot create a tap, and a port driver is rejected with
@@ -87,6 +92,12 @@ RUN printf '%s\n' \
        '  mkdir -p "$XDG_RUNTIME_DIR/docker/libnetwork"' \
        '  exec rootlesskit --state-dir="$DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR" --net=host --copy-up=/etc --copy-up=/run "$0" "$@"' \
        'else' \
+       '  export ROOTLESSKIT_STATE_DIR="$XDG_RUNTIME_DIR/rk-info"' \
+       '  if [ ! -S "$ROOTLESSKIT_STATE_DIR/api.sock" ]; then' \
+       '    mkdir -p "$ROOTLESSKIT_STATE_DIR"' \
+       '    /usr/local/libexec/coding-rk-info "$ROOTLESSKIT_STATE_DIR/api.sock" >/tmp/rk-info.log 2>&1 &' \
+       '    for _ in $(seq 1 20); do [ -S "$ROOTLESSKIT_STATE_DIR/api.sock" ] && break; sleep 0.1; done' \
+       '  fi' \
        '  rm -f /run/docker /run/containerd /run/xtables.lock' \
        '  exec "$dockerd" --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false "$@"' \
        'fi' \
@@ -121,8 +132,10 @@ RUN docker --version \
     && docker compose version \
     && rootlesskit --version \
     && command -v dockerd-rootless.sh buildkitd-rootless buildkitd buildctl \
-        newuidmap newgidmap slirp4netns fuse-overlayfs coding-proc-unmask \
+        newuidmap newgidmap slirp4netns fuse-overlayfs coding-proc-unmask coding-rk-info \
     && test -u /usr/local/libexec/coding-proc-unmask \
+    && test -x /usr/local/libexec/coding-rk-info \
+    && /usr/local/libexec/coding-rk-info --version \
     && initdb --version \
     && pg_ctl --version \
     && psql --version \
