@@ -1659,11 +1659,12 @@ async fn bootstrap_is_idempotent_and_keeps_saved_rows() {
     .await
     .expect("default row");
     assert_eq!(default_ref.as_deref(), Some("legacy:"));
-    assert!(
+    assert_eq!(
         coding::tenant_github::bootstrap_tenants_for(&db.pool, &defaults, &tenants)
             .await
-            .expect("repeat bootstrap")
-            .is_empty()
+            .expect("repeat bootstrap"),
+        Vec::<String>::new(),
+        "a repeat bootstrap inserts nothing"
     );
 
     db.finish().await;
