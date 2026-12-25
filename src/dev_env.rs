@@ -559,20 +559,234 @@ pub struct ResolveInput<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// A resolved dev-environment definition before it is written to `workspace_dev_envs`.
+#[derive(Debug, Clone)]
+pub struct ResolvedEnv {
+    /// Workspace revision the definition resolved at.
+    pub revision: i64,
+    /// The resolved `coding.dev_env_spec/1` document.
+    pub spec: DevEnvSpec,
+    /// Where the definition came from.
+    pub provenance: Provenance,
+    /// Repository manifest path, when a manifest participated.
+    pub manifest_path: Option<String>,
+    /// Repository manifest hash, when a manifest participated.
+    pub manifest_hash: Option<String>,
+    /// Caller override reason, when a caller definition replaced a manifest.
+    pub override_reason: Option<String>,
+    /// Caller-supplied definition JSON, when provenance is `caller`.
+    pub definition: Option<Value>,
+    /// Pending `dev_env_image_builds` cache write for a Containerfile build.
+    pub(crate) build_cache: Option<BuildCacheEntry>,
+}
+
+impl ResolvedEnv {
+    /// Rebuild the resolved view of an already-stored row (no cache write to replay).
+    #[must_use]
+    pub fn from_stored(
+        revision: i64,
+        spec: DevEnvSpec,
+        provenance: Provenance,
+        manifest_path: Option<String>,
+        manifest_hash: Option<String>,
+        override_reason: Option<String>,
+        definition: Option<Value>,
+    ) -> Self {
+        Self {
+            revision,
+            spec,
+            provenance,
+            manifest_path,
+            manifest_hash,
+            override_reason,
+            definition,
+            build_cache: None,
+        }
+    }
+
+    /// Serialise the resolved spec for `workspace_dev_envs.spec`.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unavailable` when the spec cannot be serialised.
+    pub fn spec_json(&self) -> Result<Value, AppError> {
+        serde_json::to_value(&self.spec).map_err(|error| {
+            AppError::Unavailable(format!("dev-env spec could not be serialised: {error}"))
+        })
+    }
+
+    /// Serialise the resolved resources for `workspace_dev_envs.resource_profile`.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unavailable` when the resources cannot be serialised.
+    pub fn resource_profile_json(&self) -> Result<Value, AppError> {
+        serde_json::to_value(self.spec.resources).map_err(|error| {
+            AppError::Unavailable(format!(
+                "dev-env resources could not be serialised: {error}"
+            ))
+        })
+    }
+
+    /// Stable wire spelling of the provenance for the stored row.
+    #[must_use]
+    pub fn provenance_str(&self) -> &'static str {
+        self.provenance.as_str()
+    }
+}
+
+/// Names of the spec fields that differ between two resolved specs (empty when equal).
+#[must_use]
+pub fn changed_spec_fields(old: &DevEnvSpec, new: &DevEnvSpec) -> Vec<&'static str> {
+    [
+        (
+            old.image != new.image || old.image_digest != new.image_digest,
+            "image",
+        ),
+        (
+            old.base_image != new.base_image || old.build != new.build,
+            "build",
+        ),
+        (old.profile != new.profile, "profile"),
+        (old.toolchains != new.toolchains, "toolchains"),
+        (old.setup != new.setup, "setup"),
+        (old.gates != new.gates, "gates"),
+        (old.services != new.services, "services"),
+        (old.env != new.env, "env"),
+        (old.resources != new.resources, "resources"),
+        (old.workdir != new.workdir, "workdir"),
+        (old.ports != new.ports, "ports"),
+    ]
+    .into_iter()
+    .filter_map(|(changed, field)| changed.then_some(field))
+    .collect()
+}
+
+/// Typed `409 dev_env_spec_changed` refusal when a resolved spec differs from the container's.
+#[must_use]
+pub fn spec_changed_error(
+    old: &DevEnvSpec,
+    new: &DevEnvSpec,
+    spec_revision: i64,
+    container_revision: Option<i64>,
+    workspace_revision: i64,
+) -> AppError {
+    let changed = changed_spec_fields(old, new);
+    AppError::coded(
+        StatusCode::CONFLICT,
+        "dev_env_spec_changed",
+        format!(
+            "the dev-environment definition changed at workspace revision {workspace_revision} \
+             (recorded at revision {spec_revision}); close and open, or reopen, to apply it"
+        ),
+    )
+    .with_details(serde_json::json!({
+        "changed": changed,
+        "spec_revision": spec_revision,
+        "container_revision": container_revision,
+        "workspace_revision": workspace_revision,
+    }))
+}
+
+/// Resolve the dev environment for one workspace without writing any record.
+///
+/// # Errors
+///
+/// The same typed refusals as [`resolve`].
+pub async fn resolve_preview(
+    pool: &PgPool,
+    tenant: &str,
+    input: ResolveInput<'_>,
+    policy: &DevEnvPolicy,
+) -> Result<ResolvedEnv, AppError> {
+    resolve_definition(pool, tenant, input, policy).await
+}
+
 /// Resolve and record the dev environment for one workspace.
 ///
 /// # Errors
 ///
 /// `workspace_not_found`/`revision_not_found` (404); `dev_env_invalid`,
-/// `dev_env_not_defined`, `dev_env_ambiguous`, `dev_env_image_not_allowed` or
-/// `dev_env_override_required` (400); and database failures.
-#[allow(clippy::too_many_lines)] // reason: one linear resolution order over manifest, caller and detection paths.
+/// `dev_env_not_defined`, `dev_env_ambiguous`, `dev_env_image_not_allowed`,
+/// `dev_env_override_required` (400); `dev_env_spec_changed` (409) when a live container's
+/// stored spec differs from the resolved one; and database failures.
 pub async fn resolve(
     pool: &PgPool,
     tenant: &str,
     input: ResolveInput<'_>,
     policy: &DevEnvPolicy,
 ) -> Result<DevEnvRecord, AppError> {
+    let workspace_id = input.workspace_id.to_owned();
+    let resolved = resolve_definition(pool, tenant, input, policy).await?;
+    persist_resolved(pool, tenant, &workspace_id, &resolved).await
+}
+
+/// Write a resolved dev environment onto `workspace_dev_envs` and its build cache.
+///
+/// Refuses with `dev_env_spec_changed` (409) when the row belongs to a live container whose
+/// spec differs from the resolved one — the row and the running Pod must never disagree.
+///
+/// # Errors
+///
+/// `dev_env_spec_changed` (409), `AppError::Unavailable` for corrupt stored data and
+/// `AppError::Database` on query failures.
+pub async fn persist_resolved(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    resolved: &ResolvedEnv,
+) -> Result<DevEnvRecord, AppError> {
+    let existing: Option<(String, Value, i64)> = sqlx::query_as(
+        "SELECT state, spec, revision FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, workspace_id))?;
+    if let Some((state, spec, spec_revision)) = existing {
+        let stored: DevEnvSpec = serde_json::from_value(spec).map_err(|error| {
+            AppError::Unavailable(format!("stored dev-env spec is corrupt: {error}"))
+        })?;
+        if matches!(state.as_str(), "starting" | "running") && stored != resolved.spec {
+            return Err(spec_changed_error(
+                &stored,
+                &resolved.spec,
+                spec_revision,
+                None,
+                resolved.revision,
+            ));
+        }
+    }
+    record_build_cache(pool, tenant, resolved).await?;
+    let row = store_record(pool, tenant, workspace_id, resolved).await?;
+    row.into_record(workspace_id)
+}
+
+/// Record the pending content-addressed build cache entry, when the spec carries a build.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` on a cached digest mismatch and `AppError::Database` on failure.
+pub async fn record_build_cache(
+    pool: &PgPool,
+    tenant: &str,
+    resolved: &ResolvedEnv,
+) -> Result<(), AppError> {
+    if let Some(cache) = &resolved.build_cache {
+        record_build(pool, tenant, cache).await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear resolution order over manifest, caller and detection paths.
+async fn resolve_definition(
+    pool: &PgPool,
+    tenant: &str,
+    input: ResolveInput<'_>,
+    policy: &DevEnvPolicy,
+) -> Result<ResolvedEnv, AppError> {
     let ResolveInput {
         workspace_id,
         revision,
@@ -587,22 +801,19 @@ pub async fn resolve(
         let manifest_hash = format!("sha256:{}", sha256_hex(&file.data));
         let manifest = parse_manifest_bytes(&file.data, file.symlink)?;
         let Some(definition_value) = definition else {
-            return record_definition(
-                pool,
-                tenant,
+            return prepare_record(
                 &tree,
                 policy,
                 PreparedRecord {
-                    workspace_id,
                     revision: resolved_revision,
                     definition: manifest,
                     provenance: Provenance::Repository,
                     manifest_path: Some(MANIFEST_PATH.to_owned()),
                     manifest_hash: Some(manifest_hash),
                     override_reason: None,
+                    caller_definition: None,
                 },
-            )
-            .await;
+            );
         };
         if !override_enabled {
             return Err(override_required(
@@ -614,43 +825,37 @@ pub async fn resolve(
                 "override: true requires a non-empty reason",
             ));
         };
-        let caller = parse_definition_value(definition_value, "definition")?;
-        return record_definition(
-            pool,
-            tenant,
+        let caller = parse_definition_value(definition_value.clone(), "definition")?;
+        return prepare_record(
             &tree,
             policy,
             PreparedRecord {
-                workspace_id,
                 revision: resolved_revision,
                 definition: caller,
                 provenance: Provenance::Caller,
                 manifest_path: Some(MANIFEST_PATH.to_owned()),
                 manifest_hash: Some(manifest_hash),
                 override_reason: Some(reason_text),
+                caller_definition: Some(definition_value),
             },
-        )
-        .await;
+        );
     }
     if let Some(definition_value) = definition {
-        let caller = parse_definition_value(definition_value, "definition")?;
+        let caller = parse_definition_value(definition_value.clone(), "definition")?;
         let override_reason = if override_enabled { reason } else { None };
-        return record_definition(
-            pool,
-            tenant,
+        return prepare_record(
             &tree,
             policy,
             PreparedRecord {
-                workspace_id,
                 revision: resolved_revision,
                 definition: caller,
                 provenance: Provenance::Caller,
                 manifest_path: None,
                 manifest_hash: None,
                 override_reason,
+                caller_definition: Some(definition_value),
             },
-        )
-        .await;
+        );
     }
     let profiles = detect_profiles(&tree);
     let [profile] = profiles.as_slice() else {
@@ -669,57 +874,44 @@ pub async fn resolve(
         ));
     };
     let spec = detected_spec(*profile, policy)?;
-    store_record(
-        pool,
-        tenant,
-        workspace_id,
-        NewDevEnvRecord {
-            revision: resolved_revision,
-            spec,
-            provenance: Provenance::Detected,
-            manifest_path: None,
-            manifest_hash: None,
-            override_reason: None,
-        },
-    )
-    .await
+    Ok(ResolvedEnv {
+        revision: resolved_revision,
+        spec,
+        provenance: Provenance::Detected,
+        manifest_path: None,
+        manifest_hash: None,
+        override_reason: None,
+        definition: None,
+        build_cache: None,
+    })
 }
 
-struct PreparedRecord<'a> {
-    workspace_id: &'a str,
+struct PreparedRecord {
     revision: i64,
     definition: DevEnvDefinition,
     provenance: Provenance,
     manifest_path: Option<String>,
     manifest_hash: Option<String>,
     override_reason: Option<String>,
+    caller_definition: Option<Value>,
 }
 
-async fn record_definition(
-    pool: &PgPool,
-    tenant: &str,
+fn prepare_record(
     tree: &Tree,
     policy: &DevEnvPolicy,
-    prepared: PreparedRecord<'_>,
-) -> Result<DevEnvRecord, AppError> {
+    prepared: PreparedRecord,
+) -> Result<ResolvedEnv, AppError> {
     let PreparedSpec { spec, build } = prepare_definition(&prepared.definition, tree, policy)?;
-    if let Some(cache) = &build {
-        record_build(pool, tenant, cache).await?;
-    }
-    store_record(
-        pool,
-        tenant,
-        prepared.workspace_id,
-        NewDevEnvRecord {
-            revision: prepared.revision,
-            spec,
-            provenance: prepared.provenance,
-            manifest_path: prepared.manifest_path,
-            manifest_hash: prepared.manifest_hash,
-            override_reason: prepared.override_reason,
-        },
-    )
-    .await
+    Ok(ResolvedEnv {
+        revision: prepared.revision,
+        spec,
+        provenance: prepared.provenance,
+        manifest_path: prepared.manifest_path,
+        manifest_hash: prepared.manifest_hash,
+        override_reason: prepared.override_reason,
+        definition: prepared.caller_definition,
+        build_cache: build,
+    })
 }
 
 struct PreparedSpec {
@@ -727,7 +919,8 @@ struct PreparedSpec {
     build: Option<BuildCacheEntry>,
 }
 
-struct BuildCacheEntry {
+#[derive(Debug, Clone)]
+pub(crate) struct BuildCacheEntry {
     content_hash: String,
     image_digest: String,
     base_image: String,
@@ -1669,15 +1862,6 @@ fn detected_spec(profile: Profile, policy: &DevEnvPolicy) -> Result<DevEnvSpec, 
     })
 }
 
-struct NewDevEnvRecord {
-    revision: i64,
-    spec: DevEnvSpec,
-    provenance: Provenance,
-    manifest_path: Option<String>,
-    manifest_hash: Option<String>,
-    override_reason: Option<String>,
-}
-
 #[derive(Debug, sqlx::FromRow)]
 struct DevEnvRow {
     id: String,
@@ -1774,22 +1958,16 @@ async fn store_record(
     pool: &PgPool,
     tenant: &str,
     workspace_id: &str,
-    record: NewDevEnvRecord,
-) -> Result<DevEnvRecord, AppError> {
-    let spec_json = serde_json::to_value(&record.spec).map_err(|error| {
-        AppError::Unavailable(format!("dev-env spec could not be serialised: {error}"))
-    })?;
-    let resource_profile = serde_json::to_value(record.spec.resources).map_err(|error| {
-        AppError::Unavailable(format!(
-            "dev-env resources could not be serialised: {error}"
-        ))
-    })?;
+    record: &ResolvedEnv,
+) -> Result<DevEnvRow, AppError> {
+    let spec_json = record.spec_json()?;
+    let resource_profile = record.resource_profile_json()?;
     let row: DevEnvRow = sqlx::query_as(
         r#"
         INSERT INTO workspace_dev_envs
             (tenant_id, workspace_id, revision, spec, provenance, manifest_path, manifest_hash,
-             override_reason, image, image_digest, resource_profile, state)
-        VALUES ($1, $2::uuid, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11::jsonb, 'stopped')
+             override_reason, definition, image, image_digest, resource_profile, state)
+        VALUES ($1, $2::uuid, $3, $4::jsonb, $5, $6, $7, $8, $9::jsonb, $10, $11, $12::jsonb, 'stopped')
         ON CONFLICT (tenant_id, workspace_id) DO UPDATE SET
             revision = EXCLUDED.revision,
             spec = EXCLUDED.spec,
@@ -1797,9 +1975,18 @@ async fn store_record(
             manifest_path = EXCLUDED.manifest_path,
             manifest_hash = EXCLUDED.manifest_hash,
             override_reason = EXCLUDED.override_reason,
+            definition = EXCLUDED.definition,
             image = EXCLUDED.image,
             image_digest = EXCLUDED.image_digest,
             resource_profile = EXCLUDED.resource_profile,
+            setup_state = CASE
+                WHEN workspace_dev_envs.state IN ('running', 'starting') THEN workspace_dev_envs.setup_state
+                ELSE 'pending'
+            END,
+            setup_result = CASE
+                WHEN workspace_dev_envs.state IN ('running', 'starting') THEN workspace_dev_envs.setup_result
+                ELSE NULL
+            END,
             state = CASE
                 WHEN workspace_dev_envs.state IN ('running', 'starting') THEN workspace_dev_envs.state
                 ELSE 'stopped'
@@ -1822,15 +2009,16 @@ async fn store_record(
     .bind(workspace_id)
     .bind(record.revision)
     .bind(spec_json)
-    .bind(record.provenance.as_str())
+    .bind(record.provenance_str())
     .bind(record.manifest_path.as_deref())
     .bind(record.manifest_hash.as_deref())
     .bind(record.override_reason.as_deref())
+    .bind(record.definition.clone())
     .bind(&record.spec.image)
     .bind(&record.spec.image_digest)
     .bind(resource_profile)
     .fetch_one(pool)
     .await
     .map_err(|error| map_uuid(error, workspace_id))?;
-    row.into_record(workspace_id)
+    Ok(row)
 }

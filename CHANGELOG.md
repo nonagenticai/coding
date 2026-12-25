@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Dev-container `setup` commands now run once at the first successful container start, in
+  order, under the exec supervisor with per-command (`setup[i].timeout`, default 120 s) and
+  total (600 s) timeouts and bounded output (8 KiB stdout / 4 KiB stderr). The per-command
+  outcomes are recorded on `workspace_dev_envs` (`setup_state`, `setup_result`) and returned in
+  the dev-container view; a failing command marks the container `failed` with the failing
+  command and exit code in `last_error` and tears the Pod down. Re-opening a running container
+  never re-runs completed setup.
+- `open` and `reopen` re-resolve the dev-environment definition at the workspace's current
+  revision (repository manifest, persisted caller definition or ecosystem detection). A live
+  container whose resolved spec differs is refused by `open` with typed
+  `409 dev_env_spec_changed` naming the changed fields; `reopen` replaces the Pod under the new
+  spec and records it atomically with the `starting` transition, so the row and running Pod
+  never disagree. `POST /api/dev-envs/resolve` applies the same live-container guard.
+- Restoring a workspace revision or its creation snapshot now tears down the workspace's dev
+  container and verifies the Pod is absent (`closed`, `workspace_restored`), like workspace
+  delete.
+- A digest-pinned dev-env image (`images/dev-env/Dockerfile`, published by
+  `.github/workflows/dev-env-image.yml` as `ghcr.io/nonagenticai/coding-dev-env-image`) adds
+  rootless Docker/buildx, the `docker compose` plugin, rootlesskit/fuse-overlayfs/slirp4netns
+  and BuildKit to the runner image's toolchains while keeping PostgreSQL 19 and Redis; the
+  workflow builds on PRs and smokes the toolchain plus unprivileged PG19/Redis starts, and
+  pushes a digest on main for `CODING_DEV_ENV_IMAGE`.
+
 ### Fixed
 
 - Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with

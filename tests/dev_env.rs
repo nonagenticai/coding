@@ -825,6 +825,21 @@ async fn open_container(state: &AppState, workspace_id: &str) -> Value {
     view
 }
 
+/// Poll `dev-env status` until the detached open reaches `running` or `failed`.
+async fn wait_container_terminal(state: &AppState, id: &str) -> Value {
+    for _ in 0..1000 {
+        let resp = post_json(state, "/api/dev-envs/status", json!({"id": id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["state"].as_str() {
+            Some("running" | "failed") => return body,
+            Some("starting") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            other => panic!("dev container reached unexpected state {other:?} {body}"),
+        }
+    }
+    panic!("dev container did not reach a terminal open state in time");
+}
+
 fn tar_base64(files: &[(&str, &str)]) -> String {
     let pack: Vec<PackFile> = files
         .iter()
@@ -2584,6 +2599,11 @@ async fn dev_background_command_start_log_and_stop() {
 async fn dev_services_postgres_and_redis_export_dsns() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-builtins");
+    // CONTRACT-ONLY: this fake `psql` and the mock's built-in postgres/redis start answers
+    // (tests/support/dev_kube.rs) prove the dev-container DSN wiring and script contract, not
+    // that the image ships PostgreSQL 19 / Redis. Real-image evidence is the image definition
+    // and smoke in `real_dev_image_tooling` plus `.github/workflows/dev-env-image.yml`; live
+    // kata proof is recorded as a follow-up in the U17 PR.
     u11_write_tool(
         &root,
         "psql",
@@ -2887,6 +2907,10 @@ async fn dev_service_non_loopback_refused() {
 async fn dev_docker_build_without_credentials() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-docker");
+    // CONTRACT-ONLY: this fake `docker` CLI proves the exec route passes no registry credential
+    // and the Pod env points at the rootless socket/config. Real-image evidence (rootless
+    // Docker/buildkit in the dev-env image) is the image definition and smoke asserted by
+    // `real_dev_image_tooling`; the live kata proof is recorded as a follow-up in the U17 PR.
     let docker_script = r#"#!/bin/bash
 printf '%s\n' "$(env)" >> "$DOCKER_LOG"
 if [ "$1" = "build" ]; then
@@ -3142,4 +3166,467 @@ async fn dev_container_reap_reaps_abandoned_starting_row() {
     assert_eq!(reason.as_deref(), Some("opening_timeout"));
 
     db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U17 — dev-env runtime truth: setup, spec freshness, restore teardown, image definition
+// ─────────────────────────────────────────────────────────────────────────────
+
+// @verify=CC-U17-01
+#[tokio::test]
+async fn setup_runs_once_and_failure_surfaces() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u17-setup");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+
+    // Passing setup: two commands run in order at the first successful start, their exit codes
+    // and bounded output are recorded, and a later open reuses the container without re-running.
+    let passing_manifest = json!({
+        "image": IMAGE_A,
+        "setup": [
+            {"argv": ["sh", "-c", "echo setup-one"], "cwd": "."},
+            {"argv": ["sh", "-c", "echo setup-two"], "timeout": 30}
+        ]
+    })
+    .to_string();
+    let (passing_workspace, _) = create_workspace(
+        &db.pool,
+        &[
+            (MANIFEST_PATH, passing_manifest.as_str()),
+            ("README.md", "# setup passes\n"),
+        ],
+    )
+    .await;
+    let opened = open_container(&state, &passing_workspace).await;
+    assert_eq!(opened["state"], "running");
+    assert_eq!(opened["setup_state"], "completed");
+    let results = opened["setup_results"].as_array().expect("setup results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["index"], 0);
+    assert_eq!(results[0]["status"], "passed");
+    assert_eq!(results[0]["exit_code"], 0);
+    assert_eq!(results[0]["cwd"], "/workspace");
+    assert!(
+        results[0]["stdout"]
+            .as_str()
+            .expect("setup stdout")
+            .contains("setup-one")
+    );
+    assert_eq!(results[1]["index"], 1);
+    assert_eq!(results[1]["status"], "passed");
+    assert_eq!(results[1]["exit_code"], 0);
+    assert!(
+        results[1]["stdout"]
+            .as_str()
+            .expect("setup stdout")
+            .contains("setup-two")
+    );
+    let passing_id = opened["id"].as_str().expect("dev env id").to_owned();
+    let exec_after_open = mock.exec_count();
+    let reopened = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": passing_workspace}),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::OK);
+    let reopened_body = body_json(reopened).await;
+    assert_eq!(reopened_body["state"], "running");
+    assert_eq!(reopened_body["reused"], true);
+    assert_eq!(reopened_body["id"], passing_id.as_str());
+    assert_eq!(reopened_body["setup_state"], "completed");
+    assert_eq!(
+        mock.exec_count(),
+        exec_after_open,
+        "re-open of a running container did not re-run completed setup"
+    );
+    let (db_state, db_setup_state): (String, String) = sqlx::query_as(
+        "SELECT state, setup_state FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&passing_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("passing setup row");
+    assert_eq!(db_state, "running");
+    assert_eq!(db_setup_state, "completed");
+
+    // Failing setup: the first command passes, the second exits 7; the container is marked
+    // failed with the failing command and exit code, its Pod is torn down, and both outcomes
+    // are recorded.
+    let failing_manifest = json!({
+        "image": IMAGE_A,
+        "setup": [
+            {"argv": ["sh", "-c", "echo first-ok"]},
+            {"argv": ["sh", "-c", "echo fail-marker >&2; exit 7"]}
+        ]
+    })
+    .to_string();
+    let (failing_workspace, _) = create_workspace(
+        &db.pool,
+        &[
+            (MANIFEST_PATH, failing_manifest.as_str()),
+            ("README.md", "# setup fails\n"),
+        ],
+    )
+    .await;
+    let started = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": failing_workspace}),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let started_body = body_json(started).await;
+    let failing_id = started_body["id"].as_str().expect("failing id").to_owned();
+    let failing_pod = started_body["pod_name"]
+        .as_str()
+        .expect("failing pod name")
+        .to_owned();
+    let failed = wait_container_terminal(&state, &failing_id).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["setup_state"], "failed");
+    let last_error = failed["last_error"].as_str().expect("last_error");
+    assert!(last_error.contains("setup[1]"), "{last_error}");
+    assert!(last_error.contains("exited 7"), "{last_error}");
+    assert!(last_error.contains("fail-marker"), "{last_error}");
+    let failed_results = failed["setup_results"]
+        .as_array()
+        .expect("failed setup results");
+    assert_eq!(failed_results.len(), 2);
+    assert_eq!(failed_results[0]["status"], "passed");
+    assert_eq!(failed_results[0]["exit_code"], 0);
+    assert_eq!(failed_results[1]["status"], "failed");
+    assert_eq!(failed_results[1]["exit_code"], 7);
+    assert!(
+        failed_results[1]["stderr"]
+            .as_str()
+            .expect("failing stderr")
+            .contains("fail-marker")
+    );
+    assert!(
+        !mock.pod_exists(&failing_pod),
+        "failed setup tore the Pod down"
+    );
+    assert!(mock.deleted().iter().any(|name| name == &failing_pod));
+
+    db.finish().await;
+}
+
+// @verify=CC-U17-02
+#[tokio::test]
+async fn manifest_change_detected_on_open() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, initial_revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# demo\n"), ("notes.txt", "one\n")],
+        json!({}),
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+    assert_eq!(opened["image"], IMAGE_A);
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert!(mock.pod_exists(&pod_name));
+
+    let changed_manifest = json!({"image": IMAGE_B}).to_string();
+    let changed_revision = apply_write(
+        &db.pool,
+        &workspace_id,
+        initial_revision,
+        MANIFEST_PATH,
+        &changed_manifest,
+    )
+    .await;
+    assert!(changed_revision > initial_revision);
+
+    // `open` re-resolves the manifest at the workspace revision and refuses divergence under a
+    // running container with a typed error; row and Pod still agree on the old spec.
+    let refused = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let refused_body = body_json(refused).await;
+    assert_eq!(error_code(&refused_body), "dev_env_spec_changed");
+    assert_eq!(
+        refused_body["error"]["details"]["workspace_revision"],
+        changed_revision
+    );
+    assert_eq!(
+        refused_body["error"]["details"]["spec_revision"],
+        initial_revision
+    );
+    let changed = refused_body["error"]["details"]["changed"]
+        .as_array()
+        .expect("changed fields");
+    assert!(
+        changed.iter().any(|field| field == "image"),
+        "{refused_body}"
+    );
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_body = body_json(status).await;
+    assert_eq!(status_body["state"], "running");
+    assert_eq!(status_body["image"], IMAGE_A);
+    assert_eq!(status_body["image_digest"], DIGEST_A);
+    assert_eq!(status_body["pod_phase"], "running");
+    assert!(mock.pod_exists(&pod_name));
+    assert_eq!(
+        mock.manifests().last().expect("manifest")["spec"]["containers"][0]["image"],
+        IMAGE_A
+    );
+
+    // `reopen` reconstructs the Pod under the re-resolved spec; the row and Pod move together.
+    let reopened = post_json(
+        &state,
+        "/api/dev-envs/reopen",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::OK);
+    let reopened_body = body_json(reopened).await;
+    assert_eq!(reopened_body["state"], "starting");
+    assert_eq!(reopened_body["image"], IMAGE_B);
+    let running = wait_container_running(&state, &id).await;
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["image"], IMAGE_B);
+    assert_eq!(running["image_digest"], DIGEST_B);
+    assert_eq!(running["spec_revision"], changed_revision);
+    assert_eq!(mock.manifests().len(), 2);
+    assert_eq!(
+        mock.manifests()[1]["spec"]["containers"][0]["image"],
+        IMAGE_B
+    );
+    assert_eq!(
+        mock.manifests()[1]["spec"]["containers"][0]["env"][0]["name"],
+        "HOME"
+    );
+    let (row_image, row_spec, row_revision): (String, Value, i64) = sqlx::query_as(
+        "SELECT image, spec, revision FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("updated dev-env row");
+    assert_eq!(row_image, IMAGE_B);
+    assert_eq!(row_spec["image"], IMAGE_B);
+    assert_eq!(row_image, running["image"].as_str().expect("view image"));
+    assert_eq!(row_revision, changed_revision);
+
+    // A later open resolves to the same spec and reuses the running container.
+    let after = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_body = body_json(after).await;
+    assert_eq!(after_body["state"], "running");
+    assert_eq!(after_body["reused"], true);
+    assert_eq!(after_body["image"], IMAGE_B);
+
+    db.finish().await;
+}
+
+// @verify=CC-U17-03
+#[tokio::test]
+async fn workspace_restore_closes_dev_container() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# demo\n"), ("notes.txt", "one\n")],
+        json!({}),
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert!(mock.pod_exists(&pod_name));
+
+    // Advance the workspace so restoring the creation snapshot changes the tree.
+    let changed_revision =
+        apply_write(&db.pool, &workspace_id, revision, "notes.txt", "two\n").await;
+    assert!(changed_revision > revision);
+
+    let restored = post_json(
+        &state,
+        "/api/workspaces/restore",
+        json!({"id": workspace_id}),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    let restored_body = body_json(restored).await;
+    assert_eq!(restored_body["changed"], true);
+    assert!(
+        !mock.pod_exists(&pod_name),
+        "restore deleted the dev-container Pod"
+    );
+    assert!(mock.deleted().iter().any(|name| name == &pod_name));
+
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_body = body_json(status).await;
+    assert_eq!(status_body["state"], "closed");
+    assert_eq!(status_body["pod_phase"], "gone");
+    assert_eq!(status_body["teardown_verified"], true);
+    let (state_row, reason, verified): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT state, close_reason, teardown_verified FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("restored dev-env row");
+    assert_eq!(state_row, "closed");
+    assert_eq!(reason.as_deref(), Some("workspace_restored"));
+    assert!(verified, "Pod absence was verified");
+
+    db.finish().await;
+}
+
+fn repo_file(relative: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+// @verify=CC-U17-04
+//
+// IMAGE-DEFINITION + CONTRACT-ONLY in GitHub-hosted CI. The dev-env image is published by
+// `.github/workflows/dev-env-image.yml`, which builds and smokes the real image (toolchain,
+// unprivileged PostgreSQL 19 + Redis start on a read-only root). Rootless Docker/buildkit under
+// the cluster's kata RuntimeClass needs the live cluster, so that proof is recorded as a
+// follow-up in the U17 PR; the fake `docker`/`psql` test stand-ins are marked CONTRACT-ONLY.
+#[test]
+fn real_dev_image_tooling() {
+    let dockerfile = repo_file("images/dev-env/Dockerfile");
+    let runner_line = dockerfile
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("ARG RUNNER_IMAGE=ghcr.io/nonagenticai/coding-runner@sha256:")
+        })
+        .expect("dev-env Dockerfile pins the runner base image by digest");
+    let digest = runner_line
+        .rsplit("sha256:")
+        .next()
+        .expect("runner image digest")
+        .trim();
+    assert_eq!(
+        digest.len(),
+        64,
+        "runner digest is sha256:<64 hex>: {runner_line}"
+    );
+    assert!(
+        digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{runner_line}"
+    );
+    assert!(dockerfile.contains("FROM ${RUNNER_IMAGE}"));
+
+    // Base runner image carries PostgreSQL 19 and Redis.
+    let runner_dockerfile = repo_file("images/runner/Dockerfile");
+    assert!(runner_dockerfile.contains("FROM postgres:19"));
+    assert!(runner_dockerfile.contains("redis-server"));
+
+    // Rootless Docker, buildx, compose plugin and BuildKit are installed and on PATH.
+    for package in [
+        "docker.io",
+        "docker-cli",
+        "docker-buildx",
+        "docker-compose",
+        "rootlesskit",
+        "slirp4netns",
+        "fuse-overlayfs",
+        "uidmap",
+    ] {
+        assert!(
+            dockerfile.contains(package),
+            "dev-env Dockerfile installs {package}"
+        );
+    }
+    for tool in [
+        "/usr/local/bin/dockerd-rootless.sh",
+        "/usr/local/bin/buildkitd-rootless",
+        "/usr/local/bin/buildkitd",
+        "buildkitd --rootless",
+        "/etc/subuid",
+        "/etc/subgid",
+        "docker buildx version",
+        "docker compose version",
+        "initdb --version",
+        "psql --version",
+        "redis-server --version",
+        "/usr/lib/postgresql/19/bin/postgres",
+    ] {
+        assert!(
+            dockerfile.contains(tool),
+            "dev-env Dockerfile provides/checks {tool}"
+        );
+    }
+    let last_user = dockerfile
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with("USER "))
+        .expect("USER instruction");
+    assert_eq!(
+        last_user.trim(),
+        "USER 65532:65532",
+        "the image stays non-root"
+    );
+
+    // The publishing workflow builds the Dockerfile on PRs, smokes toolchain + PG19 + Redis,
+    // and pushes a digest-pinned image on main.
+    let workflow = repo_file(".github/workflows/dev-env-image.yml");
+    for needle in [
+        "images/dev-env/Dockerfile",
+        "docker/setup-buildx-action",
+        "docker buildx build",
+        "ghcr.io/${{ github.repository }}-dev-env-image",
+        "docker push",
+        "pull_request:",
+        "PostgreSQL 19",
+        "redis-server",
+        "id -u",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "dev-env-image workflow contains {needle}"
+        );
+    }
+
+    // Detection resolves the published dev-env image from CODING_DEV_ENV_IMAGE (ghcr.io is on
+    // the default registry allowlist), while the built-in services contract points at PG19 and
+    // Redis at the fixed loopback ports.
+    assert_eq!(coding::dev_env::DEV_ENV_IMAGE_ENV, "CODING_DEV_ENV_IMAGE");
+    let dev_image = format!("ghcr.io/nonagenticai/coding-dev-env-image@{DIGEST_B}");
+    let policy =
+        coding::dev_env::DevEnvPolicy::default_policy().with_builtin_image(Some(dev_image.clone()));
+    assert_eq!(policy.builtin_image(), Some(dev_image.as_str()));
+    assert!(policy.allows("ghcr.io"));
+    assert!(
+        coding::dev_container::exec_plan::POSTGRES_DSN.contains(":5432")
+            && coding::dev_container::exec_plan::REDIS_DSN.contains(":6379")
+    );
 }
