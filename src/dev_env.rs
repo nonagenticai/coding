@@ -37,7 +37,7 @@ use utoipa::ToSchema;
 use crate::dev_env_build::{self, BuildRequest, PackedBuildContext, RegistryPolicy};
 use crate::domain::Profile;
 use crate::error::AppError;
-use crate::workspace::{self, Tree, TreeFile, path_under_root, sha256_hex};
+use crate::workspace::{self, Tree, path_under_root, sha256_hex};
 use crate::workspace_store;
 
 /// Schema id of the resolved dev-environment spec document.
@@ -1103,24 +1103,8 @@ async fn load_workspace_tree(
             let files =
                 workspace_store::list_revision_files(pool, tenant, workspace_id, value).await?;
             let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
-            let mut blobs = workspace_store::load_blobs(pool, tenant, &shas).await?;
-            let mut tree = Tree::new();
-            for file in files {
-                let data = blobs.remove(&file.sha256).ok_or_else(|| {
-                    AppError::Unavailable(format!(
-                        "workspace {workspace_id}: blob {} for {} is missing",
-                        file.sha256, file.path
-                    ))
-                })?;
-                tree.insert(
-                    file.path.clone(),
-                    TreeFile {
-                        data,
-                        executable: file.executable(),
-                        symlink: file.is_symlink(),
-                    },
-                );
-            }
+            let blobs = workspace_store::load_blobs(pool, tenant, &shas).await?;
+            let tree = workspace_store::tree_from_files(workspace_id, files, blobs)?;
             Ok((value, tree))
         }
     }
