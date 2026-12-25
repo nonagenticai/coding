@@ -58,6 +58,7 @@ fn analyze_spec(
         },
         files_upload: None,
         artifact_upload: None,
+        build_upload: None,
     }
 }
 

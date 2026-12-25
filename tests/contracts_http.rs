@@ -192,6 +192,7 @@ async fn runner_log_line(job_id: &str, work_dir: &Path) -> String {
         },
         files_upload: None,
         artifact_upload: None,
+        build_upload: None,
     };
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, work_dir).await;

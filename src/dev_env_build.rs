@@ -1283,7 +1283,7 @@ pub fn finalize_oci_archive(
         .ok_or_else(|| invalid("manifest annotations must be an object"))?;
     annotations.insert(
         BASE_DIGEST_ANNOTATION.to_owned(),
-        Value::String(expected_digest),
+        Value::String(expected_digest.clone()),
     );
     annotations.insert(
         BASE_NAME_ANNOTATION.to_owned(),
