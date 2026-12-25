@@ -3144,7 +3144,7 @@ fn u16_manifest() -> String {
         "image": IMAGE_A,
         "build": {
             "containerfile": "Dockerfile",
-            "context": ".",
+            "context": "app",
             "args": [{"name": "MODE", "value": "dev"}]
         }
     })
@@ -3159,7 +3159,7 @@ async fn u16_build_workspace(pool: &PgPool) -> (String, i64) {
         &[
             (MANIFEST_PATH, manifest.as_str()),
             ("Dockerfile", containerfile.as_str()),
-            ("hello.txt", "hello world\n"),
+            ("app/hello.txt", "hello world\n"),
         ],
     )
     .await
