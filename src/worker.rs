@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -328,6 +328,9 @@ async fn prepare_input(
 
     if claim.kind == JobKind::Evaluate {
         return prepare_evaluate(pool, api_url, claim, input).await;
+    }
+    if claim.kind == JobKind::Analyze {
+        prepare_analyze_base_snapshot(pool, api_url, claim, &mut input).await?;
     }
 
     // The pre-multi-source form: one source, prepared exactly as it always was.
@@ -661,6 +664,73 @@ fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
                 .rsplit_once('.')
                 .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
     })
+}
+
+/// Materialise the workspace revision an analyze request names in `changed.base_revision`.
+///
+/// A workspace source reaches a runner as a plain upload with no `.git` history, so the runner
+/// cannot resolve a workspace revision on its own. When the request names a workspace revision
+/// (`base_revision` is a non-negative integer) the worker loads that revision's tree from the
+/// workspace store and uploads it as the server-prepared `analyze.base_snapshot`, so the
+/// documentation and data-architecture families can diff against it without `.git`. A git ref
+/// (non-integer) or a non-workspace source is left to the runner's own handling.
+async fn prepare_analyze_base_snapshot(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    claim: &JobClaim,
+    input: &mut Value,
+) -> Result<(), JobError> {
+    let Some(base) = input
+        .pointer("/analyze/changed/base_revision")
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    let Some(id) = input
+        .get("source")
+        .filter(|source| source.get("kind").and_then(Value::as_str) == Some("workspace"))
+        .and_then(|source| source.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let Ok(revision) = base.trim().parse::<i64>() else {
+        return Ok(());
+    };
+    if revision < 0 {
+        return Ok(());
+    }
+    let files = workspace_store::list_revision_files(pool, &claim.tenant_id, &id, revision)
+        .await
+        .map_err(app_to_job)?;
+    let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
+    let mut blobs = workspace_store::load_blobs(pool, &claim.tenant_id, &shas)
+        .await
+        .map_err(app_to_job)?;
+    let mut tree = Tree::new();
+    for file in files {
+        let Some(data) = blobs.remove(&file.sha256) else {
+            continue;
+        };
+        tree.insert(
+            file.path.clone(),
+            crate::workspace::TreeFile {
+                data,
+                executable: file.executable(),
+                symlink: file.is_symlink(),
+            },
+        );
+    }
+    if tree.is_empty() {
+        return Ok(());
+    }
+    let upload =
+        workspace_upload_source(pool, api_url, claim, &format!("{id}@{revision}"), &tree).await?;
+    if let Some(analyze) = input.get_mut("analyze").and_then(Value::as_object_mut) {
+        analyze.insert("base_snapshot".to_owned(), upload);
+    }
+    Ok(())
 }
 
 /// Give one source whatever only the server can supply: an upload's fetch URL, capability token
