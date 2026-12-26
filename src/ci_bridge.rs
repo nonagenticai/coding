@@ -445,6 +445,7 @@ pub async fn run_gates(
                 &OpenDevContainerRequest {
                     workspace_id: workspace_id.clone(),
                     expected_revision: None,
+                    retry: false,
                 },
             )
             .await?;
@@ -459,6 +460,7 @@ pub async fn run_gates(
         &OpenDevContainerRequest {
             workspace_id: row.workspace_id.clone(),
             expected_revision: None,
+            retry: false,
         },
     )
     .await?;

@@ -66,6 +66,9 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     if let Some(reason) = build::string(values, "reason") {
         body.insert("reason".to_owned(), Value::String(reason));
     }
+    if let Some(retry) = build::boolean(values, "retry") {
+        body.insert("retry".to_owned(), Value::Bool(retry));
+    }
     Ok(ActionRequest {
         method: "POST",
         path: "/api/dev-envs/resolve",
@@ -171,6 +174,12 @@ fn resolve_fields() -> Vec<FieldDescriptor> {
             "Why the caller definition replaces the repository manifest (at most 1000 bytes).",
         )
         .limits(build::string_limits(MAX_OVERRIDE_REASON_BYTES)),
+        FieldDescriptor::boolean(
+            "retry",
+            "Retry build",
+            "Explicitly retry a failed Containerfile image build for this content, bypassing the \
+             automatic retry cap and cooldown for one fresh attempt.",
+        ),
     ]
 }
 
