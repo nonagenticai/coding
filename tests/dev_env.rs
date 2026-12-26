@@ -6108,6 +6108,7 @@ async fn cc_u39_8_capped_failure_reported_through_start_path() {
             definition: None,
             override_enabled: false,
             reason: None,
+            workdir: None,
         },
         &policy,
     )
