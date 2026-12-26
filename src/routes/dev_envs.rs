@@ -80,6 +80,10 @@ pub struct ResolveDevEnvRequest {
     /// Why a caller definition replaces the repository manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Explicitly retry a failed Containerfile image build for this content, bypassing the
+    /// automatic retry cap and cooldown for one fresh attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 impl ResolveDevEnvRequest {
@@ -149,7 +153,7 @@ pub async fn resolve_dev_env(
     };
     let policy = dev_env::DevEnvPolicy::from_env();
     Ok(Json(
-        dev_env::resolve(&state.pool, tenant.as_str(), input, &policy).await?,
+        dev_env::resolve(&state.pool, tenant.as_str(), input, &policy, req.retry).await?,
     ))
 }
 

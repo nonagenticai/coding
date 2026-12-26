@@ -451,6 +451,28 @@ fn build_gate_view(
     }
 }
 
+/// A failed build is not a terminal cache entry: `open` and `reopen` both retry it through
+/// [`dev_env::ensure_resolved_build`], which applies the retry cap and cooldown unless `retry`
+/// asks for one explicit fresh attempt. A throttled retry leaves the resolved spec failed and
+/// the build gate reports the cached typed failure.
+async fn retry_failed_build(
+    state: &AppState,
+    tenant: &str,
+    workspace_id: &str,
+    resolved: &mut ResolvedEnv,
+    retry: bool,
+) -> Result<(), AppError> {
+    if resolved
+        .spec
+        .build
+        .as_ref()
+        .is_some_and(|build| build.state.as_deref() == Some("failed"))
+    {
+        dev_env::ensure_resolved_build(&state.pool, tenant, workspace_id, resolved, retry).await?;
+    }
+    Ok(())
+}
+
 fn building_view(row: &DevEnvRow, spec: &DevEnvSpec) -> DevContainerView {
     let mut view = build_view(row, spec, PodPhase::Unknown, None, ViewFlags::default());
     "building".clone_into(&mut view.state);
@@ -569,6 +591,7 @@ async fn create_row(
     workspace_id: &str,
     revision: i64,
     policy: &DevEnvPolicy,
+    retry: bool,
 ) -> Result<(DevEnvRow, ResolvedEnv), AppError> {
     let input = ResolveInput {
         workspace_id,
@@ -578,7 +601,7 @@ async fn create_row(
         reason: None,
     };
     let resolved = dev_env::resolve_preview(&state.pool, tenant, input, policy).await?;
-    let _ = dev_env::persist_resolved(&state.pool, tenant, workspace_id, &resolved).await?;
+    let _ = dev_env::persist_resolved(&state.pool, tenant, workspace_id, &resolved, retry).await?;
     let row = store::find_by_workspace(&state.pool, tenant, workspace_id)
         .await?
         .ok_or_else(|| {
@@ -855,6 +878,7 @@ async fn start_container_open(
     row: &DevEnvRow,
     resolved: &ResolvedEnv,
     flags: ViewFlags,
+    retry: bool,
 ) -> Result<DevContainerView, AppError> {
     let kube = kube_from_env()?;
     if let Some(pod_name) = row.pod_name.as_deref() {
@@ -873,7 +897,7 @@ async fn start_container_open(
         }
     }
     let pod_name = dev_container_pod_name(&row.id);
-    dev_env::record_build_cache(&state.pool, tenant, &row.workspace_id, resolved).await?;
+    dev_env::record_build_cache(&state.pool, tenant, &row.workspace_id, resolved, retry).await?;
     let started = store::set_starting(
         &state.pool,
         tenant,
@@ -1390,18 +1414,9 @@ pub async fn open(
             let resolved = resolve_for_row(state, tenant, &row, meta.revision, &policy).await?;
             (row, resolved)
         }
-        None => create_row(state, tenant, &meta.id, meta.revision, &policy).await?,
+        None => create_row(state, tenant, &meta.id, meta.revision, &policy, req.retry).await?,
     };
-    // A failed build is not a terminal cache entry: opening retries it as a fresh builder
-    // attempt and reports the build as pending instead of replaying the stored failure.
-    if resolved
-        .spec
-        .build
-        .as_ref()
-        .is_some_and(|build| build.state.as_deref() == Some("failed"))
-    {
-        dev_env::ensure_resolved_build(&state.pool, tenant, &meta.id, &mut resolved).await?;
-    }
+    retry_failed_build(state, tenant, &meta.id, &mut resolved, req.retry).await?;
     if let Some(view) = build_gate_view(&row, &resolved)? {
         return Ok(view);
     }
@@ -1454,6 +1469,7 @@ pub async fn open(
                 in_memory_state_lost: true,
                 reused: false,
             },
+            req.retry,
         )
         .await;
     }
@@ -1480,6 +1496,7 @@ pub async fn open(
             in_memory_state_lost: had_container,
             reused: false,
         },
+        req.retry,
     )
     .await
 }
@@ -1723,7 +1740,7 @@ async fn resolve_reopen_target(
             let resolved = resolve_for_row(state, tenant, &row, meta.revision, &policy).await?;
             (row, resolved)
         }
-        None => create_row(state, tenant, &workspace_id, meta.revision, &policy).await?,
+        None => create_row(state, tenant, &workspace_id, meta.revision, &policy, false).await?,
     };
     Ok((meta, row, resolved))
 }
@@ -1747,7 +1764,7 @@ pub async fn reopen(
     tenant: &str,
     req: &ReopenDevContainerRequest,
 ) -> Result<DevContainerView, AppError> {
-    let (meta, row, resolved) = resolve_reopen_target(
+    let (meta, row, mut resolved) = resolve_reopen_target(
         state,
         tenant,
         req.id.as_deref(),
@@ -1759,6 +1776,7 @@ pub async fn reopen(
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
     }
+    retry_failed_build(state, tenant, &meta.id, &mut resolved, req.retry).await?;
     if let Some(view) = build_gate_view(&row, &resolved)? {
         return Ok(view);
     }
@@ -1786,7 +1804,7 @@ pub async fn reopen(
         }
         return Ok(build_view(&row, &spec, PodPhase::Unknown, None, flags));
     }
-    start_container_open(state, tenant, meta, &row, &resolved, flags).await
+    start_container_open(state, tenant, meta, &row, &resolved, flags, req.retry).await
 }
 
 struct WorktreeArchive {

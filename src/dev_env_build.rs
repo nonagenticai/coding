@@ -492,6 +492,7 @@ struct BuildRow {
     job_id: Option<String>,
     last_error: Option<String>,
     builds: i32,
+    updated_at: i64,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -541,20 +542,36 @@ pub async fn refresh_status(
 ) -> Result<Option<BuildStatus>, AppError> {
     Ok(refresh_status_with_builds(pool, tenant, content_hash)
         .await?
-        .map(|(status, _)| status))
+        .map(|snapshot| snapshot.status))
 }
 
-/// Read and reconcile one build row, also returning its `builds` attempt counter from the same
-/// row snapshot (the `builds` column counts enqueued attempts: 1 for the first build, 2 for the
-/// first retry, ...).
+/// The status of one build row plus the retry accounting read from the same snapshot:
+/// `builds` (enqueued attempts: 1 for the first build, 2 for the first retry, ...) and
+/// `failed_at` (Unix seconds of the recorded failure, used for the retry cooldown).
+struct BuildSnapshot {
+    status: BuildStatus,
+    builds: i32,
+    failed_at: i64,
+}
+
+fn unix_now_seconds() -> i64 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    i64::try_from(seconds).unwrap_or(i64::MAX)
+}
+
+/// Read and reconcile one build row, also returning its `builds` attempt counter and failure
+/// timestamp from the same row snapshot.
 async fn refresh_status_with_builds(
     pool: &PgPool,
     tenant: &str,
     content_hash: &str,
-) -> Result<Option<(BuildStatus, i32)>, AppError> {
+) -> Result<Option<BuildSnapshot>, AppError> {
     let row: Option<BuildRow> = sqlx::query_as(
         r"
-        SELECT state, image, image_digest, job_id::text AS job_id, last_error, builds
+        SELECT state, image, image_digest, job_id::text AS job_id, last_error, builds,
+               EXTRACT(EPOCH FROM updated_at)::bigint AS updated_at
         FROM dev_env_image_builds
         WHERE tenant_id = $1 AND content_hash = $2
         ",
@@ -567,11 +584,23 @@ async fn refresh_status_with_builds(
         return Ok(None);
     };
     let builds = row.builds;
+    let failed_at = row.updated_at;
+    let snapshot = |status: BuildStatus, failed_at: i64| BuildSnapshot {
+        status,
+        builds,
+        failed_at,
+    };
     if row.state == "completed" || row.state == "failed" {
-        return Ok(Some((build_row_status(tenant, content_hash, &row), builds)));
+        return Ok(Some(snapshot(
+            build_row_status(tenant, content_hash, &row),
+            failed_at,
+        )));
     }
     let Some(job_id) = row.job_id.as_deref().filter(|id| !id.is_empty()) else {
-        return Ok(Some((build_row_status(tenant, content_hash, &row), builds)));
+        return Ok(Some(snapshot(
+            build_row_status(tenant, content_hash, &row),
+            failed_at,
+        )));
     };
     let job: Option<JobOutcomeRow> = sqlx::query_as(
         r"
@@ -586,14 +615,17 @@ async fn refresh_status_with_builds(
     let Some(job) = job else {
         let message = "builder job record is missing".to_owned();
         mark_job_failed(pool, tenant, job_id, &message).await?;
-        return Ok(Some((BuildStatus::Failed { error: message }, builds)));
+        return Ok(Some(snapshot(
+            BuildStatus::Failed { error: message },
+            unix_now_seconds(),
+        )));
     };
     match job.status.as_str() {
-        "queued" => Ok(Some((
+        "queued" => Ok(Some(snapshot(
             BuildStatus::Pending {
                 job_id: job_id.to_owned(),
             },
-            builds,
+            failed_at,
         ))),
         "running" => {
             if row.state != "building" {
@@ -606,22 +638,28 @@ async fn refresh_status_with_builds(
                 .execute(pool)
                 .await?;
             }
-            Ok(Some((
+            Ok(Some(snapshot(
                 BuildStatus::Building {
                     job_id: job_id.to_owned(),
                 },
-                builds,
+                failed_at,
             )))
         }
         "succeeded" => {
             let message = "builder job finished without an accepted archive".to_owned();
             mark_job_failed(pool, tenant, job_id, &message).await?;
-            Ok(Some((BuildStatus::Failed { error: message }, builds)))
+            Ok(Some(snapshot(
+                BuildStatus::Failed { error: message },
+                unix_now_seconds(),
+            )))
         }
         status => {
             let message = job_failure_message(&job, status);
             mark_job_failed(pool, tenant, job_id, &message).await?;
-            Ok(Some((BuildStatus::Failed { error: message }, builds)))
+            Ok(Some(snapshot(
+                BuildStatus::Failed { error: message },
+                unix_now_seconds(),
+            )))
         }
     }
 }
@@ -739,9 +777,32 @@ pub async fn ensure_build(
     workspace_id: &str,
     tree: &Tree,
     request: &BuildRequest,
+    retry: bool,
 ) -> Result<BuildStatus, AppError> {
     let context = pack_context_for_request(tree, request)?;
-    ensure_build_with_context(pool, tenant, workspace_id, request, &context).await
+    ensure_build_with_context(pool, tenant, workspace_id, request, &context, retry).await
+}
+
+/// Automatic retries of a failed dev-env image build stop after this many failed attempts per
+/// `(tenant_id, content_hash)`; a caller may still bypass the cap with `retry = true`.
+pub const DEV_ENV_BUILD_MAX_ATTEMPTS: i32 = 3;
+
+/// Wait after the first failed attempt before the next automatic retry; doubles per failed
+/// attempt.
+pub const DEV_ENV_BUILD_RETRY_COOLDOWN_BASE_SECONDS: i64 = 30;
+
+/// Upper bound on the automatic retry cooldown.
+pub const DEV_ENV_BUILD_RETRY_COOLDOWN_MAX_SECONDS: i64 = 600;
+
+/// Seconds to wait after the `attempts`-th failed attempt before the next automatic retry:
+/// `30 s * 2^(attempts - 1)`, capped at 10 minutes.
+fn retry_cooldown_seconds(attempts: i32) -> i64 {
+    let exponent = u32::try_from(attempts.saturating_sub(1))
+        .unwrap_or(0)
+        .min(16);
+    DEV_ENV_BUILD_RETRY_COOLDOWN_BASE_SECONDS
+        .saturating_mul(1_i64 << exponent)
+        .min(DEV_ENV_BUILD_RETRY_COOLDOWN_MAX_SECONDS)
 }
 
 /// The builder job idempotency key for one attempt of a content-addressed build.
@@ -759,12 +820,16 @@ fn builder_attempt_key(content_hash: &str, attempt: i32) -> String {
     }
 }
 
-/// Ensure a build is enqueued or return its current completed/pending/building state.
+/// Ensure a build is enqueued or return its current completed/pending/building/failed state.
 ///
 /// A completed row is reused without creating a job (cache hit). A failed row is not a terminal
 /// cache entry: it is retried as a fresh attempt (new builder job, row back to `pending`, error
-/// cleared, `builds` incremented), as is a pending/building row with no live builder job. A
-/// pending/building row with a live builder job is returned as-is, and concurrent callers for
+/// cleared, `builds` incremented), as is a pending/building row with no live builder job.
+/// Automatic retries of a failed row are throttled: no automatic retry once `builds` reaches
+/// [`DEV_ENV_BUILD_MAX_ATTEMPTS`], and none inside the per-attempt cooldown
+/// ([`retry_cooldown_seconds`]) — the cached `Failed` status is returned in both cases. `retry`
+/// (an explicit caller retry) bypasses the cap and the cooldown for exactly one fresh attempt.
+/// A pending/building row with a live builder job is returned as-is, and concurrent callers for
 /// the same attempt share one builder job via the attempt-keyed idempotency key. The bounded
 /// build context rides the ordinary capability-token source transport.
 ///
@@ -778,25 +843,31 @@ pub async fn ensure_build_with_context(
     workspace_id: &str,
     request: &BuildRequest,
     context: &PackedBuildContext,
+    retry: bool,
 ) -> Result<BuildStatus, AppError> {
     let mut attempt: i32 = 1;
-    if let Some((status, builds)) =
-        refresh_status_with_builds(pool, tenant, &request.content_hash).await?
-    {
-        match &status {
+    if let Some(snapshot) = refresh_status_with_builds(pool, tenant, &request.content_hash).await? {
+        match &snapshot.status {
             BuildStatus::Completed { .. } => {
                 touch_last_used(pool, tenant, &request.content_hash).await?;
-                return Ok(status);
+                return Ok(snapshot.status);
             }
             BuildStatus::Pending { job_id } | BuildStatus::Building { job_id }
                 if !job_id.is_empty() =>
             {
-                return Ok(status);
+                return Ok(snapshot.status);
             }
-            BuildStatus::Failed { .. }
-            | BuildStatus::Pending { .. }
-            | BuildStatus::Building { .. } => {
-                attempt = builds.saturating_add(1);
+            BuildStatus::Failed { .. } => {
+                let capped = snapshot.builds >= DEV_ENV_BUILD_MAX_ATTEMPTS;
+                let cooling = unix_now_seconds().saturating_sub(snapshot.failed_at)
+                    < retry_cooldown_seconds(snapshot.builds);
+                if !retry && (capped || cooling) {
+                    return Ok(snapshot.status);
+                }
+                attempt = snapshot.builds.saturating_add(1);
+            }
+            BuildStatus::Pending { .. } | BuildStatus::Building { .. } => {
+                attempt = snapshot.builds.saturating_add(1);
             }
         }
     }
@@ -860,7 +931,11 @@ pub async fn ensure_build_with_context(
         &request_hash,
     )
     .await?;
-    let row: (String,) = sqlx::query_as(
+    // Compare-and-set from the row state this call read: the transition is applied only while
+    // the row is still at the older attempt (`builds < EXCLUDED.builds`) and not completed. A
+    // stale caller therefore cannot overwrite a newer attempt's job or a completed build; the
+    // retry also clears the legacy `image`/`image_digest` columns left by an earlier build.
+    let updated: Option<(String,)> = sqlx::query_as(
         r"
         INSERT INTO dev_env_image_builds
             (tenant_id, content_hash, image_digest, base_image, containerfile, builds,
@@ -869,23 +944,15 @@ pub async fn ensure_build_with_context(
         ON CONFLICT (tenant_id, content_hash) DO UPDATE SET
             base_image = EXCLUDED.base_image,
             containerfile = EXCLUDED.containerfile,
-            state = CASE
-                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.state
-                ELSE 'pending'
-            END,
-            job_id = CASE
-                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.job_id
-                ELSE EXCLUDED.job_id
-            END,
-            builds = CASE
-                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.builds
-                ELSE GREATEST(dev_env_image_builds.builds, EXCLUDED.builds)
-            END,
-            last_error = CASE
-                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.last_error
-                ELSE NULL
-            END,
+            image = NULL,
+            image_digest = NULL,
+            state = 'pending',
+            job_id = EXCLUDED.job_id,
+            builds = EXCLUDED.builds,
+            last_error = NULL,
             updated_at = now()
+        WHERE dev_env_image_builds.state <> 'completed'
+          AND dev_env_image_builds.builds < EXCLUDED.builds
         RETURNING state
         ",
     )
@@ -895,13 +962,28 @@ pub async fn ensure_build_with_context(
     .bind(&request.containerfile)
     .bind(attempt)
     .bind(&job.id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    if row.0 == "completed" {
-        touch_last_used(pool, tenant, &request.content_hash).await?;
-        if let Some(status) = refresh_status(pool, tenant, &request.content_hash).await? {
-            return Ok(status);
+    if updated.is_some() {
+        return Ok(BuildStatus::Pending { job_id: job.id });
+    }
+    // The row moved on while this call was creating its attempt: report the row's current
+    // state instead of our job. Cancel our job unless the row already points at it (a
+    // concurrent caller for the same attempt shares it via the idempotency key).
+    if let Some(status) = refresh_status(pool, tenant, &request.content_hash).await? {
+        let current_job = match &status {
+            BuildStatus::Pending { job_id } | BuildStatus::Building { job_id } => {
+                Some(job_id.as_str())
+            }
+            BuildStatus::Completed { .. } | BuildStatus::Failed { .. } => None,
+        };
+        if current_job != Some(job.id.as_str()) {
+            let _ = store::cancel_job(pool, tenant, &job.id).await;
         }
+        if matches!(status, BuildStatus::Completed { .. }) {
+            touch_last_used(pool, tenant, &request.content_hash).await?;
+        }
+        return Ok(status);
     }
     Ok(BuildStatus::Pending { job_id: job.id })
 }

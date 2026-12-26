@@ -101,12 +101,22 @@ fn to_request<T: Serialize>(endpoint: Endpoint, value: T) -> Result<ActionReques
     })
 }
 
+fn retry_field() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "retry",
+        "Retry build",
+        "Explicitly retry a failed Containerfile image build for this content, bypassing the \
+         automatic retry cap and cooldown for one fresh attempt.",
+    )
+}
+
 fn build_open(values: &serde_json::Map<String, Value>) -> Result<ActionRequest, ActionError> {
     to_request(
         ENDPOINT_OPEN,
         OpenDevContainerRequest {
             workspace_id: build::required_string(values, "workspace_id")?,
             expected_revision: build::i64_field(values, "expected_revision")?,
+            retry: build::boolean(values, "retry").unwrap_or(false),
         },
     )
 }
@@ -134,6 +144,7 @@ fn build_reopen(values: &serde_json::Map<String, Value>) -> Result<ActionRequest
             id: build::string(values, "id"),
             workspace_id: build::string(values, "workspace_id"),
             expected_revision: build::i64_field(values, "expected_revision")?,
+            retry: build::boolean(values, "retry").unwrap_or(false),
         },
     )
 }
@@ -497,6 +508,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 .required()
                 .limits(build::string_limits(64)),
                 expected_revision_field(),
+                retry_field(),
             ],
             build_open,
         )
@@ -539,6 +551,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 )
                 .limits(build::string_limits(64)),
                 expected_revision_field(),
+                retry_field(),
             ],
             build_reopen,
         )
