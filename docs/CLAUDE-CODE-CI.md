@@ -29,7 +29,7 @@ jobs:
       # Pin the same nonagenticai/coding commit the service is deployed from. This is a real
       # main commit (`git rev-parse origin/main` at the time of writing); update it when the
       # deployed service commit moves.
-      client_ref: 45db1807a53ed0d2c7ba3f38c232b51566e23e17
+      client_ref: 19833f27ddda93dc79e35047816d22c3782910f1
       coding_url: https://api.nonagentic.ai/coding   # GitHub-hosted runners; an in-cluster runner passes its Service URL
       tenant: nonagentic
     secrets:
@@ -188,12 +188,134 @@ The `coding-mcp` binary supports MCP tasks (SEP-2663, protocol `2026-07-28`) whe
 modern client that declares `io.modelcontextprotocol/tasks` can rely on `tasks/get` instead of
 polling `job_wait`/`job_status`. No workflow change is required here.
 
-## 4. Installing the binaries outside the workflow
+## 4. Interactive Claude Code sessions (sessions, dev_env, tool filter)
+
+A Claude Code session on a developer machine (m4) reaches the same coding service over the
+remote HTTP MCP endpoint instead of the CI stdio adapter. The owner-applied entry is in
+[`docs/MCP.md`](MCP.md#install-in-claude-code-owner-applied):
+
+- `type: "http"`, `url: https://api.nonagentic.ai/coding/mcp`, headers
+  `Authorization: Bearer <coding-licence-token>` and
+  `X-Coding-Mcp-Tools: fixed,github,workspace,execution,sessions,dev_env` — in the top-level
+  `mcpServers` object of `~/.claude.json` (not `~/.claude/settings.json`).
+
+### Tool filter
+
+`X-Coding-Mcp-Tools` is the per-request override of `CODING_MCP_TOOLS` (same grammar: `all`,
+`fixed`, or comma-separated `fixed` and/or action-group tokens; a bad value is `400` `-32602`).
+The 13 groups are `execution`, `analysis`, `security`, `github`, `workspace`, `contracts`,
+`testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env`. The
+recommended set `fixed,github,workspace,execution,sessions,dev_env` lists 237 tools (~243 KB,
+~60k tokens): the 52 fixed tools plus 185 generated tools — 173 `git.*`/`github.gateway.*`/
+`workspace.*`/`job.*`/`session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions
+(`github.pr_*` 5, `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`,
+`webhooks.list`). Without the header the server lists the full 359 tools
+(52 fixed + 307 generated, ~380 KB, ~95k tokens); `fixed` alone is 52. A filtered-out tool is
+neither listed nor callable (`unsupported`); the `coding_action_session_*` /
+`coding_action_dev_env_*` tools need the `sessions` / `dev_env` groups.
+
+### `sessions` (`session.*`) — ephemeral sandbox Pod
+
+The `sessions` group is the opt-in, TTL-bounded sandbox for running a bounded command or
+service inside a kata Pod holding one pinned workspace revision. Ten catalog actions
+(`session.open`, `session.status`, `session.exec`, `session.service_start`,
+`session.services_list`, `session.service_stop`, `session.service_probe`, `session.sync`,
+`session.close`, `session.reap`; generated tools `coding_action_session_*`):
+
+- `session.open` takes `workspace_id`, optional `revision`, optional `ttl_seconds` (default 900,
+  clamped to 3600) and requires `opt_in: true`. It is **asynchronous**: `201` at once with the
+  row in `opening` state; poll `session.status` until `open` or `failed` (a detached task waits
+  up to 480 s for the Pod, covering a cold runner-image pull; a silent 5 s heartbeat for 120 s
+  reaps the open as `opening_timeout`). Never call `exec`/services/`sync` before `open` — an
+  `opening` session answers `409 session_opening`.
+- `session.exec` runs an allowlisted `argv` (never a shell string) with optional relative `cwd`
+  and `timeout_seconds` (default 60, at most 300). Services: `ready_timeout_seconds` default 30
+  max 120, `max_lifetime_seconds` default 3600 max 14400. `session.close` deletes the Pod and
+  reports `verified_absent` (polls up to 25 s).
+
+### `dev_env` (`dev_env.*`) — persistent workspace dev container
+
+The 19 `dev_env.*` actions (`coding_action_dev_env_*`) manage the repository's own dev
+environment (kata Pod, 24 h idle / 7 days maximum) with a real git checkout and login shell:
+`dev_env.resolve`, `dev_env.open`, `dev_env.status`, `dev_env.close`, `dev_env.reopen`,
+`dev_env.sync`, `dev_env.reap`, `dev_env.exec`, `dev_env.exec_cancel`, `dev_env.command_start`,
+`dev_env.command_list`, `dev_env.command_log`, `dev_env.command_stop`, `dev_env.service_start`,
+`dev_env.service_list`, `dev_env.service_log`, `dev_env.service_stop`, `dev_env.service_probe`,
+`dev_env.gates`.
+
+- `dev_env.resolve` resolves a `coding.dev_env_spec/1` from `.coding/dev-env.json`, a caller
+  definition or ecosystem detection (e.g. Rust via `Cargo.toml` + `Cargo.lock`).
+- `dev_env.open` is asynchronous: a running container is reused (`state: "running"`,
+  `reused: true`); otherwise it answers `state: "starting"` and a detached task waits up to
+  480 s (cold runner-image pull measured ~3.5 min on mf1). Poll `dev_env.status` until
+  `running` or `failed`; `exec`/`sync`/commands/services refuse a non-running container with
+  `409 dev_container_not_running`.
+- `dev_env.exec` runs `/bin/bash -lc <command>` or `argv` with `cwd`, bounded non-secret `env`,
+  `timeout_seconds` (default 120, max 86400) and optional throwaway postgres/redis DSNs. Output
+  is capped (32 KiB stdout / 16 KiB stderr) and reports `exit_code`, `signal`, `duration_ms`,
+  `timed_out`, `cancelled`. `dev_env.command_start` / `command_log` / `command_stop` run
+  background commands; `dev_env.service_*` manage loopback services; `dev_env.gates` runs the
+  repository's `gates.fast[]` recipes (advisory feedback, never the CI verdict).
+- `dev_env.sync` returns the checkout's changed/added/deleted files and with `apply: true` and
+  `expected_revision` writes them as one workspace revision (409 on a moved workspace).
+
+### Timeouts
+
+| hop | budget |
+|---|---|
+| `/coding/mcp` route (istio VirtualService) | 360 s — a direct/tailnet caller (m4 resolves `api.nonagentic.ai` to the tailnet) gets the full budget; Cloudflare caps a non-streaming response at ~100 s to first byte |
+| `/coding/api/sessions/` REST route | 360 s (the generic `/coding/` route keeps Envoy's 15 s default) |
+| MCP loopback client (`src/mcp/client.rs`, stdio and in-service HTTP) | 330 s per request — above the 300 s `session.exec` cap, below the 360 s route |
+| `session.exec` | default 60 s, max 300 s; `session.open` async, up to 480 s background, 120 s heartbeat |
+| `dev_env.exec` | default 120 s, max 86400 s in the spec, but effectively ≤ 330 s over MCP (the loopback client); long work → `dev_env.command_start` + `dev_env.command_log` |
+| service readiness | `ready_timeout_seconds` default 30 s, max 120 s |
+
+Claude Code may background a tool call that runs past ~120 s instead of failing it; poll
+`session.status` / `dev_env.status` rather than expecting the open call to block. A job still
+running past the 45 s wait of `run_*`/`job_wait` returns `wait_timed_out: true` — keep polling
+`job_wait`/`job_status` until terminal.
+
+### Pinned revision
+
+A session and a dev container each pin the workspace revision they were opened at. Workspace
+edits made after `open` are **not** in the Pod: `reopen` (or `close` + `open`) reconstructs from
+the current workspace tree (in-memory state is lost and reported), and `sync` goes container →
+workspace only (with `apply: true`). To run edited code, reopen the dev container (`dev_env.reopen`)
+or close and open a new session at the new revision — sessions have no `reopen` action — or run
+the gate job (`run_check`/`run_test`) on the workspace.
+
+## 5. Claude Code session workflow (MCP.md + this file)
+
+The end-to-end loop a Claude Code session runs against the coding service (remote HTTP MCP,
+recommended header `fixed,github,workspace,execution,sessions,dev_env`; registration in
+[`docs/MCP.md`](MCP.md#install-in-claude-code-owner-applied)):
+
+1. **Workspace** — `workspace_open` from `{"kind":"git","repo":"owner/name","ref":"<base>"}`
+   (or `coding_action_workspace_create`); record the workspace id and revision. Over HTTP use a
+   git or uploaded source (`local`/`source_upload` are stdio-only).
+2. **Read and edit** — `workspace_status`, `list_files`, `grep`, `read_file`, `symbols`; edit
+   with `apply`/`write`/`edit`/`patch`/`move`/`delete`, pinned by `expected_revision` (a
+   `409 revision_conflict` means re-read and reapply).
+3. **Gate** — `run_check` (or `run_test`/`run_lint`/`run_build`) on the workspace revision;
+   poll `job_wait`/`job_status` until terminal and read `result.status`/`checks[]`. The gate
+   verdict comes from the service's own runner Pods, not from a local shell.
+4. **Toolchain / shell** — `dev_env.resolve` → `dev_env.open` → poll `dev_env.status` until
+   `running` → `dev_env.exec` (bash) / `dev_env.command_*` / `dev_env.service_*`; or the
+   ephemeral `session.open` → `session.status` → `session.exec` → `session.close`. `dev_env.sync` /
+   `dev_env.reopen` move edits between the container and the workspace (pinned revision).
+5. **Deliver** — `deliver` (or `job_submit` kind `github_op`) creates the branch and PR from the
+   workspace; pass `branch` (the `github_op` job input uses `output.branch`) to keep one branch
+   + PR per unit.
+6. **CI** — read the PR and checks via `github_call` (`pulls_get`, `pulls_checks`,
+   `pulls_commits_list`) or a `ci_wait` job (`job_submit` kind `ci_wait`, then `job_wait`);
+   comment/review via `pulls_comment`/`pulls_review`.
+
+## 6. Installing the binaries outside the workflow
 
 `scripts/install-client.sh [DEST]` installs `coding` and `coding-mcp` from a pinned commit:
 
 ```bash
-CODING_CLIENT_REF=45db1807a53ed0d2c7ba3f38c232b51566e23e17 scripts/install-client.sh
+CODING_CLIENT_REF=19833f27ddda93dc79e35047816d22c3782910f1 scripts/install-client.sh
 ```
 
 `CODING_CLIENT_REF` is a real `nonagenticai/coding` main commit (pin the commit the service is
@@ -205,11 +327,13 @@ verdict is the repository's `preflight.yml`). The script installs via
 `cargo install --git https://github.com/nonagenticai/coding --locked --rev "$CODING_CLIENT_REF"`,
 runs `coding --version`, and smoke-checks `coding-mcp`'s `tools/list` before reporting success.
 
-For the owner-applied registration in `~/.claude/settings.json` and the `mcp-hook` entry, see
+For the owner-applied registration (the HTTP and stdio `mcpServers` entries in `~/.claude.json`,
+the `PreToolUse` `mcp-hook` entry in `~/.claude/settings.json`, and the fleet guard
+`coding-tool-guard.py`), see
 [`docs/MCP.md`](MCP.md#install-in-claude-code-owner-applied). Those files are protected and are
 not written by this repository.
 
-## 5. What is proven here
+## 7. What is proven here
 
 - **Covered by this repository's tests**: the `coding-mcp` tool surface, local
   `source_upload`/`workspace_open` packing and cwd confinement refusals, error classes and

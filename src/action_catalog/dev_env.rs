@@ -41,16 +41,15 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     if let Some(revision) = build::i64_field(values, "revision")? {
         body.insert("revision".to_owned(), json!(revision));
     }
-    if let Some(image) = build::string(values, "image") {
-        body.insert("image".to_owned(), Value::String(image));
+    for key in ["image", "workdir", "reason"] {
+        if let Some(value) = build::string(values, key) {
+            body.insert(key.to_owned(), Value::String(value));
+        }
     }
     for key in ["build", "setup", "services", "env", "resources", "gates"] {
         if let Some(parsed) = parse_json_field(values, key)? {
             body.insert(key.to_owned(), parsed);
         }
-    }
-    if let Some(workdir) = build::string(values, "workdir") {
-        body.insert("workdir".to_owned(), Value::String(workdir));
     }
     let toolchains = build::string_list(values, "toolchains");
     if !toolchains.is_empty() {
@@ -60,11 +59,10 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     if !ports.is_empty() {
         body.insert("ports".to_owned(), json!(ports));
     }
-    if let Some(override_enabled) = build::boolean(values, "override") {
-        body.insert("override".to_owned(), Value::Bool(override_enabled));
-    }
-    if let Some(reason) = build::string(values, "reason") {
-        body.insert("reason".to_owned(), Value::String(reason));
+    for key in ["override", "retry"] {
+        if let Some(flag) = build::boolean(values, key) {
+            body.insert(key.to_owned(), Value::Bool(flag));
+        }
     }
     Ok(ActionRequest {
         method: "POST",
@@ -73,6 +71,7 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     })
 }
 
+#[allow(clippy::too_many_lines)] // reason: declarative catalog field table for the resolve request.
 fn resolve_fields() -> Vec<FieldDescriptor> {
     vec![
         FieldDescriptor::string(
@@ -171,6 +170,12 @@ fn resolve_fields() -> Vec<FieldDescriptor> {
             "Why the caller definition replaces the repository manifest (at most 1000 bytes).",
         )
         .limits(build::string_limits(MAX_OVERRIDE_REASON_BYTES)),
+        FieldDescriptor::boolean(
+            "retry",
+            "Retry build",
+            "Explicitly retry a failed Containerfile image build for this content, bypassing the \
+             automatic retry cap and cooldown for one fresh attempt.",
+        ),
     ]
 }
 

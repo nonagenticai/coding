@@ -855,6 +855,69 @@ async fn job_tools_and_bounded_wait() {
     let _ = std::fs::remove_file(&journal);
 }
 
+/// CC-CIWAIT-TIMEDOUT-01 / CC-CIWAIT-TIMEDOUT-02: a finished `ci_wait` job whose result is the
+/// non-terminal timeout is a normal tool result; a job that timed out without that result (the
+/// `fail_job` infra timeout) stays an `infra_transient` error.
+#[tokio::test]
+async fn ci_wait_timed_out_job_wait_is_a_normal_result() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("ciwait-timeout");
+    let mut client = Harness::spawn(&url, &journal, None);
+
+    let pending = job(
+        "ci-pending",
+        "ci_wait",
+        "timed_out",
+        Some(json!({
+            "status": "timeout",
+            "state": "timed_out",
+            "terminal": false,
+            "summary": "ci_wait: timed out after 900s for org/repo#7; CI was still pending or missing checks",
+            "timed_out": true
+        })),
+    );
+    mock.push("/api/jobs/status", 200, pending);
+    let waited = client
+        .ok("job_wait", json!({"job": "ci-pending", "wait_seconds": 0}))
+        .await;
+    assert_eq!(waited["status"], "timed_out");
+    assert_eq!(waited["kind"], "ci_wait");
+    assert_eq!(waited["result"]["state"], "timed_out");
+    assert_eq!(waited["result"]["terminal"], json!(false));
+    assert!(
+        waited["result"]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("still pending")),
+        "{waited}"
+    );
+    assert!(waited.get("wait_timed_out").is_none());
+
+    let mut infra = job("ci-infra", "ci_wait", "timed_out", None);
+    infra["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, infra);
+    let error = client
+        .err("job_wait", json!({"job": "ci-infra", "wait_seconds": 0}))
+        .await;
+    assert_eq!(error["class"], "infra_transient");
+    assert_eq!(error["message"], "job timed out");
+    assert_eq!(error["retryable"], json!(true));
+
+    let mut terminal = job(
+        "ci-terminal",
+        "ci_wait",
+        "timed_out",
+        Some(json!({"status": "timeout", "state": "timed_out", "terminal": true})),
+    );
+    terminal["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, terminal);
+    let error = client
+        .err("job_wait", json!({"job": "ci-terminal", "wait_seconds": 0}))
+        .await;
+    assert_eq!(error["class"], "infra_transient");
+    assert_eq!(error["retryable"], json!(true));
+    let _ = std::fs::remove_file(&journal);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every run helper.
 async fn run_helpers_cover_gates_and_reports() {
@@ -974,6 +1037,147 @@ async fn run_helpers_cover_gates_and_reports() {
     );
     assert_eq!(submits[10].body["input"]["source"]["id"], WS);
     assert_eq!(mock.requests("/api/workspaces/status").len(), 0);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn run_check_after_workspace_edit_derives_a_new_idempotency_key() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push("/api/jobs", 202, job("job-1", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-1",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let journal = temp_journal("idem-rev-edit");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+
+    let first = client.ok("run_check", json!({"workspace": "w"})).await;
+    assert_eq!(first["id"], "job-1");
+
+    // CC-IDEM-WS-REV-02: an identical call against the unchanged workspace derives the same
+    // key, so the service replays the original job.
+    let repeated = client.ok("run_check", json!({"workspace": "w"})).await;
+    assert_eq!(repeated["id"], "job-1");
+
+    // Edit the workspace through the adapter: the journal revision advances to 2.
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 2, "results": []}),
+    );
+    let written = client
+        .ok(
+            "write",
+            json!({"workspace": "w", "path": "a.txt", "text": "hi"}),
+        )
+        .await;
+    assert_eq!(written["revision"], 2);
+
+    // CC-IDEM-WS-REV-01: the identical run_check now derives a new key and submits a new job.
+    mock.push("/api/jobs", 202, job("job-2", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-2",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let after_edit = client.ok("run_check", json!({"workspace": "w"})).await;
+    assert_eq!(after_edit["id"], "job-2");
+
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 3);
+    let keys: Vec<&str> = submits
+        .iter()
+        .map(|request| {
+            request.body["idempotency_key"]
+                .as_str()
+                .expect("idempotency key")
+        })
+        .collect();
+    // Submits [0] and [1] are the two pre-edit calls at revision 1; [2] is the identical call
+    // after the edit to revision 2.
+    assert_eq!(
+        keys[0], keys[1],
+        "unchanged state must replay the same key: {keys:?}"
+    );
+    assert_ne!(keys[0], keys[2], "an edit must derive a new key: {keys:?}");
+    assert_eq!(submits[0].body["input"], submits[1].body["input"]);
+    assert_eq!(submits[0].body["input"], submits[2].body["input"]);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn catalog_workspace_apply_advances_the_derived_key_revision() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push("/api/jobs", 202, job("job-1", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-1",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let journal = temp_journal("idem-rev-catalog");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client.ok("run_check", json!({"workspace": "w"})).await;
+
+    // CC-IDEM-WS-REV-03: a catalog action edits the workspace through the HTTP route, not the
+    // fixed tools; the adapter must still learn the new revision for the derived key.
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 2, "results": []}),
+    );
+    let applied = client
+        .ok(
+            "coding_action_workspace_apply",
+            json!({"id": WS, "ops": [{"op": "write", "path": "a.txt", "text": "hi"}]}),
+        )
+        .await;
+    assert_eq!(applied["revision"], 2);
+    let journal_text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(journal_text.contains("\"revision\":2"), "{journal_text}");
+
+    mock.push("/api/jobs", 202, job("job-2", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-2",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let after_edit = client.ok("run_check", json!({"workspace": "w"})).await;
+    assert_eq!(after_edit["id"], "job-2");
+
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 2);
+    let first_key = submits[0].body["idempotency_key"]
+        .as_str()
+        .expect("idempotency key");
+    let second_key = submits[1].body["idempotency_key"]
+        .as_str()
+        .expect("idempotency key");
+    assert_ne!(first_key, second_key);
     let _ = std::fs::remove_file(&journal);
 }
 

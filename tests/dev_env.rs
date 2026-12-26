@@ -2229,6 +2229,15 @@ async fn dev_container_sandbox_and_resource_ceiling() {
         "rootless Docker init is present"
     );
     assert!(
+        keepalive.contains("/usr/local/libexec/coding-proc-unmask")
+            && keepalive.find("coding-proc-unmask") < keepalive.find("dockerd-rootless.sh"),
+        "the proc-unmask helper runs before the rootless daemons start"
+    );
+    assert!(
+        keepalive.contains("/tmp/run/docker/libnetwork"),
+        "the libnetwork runtime directory is pre-created"
+    );
+    assert!(
         keepalive.contains("export PATH=%s"),
         "login shells re-export the image toolchain PATH"
     );
@@ -2242,7 +2251,10 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(security["allowPrivilegeEscalation"], true);
     assert_eq!(security["readOnlyRootFilesystem"], true);
     assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
-    assert_eq!(security["capabilities"]["add"], json!(["SETUID", "SETGID"]));
+    assert_eq!(
+        security["capabilities"]["add"],
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
+    );
     assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
     assert_ne!(container["privileged"], true);
     let env = container["env"].as_array().expect("container env");
@@ -4318,7 +4330,11 @@ fn real_dev_image_tooling() {
         "/usr/local/bin/dockerd-rootless.sh",
         "/usr/local/bin/buildkitd-rootless",
         "/usr/local/bin/buildkitd",
-        "buildkitd --rootless",
+        "--net=host",
+        "--oci-worker-no-process-sandbox",
+        "--storage-driver=vfs",
+        "coding-proc-unmask",
+        "chmod 4755",
         "/etc/subuid",
         "/etc/subgid",
         "docker buildx version",
@@ -4574,7 +4590,7 @@ async fn builder_job_produces_oci_archive_without_credentials() {
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["add"],
-        json!(["SETUID", "SETGID"])
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
     );
     assert!(
         spec.get("imagePullSecrets").is_none(),
@@ -4848,6 +4864,10 @@ async fn build_spec_never_yields_fabricated_digest() {
         .as_str()
         .expect("content hash")
         .to_owned();
+    let first_job_id = resolved_body["build"]["job_id"]
+        .as_str()
+        .expect("first build job id")
+        .to_owned();
     assert_eq!(resolved_body["build"]["state"], "pending");
     assert!(
         resolved_body.get("image").is_none(),
@@ -4883,7 +4903,7 @@ async fn build_spec_never_yields_fabricated_digest() {
     assert!(opened_body.get("image").is_none());
     assert!(opened_body.get("image_digest").is_none());
 
-    // A builder that fails surfaces the typed build failure from open.
+    // A builder that fails records the typed failure on the build row.
     let (kube, kube_url) = dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Fail(
         "buildkit failed: synthetic builder error".to_owned(),
     ))
@@ -4900,25 +4920,11 @@ async fn build_spec_never_yields_fabricated_digest() {
     assert!(row_image.is_none());
     assert!(row_digest.is_none());
     assert!(row_error.is_some());
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
 
-    let failed_open = post_json(
-        &state,
-        "/api/dev-envs/open",
-        json!({"workspace_id": workspace_id}),
-    )
-    .await;
-    assert_eq!(failed_open.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let failed_body = body_json(failed_open).await;
-    assert_eq!(error_code(&failed_body), "dev_env_build_failed");
-    assert_eq!(
-        failed_body["error"]["details"]["content_hash"],
-        content_hash.as_str()
-    );
-    assert_eq!(
-        kube.created_count(),
-        1,
-        "open created no dev-container Pod after the build failed"
-    );
+    // A later resolve for the same content queues a fresh attempt (U38) and still never
+    // fabricates a digest; opening while that retry is pending reports the build in progress
+    // and creates no dev-container Pod.
     let resolved_again = resolve(
         &state,
         json!({"workspace_id": workspace_id, "revision": revision}),
@@ -4926,17 +4932,40 @@ async fn build_spec_never_yields_fabricated_digest() {
     .await;
     assert_eq!(resolved_again.status(), StatusCode::OK);
     let resolved_again_body = body_json(resolved_again).await;
-    assert_eq!(resolved_again_body["build"]["state"], "failed");
-    assert!(resolved_again_body.get("image").is_none());
+    assert_eq!(resolved_again_body["build"]["state"], "pending");
     assert!(
-        resolved_again_body["build"]["error"]
-            .as_str()
-            .is_some_and(|error| !error.is_empty())
+        resolved_again_body.get("image").is_none(),
+        "a retried build still carries no image: {resolved_again_body}"
     );
+    assert!(resolved_again_body.get("image_digest").is_none());
+    assert!(
+        !resolved_again_body.to_string().contains(&fabricated),
+        "no fabricated content-hash digest anywhere: {resolved_again_body}"
+    );
+    let retry_job_id = resolved_again_body["build"]["job_id"]
+        .as_str()
+        .expect("retry builder job id")
+        .to_owned();
+    assert_ne!(retry_job_id, first_job_id);
     assert_eq!(
         u16_build_jobs(&db.pool).await,
+        2,
+        "a failed build is retried as a fresh builder job"
+    );
+    let opened_retry = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(opened_retry.status(), StatusCode::OK);
+    let opened_retry_body = body_json(opened_retry).await;
+    assert_eq!(opened_retry_body["state"], "building");
+    assert_eq!(opened_retry_body["build_state"], "pending");
+    assert_eq!(
+        kube.created_count(),
         1,
-        "a failed build is not re-enqueued for the same content"
+        "open created no new Pod while the retry build is pending"
     );
 
     // An image tag resolves to a digest once at resolve time via the service credential.
@@ -5084,4 +5113,1139 @@ fn builder_deployment_prerequisites() {
     assert_eq!(manifest["spec"]["automountServiceAccountToken"], false);
     assert!(!manifest.to_string().contains("secretKeyRef"));
     assert!(!manifest.to_string().contains("SCCACHE"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U38 — a failed dev-env image build is not a terminal cache hit
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Number of concurrent resolves in the U38 retry-deduplication test.
+const U38_CONCURRENT_RESOLVERS: usize = 4;
+
+#[derive(Debug, sqlx::FromRow)]
+struct U38BuildRow {
+    state: String,
+    image: Option<String>,
+    image_digest: Option<String>,
+    job_id: Option<String>,
+    last_error: Option<String>,
+    builds: i32,
+}
+
+async fn u38_build_row(pool: &PgPool, content_hash: &str) -> U38BuildRow {
+    let row: U38BuildRow = sqlx::query_as(
+        "SELECT state, image, image_digest, job_id::text AS job_id, last_error, builds \
+         FROM dev_env_image_builds WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(content_hash)
+    .fetch_one(pool)
+    .await
+    .expect("build row");
+    row
+}
+
+/// Resolve the workspace's build spec once and return `(content_hash, first_job_id)`.
+async fn u38_first_resolve(
+    state: &AppState,
+    workspace_id: &str,
+    revision: i64,
+) -> (String, String) {
+    let resolved = resolve(
+        state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let body = body_json(resolved).await;
+    assert_eq!(body["build"]["state"], "pending", "{body}");
+    let content_hash = body["build"]["content_hash"]
+        .as_str()
+        .expect("content hash")
+        .to_owned();
+    let job_id = body["build"]["job_id"]
+        .as_str()
+        .expect("first build job id")
+        .to_owned();
+    (content_hash, job_id)
+}
+
+/// Claim the currently queued builder job and run it against a simulated failing builder Pod.
+async fn u38_fail_queued_build(pool: &PgPool, message: &str) {
+    let (kube, kube_url) =
+        dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Fail(message.to_owned()))
+            .await;
+    let sandbox = builder_sandbox(&kube_url);
+    let claim = u16_claim_builder_job(pool).await;
+    assert_eq!(claim.kind, coding::domain::JobKind::DevEnvBuild);
+    let failure = u16_execute_claimed_job(pool, &sandbox, Some("http://127.0.0.1:9"), claim)
+        .await
+        .expect_err("a failed builder pod fails the job");
+    assert_eq!(failure.code, "runner_failed");
+    assert_eq!(
+        kube.created_count(),
+        1,
+        "the failing builder Pod was created once"
+    );
+}
+
+/// Backdate a failed build row's timestamp so the automatic retry cooldown has elapsed.
+async fn u38_elapse_cooldown(pool: &PgPool, content_hash: &str, seconds: i64) {
+    sqlx::query(
+        "UPDATE dev_env_image_builds SET updated_at = now() - ($3::bigint * interval '1 second') \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(content_hash)
+    .bind(seconds)
+    .execute(pool)
+    .await
+    .expect("backdate failed build timestamp");
+}
+
+// @verify=CC-U38-1
+#[tokio::test]
+async fn cc_u38_1_failed_build_is_retried_on_resolve() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(u16_build_jobs(&db.pool).await, 1);
+
+    u38_fail_queued_build(&db.pool, "buildkit failed: synthetic builder error").await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    assert!(failed.image.is_none());
+    assert!(failed.image_digest.is_none());
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
+    );
+    assert_eq!(failed.job_id.as_deref(), Some(first_job_id.as_str()));
+    assert_eq!(failed.builds, 1);
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
+
+    // Resolving the same content again after the cooldown queues a fresh attempt instead of
+    // replaying the failure.
+    let retried = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    let retried_body = body_json(retried).await;
+    assert_eq!(retried_body["build"]["state"], "pending", "{retried_body}");
+    assert_eq!(retried_body["build"]["content_hash"], content_hash.as_str());
+    assert!(retried_body.get("image").is_none());
+    assert!(retried_body.get("image_digest").is_none());
+    assert!(
+        retried_body["build"].get("error").is_none(),
+        "the retried build clears the previous error: {retried_body}"
+    );
+    let retry_job_id = retried_body["build"]["job_id"]
+        .as_str()
+        .expect("retry builder job id")
+        .to_owned();
+    assert_ne!(retry_job_id, first_job_id);
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        2,
+        "a failed build is retried as one fresh builder job"
+    );
+
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.job_id.as_deref(), Some(retry_job_id.as_str()));
+    assert!(row.image.is_none());
+    assert!(row.image_digest.is_none());
+    assert!(
+        row.last_error.is_none(),
+        "a retried build row does not carry the previous failure"
+    );
+    assert_eq!(row.builds, 2);
+    db.finish().await;
+}
+
+// @verify=CC-U38-2
+#[tokio::test]
+async fn cc_u38_2_retried_build_success_is_reported_and_cached() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(&state, &workspace_id, revision).await;
+
+    u38_fail_queued_build(&db.pool, "buildkit failed: synthetic builder error").await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
+
+    let retried = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    let retried_body = body_json(retried).await;
+    assert_eq!(retried_body["build"]["state"], "pending");
+    let retry_job_id = retried_body["build"]["job_id"]
+        .as_str()
+        .expect("retry builder job id")
+        .to_owned();
+    assert_ne!(retry_job_id, first_job_id);
+    assert_eq!(u16_build_jobs(&db.pool).await, 2);
+
+    // The retried builder job succeeds and uploads a valid OCI archive to the service.
+    let (kube, kube_url) =
+        dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Success).await;
+    let sandbox = builder_sandbox(&kube_url);
+    let api_url = spawn_api(&state).await;
+    let claim = u16_claim_builder_job(&db.pool).await;
+    assert_eq!(claim.id, retry_job_id);
+    let result = u16_execute_claimed_job(&db.pool, &sandbox, Some(&api_url), claim)
+        .await
+        .expect("the retried builder job succeeds");
+    assert_eq!(result["status"], "succeeded");
+    let simulation = kube.simulation().expect("simulated retried builder ran");
+    assert_eq!(
+        simulation.upload_status, 200,
+        "upload body: {}",
+        simulation.upload_body
+    );
+    let upload: Value = serde_json::from_str(&simulation.upload_body).expect("upload JSON");
+    assert_eq!(upload["content_hash"], content_hash.as_str());
+    let image = upload["image"].as_str().expect("image").to_owned();
+    let image_digest = upload["image_digest"]
+        .as_str()
+        .expect("image digest")
+        .to_owned();
+
+    let completed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.image.as_deref(), Some(image.as_str()));
+    assert_eq!(
+        completed.image_digest.as_deref(),
+        Some(image_digest.as_str())
+    );
+    assert_eq!(completed.job_id.as_deref(), Some(retry_job_id.as_str()));
+    assert!(completed.last_error.is_none());
+    assert_eq!(completed.builds, 2);
+
+    // A further resolve reports the new completed digest and is a cache hit: no new job.
+    let cached = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let cached_body = body_json(cached).await;
+    assert_eq!(cached_body["image"], image.as_str());
+    assert_eq!(cached_body["image_digest"], image_digest.as_str());
+    assert_eq!(cached_body["build"]["state"], "completed");
+    assert_eq!(cached_body["build"]["content_hash"], content_hash.as_str());
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        2,
+        "a completed build is a cache hit: no new builder job"
+    );
+    let after = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(after.builds, 2);
+    assert_eq!(after.image_digest.as_deref(), Some(image_digest.as_str()));
+    db.finish().await;
+}
+
+// @verify=CC-U38-3
+#[tokio::test]
+async fn cc_u38_3_open_after_failed_build_queues_fresh_attempt() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(&state, &workspace_id, revision).await;
+
+    let (kube, kube_url) = dev_env_builder::BuilderKube::spawn(dev_env_builder::BuilderMode::Fail(
+        "buildkit failed: synthetic builder error".to_owned(),
+    ))
+    .await;
+    let sandbox = builder_sandbox(&kube_url);
+    let claim = u16_claim_builder_job(&db.pool).await;
+    let failure = u16_execute_claimed_job(&db.pool, &sandbox, Some("http://127.0.0.1:9"), claim)
+        .await
+        .expect_err("a failed builder pod fails the job");
+    assert_eq!(failure.code, "runner_failed");
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(u16_build_jobs(&db.pool).await, 1);
+    assert_eq!(kube.created_count(), 1);
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
+
+    // Opening after the failure (cooldown elapsed) queues a fresh attempt and reports the build
+    // in progress.
+    let opened = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let opened_body = body_json(opened).await;
+    assert_eq!(opened_body["state"], "building", "{opened_body}");
+    assert_eq!(opened_body["build_state"], "pending");
+    assert!(opened_body.get("build_error").is_none(), "{opened_body}");
+    assert!(opened_body.get("image").is_none());
+    assert!(opened_body.get("image_digest").is_none());
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        2,
+        "open queues one fresh builder job after a failed build"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    let retry_job_id = row.job_id.clone().expect("retry builder job id");
+    assert_ne!(retry_job_id, first_job_id);
+    assert!(row.last_error.is_none());
+    assert_eq!(row.builds, 2);
+    assert_eq!(
+        kube.created_count(),
+        1,
+        "open created no dev-container Pod while the retry build is pending"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U38-4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cc_u38_4_concurrent_resolves_enqueue_one_retry() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(&state, &workspace_id, revision).await;
+
+    u38_fail_queued_build(&db.pool, "buildkit failed: synthetic builder error").await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(U38_CONCURRENT_RESOLVERS));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..U38_CONCURRENT_RESOLVERS {
+        let state = state.clone();
+        let workspace_id = workspace_id.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            let response = resolve(
+                &state,
+                json!({"workspace_id": workspace_id, "revision": revision}),
+            )
+            .await;
+            let status = response.status();
+            let body = body_json(response).await;
+            (status, body)
+        });
+    }
+    let mut job_ids = std::collections::BTreeSet::new();
+    while let Some(joined) = tasks.join_next().await {
+        let (status, body) = joined.expect("concurrent resolve task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["build"]["state"], "pending", "{body}");
+        job_ids.insert(
+            body["build"]["job_id"]
+                .as_str()
+                .expect("retry builder job id")
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        job_ids.len(),
+        1,
+        "every concurrent resolve reports the same retry job"
+    );
+    let retry_job_id = job_ids.into_iter().next().expect("retry builder job id");
+    assert_ne!(retry_job_id, first_job_id);
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        2,
+        "concurrent resolves enqueue exactly one retry builder job"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.job_id.as_deref(), Some(retry_job_id.as_str()));
+    assert_eq!(row.builds, 2);
+    db.finish().await;
+}
+
+// @verify=CC-U38-5
+#[tokio::test]
+async fn cc_u38_5_completed_build_stays_cached() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(u16_build_jobs(&db.pool).await, 1);
+
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    let image =
+        format!("registry.example.test:5000/coding-dev-env/{TENANT}/{content_hash}@{digest}");
+    coding::dev_env_build::record_completed(
+        &db.pool,
+        TENANT,
+        &content_hash,
+        IMAGE_A,
+        "Dockerfile",
+        &image,
+        &digest,
+    )
+    .await
+    .expect("record a completed build");
+
+    let second = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = body_json(second).await;
+    assert_eq!(second_body["image"], image.as_str());
+    assert_eq!(second_body["image_digest"], digest.as_str());
+    assert_eq!(second_body["build"]["state"], "completed");
+    assert_eq!(second_body["build"]["content_hash"], content_hash.as_str());
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "a completed build is a cache hit: no new builder job"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "completed");
+    assert_eq!(row.job_id.as_deref(), Some(first_job_id.as_str()));
+    assert_eq!(
+        row.builds, 1,
+        "the builds counter is unchanged on a cache hit"
+    );
+    assert_eq!(row.image_digest.as_deref(), Some(digest.as_str()));
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U39 — throttled, bounded retry of a failed dev-env image build
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn u39_failed_workspace(
+    state: &AppState,
+    pool: &PgPool,
+    message: &str,
+) -> (String, i64, String, String) {
+    let (workspace_id, revision) = u16_build_workspace(pool).await;
+    let (content_hash, first_job_id) = u38_first_resolve(state, &workspace_id, revision).await;
+    u38_fail_queued_build(pool, message).await;
+    let row = u38_build_row(pool, &content_hash).await;
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.builds, 1);
+    (workspace_id, revision, content_hash, first_job_id)
+}
+
+/// Run an automatic resolve for the workspace's build content and return `(status, body)`.
+async fn u39_resolve(state: &AppState, workspace_id: &str, revision: i64) -> (StatusCode, Value) {
+    let response = resolve(
+        state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    let status = response.status();
+    (status, body_json(response).await)
+}
+
+// @verify=CC-U39-1
+#[tokio::test]
+async fn cc_u39_1_reopen_after_failed_build_queues_fresh_attempt() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision, content_hash, first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: reopen synthetic builder error",
+    )
+    .await;
+    u38_elapse_cooldown(&db.pool, &content_hash, 300).await;
+
+    let reopened = post_json(
+        &state,
+        "/api/dev-envs/reopen",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::OK);
+    let body = body_json(reopened).await;
+    assert_eq!(body["state"], "building", "{body}");
+    assert_eq!(body["build_state"], "pending", "{body}");
+    assert!(body.get("build_error").is_none(), "{body}");
+    assert!(body.get("image").is_none(), "{body}");
+    assert!(body.get("image_digest").is_none(), "{body}");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        2,
+        "reopen queues one fresh builder job after a failed build"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.builds, 2);
+    assert!(row.last_error.is_none());
+    let retry_job_id = row.job_id.clone().expect("retry builder job id");
+    assert_ne!(retry_job_id, first_job_id);
+    db.finish().await;
+}
+
+// @verify=CC-U39-2
+#[tokio::test]
+async fn cc_u39_2_resolve_inside_cooldown_replays_failure_without_job() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, _first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: cooldown synthetic builder error",
+    )
+    .await;
+
+    // The failure was just recorded: the automatic retry cooldown (30 s after attempt 1) holds.
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    let error = body["build"]["error"]
+        .as_str()
+        .expect("cached build error")
+        .to_owned();
+    assert!(!error.trim().is_empty(), "cached build error is non-empty");
+    assert!(body.get("image").is_none(), "{body}");
+    assert!(body.get("image_digest").is_none(), "{body}");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "a resolve inside the cooldown enqueues no new builder job"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.builds, 1);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(error.as_str()),
+        "the throttled resolve replays the cached failure error"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U39-3
+#[tokio::test]
+async fn cc_u39_3_resolve_after_cooldown_enqueues_next_attempt() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: elapsed-cooldown synthetic builder error",
+    )
+    .await;
+
+    // 10 s after the failure is still inside the 30 s cooldown after the first attempt.
+    u38_elapse_cooldown(&db.pool, &content_hash, 10).await;
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "10 s into a 30 s cooldown enqueues no new builder job"
+    );
+
+    // 31 s after the failure the cooldown has elapsed: attempt 2 is enqueued.
+    u38_elapse_cooldown(&db.pool, &content_hash, 31).await;
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "pending", "{body}");
+    let retry_job_id = body["build"]["job_id"]
+        .as_str()
+        .expect("retry builder job id")
+        .to_owned();
+    assert_ne!(retry_job_id, first_job_id);
+    assert_eq!(u16_build_jobs(&db.pool).await, 2);
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.builds, 2);
+    assert_eq!(row.job_id.as_deref(), Some(retry_job_id.as_str()));
+    assert!(row.last_error.is_none());
+    db.finish().await;
+}
+
+// @verify=CC-U39-4
+#[tokio::test]
+async fn cc_u39_4_retries_stop_at_cap() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, _first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: capped synthetic builder error",
+    )
+    .await;
+
+    // Fail attempts 2 and 3, each after its cooldown elapsed.
+    for attempt in 2..=3_i32 {
+        u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+        let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["build"]["state"], "pending", "{body}");
+        assert_eq!(u16_build_jobs(&db.pool).await, i64::from(attempt));
+        u38_fail_queued_build(&db.pool, "buildkit failed: capped synthetic builder error").await;
+        let row = u38_build_row(&db.pool, &content_hash).await;
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.builds, attempt);
+    }
+
+    // Three failed attempts reached the cap: even with the cooldown long elapsed no automatic
+    // retry is enqueued.
+    u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        3,
+        "automatic retries stop at the third failed attempt"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.builds, 3);
+    db.finish().await;
+}
+
+// @verify=CC-U39-5
+#[tokio::test]
+async fn cc_u39_5_explicit_retry_bypasses_cap_and_cooldown_once() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, _first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: explicit-retry synthetic builder error",
+    )
+    .await;
+
+    // Drive the automatic attempts to the cap (3 failures).
+    for attempt in 2..=3_i32 {
+        u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+        let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["build"]["state"], "pending", "{body}");
+        assert_eq!(u16_build_jobs(&db.pool).await, i64::from(attempt));
+        u38_fail_queued_build(
+            &db.pool,
+            "buildkit failed: explicit-retry synthetic builder error",
+        )
+        .await;
+    }
+    let capped = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(capped.state, "failed");
+    assert_eq!(capped.builds, 3);
+
+    // Within the cooldown and at the cap an automatic resolve is throttled.
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    assert_eq!(u16_build_jobs(&db.pool).await, 3);
+
+    // An explicit retry on resolve bypasses both the cap and the cooldown for one attempt.
+    let retried = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision, "retry": true}),
+    )
+    .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    let retried_body = body_json(retried).await;
+    assert_eq!(retried_body["build"]["state"], "pending", "{retried_body}");
+    assert_ne!(
+        retried_body["build"]["job_id"].as_str(),
+        capped.job_id.as_deref()
+    );
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        4,
+        "retry true enqueues exactly one fresh builder job"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.builds, 4);
+    assert!(row.last_error.is_none());
+
+    // Fail the explicit attempt; the automatic path is throttled again (still at the cap).
+    u38_fail_queued_build(
+        &db.pool,
+        "buildkit failed: explicit-retry synthetic builder error",
+    )
+    .await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.builds, 4);
+    u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        4,
+        "after an explicit retry the automatic path is capped again"
+    );
+
+    // open with retry true is the same escape hatch for the container path.
+    let opened = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id, "retry": true}),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let opened_body = body_json(opened).await;
+    assert_eq!(opened_body["state"], "building", "{opened_body}");
+    assert_eq!(opened_body["build_state"], "pending", "{opened_body}");
+    assert_eq!(u16_build_jobs(&db.pool).await, 5);
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.builds, 5);
+    db.finish().await;
+}
+
+// @verify=CC-U39-6
+#[tokio::test]
+async fn cc_u39_6_stale_retry_cannot_overwrite_newer_attempt() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+
+    // Phase 1: a stale retry cannot overwrite a row that completed while it was in flight.
+    let (workspace_id, revision, content_hash, first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: stale-race synthetic builder error",
+    )
+    .await;
+    u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+    let base_jobs = u16_build_jobs(&db.pool).await;
+    let mut lock = db.pool.begin().await.expect("lock transaction");
+    sqlx::query(
+        "SELECT 1 FROM dev_env_image_builds \
+         WHERE tenant_id = $1 AND content_hash = $2 FOR UPDATE",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .execute(&mut *lock)
+    .await
+    .expect("lock build row");
+    let state_a = state.clone();
+    let workspace_a = workspace_id.clone();
+    let stale = tokio::spawn(async move { u39_resolve(&state_a, &workspace_a, revision).await });
+    // The stale caller read the failed snapshot and created its attempt-2 job; it is now
+    // blocked on the upsert behind the row lock.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while u16_build_jobs(&db.pool).await <= base_jobs {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stale retry never created its builder job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let digest = format!("sha256:{}", "ef".repeat(32));
+    let image =
+        format!("registry.example.test:5000/coding-dev-env/{TENANT}/{content_hash}@{digest}");
+    sqlx::query(
+        "UPDATE dev_env_image_builds \
+         SET state = 'completed', builds = 2, image = $3, image_digest = $4, last_error = NULL, \
+             updated_at = now() \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .bind(&image)
+    .bind(&digest)
+    .execute(&mut *lock)
+    .await
+    .expect("simulate a concurrent completion");
+    lock.commit().await.expect("commit lock transaction");
+
+    let (status, body) = stale.await.expect("stale resolve task");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "completed", "{body}");
+    assert_eq!(body["image_digest"], digest.as_str(), "{body}");
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "completed");
+    assert_eq!(row.builds, 2);
+    assert_eq!(row.image_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(
+        row.job_id.as_deref(),
+        Some(first_job_id.as_str()),
+        "the stale retry did not replace the row's job id"
+    );
+    let stale_job: (String,) = sqlx::query_as(
+        "SELECT status FROM jobs WHERE tenant_id = $1 AND kind = 'dev_env_build' \
+         AND idempotency_key = $2",
+    )
+    .bind(TENANT)
+    .bind(format!("dev-env-build:{content_hash}#2"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("stale attempt-2 job");
+    assert_eq!(
+        stale_job.0, "cancelled",
+        "the stale caller's builder job is cancelled instead of left queued"
+    );
+
+    // Phase 2: a stale retry cannot overwrite a newer failed attempt either. The Containerfile
+    // differs from phase 1 so this workspace has its own content hash (phase 1 completed that
+    // content and a completed build is a cache hit).
+    let manifest = u16_manifest();
+    let containerfile =
+        format!("FROM {IMAGE_A}\n# U39 stale-race phase 2\nCOPY hello.txt /hello.txt\n");
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        &[
+            (MANIFEST_PATH, manifest.as_str()),
+            ("Dockerfile", containerfile.as_str()),
+            ("app/hello.txt", "hello world\n"),
+        ],
+    )
+    .await;
+    let (content_hash, _first) = u38_first_resolve(&state, &workspace_id, revision).await;
+    u38_fail_queued_build(&db.pool, "buildkit failed: stale-race newer-attempt error").await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.builds, 1);
+    u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+    let base_jobs = u16_build_jobs(&db.pool).await;
+    let mut lock = db.pool.begin().await.expect("lock transaction");
+    sqlx::query(
+        "SELECT 1 FROM dev_env_image_builds \
+         WHERE tenant_id = $1 AND content_hash = $2 FOR UPDATE",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .execute(&mut *lock)
+    .await
+    .expect("lock build row");
+    let state_a = state.clone();
+    let workspace_a = workspace_id.clone();
+    let stale = tokio::spawn(async move { u39_resolve(&state_a, &workspace_a, revision).await });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while u16_build_jobs(&db.pool).await <= base_jobs {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stale retry never created its builder job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::query(
+        "UPDATE dev_env_image_builds \
+         SET state = 'failed', builds = 2, last_error = 'attempt 2 failed with a newer error', \
+             updated_at = now() \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .execute(&mut *lock)
+    .await
+    .expect("simulate a newer failed attempt");
+    lock.commit().await.expect("commit lock transaction");
+
+    let (status, body) = stale.await.expect("stale resolve task");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "failed", "{body}");
+    assert_eq!(
+        body["build"]["error"], "attempt 2 failed with a newer error",
+        "{body}"
+    );
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.builds, 2);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("attempt 2 failed with a newer error")
+    );
+    let stale_job: (String,) = sqlx::query_as(
+        "SELECT status FROM jobs WHERE tenant_id = $1 AND kind = 'dev_env_build' \
+         AND idempotency_key = $2",
+    )
+    .bind(TENANT)
+    .bind(format!("dev-env-build:{content_hash}#2"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("stale attempt-2 job");
+    assert_eq!(
+        stale_job.0, "cancelled",
+        "the stale caller's builder job is cancelled instead of left queued"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U39-7
+#[tokio::test]
+async fn cc_u39_7_retry_clears_legacy_image_columns() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, _first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: legacy-columns synthetic builder error",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE dev_env_image_builds SET image = $3, image_digest = $4 \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .bind("legacy.example.test/dev-env:latest")
+    .bind(DIGEST_A)
+    .execute(&db.pool)
+    .await
+    .expect("seed legacy image columns");
+    let seeded = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(
+        seeded.image.as_deref(),
+        Some("legacy.example.test/dev-env:latest")
+    );
+    assert_eq!(seeded.image_digest.as_deref(), Some(DIGEST_A));
+
+    u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
+    let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["build"]["state"], "pending", "{body}");
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.builds, 2);
+    assert!(row.image.is_none(), "retry clears the legacy image column");
+    assert!(
+        row.image_digest.is_none(),
+        "retry clears the legacy image_digest column"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U39-8
+#[tokio::test]
+async fn cc_u39_8_capped_failure_reported_through_start_path() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision, content_hash, _first_job_id) = u39_failed_workspace(
+        &state,
+        &db.pool,
+        "buildkit failed: start-path synthetic builder error",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE dev_env_image_builds SET builds = 3 \
+         WHERE tenant_id = $1 AND content_hash = $2",
+    )
+    .bind(TENANT)
+    .bind(&content_hash)
+    .execute(&db.pool)
+    .await
+    .expect("simulate three failed attempts");
+    let policy = coding::dev_env::DevEnvPolicy::from_env();
+    let resolved = coding::dev_env::resolve_preview(
+        &db.pool,
+        TENANT,
+        coding::dev_env::ResolveInput {
+            workspace_id: &workspace_id,
+            revision: Some(revision),
+            definition: None,
+            override_enabled: false,
+            reason: None,
+        },
+        &policy,
+    )
+    .await
+    .expect("resolve preview");
+    let error =
+        coding::dev_env::record_build_cache(&db.pool, TENANT, &workspace_id, &resolved, false)
+            .await
+            .expect_err("a capped failure is reported, not retried");
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(response).await;
+    assert_eq!(error_code(&body), "dev_env_build_failed", "{body}");
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    let cached_error = row.last_error.as_deref().expect("cached failure error");
+    assert!(
+        !cached_error.trim().is_empty(),
+        "cached failure error is non-empty"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(cached_error)),
+        "the start path reports the cached failure error: {body}"
+    );
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "a capped failure through the start path creates no new builder job"
+    );
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.builds, 3);
+    db.finish().await;
+}
+
+// @verify=CC-U39-9
+#[tokio::test]
+async fn cc_u39_9_retry_flag_accepted_and_defaults_off() {
+    use coding::routes::dev_containers::{OpenDevContainerRequest, ReopenDevContainerRequest};
+    use coding::routes::dev_envs::ResolveDevEnvRequest;
+
+    // The three request bodies default retry to off and omit it when serialized off.
+    let resolve_req: ResolveDevEnvRequest =
+        serde_json::from_value(json!({"workspace_id": "w"})).expect("resolve request");
+    assert!(!resolve_req.retry);
+    assert!(
+        serde_json::to_value(&resolve_req)
+            .expect("serialize resolve request")
+            .get("retry")
+            .is_none(),
+        "retry false is omitted from the serialized request"
+    );
+    let open_req: OpenDevContainerRequest =
+        serde_json::from_value(json!({"workspace_id": "w"})).expect("open request");
+    assert!(!open_req.retry);
+    assert!(
+        serde_json::to_value(&open_req)
+            .expect("serialize open request")
+            .get("retry")
+            .is_none()
+    );
+    let reopen_req: ReopenDevContainerRequest =
+        serde_json::from_value(json!({"workspace_id": "w"})).expect("reopen request");
+    assert!(!reopen_req.retry);
+    assert!(
+        serde_json::to_value(&reopen_req)
+            .expect("serialize reopen request")
+            .get("retry")
+            .is_none()
+    );
+    let retry_on: ResolveDevEnvRequest =
+        serde_json::from_value(json!({"workspace_id": "w", "retry": true}))
+            .expect("resolve request with retry");
+    assert!(retry_on.retry);
+
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (_registry, registry_url) =
+        dev_env_builder::MockRegistry::spawn(U16_REGISTRY_USER, U16_REGISTRY_PASSWORD).await;
+    configure_u16_env(&registry_url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = u16_build_workspace(&db.pool).await;
+
+    let resolved = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    assert_eq!(u16_build_jobs(&db.pool).await, 1);
+    let resolved_false = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision, "retry": false}),
+    )
+    .await;
+    assert_eq!(resolved_false.status(), StatusCode::OK);
+    for body in [
+        json!({"workspace_id": workspace_id}),
+        json!({"workspace_id": workspace_id, "retry": false}),
+    ] {
+        let opened = post_json(&state, "/api/dev-envs/open", body).await;
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened_body = body_json(opened).await;
+        assert_eq!(opened_body["state"], "building", "{opened_body}");
+    }
+    for body in [
+        json!({"workspace_id": workspace_id}),
+        json!({"workspace_id": workspace_id, "retry": false}),
+    ] {
+        let reopened = post_json(&state, "/api/dev-envs/reopen", body).await;
+        assert_eq!(reopened.status(), StatusCode::OK);
+        let reopened_body = body_json(reopened).await;
+        assert_eq!(reopened_body["state"], "building", "{reopened_body}");
+    }
+    assert_eq!(
+        u16_build_jobs(&db.pool).await,
+        1,
+        "retry omitted or false enqueues no extra builder job"
+    );
+    let bad_resolve = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "retry_bogus": true}),
+    )
+    .await;
+    assert_eq!(bad_resolve.status(), StatusCode::BAD_REQUEST);
+    let bad_open = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id, "retry_bogus": true}),
+    )
+    .await;
+    assert_eq!(bad_open.status(), StatusCode::BAD_REQUEST);
+    let bad_reopen = post_json(
+        &state,
+        "/api/dev-envs/reopen",
+        json!({"workspace_id": workspace_id, "retry_bogus": true}),
+    )
+    .await;
+    assert_eq!(bad_reopen.status(), StatusCode::BAD_REQUEST);
+    db.finish().await;
 }

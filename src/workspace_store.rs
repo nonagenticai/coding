@@ -1338,8 +1338,13 @@ pub fn tree_from_files<S: std::hash::BuildHasher>(
 
 /// A consistent snapshot of one workspace: its metadata at the same instant as its full tree.
 ///
-/// The workspace row is locked `FOR SHARE` for the duration of the transaction so a concurrent
-/// `apply` cannot move the revision between reading the metadata and reading the files.
+/// The workspace row is locked `FOR SHARE` for the duration of the reading transaction so a
+/// concurrent `apply` cannot move the revision between reading the metadata and reading the
+/// files. The reaper touch (`updated_at`) runs AFTER that transaction commits as its own
+/// statement, never inside it: a concurrent snapshot holds `FOR SHARE` on the same row, so an
+/// in-transaction `UPDATE` would make both readers request the conflicting row lock and
+/// deadlock each other (live: the console's parallel Insights fan-out, U37). The touch skips a
+/// row another transaction is already writing, so a reader never waits on a writer.
 ///
 /// # Errors
 ///
@@ -1417,14 +1422,28 @@ pub async fn load_snapshot(
     let meta = meta_row
         .map(WorkspaceMeta::from)
         .ok_or_else(|| workspace_not_found(id))?;
-    // A snapshot is a read of the workspace; touch it so the reaper does not reap a workspace a
-    // running job is actively reading.
-    sqlx::query("UPDATE workspaces SET updated_at = now() WHERE id = $2::uuid AND tenant_id = $1")
-        .bind(tenant)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
+
+    // A snapshot is a read of the workspace; touch it so the reaper does not reap a workspace a
+    // running job is actively reading. Outside the snapshot transaction on purpose (see the fn
+    // doc), and `SKIP LOCKED` so a row a writer (or another reader's touch) holds is skipped
+    // instead of waited on: an active writer already keeps the workspace alive, and readers must
+    // never serialise behind one.
+    sqlx::query(
+        r"
+        WITH locked AS (
+            SELECT id FROM workspaces
+            WHERE id = $2::uuid AND tenant_id = $1
+            FOR NO KEY UPDATE SKIP LOCKED
+        )
+        UPDATE workspaces w SET updated_at = now()
+        FROM locked l WHERE w.id = l.id
+        ",
+    )
+    .bind(tenant)
+    .bind(id)
+    .execute(pool)
+    .await?;
 
     let tree = tree_from_files(id, files, blobs)?;
     Ok((meta, tree))

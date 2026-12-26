@@ -20,6 +20,17 @@ ARG RUNNER_IMAGE=ghcr.io/nonagenticai/coding-runner@sha256:9eb8c565bc276eac6d721
 ARG BUILDKIT_VERSION=v0.35.2
 ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
 
+# Setuid-root helper that detaches the runtime's masked /proc submounts before rootless
+# Docker/BuildKit start; see images/dev-env/coding-proc-unmask.c. Compiled with the runner
+# image's toolchain (build-essential) so the binary matches the runtime's glibc.
+FROM ${RUNNER_IMAGE} AS proc-unmask
+USER root
+COPY images/dev-env/coding-proc-unmask.c /src/coding-proc-unmask.c
+COPY images/dev-env/coding-rk-info.c /src/coding-rk-info.c
+RUN mkdir -p /out \
+    && cc -O2 -Wall -Wextra -Werror -o /out/coding-proc-unmask /src/coding-proc-unmask.c \
+    && cc -O2 -Wall -Wextra -Werror -o /out/coding-rk-info /src/coding-rk-info.c
+
 FROM ${RUNNER_IMAGE}
 
 ARG BUILDKIT_VERSION
@@ -55,15 +66,51 @@ RUN curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
     && install -D -m 0755 /tmp/bin/buildctl /usr/local/bin/buildctl \
     && rm -rf /tmp/buildkit.tar.gz /tmp/bin
 
-# Debian ships dockerd-rootless.sh under /usr/share/docker.io/contrib; expose it on PATH for
-# the keep-alive init. buildkitd-rootless runs buildkitd inside its own rootlesskit namespace.
-RUN ln -sf /usr/share/docker.io/contrib/dockerd-rootless.sh /usr/local/bin/dockerd-rootless.sh \
+COPY --from=proc-unmask /out/coding-proc-unmask /usr/local/libexec/coding-proc-unmask
+COPY --from=proc-unmask /out/coding-rk-info /usr/local/libexec/coding-rk-info
+
+RUN chown root:root /usr/local/libexec/coding-proc-unmask /usr/local/libexec/coding-rk-info \
+    && chmod 4755 /usr/local/libexec/coding-proc-unmask \
+    && chmod 0755 /usr/local/libexec/coding-rk-info
+
+# Rootless entrypoints tuned to the kata guest (U32): it has no /dev/net/tun and no ip binary,
+# so rootlesskit's slirp4netns driver cannot create a tap, and a port driver is rejected with
+# --net=host. The Pod's own network namespace (already bounded by the coding-dev NetworkPolicy)
+# is used instead. The upstream dockerd-rootless.sh always passes --port-driver=builtin, which
+# rootlesskit rejects with --net=host, so the wrapper below drives rootlesskit directly. Docker
+# runs with vfs (overlay2 cannot mount on the guest's /tmp), no iptables/bridge, and the host
+# netns; buildkitd v0.35.2 has no --state flag and uses --oci-worker-no-process-sandbox like
+# the builder image.
+RUN printf '%s\n' \
+       '#!/bin/sh' \
+       'set -e' \
+       ': "${XDG_RUNTIME_DIR:=/tmp/run}"' \
+       ': "${DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR:=$XDG_RUNTIME_DIR/dockerd-rootless}"' \
+       'dockerd="${DOCKERD:-dockerd}"' \
+       'if [ -z "$_DOCKERD_ROOTLESS_CHILD" ]; then' \
+       '  _DOCKERD_ROOTLESS_CHILD=1; export _DOCKERD_ROOTLESS_CHILD' \
+       '  mkdir -p "$XDG_RUNTIME_DIR/docker/libnetwork"' \
+       '  exec rootlesskit --state-dir="$DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR" --net=host --copy-up=/etc --copy-up=/run "$0" "$@"' \
+       'else' \
+       '  export ROOTLESSKIT_STATE_DIR="$XDG_RUNTIME_DIR/rk-info"' \
+       '  if [ ! -S "$ROOTLESSKIT_STATE_DIR/api.sock" ]; then' \
+       '    mkdir -p "$ROOTLESSKIT_STATE_DIR"' \
+       '    /usr/local/libexec/coding-rk-info "$ROOTLESSKIT_STATE_DIR/api.sock" >/tmp/rk-info.log 2>&1 &' \
+       '    for _ in $(seq 1 20); do [ -S "$ROOTLESSKIT_STATE_DIR/api.sock" ] && break; sleep 0.1; done' \
+       '  fi' \
+       '  rm -f /run/docker /run/containerd /run/xtables.lock' \
+       '  exec "$dockerd" --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false "$@"' \
+       'fi' \
+       > /usr/local/bin/dockerd-rootless.sh \
+    && chmod 0755 /usr/local/bin/dockerd-rootless.sh \
     && printf '%s\n' \
        '#!/bin/sh' \
+       'mkdir -p "${XDG_RUNTIME_DIR:-/tmp/run}/buildkit" /tmp/buildkit-rel/root' \
        'exec rootlesskit \' \
        '  --state-dir="${XDG_RUNTIME_DIR:-/tmp/run}/buildkit-rootless" \' \
-       '  --net="${DOCKERD_ROOTLESS_ROOTLESSKIT_NET:-slirp4netns}" --port-driver=builtin \' \
-       '  --copy-up=/etc --copy-up=/run /usr/local/bin/buildkitd --rootless "$@"' \
+       '  --net=host --copy-up=/etc --copy-up=/run \' \
+       '  /usr/local/bin/buildkitd --addr unix:///tmp/run/buildkit/buildkitd.sock \' \
+       '  --root /tmp/buildkit-rel/root --oci-worker-no-process-sandbox "$@"' \
        > /usr/local/bin/buildkitd-rootless \
     && chmod 0755 /usr/local/bin/buildkitd-rootless
 
@@ -85,7 +132,10 @@ RUN docker --version \
     && docker compose version \
     && rootlesskit --version \
     && command -v dockerd-rootless.sh buildkitd-rootless buildkitd buildctl \
-        newuidmap newgidmap slirp4netns fuse-overlayfs \
+        newuidmap newgidmap slirp4netns fuse-overlayfs coding-proc-unmask coding-rk-info \
+    && test -u /usr/local/libexec/coding-proc-unmask \
+    && test -x /usr/local/libexec/coding-rk-info \
+    && /usr/local/libexec/coding-rk-info --version \
     && initdb --version \
     && pg_ctl --version \
     && psql --version \

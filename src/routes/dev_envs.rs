@@ -82,6 +82,10 @@ pub struct ResolveDevEnvRequest {
     /// Why a caller definition replaces the repository manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Explicitly retry a failed Containerfile image build for this content, bypassing the
+    /// automatic retry cap and cooldown for one fresh attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 impl ResolveDevEnvRequest {
@@ -170,7 +174,7 @@ pub async fn resolve_dev_env(
     };
     let policy = dev_env::DevEnvPolicy::from_env();
     Ok(Json(
-        dev_env::resolve(&state.pool, tenant.as_str(), input, &policy).await?,
+        dev_env::resolve(&state.pool, tenant.as_str(), input, &policy, req.retry).await?,
     ))
 }
 
@@ -270,9 +274,7 @@ pub async fn upload_dev_env_build(
     }
     let Some((_, base_digest)) = spec.base_image.rsplit_once('@') else {
         let message = "builder job base_image is not digest-pinned".to_owned();
-        let _ =
-            dev_env_build::mark_build_failed(&state.pool, &tenant_id, &spec.content_hash, &message)
-                .await;
+        let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "dev_env_build_invalid",
@@ -283,13 +285,8 @@ pub async fn upload_dev_env_build(
         Ok(image) => image,
         Err(error) => {
             let message = error.to_string();
-            let _ = dev_env_build::mark_build_failed(
-                &state.pool,
-                &tenant_id,
-                &spec.content_hash,
-                &message,
-            )
-            .await;
+            let _ =
+                dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
             let (status, code) = match error {
                 BuildError::TooLarge(_) => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "dev_env_build_too_large")
@@ -308,13 +305,8 @@ pub async fn upload_dev_env_build(
             Ok(digest) => digest,
             Err(error) => {
                 let message = error.to_string();
-                let _ = dev_env_build::mark_build_failed(
-                    &state.pool,
-                    &tenant_id,
-                    &spec.content_hash,
-                    &message,
-                )
-                .await;
+                let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message)
+                    .await;
                 return Err(error);
             }
         };

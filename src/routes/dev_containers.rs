@@ -42,6 +42,10 @@ pub struct OpenDevContainerRequest {
     /// Refuse with `revision_conflict` when the workspace is not at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Explicitly retry a failed Containerfile image build for this content, bypassing the
+    /// automatic retry cap and cooldown for one fresh attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 /// Address one dev environment by its id or by its workspace id.
@@ -69,6 +73,10 @@ pub struct ReopenDevContainerRequest {
     /// Refuse with `revision_conflict` when the workspace is not at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Explicitly retry a failed Containerfile image build for this content, bypassing the
+    /// automatic retry cap and cooldown for one fresh attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 /// Sync the container checkout's changed files back into the workspace.
