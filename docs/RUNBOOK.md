@@ -6,15 +6,28 @@ Flux owns `gitops-production/clusters/strato/services/coding/`.
 
 - **Control plane**: `ghcr.io/nonagenticai/coding`, pinned in the Deployment and moved by the
   `flux-system:coding` ImagePolicy. Built and pushed by `ci-public.yml` on `main`.
-- **Runner**: `ghcr.io/nonagenticai/coding-runner`, built by `runner-image.yml` when `src/**` or
-  `rust-toolchain.toml` changes. It is **not** image-automated: the digest is pinned in the
-  worker's `CODING_RUNNER_IMAGE` and must be bumped in the same gitops commit as any new
-  `CODING_RUNNER_*` capability flag.
+- **Runner**: `ghcr.io/nonagenticai/coding-runner`, the thin per-merge image (pinned toolchain
+  base + the `coding-runner` binary layer), built by `runner-image.yml` when `src/**` changes.
+  The digest is moved automatically by the `flux-system:coding-runner` ImagePolicy
+  (`^latest$`, `digestReflectionPolicy: Always`) on `CODING_RUNNER_IMAGE` in the `coding` and
+  `coding-worker` deployments.
+- **Runner base**: `ghcr.io/nonagenticai/coding-runner-base` (postgres:19 + every toolchain and
+  scanner, no `coding-runner`), rebuilt only on `images/runner-base/**` or `rust-toolchain.toml`
+  changes by `runner-base-image.yml`. Its digest is pinned in `ARG RUNNER_BASE_IMAGE` in both
+  `images/runner/Dockerfile` and `images/dev-env/Dockerfile`; the workflow's main-only `pin check`
+  fails when a base rebuild is not bumped into both.
 
 A runner capability is rolled out in one commit: new digest + the flag that enables it. Setting
 the flag against an old digest is refused at job create (`sandbox_not_configured`), before a Pod.
 This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
 built for.
+
+**Rollback**: `git revert` of a digest is undone by the ImagePolicy (it always resolves
+`latest`). Roll the runner back with `gitops-production/scripts/rollback-image.sh --policy
+coding-runner` (suspends the ImageUpdateAutomation, pins the previous thin digest without the
+setter, verifies the Pods, resumes). Previous thin digests stay in ghcr (`sha-<7>`,
+`main-NNNNNN`). For the base, set `ARG RUNNER_BASE_IMAGE` back to the previous base digest in
+both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 
 ## Environment
 

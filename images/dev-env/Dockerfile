@@ -1,21 +1,23 @@
-# Dev-env image: the runner image's toolchains plus rootless Docker/buildkit, `docker compose`
+# Dev-env image: the runner toolchain base image plus rootless Docker/buildkit, `docker compose`
 # and the PostgreSQL 19 / Redis binaries the dev-container built-in services start.
 #
-# Built from the digest-pinned runner image so a dev container and a job never drift, and
-# published by `.github/workflows/dev-env-image.yml` to
-# `ghcr.io/nonagenticai/coding-dev-env-image`. Deployments pin the published digest in
+# Built from the digest-pinned runner BASE image (the same digest as images/runner/Dockerfile,
+# so a dev container and a job never drift) and published by `.github/workflows/dev-env-image.yml`
+# to `ghcr.io/nonagenticai/coding-dev-env-image`. Deployments pin the published digest in
 # `CODING_DEV_ENV_IMAGE` (src/dev_env.rs::DEV_ENV_IMAGE_ENV); with it unset, detection falls
-# back to the runner image, which carries no Docker/buildkit.
+# back to the runner image, which carries no Docker/buildkit. The dev-env image carries no
+# coding-runner binary: dev containers run the keep-alive script and exec.
 #
 # The dev container runs non-root (uid 65532), with a read-only root filesystem and HOME=/tmp
 # (src/sandbox.rs::dev_container_pod_manifest). The keep-alive init creates ~/.profile,
 # ~/.bashrc and ~/.gitconfig under /tmp, then starts `dockerd-rootless.sh` and
 # `buildkitd-rootless` when they are on PATH.
 #
-# Bumping the runner base: update RUNNER_IMAGE to the digest the runner-image workflow printed
-# for main; the dev-env-image workflow rebuilds on images/dev-env/** changes.
+# Bumping the base: update RUNNER_BASE_IMAGE to the digest the runner-base-image workflow printed
+# for main, in BOTH this file and images/runner/Dockerfile (tests/runner_image_split.rs asserts
+# the two pins are equal); the dev-env-image workflow rebuilds on images/dev-env/** changes.
 
-ARG RUNNER_IMAGE=ghcr.io/nonagenticai/coding-runner@sha256:9eb8c565bc276eac6d7212eb1c54ce6d23e809f031a648aa6871db9324f5c864
+ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:607dbc97600997d18f673643ae3857364397805af5a48b91273c89f63e2020a2
 # BuildKit is not packaged in Debian trixie; fetched from the upstream release with its sha256.
 ARG BUILDKIT_VERSION=v0.35.2
 ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
@@ -23,7 +25,7 @@ ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff4
 # Setuid-root helper that detaches the runtime's masked /proc submounts before rootless
 # Docker/BuildKit start; see images/dev-env/coding-proc-unmask.c. Compiled with the runner
 # image's toolchain (build-essential) so the binary matches the runtime's glibc.
-FROM ${RUNNER_IMAGE} AS proc-unmask
+FROM ${RUNNER_BASE_IMAGE} AS proc-unmask
 USER root
 COPY images/dev-env/coding-proc-unmask.c /src/coding-proc-unmask.c
 COPY images/dev-env/coding-rk-info.c /src/coding-rk-info.c
@@ -31,7 +33,7 @@ RUN mkdir -p /out \
     && cc -O2 -Wall -Wextra -Werror -o /out/coding-proc-unmask /src/coding-proc-unmask.c \
     && cc -O2 -Wall -Wextra -Werror -o /out/coding-rk-info /src/coding-rk-info.c
 
-FROM ${RUNNER_IMAGE}
+FROM ${RUNNER_BASE_IMAGE}
 
 ARG BUILDKIT_VERSION
 ARG BUILDKIT_SHA256
@@ -45,8 +47,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
 
 # Rootless Docker engine + CLI + buildx + compose CLI plugin, and the rootlesskit network and
-# filesystem helpers. PostgreSQL 19 (postgres:19 base) and redis-server (runner image) are kept
-# unchanged; no toolchain from the runner image is replaced.
+# filesystem helpers. PostgreSQL 19 (postgres:19 base) and redis-server (runner base image) are
+# kept unchanged; no toolchain from the base image is replaced.
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

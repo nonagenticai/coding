@@ -2,7 +2,7 @@
 #
 # The builder is debian:13-slim with a pinned toolchain installed by rustup; builder and
 # runtime share one glibc.
-# RUST_TOOLCHAIN must equal rust-toolchain.toml and images/runner/Dockerfile.
+# RUST_TOOLCHAIN must equal rust-toolchain.toml and images/runner-base/Dockerfile.
 ARG RUST_TOOLCHAIN=1.100.0
 
 FROM debian:13-slim AS build
