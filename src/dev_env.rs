@@ -21,7 +21,8 @@
 //! and images outside the registry allowlist are typed 400s. The resolved spec and its
 //! provenance are recorded in `workspace_dev_envs`; a Containerfile build is content-addressed by
 //! hash and cached in `dev_env_image_builds`, so the same content resolves to the same pinned
-//! digest without rebuilding.
+//! digest without rebuilding. A failed attempt is not a terminal cache entry: a later resolve or
+//! open enqueues a fresh builder attempt for that content.
 
 #![allow(clippy::module_name_repetitions)] // reason: the wire contract names these types after the dev-env surface (coding.dev_env_spec/1).
 
@@ -754,10 +755,40 @@ pub async fn resolve(
     tenant: &str,
     input: ResolveInput<'_>,
     policy: &DevEnvPolicy,
+    retry: bool,
 ) -> Result<DevEnvRecord, AppError> {
     let workspace_id = input.workspace_id.to_owned();
     let resolved = resolve_definition(pool, tenant, input, policy).await?;
-    persist_resolved(pool, tenant, &workspace_id, &resolved).await
+    persist_resolved(pool, tenant, &workspace_id, &resolved, retry).await
+}
+
+/// Ensure the build for a resolved spec is enqueued (a completed build is a cache hit, a failed
+/// or job-less build row is retried as a fresh attempt, throttled by the build retry cap and
+/// cooldown unless `retry` bypasses them) and apply its status onto the spec.
+///
+/// # Errors
+///
+/// Database, job-creation, context-packing and source-storage failures.
+pub async fn ensure_resolved_build(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    resolved: &mut ResolvedEnv,
+    retry: bool,
+) -> Result<(), AppError> {
+    if let (Some(request), Some(context)) = (&resolved.build_request, &resolved.build_context) {
+        let status = dev_env_build::ensure_build_with_context(
+            pool,
+            tenant,
+            workspace_id,
+            request,
+            context,
+            retry,
+        )
+        .await?;
+        dev_env_build::apply_status(&mut resolved.spec, &status);
+    }
+    Ok(())
 }
 
 /// Write a resolved dev environment onto `workspace_dev_envs` and its build cache.
@@ -774,14 +805,10 @@ pub async fn persist_resolved(
     tenant: &str,
     workspace_id: &str,
     resolved: &ResolvedEnv,
+    retry: bool,
 ) -> Result<DevEnvRecord, AppError> {
     let mut resolved = resolved.clone();
-    if let (Some(request), Some(context)) = (&resolved.build_request, &resolved.build_context) {
-        let status =
-            dev_env_build::ensure_build_with_context(pool, tenant, workspace_id, request, context)
-                .await?;
-        dev_env_build::apply_status(&mut resolved.spec, &status);
-    }
+    ensure_resolved_build(pool, tenant, workspace_id, &mut resolved, retry).await?;
     let existing: Option<(String, Value, i64)> = sqlx::query_as(
         "SELECT state, spec, revision FROM workspace_dev_envs \
          WHERE tenant_id = $1 AND workspace_id = $2::uuid",
@@ -813,18 +840,26 @@ pub async fn persist_resolved(
 ///
 /// # Errors
 ///
-/// `dev_env_build_failed` (422) when the build failed, `dev_env_build_pending` (409) when the
-/// build is still queued/running, and database/context failures.
+/// `dev_env_build_failed` (422) when the build failed (including a throttled retry that
+/// replays the cached failure), `dev_env_build_pending` (409) when the build is still
+/// queued/running, and database/context failures.
 pub async fn record_build_cache(
     pool: &PgPool,
     tenant: &str,
     workspace_id: &str,
     resolved: &ResolvedEnv,
+    retry: bool,
 ) -> Result<(), AppError> {
     if let (Some(request), Some(context)) = (&resolved.build_request, &resolved.build_context) {
-        let status =
-            dev_env_build::ensure_build_with_context(pool, tenant, workspace_id, request, context)
-                .await?;
+        let status = dev_env_build::ensure_build_with_context(
+            pool,
+            tenant,
+            workspace_id,
+            request,
+            context,
+            retry,
+        )
+        .await?;
         match status {
             dev_env_build::BuildStatus::Completed { .. } => {}
             dev_env_build::BuildStatus::Failed { error } => {

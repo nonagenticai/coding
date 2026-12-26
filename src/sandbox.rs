@@ -1151,16 +1151,21 @@ impl Sandbox {
             "runner"
         };
         // The builder runs rootless BuildKit inside the kata VM: rootlesskit's `newuidmap` needs
-        // CAP_SETUID/CAP_SETGID (and an exec that honours the setuid bit) to map the image's
-        // subordinate ID range. A Restricted-PSS Pod has an empty bounding set, so its
-        // newuidmap cannot write a multi-ID map at all; the builder therefore runs in the
-        // dedicated dev namespace with exactly these two capabilities added, still non-root,
-        // read-only root and no privilege beyond the VM. Every other job kind keeps the
-        // Restricted profile unchanged.
+        // CAP_SETUID/CAP_SETGID to map the image's subordinate ID range, and on the kata guest
+        // kernel 6.18.28 the uid_map write additionally requires CAP_DAC_OVERRIDE (to open the
+        // mapping file) and CAP_SYS_ADMIN (measured 2026-12-25: SETUID/SETGID alone failed with
+        // `open of uid_map failed: Permission denied` / `write to uid_map failed: Operation not
+        // permitted`; adding SYS_ADMIN made the multi-ID map succeed). A Restricted-PSS Pod has
+        // an empty bounding set, so the builder runs in the dedicated dev namespace with these
+        // four capabilities added, still non-root, read-only root and no privilege beyond the
+        // VM. Every other job kind keeps the Restricted profile unchanged.
         let (allow_privilege_escalation, capabilities) = if kind == JobKind::DevEnvBuild {
             (
                 true,
-                json!({ "drop": ["ALL"], "add": ["SETUID", "SETGID"] }),
+                json!({
+                    "drop": ["ALL"],
+                    "add": ["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"]
+                }),
             )
         } else {
             (false, json!({ "drop": ["ALL"] }))
@@ -1841,9 +1846,12 @@ pub const DEV_CONTAINER_PYTHONDONTWRITEBYTECODE: &str = "1";
 ///   answered `fatal: detected dubious ownership in repository at '/workspace'` for every
 ///   `git log`/`git status`/`git diff` in the checkout (measured 2026-12-25).
 ///
-/// It then starts rootless Docker/buildkit when the image carries them and holds the container
-/// alive until the Pod is deleted.
-pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.profile\"; printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.bashrc\"; printf '[safe]\\n\\tdirectory = /workspace\\n' > \"$HOME/.gitconfig\"; mkdir -p /tmp/run /tmp/.docker; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
+/// It pre-creates the rootless runtime directories, runs the image's setuid-root
+/// `coding-proc-unmask` helper (which detaches the runtime's masked `/proc` submounts; kernel
+/// 6.18 `mount_too_revealing()` otherwise refuses every user-namespace proc mount), then starts
+/// rootless Docker/buildkit when the image carries them and holds the container alive until the
+/// Pod is deleted.
+pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.profile\"; printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.bashrc\"; printf '[safe]\\n\\tdirectory = /workspace\\n' > \"$HOME/.gitconfig\"; mkdir -p /tmp/run /tmp/.docker /tmp/run/docker/libnetwork; if [ -x /usr/local/libexec/coding-proc-unmask ]; then /usr/local/libexec/coding-proc-unmask >/tmp/proc-unmask.log 2>&1 || true; fi; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
 /// Deployment ceiling for a dev container's CPU (inside the `coding-runs` `LimitRange`).
 pub const DEV_CONTAINER_MAX_CPU: u32 = 6;
 /// Deployment ceiling for a dev container's memory in MiB (the `coding-runs` `LimitRange`).
@@ -1941,12 +1949,15 @@ pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
 ///
 /// The Pod runs in the dedicated dev namespace (`CODING_DEV_NAMESPACE`) inside the kata VM:
 /// non-root, read-only root filesystem, no service-account token, no host mounts and only two
-/// bounded `emptyDir` volumes (`/workspace` and `/tmp`). It carries exactly the `SETUID` and
-/// `SETGID` capabilities (with privilege escalation allowed for the setuid `newuidmap` helper)
-/// so rootless Docker and `BuildKit` can map their subordinate ID range; every other capability
-/// is dropped. No credential of any kind is placed in the Pod: the environment holds fixed
-/// non-secret values, the build-output defaults below, the resolved spec's validated non-secret
-/// entries and the deployment proxy when one is configured.
+/// bounded `emptyDir` volumes (`/workspace` and `/tmp`). It carries exactly `SETUID`, `SETGID`,
+/// `DAC_OVERRIDE` and `SYS_ADMIN` (with privilege escalation allowed for the setuid
+/// `newuidmap`/`newgidmap` helpers and the setuid `coding-proc-unmask` helper): the kata guest
+/// kernel 6.18.28 needs all four for rootlesskit's successor-ID mapping and for detaching the
+/// runtime's masked `/proc` submounts so rootless Docker and `BuildKit` can start build
+/// containers; every other capability is dropped and the Pod is not privileged. No credential
+/// of any kind is placed in the Pod: the environment holds fixed non-secret values, the
+/// build-output defaults below, the resolved spec's validated non-secret entries and the
+/// deployment proxy when one is configured.
 ///
 /// Build-output defaults: `CARGO_TARGET_DIR` and `PYTHONDONTWRITEBYTECODE` are set unless the
 /// resolved spec's `env` names the variable itself. `dev_env.sync` archives everything under
@@ -2048,12 +2059,15 @@ pub fn dev_container_pod_manifest(
                     "runAsNonRoot": true,
                     "runAsUser": RUN_AS_ID,
                     "runAsGroup": RUN_AS_ID,
-                    // rootlesskit's setuid `newuidmap` needs CAP_SETUID/CAP_SETGID to map the
-                    // image's subordinate ID range; a Restricted-PSS pod has an empty bounding
-                    // set and cannot create a multi-ID user namespace at all.
+                    // rootlesskit's setuid `newuidmap` needs CAP_SETUID/CAP_SETGID, and on the
+                    // kata guest kernel 6.18.28 the uid_map write also needs CAP_DAC_OVERRIDE
+                    // and CAP_SYS_ADMIN; the setuid `coding-proc-unmask` helper uses
+                    // CAP_SYS_ADMIN to detach the runtime's masked /proc submounts. A
+                    // Restricted-PSS pod has an empty bounding set at all. The Pod stays
+                    // non-privileged.
                     "allowPrivilegeEscalation": true,
                     "readOnlyRootFilesystem": true,
-                    "capabilities": { "drop": ["ALL"], "add": ["SETUID", "SETGID"] },
+                    "capabilities": { "drop": ["ALL"], "add": ["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"] },
                     "seccompProfile": { "type": "RuntimeDefault" },
                 },
                 "volumeMounts": [

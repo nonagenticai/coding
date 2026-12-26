@@ -79,7 +79,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
 | `CODING_MCP_JOURNAL` | `coding-mcp` | append-only journal path for aliases/revisions/job ids/idempotency keys (no repo content or tokens) |
 | `CODING_MCP_POLL_MS` | `coding-mcp` | `job_wait`/run-helper poll interval, clamped 10..=5000 ms (default 500) |
-| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 303 tools), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens; the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
+| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 359 tools: 52 fixed + 307 generated), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens (13 groups, incl. `dev_env`); the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
 
 ## Verify a deployment
 

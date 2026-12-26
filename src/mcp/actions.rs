@@ -222,7 +222,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
             entry.id, request.method
         )));
     }
-    ctx.post(request.path, &request.body).await
+    let response = ctx.post(request.path, &request.body).await?;
+    ctx.record_action_revision(request.path, &response).await?;
+    Ok(response)
 }
 
 /// Resource templates exposed by the MCP server.
