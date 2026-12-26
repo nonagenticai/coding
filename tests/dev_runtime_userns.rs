@@ -57,7 +57,7 @@ fn builder_pod_runs_in_dev_namespace_with_setuid_for_rootlesskit() {
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["add"],
-        json!(["SETUID", "SETGID"])
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
     );
     assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
@@ -123,7 +123,10 @@ fn dev_container_pod_allows_setuid_setgid_for_rootless_docker() {
     assert_eq!(security["readOnlyRootFilesystem"], true);
     assert_eq!(security["allowPrivilegeEscalation"], true);
     assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
-    assert_eq!(security["capabilities"]["add"], json!(["SETUID", "SETGID"]));
+    assert_eq!(
+        security["capabilities"]["add"],
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
+    );
     assert_ne!(
         manifest["spec"]["containers"][0]["privileged"],
         Value::Bool(true)

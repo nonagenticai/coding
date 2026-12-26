@@ -1954,6 +1954,15 @@ async fn dev_container_sandbox_and_resource_ceiling() {
         "rootless Docker init is present"
     );
     assert!(
+        keepalive.contains("/usr/local/libexec/coding-proc-unmask")
+            && keepalive.find("coding-proc-unmask") < keepalive.find("dockerd-rootless.sh"),
+        "the proc-unmask helper runs before the rootless daemons start"
+    );
+    assert!(
+        keepalive.contains("/tmp/run/docker/libnetwork"),
+        "the libnetwork runtime directory is pre-created"
+    );
+    assert!(
         keepalive.contains("export PATH=%s"),
         "login shells re-export the image toolchain PATH"
     );
@@ -1967,7 +1976,10 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(security["allowPrivilegeEscalation"], true);
     assert_eq!(security["readOnlyRootFilesystem"], true);
     assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
-    assert_eq!(security["capabilities"]["add"], json!(["SETUID", "SETGID"]));
+    assert_eq!(
+        security["capabilities"]["add"],
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
+    );
     assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
     assert_ne!(container["privileged"], true);
     let env = container["env"].as_array().expect("container env");
@@ -4043,7 +4055,11 @@ fn real_dev_image_tooling() {
         "/usr/local/bin/dockerd-rootless.sh",
         "/usr/local/bin/buildkitd-rootless",
         "/usr/local/bin/buildkitd",
-        "buildkitd --rootless",
+        "--net=host",
+        "--oci-worker-no-process-sandbox",
+        "--storage-driver=vfs",
+        "coding-proc-unmask",
+        "chmod 4755",
         "/etc/subuid",
         "/etc/subgid",
         "docker buildx version",
@@ -4299,7 +4315,7 @@ async fn builder_job_produces_oci_archive_without_credentials() {
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["add"],
-        json!(["SETUID", "SETGID"])
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
     );
     assert!(
         spec.get("imagePullSecrets").is_none(),

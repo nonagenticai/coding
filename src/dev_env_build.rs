@@ -76,6 +76,49 @@ pub const BUILDER_FETCH_ATTEMPTS: u32 = 6;
 /// The first wait between builder fetch attempts; each later wait doubles.
 pub const BUILDER_FETCH_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Arguments for `rootlesskit` when the builder starts rootless `BuildKit` (U31).
+///
+/// The kata guest carries neither `/dev/net/tun` nor an `ip` binary, so rootlesskit's
+/// `slirp4netns` network driver cannot create its tap (`nsenter: failed to execute ip`); the
+/// Pod's own network namespace, bounded by the `coding-dev` `NetworkPolicy`, is used instead.
+/// `buildkitd` v0.35.2 accepts `--addr` and `--root` but no `--state` flag.
+#[must_use]
+pub fn rootlesskit_buildkit_args(addr: &str, root: &str) -> Vec<String> {
+    vec![
+        "--copy-up=/etc".to_owned(),
+        "--copy-up=/run".to_owned(),
+        "--net=host".to_owned(),
+        "/usr/local/bin/buildkitd".to_owned(),
+        "--addr".to_owned(),
+        addr.to_owned(),
+        "--root".to_owned(),
+        root.to_owned(),
+        "--oci-worker-no-process-sandbox".to_owned(),
+    ]
+}
+
+/// Arguments for a direct `buildkitd` launch when no `rootlesskit` exists (unit tests only).
+#[must_use]
+pub fn rootless_buildkitd_args(addr: &str, root: &str) -> Vec<String> {
+    vec![
+        "--rootless".to_owned(),
+        "--addr".to_owned(),
+        addr.to_owned(),
+        "--root".to_owned(),
+        root.to_owned(),
+    ]
+}
+
+/// `buildctl --output` specification for the builder's OCI layout archive (U33).
+///
+/// `BuildKit` v0.35.2 parses the `oci` exporter attributes as `key=value` pairs; the bare `tar`
+/// attribute the builder passed before failed with `error: invalid value tar`. The exporter
+/// already writes a tar archive when `dest` is set.
+#[must_use]
+pub fn oci_output_spec(dest: &std::path::Path) -> String {
+    format!("type=oci,dest={}", dest.display())
+}
+
 /// One failed build-context fetch attempt: what happened and whether another attempt can help.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchAttemptError {
@@ -1040,15 +1083,25 @@ fn read_layout_tar(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BuildError
             .map_err(|error| BuildError::Invalid(format!("invalid tar entry path: {error}")))?
             .to_string_lossy()
             .into_owned();
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            let Some(dir) = safe_layout_path(raw_path.trim_end_matches('/')) else {
+                return Err(BuildError::Invalid(format!(
+                    "OCI archive entry {raw_path:?} is not a safe relative path"
+                )));
+            };
+            if dir != "blobs" && dir != "blobs/sha256" {
+                return Err(BuildError::Invalid(format!(
+                    "OCI archive entry {raw_path:?} is outside the OCI layout"
+                )));
+            }
+            continue;
+        }
         let Some(path) = safe_layout_path(&raw_path) else {
             return Err(BuildError::Invalid(format!(
                 "OCI archive entry {raw_path:?} is not a safe relative path"
             )));
         };
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            continue;
-        }
         if !entry_type.is_file() {
             return Err(BuildError::Invalid(format!(
                 "OCI archive entry {path:?} is not a regular file"

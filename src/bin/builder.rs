@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use coding::dev_env_build::{
     BUILDER_FETCH_ATTEMPTS, BUILDER_FETCH_BACKOFF, FetchAttemptError, MAX_OCI_ARCHIVE_BYTES,
-    fetch_build_context_with_retry, finalize_oci_archive, parse_oci_archive,
+    fetch_build_context_with_retry, finalize_oci_archive, oci_output_spec, parse_oci_archive,
+    rootless_buildkitd_args, rootlesskit_buildkit_args,
 };
 use coding::domain::{JobKind, Source};
 use coding::runner::spec::{RunnerSpec, SPEC_ENV};
@@ -212,9 +213,7 @@ async fn run(spec: &RunnerSpec) -> Result<Value, String> {
     for arg in &build_args {
         command.arg("--opt").arg(arg);
     }
-    command
-        .arg("--output")
-        .arg(format!("type=oci,tar,dest={}", raw_oci.display()));
+    command.arg("--output").arg(oci_output_spec(&raw_oci));
     run_with_deadline(command, started, deadline_seconds, "buildctl").await?;
     let metadata = std::fs::metadata(&raw_oci)
         .map_err(|error| format!("BuildKit produced no OCI archive: {error}"))?;
@@ -297,28 +296,14 @@ async fn ensure_buildkit(started: Instant, deadline_seconds: u64) -> Result<Stri
         command
             .env("XDG_RUNTIME_DIR", "/tmp/run")
             .env("HOME", "/tmp")
-            .arg("--copy-up=/etc")
-            .arg("--copy-up=/run")
-            .arg("--net=slirp4netns")
-            .arg("/usr/local/bin/buildkitd")
-            .arg("--addr")
-            .arg(BUILDKIT_ADDR)
-            .arg("--root")
-            .arg("/tmp/buildkit/root")
-            .arg("--state")
-            .arg("/tmp/buildkit/state")
-            .arg("--oci-worker-no-process-sandbox");
+            .args(rootlesskit_buildkit_args(
+                BUILDKIT_ADDR,
+                "/tmp/buildkit/root",
+            ));
         command
     } else {
         let mut command = Command::new("buildkitd");
-        command
-            .arg("--rootless")
-            .arg("--addr")
-            .arg(BUILDKIT_ADDR)
-            .arg("--root")
-            .arg("/tmp/buildkit/root")
-            .arg("--state")
-            .arg("/tmp/buildkit/state");
+        command.args(rootless_buildkitd_args(BUILDKIT_ADDR, "/tmp/buildkit/root"));
         command
     };
     command
