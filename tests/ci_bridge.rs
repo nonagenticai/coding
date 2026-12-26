@@ -1209,6 +1209,8 @@ async fn dev_container_has_no_gh() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let dockerfile = std::fs::read_to_string(root.join("images/runner/Dockerfile"))
         .expect("runner image Dockerfile");
+    let base_dockerfile = std::fs::read_to_string(root.join("images/runner-base/Dockerfile"))
+        .expect("runner base image Dockerfile");
     let workflow = std::fs::read_to_string(root.join(".github/workflows/runner-image.yml"))
         .expect("runner image workflow");
     assert!(
@@ -1218,6 +1220,10 @@ async fn dev_container_has_no_gh() {
     assert!(
         !dockerfile_installs_gh(&dockerfile),
         "images/runner/Dockerfile must not install a gh binary"
+    );
+    assert!(
+        !dockerfile_installs_gh(&base_dockerfile),
+        "images/runner-base/Dockerfile must not install a gh binary"
     );
     assert!(
         dockerfile.contains("ENTRYPOINT [\"/usr/local/bin/coding-runner\"]"),

@@ -338,7 +338,8 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner/` | the job image: the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) + `coding-runner` |
+| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) and scanners; no `coding-runner` |
+| `images/runner/` | the thin per-merge job image: the digest-pinned base + the `coding-runner` binary |
 | `Dockerfile` | the control-plane image |
 | `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`): login, jobs UI, BFF proxy, tests, Dockerfile |
 
@@ -380,7 +381,7 @@ PostgreSQL 18 and Redis service containers, doctests and `cargo audit`. The imag
 control-plane image and smokes `--version` / `--print-openapi`; it pushes to ghcr.io only when
 the repository variable `PUBLISH_IMAGE=true`.
 
-The job image (`images/runner/Dockerfile`) is built separately, with the same public bases.
+The job image (`images/runner/Dockerfile`) is the thin per-merge image on the digest-pinned toolchain base (`images/runner-base/Dockerfile`, rebuilt only on `images/runner-base/**` or `rust-toolchain.toml` changes); both use the same public bases.
 
 ## License
 

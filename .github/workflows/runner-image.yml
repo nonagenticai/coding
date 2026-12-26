@@ -1,4 +1,7 @@
-# The job image: toolchain + `coding-runner`, the ENTRYPOINT of every runner Pod.
+# The thin job image: the pinned toolchain base + `coding-runner`, the ENTRYPOINT of every
+# runner Pod. The base (`ghcr.io/nonagenticai/coding-runner-base`) is built by
+# `runner-base-image.yml`; this image rebuilds on `src/**` and adds only the ~10.8 MB
+# coding-runner layer plus a `RUN coding-runner --version` smoke layer.
 #
 # ⛔ Why this is its own workflow and not a job in `ci-public.yml`:
 #   1. The private-era build called the estate's `image-only.yml` reusable workflow on a
@@ -74,16 +77,13 @@ jobs:
       #   condition is how a Dockerfile stops being compiled at all until release day; the
       #   private-era workflow made exactly that mistake and had it recorded in its header.
       #
-      # The GHCR registry cache cuts the build: unchanged toolchain stages become cache hits
-      # instead of being re-downloaded and re-installed (measured 12m35s -> 6m14s on
-      # consecutive `main` builds, 2026-12-24). It does NOT shrink the node pull: cache-hit
-      # stages are re-exported with new layer digests (32 of 46 layers, 1.45 GB, still differ
-      # between consecutive images), so a kata node still pulls the full image after every
-      # `main` merge (3m37s on mf1; 190 s measured live). Session open is asynchronous and
-      # waits up to 480 s for the Pod, so the pull no longer fails an open; a two-image split
-      # (stable toolchain base + thin per-merge binary layer) is the follow-up that would
-      # make the pull small. `cache-to` writes only from main (a fork PR's token is
-      # read-only); `cache-from` reads the public package anonymously on PRs.
+      # The image is the pinned toolchain base plus the coding-runner binary layer and a
+      # near-empty smoke layer: an ordinary main merge adds only ~10.8 MB over the base, which
+      # a kata node that has already pulled it does not download again (layers dedupe by
+      # digest). The base itself is rebuilt only by `runner-base-image.yml` on a toolchain
+      # change; its digest is pinned in `ARG RUNNER_BASE_IMAGE` in images/runner/Dockerfile.
+      # `cache-to` writes only from main (a fork PR's token is read-only); `cache-from` reads
+      # the public package anonymously on PRs.
       - name: build
         env:
           PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
