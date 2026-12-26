@@ -1083,15 +1083,25 @@ fn read_layout_tar(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BuildError
             .map_err(|error| BuildError::Invalid(format!("invalid tar entry path: {error}")))?
             .to_string_lossy()
             .into_owned();
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            let Some(dir) = safe_layout_path(raw_path.trim_end_matches('/')) else {
+                return Err(BuildError::Invalid(format!(
+                    "OCI archive entry {raw_path:?} is not a safe relative path"
+                )));
+            };
+            if dir != "blobs" && dir != "blobs/sha256" {
+                return Err(BuildError::Invalid(format!(
+                    "OCI archive entry {raw_path:?} is outside the OCI layout"
+                )));
+            }
+            continue;
+        }
         let Some(path) = safe_layout_path(&raw_path) else {
             return Err(BuildError::Invalid(format!(
                 "OCI archive entry {raw_path:?} is not a safe relative path"
             )));
         };
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            continue;
-        }
         if !entry_type.is_file() {
             return Err(BuildError::Invalid(format!(
                 "OCI archive entry {path:?} is not a regular file"
