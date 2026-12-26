@@ -491,6 +491,7 @@ struct BuildRow {
     image_digest: Option<String>,
     job_id: Option<String>,
     last_error: Option<String>,
+    builds: i32,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -538,9 +539,22 @@ pub async fn refresh_status(
     tenant: &str,
     content_hash: &str,
 ) -> Result<Option<BuildStatus>, AppError> {
+    Ok(refresh_status_with_builds(pool, tenant, content_hash)
+        .await?
+        .map(|(status, _)| status))
+}
+
+/// Read and reconcile one build row, also returning its `builds` attempt counter from the same
+/// row snapshot (the `builds` column counts enqueued attempts: 1 for the first build, 2 for the
+/// first retry, ...).
+async fn refresh_status_with_builds(
+    pool: &PgPool,
+    tenant: &str,
+    content_hash: &str,
+) -> Result<Option<(BuildStatus, i32)>, AppError> {
     let row: Option<BuildRow> = sqlx::query_as(
         r"
-        SELECT state, image, image_digest, job_id::text AS job_id, last_error
+        SELECT state, image, image_digest, job_id::text AS job_id, last_error, builds
         FROM dev_env_image_builds
         WHERE tenant_id = $1 AND content_hash = $2
         ",
@@ -552,11 +566,12 @@ pub async fn refresh_status(
     let Some(row) = row else {
         return Ok(None);
     };
+    let builds = row.builds;
     if row.state == "completed" || row.state == "failed" {
-        return Ok(Some(build_row_status(tenant, content_hash, &row)));
+        return Ok(Some((build_row_status(tenant, content_hash, &row), builds)));
     }
     let Some(job_id) = row.job_id.as_deref().filter(|id| !id.is_empty()) else {
-        return Ok(Some(build_row_status(tenant, content_hash, &row)));
+        return Ok(Some((build_row_status(tenant, content_hash, &row), builds)));
     };
     let job: Option<JobOutcomeRow> = sqlx::query_as(
         r"
@@ -570,13 +585,16 @@ pub async fn refresh_status(
     .await?;
     let Some(job) = job else {
         let message = "builder job record is missing".to_owned();
-        mark_build_failed(pool, tenant, content_hash, &message).await?;
-        return Ok(Some(BuildStatus::Failed { error: message }));
+        mark_job_failed(pool, tenant, job_id, &message).await?;
+        return Ok(Some((BuildStatus::Failed { error: message }, builds)));
     };
     match job.status.as_str() {
-        "queued" => Ok(Some(BuildStatus::Pending {
-            job_id: job_id.to_owned(),
-        })),
+        "queued" => Ok(Some((
+            BuildStatus::Pending {
+                job_id: job_id.to_owned(),
+            },
+            builds,
+        ))),
         "running" => {
             if row.state != "building" {
                 sqlx::query(
@@ -588,19 +606,22 @@ pub async fn refresh_status(
                 .execute(pool)
                 .await?;
             }
-            Ok(Some(BuildStatus::Building {
-                job_id: job_id.to_owned(),
-            }))
+            Ok(Some((
+                BuildStatus::Building {
+                    job_id: job_id.to_owned(),
+                },
+                builds,
+            )))
         }
         "succeeded" => {
             let message = "builder job finished without an accepted archive".to_owned();
-            mark_build_failed(pool, tenant, content_hash, &message).await?;
-            Ok(Some(BuildStatus::Failed { error: message }))
+            mark_job_failed(pool, tenant, job_id, &message).await?;
+            Ok(Some((BuildStatus::Failed { error: message }, builds)))
         }
         status => {
             let message = job_failure_message(&job, status);
-            mark_build_failed(pool, tenant, content_hash, &message).await?;
-            Ok(Some(BuildStatus::Failed { error: message }))
+            mark_job_failed(pool, tenant, job_id, &message).await?;
+            Ok(Some((BuildStatus::Failed { error: message }, builds)))
         }
     }
 }
@@ -634,33 +655,6 @@ async fn touch_last_used(pool: &PgPool, tenant: &str, content_hash: &str) -> Res
     )
     .bind(tenant)
     .bind(content_hash)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Mark a build failed unless it already completed.
-///
-/// # Errors
-///
-/// Database failures.
-pub async fn mark_build_failed(
-    pool: &PgPool,
-    tenant: &str,
-    content_hash: &str,
-    message: &str,
-) -> Result<(), AppError> {
-    let truncated: String = message.chars().take(2000).collect();
-    sqlx::query(
-        r"
-        UPDATE dev_env_image_builds
-        SET state = 'failed', last_error = $3, updated_at = now()
-        WHERE tenant_id = $1 AND content_hash = $2 AND state <> 'completed'
-        ",
-    )
-    .bind(tenant)
-    .bind(content_hash)
-    .bind(&truncated)
     .execute(pool)
     .await?;
     Ok(())
@@ -712,17 +706,6 @@ pub async fn mark_job_succeeded_without_archive(
     .await
 }
 
-/// Ensure a build is enqueued or return its current completed/pending/failed state.
-///
-/// A completed row is reused without creating a job (cache hit). A failed row is returned as the
-/// typed failure (content change produces a different `content_hash`). A pending/building row
-/// with a live builder job is returned as-is; otherwise one builder job is enqueued with the
-/// bounded build context packed into the ordinary capability-token source transport.
-///
-/// # Errors
-///
-/// Database, job-creation and context-packing failures.
-#[allow(clippy::too_many_lines)] // reason: one linear cache-or-enqueue state machine.
 /// A packed bounded build context ready to become a capability-token source.
 #[derive(Debug, Clone)]
 pub struct PackedBuildContext {
@@ -761,11 +744,34 @@ pub async fn ensure_build(
     ensure_build_with_context(pool, tenant, workspace_id, request, &context).await
 }
 
-/// Ensure a build is enqueued using an already-packed bounded context archive.
+/// The builder job idempotency key for one attempt of a content-addressed build.
+///
+/// Attempt 1 keeps the historical `dev-env-build:<content_hash>` key unchanged. Every retry
+/// carries its attempt number so it cannot collide with an earlier attempt's job (the `jobs`
+/// idempotency lookup counts `queued`, `running` and `succeeded` jobs: a builder job that ended
+/// `succeeded` without an accepted archive is still visible to the lookup and reusing its key
+/// would return it and replay the failure).
+fn builder_attempt_key(content_hash: &str, attempt: i32) -> String {
+    if attempt <= 1 {
+        format!("dev-env-build:{content_hash}")
+    } else {
+        format!("dev-env-build:{content_hash}#{attempt}")
+    }
+}
+
+/// Ensure a build is enqueued or return its current completed/pending/building state.
+///
+/// A completed row is reused without creating a job (cache hit). A failed row is not a terminal
+/// cache entry: it is retried as a fresh attempt (new builder job, row back to `pending`, error
+/// cleared, `builds` incremented), as is a pending/building row with no live builder job. A
+/// pending/building row with a live builder job is returned as-is, and concurrent callers for
+/// the same attempt share one builder job via the attempt-keyed idempotency key. The bounded
+/// build context rides the ordinary capability-token source transport.
 ///
 /// # Errors
 ///
-/// Database, job-creation and source-storage failures.
+/// Database, job-creation and context-packing failures.
+#[allow(clippy::too_many_lines)] // reason: one linear cache-or-enqueue state machine.
 pub async fn ensure_build_with_context(
     pool: &PgPool,
     tenant: &str,
@@ -773,19 +779,25 @@ pub async fn ensure_build_with_context(
     request: &BuildRequest,
     context: &PackedBuildContext,
 ) -> Result<BuildStatus, AppError> {
-    if let Some(status) = refresh_status(pool, tenant, &request.content_hash).await? {
+    let mut attempt: i32 = 1;
+    if let Some((status, builds)) =
+        refresh_status_with_builds(pool, tenant, &request.content_hash).await?
+    {
         match &status {
             BuildStatus::Completed { .. } => {
                 touch_last_used(pool, tenant, &request.content_hash).await?;
                 return Ok(status);
             }
-            BuildStatus::Failed { .. } => return Ok(status),
             BuildStatus::Pending { job_id } | BuildStatus::Building { job_id }
                 if !job_id.is_empty() =>
             {
                 return Ok(status);
             }
-            BuildStatus::Pending { .. } | BuildStatus::Building { .. } => {}
+            BuildStatus::Failed { .. }
+            | BuildStatus::Pending { .. }
+            | BuildStatus::Building { .. } => {
+                attempt = builds.saturating_add(1);
+            }
         }
     }
 
@@ -810,16 +822,33 @@ pub async fn ensure_build_with_context(
         "source": {"kind": "upload", "id": source_id},
         "dev_env_build": spec_value,
     });
-    let request_hash = sha256_hex(
-        format!(
-            "{}\n{}\n{}",
-            JobKind::DevEnvBuild.as_str(),
-            input,
-            DEV_ENV_BUILD_TIMEOUT_SECONDS
+    // Attempt 1 keeps the input-based request hash of the original build path. A retry derives
+    // its request hash from the content hash alone: the content hash identifies the build (base
+    // image, Containerfile, context and args), and each concurrent caller for the same attempt
+    // creates its own source row, so hashing the input would turn the idempotent replay into an
+    // `idempotency_conflict` instead of returning the one shared retry job.
+    let request_hash = if attempt <= 1 {
+        sha256_hex(
+            format!(
+                "{}\n{}\n{}",
+                JobKind::DevEnvBuild.as_str(),
+                input,
+                DEV_ENV_BUILD_TIMEOUT_SECONDS
+            )
+            .as_bytes(),
         )
-        .as_bytes(),
-    );
-    let idempotency_key = format!("dev-env-build:{}", request.content_hash);
+    } else {
+        sha256_hex(
+            format!(
+                "{}\n{}\n{}",
+                JobKind::DevEnvBuild.as_str(),
+                request.content_hash,
+                DEV_ENV_BUILD_TIMEOUT_SECONDS
+            )
+            .as_bytes(),
+        )
+    };
+    let idempotency_key = builder_attempt_key(&request.content_hash, attempt);
     let job = store::create_job(
         pool,
         tenant,
@@ -836,7 +865,7 @@ pub async fn ensure_build_with_context(
         INSERT INTO dev_env_image_builds
             (tenant_id, content_hash, image_digest, base_image, containerfile, builds,
              state, job_id, updated_at)
-        VALUES ($1, $2, NULL, $3, $4, 1, 'pending', $5::uuid, now())
+        VALUES ($1, $2, NULL, $3, $4, $5, 'pending', $6::uuid, now())
         ON CONFLICT (tenant_id, content_hash) DO UPDATE SET
             base_image = EXCLUDED.base_image,
             containerfile = EXCLUDED.containerfile,
@@ -844,8 +873,18 @@ pub async fn ensure_build_with_context(
                 WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.state
                 ELSE 'pending'
             END,
-            job_id = COALESCE(dev_env_image_builds.job_id, EXCLUDED.job_id),
-            last_error = NULL,
+            job_id = CASE
+                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.job_id
+                ELSE EXCLUDED.job_id
+            END,
+            builds = CASE
+                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.builds
+                ELSE GREATEST(dev_env_image_builds.builds, EXCLUDED.builds)
+            END,
+            last_error = CASE
+                WHEN dev_env_image_builds.state = 'completed' THEN dev_env_image_builds.last_error
+                ELSE NULL
+            END,
             updated_at = now()
         RETURNING state
         ",
@@ -854,6 +893,7 @@ pub async fn ensure_build_with_context(
     .bind(&request.content_hash)
     .bind(&request.base_image)
     .bind(&request.containerfile)
+    .bind(attempt)
     .bind(&job.id)
     .fetch_one(pool)
     .await?;

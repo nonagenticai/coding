@@ -1343,7 +1343,8 @@ async fn run_setup(kube: &SessionKube, pod_name: &str, spec: &DevEnvSpec) -> Set
 /// is gone); otherwise the open is **asynchronous**: the row moves to `starting` and the
 /// response returns that view at once. Poll [`status`] until `state` reads `running` or
 /// `failed`. Calling `open` again while a start is in flight returns the current `starting`
-/// view without starting a second Pod.
+/// view without starting a second Pod. A `failed` build is not replayed as a terminal failure:
+/// open enqueues a fresh builder attempt and returns the building view.
 ///
 /// # Errors
 ///
@@ -1384,13 +1385,23 @@ pub async fn open(
         }
     }
     let policy = DevEnvPolicy::from_env();
-    let (row, resolved) = match store::find_by_workspace(&state.pool, tenant, &meta.id).await? {
+    let (row, mut resolved) = match store::find_by_workspace(&state.pool, tenant, &meta.id).await? {
         Some(row) => {
             let resolved = resolve_for_row(state, tenant, &row, meta.revision, &policy).await?;
             (row, resolved)
         }
         None => create_row(state, tenant, &meta.id, meta.revision, &policy).await?,
     };
+    // A failed build is not a terminal cache entry: opening retries it as a fresh builder
+    // attempt and reports the build as pending instead of replaying the stored failure.
+    if resolved
+        .spec
+        .build
+        .as_ref()
+        .is_some_and(|build| build.state.as_deref() == Some("failed"))
+    {
+        dev_env::ensure_resolved_build(&state.pool, tenant, &meta.id, &mut resolved).await?;
+    }
     if let Some(view) = build_gate_view(&row, &resolved)? {
         return Ok(view);
     }
