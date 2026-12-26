@@ -4843,6 +4843,9 @@ fn builder_deployment_prerequisites() {
 // U38 — a failed dev-env image build is not a terminal cache hit
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Number of concurrent resolves in the U38 retry-deduplication test.
+const U38_CONCURRENT_RESOLVERS: usize = 4;
+
 #[derive(Debug, sqlx::FromRow)]
 struct U38BuildRow {
     state: String,
@@ -5143,10 +5146,9 @@ async fn cc_u38_4_concurrent_resolves_enqueue_one_retry() {
     let failed = u38_build_row(&db.pool, &content_hash).await;
     assert_eq!(failed.state, "failed");
 
-    const RESOLVERS: usize = 4;
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(RESOLVERS));
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(U38_CONCURRENT_RESOLVERS));
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..RESOLVERS {
+    for _ in 0..U38_CONCURRENT_RESOLVERS {
         let state = state.clone();
         let workspace_id = workspace_id.clone();
         let barrier = std::sync::Arc::clone(&barrier);
