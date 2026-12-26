@@ -555,10 +555,10 @@ struct BuildSnapshot {
 }
 
 fn unix_now_seconds() -> i64 {
-    std::time::SystemTime::now()
+    let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
 /// Read and reconcile one build row, also returning its `builds` attempt counter and failure
