@@ -71,6 +71,7 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     })
 }
 
+#[allow(clippy::too_many_lines)] // reason: declarative catalog field table for the resolve request.
 fn resolve_fields() -> Vec<FieldDescriptor> {
     vec![
         FieldDescriptor::string(
