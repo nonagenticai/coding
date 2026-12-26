@@ -166,6 +166,27 @@ impl Context {
     pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, AdapterError> {
         self.http.post(path, body, None).await
     }
+
+    /// Record the revision a workspace-mutating catalog action produced, so a later job submit
+    /// derives its idempotency key from the revision the adapter last observed.
+    pub(crate) async fn record_action_revision(
+        &self,
+        path: &str,
+        response: &Value,
+    ) -> Result<(), AdapterError> {
+        if !matches!(
+            path,
+            "/api/workspaces/apply" | "/api/workspaces/import" | "/api/workspaces/restore"
+        ) {
+            return Ok(());
+        }
+        if let Some(id) = response.get("id").and_then(Value::as_str)
+            && let Some(revision) = response.get("revision").and_then(Value::as_i64)
+        {
+            self.journal.record_revision(id, revision).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `name` is a task-augmentable tool (`execution.taskSupport: "optional"`).
@@ -2657,6 +2678,44 @@ fn workspace_binding(input: &Value) -> Option<String> {
     }
 }
 
+/// Every workspace an input references as `(id, explicit revision pin)`, in the order they
+/// appear (`source`, then named `sources`). A repeated workspace id keeps the first position and
+/// fills in a pin from a later reference when the first one carried none. Aliases must already
+/// be resolved.
+fn workspace_inputs(input: &Value) -> Vec<(String, Option<i64>)> {
+    let mut workspaces: Vec<(String, Option<i64>)> = Vec::new();
+    let mut add = |source: &Value| {
+        if source.get("kind").and_then(Value::as_str) != Some("workspace") {
+            return;
+        }
+        let Some(id) = source.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let pin = source.get("revision").and_then(Value::as_i64);
+        if let Some(existing) = workspaces
+            .iter_mut()
+            .find(|(existing, _)| existing.as_str() == id)
+        {
+            if existing.1.is_none() {
+                existing.1 = pin;
+            }
+            return;
+        }
+        workspaces.push((id.to_owned(), pin));
+    };
+    if let Some(source) = input.get("source") {
+        add(source);
+    }
+    if let Some(sources) = input.get("sources").and_then(Value::as_array) {
+        for named in sources {
+            if let Some(source) = named.get("source") {
+                add(source);
+            }
+        }
+    }
+    workspaces
+}
+
 fn validate_job_kind(kind: &str) -> Result<(), AdapterError> {
     if UNSUPPORTED_KINDS.contains(&kind) {
         return Err(AdapterError::unsupported(format!(
@@ -2687,25 +2746,43 @@ async fn submit_job(
     let snapshot = ctx.journal.load().await?;
     resolve_input_aliases(&snapshot, &mut input)?;
     let binding = workspace_binding(&input);
+    let evaluate_pin = input
+        .pointer("/evaluate/expected_revision")
+        .and_then(Value::as_i64);
     let mut job_snapshot: Option<(String, i64)> = None;
-    if let Some(workspace_id) = binding {
-        let explicit = input
-            .pointer("/evaluate/expected_revision")
-            .and_then(Value::as_i64);
+    let mut workspace_revisions = Map::new();
+    for (workspace_id, source_pin) in workspace_inputs(&input) {
+        let bound = binding.as_deref() == Some(workspace_id.as_str());
+        let explicit = if bound {
+            evaluate_pin.or(source_pin)
+        } else {
+            source_pin
+        };
         let revision = pinned_revision(ctx, &workspace_id, explicit).await?;
-        if kind == "evaluate"
-            && let Some(evaluate) = input.get_mut("evaluate").and_then(Value::as_object_mut)
-            && !evaluate.contains_key("expected_revision")
-        {
-            evaluate.insert("expected_revision".to_owned(), json!(revision));
+        if bound {
+            job_snapshot = Some((workspace_id.clone(), revision));
         }
-        job_snapshot = Some((workspace_id, revision));
+        workspace_revisions.insert(workspace_id, json!(revision));
     }
-    let fingerprint = json!({
+    if kind == "evaluate"
+        && let Some((_, revision)) = &job_snapshot
+        && let Some(evaluate) = input.get_mut("evaluate").and_then(Value::as_object_mut)
+        && !evaluate.contains_key("expected_revision")
+    {
+        evaluate.insert("expected_revision".to_owned(), json!(revision));
+    }
+
+    let mut fingerprint = json!({
         "kind": kind,
         "input": input,
         "timeout_seconds": timeout_seconds
     });
+    // A workspace-backed job is a request against the workspace's revision: include every
+    // referenced workspace's pinned revision in the derived key so an identical re-run after a
+    // workspace edit is a new job, while a retry against the same revision replays the original.
+    if !workspace_revisions.is_empty() {
+        fingerprint["workspace_revisions"] = Value::Object(workspace_revisions);
+    }
     let key = idempotency_key(provided_key, &ctx.tenant, "job.submit", &fingerprint)?;
     let mut body = Map::new();
     body.insert("kind".to_owned(), json!(kind));
@@ -3941,6 +4018,39 @@ mod tests {
             "evaluate": {}
         });
         assert_eq!(workspace_binding(&input).as_deref(), Some("ws-target"));
+    }
+
+    #[test]
+    fn workspace_inputs_collect_every_workspace_source_with_its_pin() {
+        let input = json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": "ws-target"}},
+                {"name": "origin", "profile": "python", "source": {"kind": "workspace", "id": "ws-origin", "revision": 4}},
+                {"name": "inline", "profile": "python", "source": {"kind": "inline", "files": []}}
+            ],
+            "evaluate": {}
+        });
+        assert_eq!(
+            workspace_inputs(&input),
+            vec![
+                ("ws-target".to_owned(), None),
+                ("ws-origin".to_owned(), Some(4))
+            ]
+        );
+        let single = json!({"source": {"kind": "workspace", "id": "ws-1"}});
+        assert_eq!(workspace_inputs(&single), vec![("ws-1".to_owned(), None)]);
+        let repeated = json!({
+            "sources": [
+                {"name": "a", "profile": "rust", "source": {"kind": "workspace", "id": "ws-1"}},
+                {"name": "b", "profile": "python", "source": {"kind": "workspace", "id": "ws-1", "revision": 7}}
+            ]
+        });
+        assert_eq!(
+            workspace_inputs(&repeated),
+            vec![("ws-1".to_owned(), Some(7))]
+        );
+        let upload = json!({"source": {"kind": "upload", "id": "src-1"}});
+        assert_eq!(workspace_inputs(&upload), Vec::new());
     }
 
     #[test]
