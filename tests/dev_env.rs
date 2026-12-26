@@ -1402,6 +1402,281 @@ async fn dev_env_resolve_historical_revision_missing_blob_returns_deterministic_
     db.finish().await;
 }
 
+/// A spec `workdir` in a subdirectory must not become the container `workingDir`: `/workspace` is
+/// an empty `emptyDir` at container start (the checkout is materialised after the Pod is
+/// `Running`), so `workingDir=/workspace/<subdir>` makes the kata shim refuse to start the
+/// container (ENOENT). The container starts in `/workspace` and every exec resolves the spec
+/// workdir per command once the checkout exists.
+// @verify=CC-DEVENV-WORKDIR-01
+#[tokio::test]
+async fn dev_container_subdir_workdir_starts_in_workspace_and_execs_there() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("workdir-subdir");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(
+        &db.pool,
+        &[
+            (
+                "fixtures/rust-app/Cargo.toml",
+                "[package]\nname = \"demo\"\n",
+            ),
+            ("fixtures/rust-app/src/lib.rs", "pub fn demo() {}\n"),
+        ],
+        json!({"workdir": "fixtures/rust-app"}),
+    )
+    .await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running", "{opened}");
+    assert_eq!(opened["workdir"], "fixtures/rust-app");
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let manifest = &mock.manifests()[0];
+    let container = &manifest["spec"]["containers"][0];
+    assert_eq!(
+        container["workingDir"], "/workspace",
+        "the container starts in the existing mount root, not the not-yet-materialised subdir: \
+         {container}"
+    );
+
+    let response = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "pwd"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["exit_code"], 0, "{body}");
+    assert_eq!(body["cwd"], "fixtures/rust-app");
+    let stdout = body["stdout"].as_str().expect("stdout");
+    assert!(
+        stdout.trim_end().ends_with("workspace/fixtures/rust-app"),
+        "exec without a cwd runs in the spec workdir: {stdout:?}"
+    );
+
+    db.finish().await;
+}
+
+/// Ecosystem detection inspects the markers under the requested `workdir`, not only the tree
+/// root, and records the inspected directory as the spec `workdir`.
+// @verify=CC-DEVENV-WORKDIR-02
+#[tokio::test]
+async fn dev_env_detection_uses_workdir_markers() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    // reason: detection resolves the configured built-in profile image from the process env.
+    unsafe {
+        std::env::set_var("CODING_DEV_ENV_IMAGE", IMAGE_B);
+        std::env::remove_var("CODING_RUNNER_IMAGE");
+    }
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        &[
+            (
+                "fixtures/rust-app/Cargo.toml",
+                "[package]\nname = \"demo\"\n",
+            ),
+            ("fixtures/rust-app/Cargo.lock", "version = 4\n"),
+            ("README.md", "# monorepo\n"),
+        ],
+    )
+    .await;
+
+    // No root markers and no workdir hint: not defined (unchanged behaviour).
+    let root_only = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(root_only.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_code(&body_json(root_only).await),
+        "dev_env_not_defined"
+    );
+
+    // A lone workdir names the directory detection inspects.
+    let detected = resolve(
+        &state,
+        json!({
+            "workspace_id": workspace_id,
+            "revision": revision,
+            "workdir": "fixtures/rust-app"
+        }),
+    )
+    .await;
+    assert_eq!(detected.status(), StatusCode::OK);
+    let body = body_json(detected).await;
+    assert_eq!(body["contract"], "coding.dev_env_spec/1");
+    assert_eq!(body["provenance"], "detected");
+    assert_eq!(body["profile"], "rust");
+    assert_eq!(body["toolchains"], json!(["rust"]));
+    assert_eq!(body["workdir"], "fixtures/rust-app");
+    assert_eq!(body["image"], IMAGE_B);
+    assert_eq!(body["image_digest"], DIGEST_B);
+
+    // A workdir without markers is not defined either.
+    let empty = resolve(
+        &state,
+        json!({
+            "workspace_id": workspace_id,
+            "revision": revision,
+            "workdir": "fixtures/nothing-here"
+        }),
+    )
+    .await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    let empty_body = body_json(empty).await;
+    assert_eq!(error_code(&empty_body), "dev_env_not_defined");
+    assert_eq!(
+        empty_body["error"]["details"]["workdir"],
+        "fixtures/nothing-here"
+    );
+
+    db.finish().await;
+}
+
+/// The workdir of a detected spec survives the open-time re-resolution (which re-runs detection)
+/// and the Pod starts with `workingDir` `/workspace`.
+// @verify=CC-DEVENV-WORKDIR-03
+#[tokio::test]
+async fn dev_env_detection_workdir_persists_through_open() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    unsafe {
+        std::env::set_var("CODING_DEV_ENV_IMAGE", IMAGE_B);
+    }
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        &[
+            (
+                "fixtures/rust-app/Cargo.toml",
+                "[package]\nname = \"demo\"\n",
+            ),
+            ("fixtures/rust-app/Cargo.lock", "version = 4\n"),
+        ],
+    )
+    .await;
+    let resolved = resolve(
+        &state,
+        json!({
+            "workspace_id": workspace_id,
+            "revision": revision,
+            "workdir": "fixtures/rust-app"
+        }),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    assert_eq!(body_json(resolved).await["workdir"], "fixtures/rust-app");
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running", "{opened}");
+    assert_eq!(opened["provenance"], "detected");
+    assert_eq!(opened["workdir"], "fixtures/rust-app");
+    let manifest = &mock.manifests()[0];
+    let container = &manifest["spec"]["containers"][0];
+    assert_eq!(container["workingDir"], "/workspace", "{container}");
+
+    unsafe {
+        std::env::remove_var("CODING_DEV_ENV_IMAGE");
+    }
+    db.finish().await;
+}
+
+/// A workdir hint is validated like any spec workdir, and root detection stays the default when
+/// no workdir is given or the workdir is ".".
+// @verify=CC-DEVENV-WORKDIR-04
+#[tokio::test]
+async fn dev_env_detection_workdir_hint_is_validated() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    // reason: detection resolves the configured built-in profile image from the process env.
+    unsafe {
+        std::env::set_var("CODING_DEV_ENV_IMAGE", IMAGE_B);
+        std::env::remove_var("CODING_RUNNER_IMAGE");
+    }
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        &[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("uv.lock", "version = 1\n"),
+        ],
+    )
+    .await;
+
+    for body in [
+        json!({"workspace_id": workspace_id, "revision": revision}),
+        json!({"workspace_id": workspace_id, "revision": revision, "workdir": "."}),
+    ] {
+        let response = resolve(&state, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let resolved = body_json(response).await;
+        assert_eq!(resolved["provenance"], "detected");
+        assert_eq!(resolved["profile"], "python");
+        assert_eq!(resolved["workdir"], ".");
+    }
+
+    let escaping = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision, "workdir": "../escape"}),
+    )
+    .await;
+    assert_eq!(escaping.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(escaping).await;
+    assert_eq!(error_code(&body), "dev_env_invalid");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    let field = error_field(&body);
+    assert!(
+        message.contains("workdir") || field.contains("workdir"),
+        "message={message:?} field={field:?}"
+    );
+
+    db.finish().await;
+}
+
+/// A caller definition that names an image and a subdirectory workdir is still a caller
+/// definition (provenance caller), not a detection hint.
+// @verify=CC-DEVENV-WORKDIR-05
+#[tokio::test]
+async fn dev_env_caller_definition_with_subdir_workdir_unchanged() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) = create_workspace(
+        &db.pool,
+        &[(
+            "fixtures/rust-app/Cargo.toml",
+            "[package]\nname = \"demo\"\n",
+        )],
+    )
+    .await;
+
+    let response = resolve(
+        &state,
+        json!({
+            "workspace_id": workspace_id,
+            "image": IMAGE_B,
+            "workdir": "fixtures/rust-app"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["provenance"], "caller");
+    assert_eq!(body["image"], IMAGE_B);
+    assert_eq!(body["image_digest"], DIGEST_B);
+    assert_eq!(body["workdir"], "fixtures/rust-app");
+
+    db.finish().await;
+}
+
 // @verify=CC-U10-02
 #[tokio::test]
 async fn dev_container_close_delete_and_reap_teardown() {
@@ -5839,6 +6114,7 @@ async fn cc_u39_8_capped_failure_reported_through_start_path() {
             definition: None,
             override_enabled: false,
             reason: None,
+            workdir: None,
         },
         &policy,
     )

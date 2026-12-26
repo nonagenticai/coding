@@ -143,7 +143,7 @@ fn resolve_fields() -> Vec<FieldDescriptor> {
         FieldDescriptor::path(
             "workdir",
             "Work directory",
-            "Workspace-relative working directory; omitted or \".\" means the root.",
+            "Workspace-relative working directory; omitted or \".\" means the root. With no other spec field, it is the directory ecosystem detection inspects.",
         )
         .limits(build::string_limits(512)),
         FieldDescriptor::new(

@@ -8,13 +8,14 @@
 //! 2. a caller-supplied definition of the same shape (conveyor or Claude session), accepted when
 //!    the repository has no manifest, or replacing a manifest only with `override: true` and a
 //!    non-empty reason;
-//! 3. ecosystem detection from root markers (`Cargo.toml` + `Cargo.lock`, `pyproject.toml` +
+//! 3. ecosystem detection from markers at the workspace root — or, when the request carries a
+//!    lone `workdir`, under that directory (`Cargo.toml` + `Cargo.lock`, `pyproject.toml` +
 //!    `uv.lock`, `package.json`/`tsconfig.json`, `go.mod`, `CMakeLists.txt`/`Makefile`,
-//!    `pom.xml`/`build.gradle(.kts)`, root `*.csproj`/`*.sln`), resolving the deployment's
-//!    built-in profile image (`CODING_DEV_ENV_IMAGE`, falling back to `CODING_RUNNER_IMAGE` —
-//!    the digest-pinned runner image that carries every profile's toolchain); a repository that
-//!    matches nothing, or a deployment with no built-in image configured, is a typed 400
-//!    `dev_env_not_defined`.
+//!    `pom.xml`/`build.gradle(.kts)`, `*.csproj`/`*.sln`), resolving the deployment's built-in
+//!    profile image (`CODING_DEV_ENV_IMAGE`, falling back to `CODING_RUNNER_IMAGE` — the
+//!    digest-pinned runner image that carries every profile's toolchain) and recording the
+//!    inspected directory as the spec `workdir`; a repository that matches nothing, or a
+//!    deployment with no built-in image configured, is a typed 400 `dev_env_not_defined`.
 //!
 //! Validation runs before any record, builder Pod or dev container exists: malformed JSON,
 //! unknown fields, over-cap values, escaping paths, disallowed ports, secret-shaped env names
@@ -583,6 +584,10 @@ pub struct ResolveInput<'a> {
     pub override_enabled: bool,
     /// Why the caller definition replaces a repository manifest.
     pub reason: Option<&'a str>,
+    /// Ecosystem-detection working directory hint (`"."` or a validated relative path). Consulted
+    /// only when no repository manifest and no caller definition applies; the markers are read
+    /// under this directory and the detected spec records it as its `workdir`.
+    pub workdir: Option<&'a str>,
 }
 
 /// A resolved dev-environment definition before it is written to `workspace_dev_envs`.
@@ -897,6 +902,7 @@ async fn resolve_definition(
         definition,
         override_enabled,
         reason,
+        workdir: workdir_hint,
     } = input;
     let (resolved_revision, tree) =
         load_workspace_tree(pool, tenant, workspace_id, revision).await?;
@@ -970,10 +976,14 @@ async fn resolve_definition(
         )
         .await;
     }
-    let profiles = detect_profiles(&tree);
+    let workdir = match workdir_hint {
+        None => ".".to_owned(),
+        Some(raw) => validate_relative_dir(raw, "workdir")?,
+    };
+    let profiles = detect_profiles(&tree, &workdir);
     let [profile] = profiles.as_slice() else {
         if profiles.is_empty() {
-            return Err(not_defined());
+            return Err(not_defined(&workdir));
         }
         let names = profiles
             .iter()
@@ -983,10 +993,14 @@ async fn resolve_definition(
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "dev_env_ambiguous",
-            format!("multiple ecosystems matched: {names}; declare .coding/dev-env.json"),
+            format!(
+                "multiple ecosystems matched under {workdir:?}: {names}; declare \
+                 .coding/dev-env.json"
+            ),
         ));
     };
-    let spec = detected_spec(*profile, policy)?;
+    let mut spec = detected_spec(*profile, policy)?;
+    spec.workdir = workdir;
     Ok(ResolvedEnv {
         revision: resolved_revision,
         spec,
@@ -1080,13 +1094,21 @@ fn override_required(message: &str) -> AppError {
     )
 }
 
-fn not_defined() -> AppError {
+fn not_defined(workdir: &str) -> AppError {
+    let scope = if workdir == "." {
+        "the workspace root".to_owned()
+    } else {
+        format!("the workspace directory {workdir:?}")
+    };
     AppError::coded(
         StatusCode::BAD_REQUEST,
         "dev_env_not_defined",
-        "no .coding/dev-env.json manifest, caller definition or recognized ecosystem root marker \
-         resolved a dev environment",
+        format!(
+            "no .coding/dev-env.json manifest, caller definition or recognized ecosystem marker \
+             at {scope} resolved a dev environment"
+        ),
     )
+    .with_details(serde_json::json!({ "workdir": workdir }))
 }
 
 fn parse_registries(raw: &str) -> Vec<String> {
@@ -1982,19 +2004,28 @@ fn repository_of(name: &str, registry: &str) -> String {
     }
 }
 
-fn detect_profiles(tree: &Tree) -> Vec<Profile> {
-    let has_root_file = |name: &str| tree.get(name).is_some_and(|file| !file.symlink);
-    let has_rust = has_root_file("Cargo.toml") && has_root_file("Cargo.lock");
-    let has_python = has_root_file("pyproject.toml") && has_root_file("uv.lock");
-    let has_js = has_root_file("package.json") || has_root_file("tsconfig.json");
-    let has_go = has_root_file("go.mod");
-    let has_c = has_root_file("CMakeLists.txt") || has_root_file("Makefile");
-    let has_java = has_root_file("pom.xml")
-        || has_root_file("build.gradle")
-        || has_root_file("build.gradle.kts");
+fn detect_profiles(tree: &Tree, workdir: &str) -> Vec<Profile> {
+    let prefix = if workdir == "." {
+        String::new()
+    } else {
+        format!("{workdir}/")
+    };
+    let has_marker = |name: &str| {
+        tree.get(&format!("{prefix}{name}"))
+            .is_some_and(|file| !file.symlink)
+    };
+    let has_rust = has_marker("Cargo.toml") && has_marker("Cargo.lock");
+    let has_python = has_marker("pyproject.toml") && has_marker("uv.lock");
+    let has_js = has_marker("package.json") || has_marker("tsconfig.json");
+    let has_go = has_marker("go.mod");
+    let has_c = has_marker("CMakeLists.txt") || has_marker("Makefile");
+    let has_java =
+        has_marker("pom.xml") || has_marker("build.gradle") || has_marker("build.gradle.kts");
     let has_csharp = tree.iter().any(|(path, file)| {
         !file.symlink
-            && !path.contains('/')
+            && path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| !rest.contains('/'))
             && Path::new(path).extension().is_some_and(|extension| {
                 let extension = extension.to_string_lossy();
                 extension.eq_ignore_ascii_case("csproj") || extension.eq_ignore_ascii_case("sln")

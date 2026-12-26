@@ -27,7 +27,6 @@ fn manifest() -> Value {
         workspace_id: "11111111-2222-4333-8444-555555555555",
         revision: 1,
         image: "ghcr.io/example/dev@sha256:abc",
-        workdir: ".",
         cpu: 2,
         memory_mi: 2048,
         disk_gi: 10,

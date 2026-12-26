@@ -1893,8 +1893,6 @@ pub struct DevContainerPodInput<'a> {
     pub revision: i64,
     /// Digest-pinned image from the resolved spec.
     pub image: &'a str,
-    /// Workspace-relative working directory (`"."` means the root).
-    pub workdir: &'a str,
     /// CPU request/limit from the resolved spec.
     pub cpu: u32,
     /// Memory request/limit in MiB from the resolved spec.
@@ -1959,6 +1957,12 @@ pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
 /// build-output defaults below, the resolved spec's validated non-secret entries and the
 /// deployment proxy when one is configured.
 ///
+/// The container always starts with `workingDir` `/workspace`: the workspace `emptyDir` mount
+/// root exists at container start, while the checkout (and any subdirectory a spec `workdir`
+/// names) is materialised only after the Pod is `Running`. A `workingDir` under a subdirectory
+/// that does not exist yet makes the kata shim refuse to start the container (`ENOENT`); every
+/// exec, service and gate resolves the spec `workdir` per command instead.
+///
 /// Build-output defaults: `CARGO_TARGET_DIR` and `PYTHONDONTWRITEBYTECODE` are set unless the
 /// resolved spec's `env` names the variable itself. `dev_env.sync` archives everything under
 /// `/workspace` except `.git`, so a cache a toolchain writes into the checkout by default would
@@ -2005,12 +2009,6 @@ pub fn dev_container_pod_manifest(
         env.push(json!({ "name": "NO_PROXY", "value": no_proxy }));
         env.push(json!({ "name": "no_proxy", "value": no_proxy }));
     }
-    let trimmed = input.workdir.trim();
-    let working_dir = if trimmed.is_empty() || trimmed == "." {
-        DEV_CONTAINER_WORKSPACE_ROOT.to_owned()
-    } else {
-        format!("{DEV_CONTAINER_WORKSPACE_ROOT}/{trimmed}")
-    };
     let reap_at = u64::try_from(input.max_expires_at).unwrap_or(input.created_at);
     json!({
         "apiVersion": "v1",
@@ -2052,7 +2050,7 @@ pub fn dev_container_pod_manifest(
                 "name": "dev",
                 "image": input.image,
                 "command": ["/bin/sh", "-c", DEV_CONTAINER_KEEPALIVE_SCRIPT],
-                "workingDir": working_dir,
+                "workingDir": DEV_CONTAINER_WORKSPACE_ROOT,
                 "env": env,
                 "resources": dev_container_resources(input.cpu, input.memory_mi),
                 "securityContext": {

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::AppState;
@@ -540,14 +540,24 @@ fn resolve_input_for_row(row: &DevEnvRow, revision: i64) -> Option<ResolveInput<
             definition: Some(definition),
             override_enabled,
             reason: row.override_reason.as_deref(),
+            workdir: None,
         })
     } else {
+        // A detected row re-runs ecosystem detection; the workdir it was detected in is part of
+        // the stored spec and must be the directory re-detection inspects. Repository manifests
+        // are read from the root manifest and ignore the hint.
+        let workdir = if row.provenance == "detected" {
+            row.spec.get("workdir").and_then(Value::as_str)
+        } else {
+            None
+        };
         Some(ResolveInput {
             workspace_id: &row.workspace_id,
             revision: Some(revision),
             definition: None,
             override_enabled: false,
             reason: None,
+            workdir,
         })
     }
 }
@@ -599,6 +609,7 @@ async fn create_row(
         definition: None,
         override_enabled: false,
         reason: None,
+        workdir: None,
     };
     let resolved = dev_env::resolve_preview(&state.pool, tenant, input, policy).await?;
     let _ = dev_env::persist_resolved(&state.pool, tenant, workspace_id, &resolved, retry).await?;
@@ -1095,7 +1106,6 @@ async fn finish_open(
         workspace_id: &meta.id,
         revision: meta.revision,
         image,
-        workdir: &spec.workdir,
         cpu: spec.resources.cpu,
         memory_mi: spec.resources.memory_mi,
         disk_gi: spec.resources.disk_gi,
