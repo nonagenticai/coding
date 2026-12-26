@@ -5665,13 +5665,26 @@ async fn cc_u39_6_stale_retry_cannot_overwrite_newer_attempt() {
         "the stale caller's builder job is cancelled instead of left queued"
     );
 
-    // Phase 2: a stale retry cannot overwrite a newer failed attempt either.
-    let (workspace_id, revision, content_hash, _first) = u39_failed_workspace(
-        &state,
+    // Phase 2: a stale retry cannot overwrite a newer failed attempt either. The Containerfile
+    // differs from phase 1 so this workspace has its own content hash (phase 1 completed that
+    // content and a completed build is a cache hit).
+    let manifest = u16_manifest();
+    let containerfile =
+        format!("FROM {IMAGE_A}\n# U39 stale-race phase 2\nCOPY hello.txt /hello.txt\n");
+    let (workspace_id, revision) = create_workspace(
         &db.pool,
-        "buildkit failed: stale-race newer-attempt error",
+        &[
+            (MANIFEST_PATH, manifest.as_str()),
+            ("Dockerfile", containerfile.as_str()),
+            ("app/hello.txt", "hello world\n"),
+        ],
     )
     .await;
+    let (content_hash, _first) = u38_first_resolve(&state, &workspace_id, revision).await;
+    u38_fail_queued_build(&db.pool, "buildkit failed: stale-race newer-attempt error").await;
+    let failed = u38_build_row(&db.pool, &content_hash).await;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.builds, 1);
     u38_elapse_cooldown(&db.pool, &content_hash, 3600).await;
     let base_jobs = u16_build_jobs(&db.pool).await;
     let mut lock = db.pool.begin().await.expect("lock transaction");
