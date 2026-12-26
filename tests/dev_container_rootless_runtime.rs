@@ -131,3 +131,46 @@ fn dev_env_image_definitions_are_kata_compatible() {
     assert!(workflow.contains("test -u /usr/local/libexec/coding-proc-unmask"));
     assert!(workflow.contains("/usr/local/libexec/coding-proc-unmask --version"));
 }
+
+// @verify=CC-U35-01
+#[test]
+fn dev_env_image_wires_the_rootlesskit_info_shim() {
+    let dockerfile = repo_file("images/dev-env/Dockerfile");
+    let shim = repo_file("images/dev-env/coding-rk-info.c");
+    let workflow = repo_file(".github/workflows/dev-env-image.yml");
+    assert!(shim.contains("networkDriver"));
+    assert!(
+        shim.contains("\"driver\":\"host\""),
+        "reports the real host network driver"
+    );
+    assert!(shim.contains("AF_UNIX"));
+    assert!(shim.contains("/info") || shim.contains("networkDriver"));
+    assert!(dockerfile.contains("images/dev-env/coding-rk-info.c"));
+    assert!(
+        dockerfile
+            .contains("cc -O2 -Wall -Wextra -Werror -o /out/coding-rk-info /src/coding-rk-info.c")
+    );
+    assert!(
+        dockerfile.contains(
+            "COPY --from=proc-unmask /out/coding-rk-info /usr/local/libexec/coding-rk-info"
+        )
+    );
+    assert!(dockerfile.contains("chmod 0755 /usr/local/libexec/coding-rk-info"));
+    assert!(dockerfile.contains("export ROOTLESSKIT_STATE_DIR=\"$XDG_RUNTIME_DIR/rk-info\""));
+    assert!(
+        dockerfile
+            .contains("/usr/local/libexec/coding-rk-info \"$ROOTLESSKIT_STATE_DIR/api.sock\"")
+    );
+    let active: String = dockerfile
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shim_at = active
+        .find("coding-rk-info \"$ROOTLESSKIT_STATE_DIR/api.sock\"")
+        .expect("shim starts in wrapper");
+    let daemon_at = active.find("exec \"$dockerd\"").expect("dockerd exec");
+    assert!(shim_at < daemon_at, "shim starts before dockerd execs");
+    assert!(workflow.contains("test -x /usr/local/libexec/coding-rk-info"));
+    assert!(workflow.contains("/usr/local/libexec/coding-rk-info --version"));
+}
