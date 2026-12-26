@@ -249,9 +249,7 @@ pub async fn upload_dev_env_build(
     }
     let Some((_, base_digest)) = spec.base_image.rsplit_once('@') else {
         let message = "builder job base_image is not digest-pinned".to_owned();
-        let _ =
-            dev_env_build::mark_build_failed(&state.pool, &tenant_id, &spec.content_hash, &message)
-                .await;
+        let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "dev_env_build_invalid",
@@ -262,13 +260,8 @@ pub async fn upload_dev_env_build(
         Ok(image) => image,
         Err(error) => {
             let message = error.to_string();
-            let _ = dev_env_build::mark_build_failed(
-                &state.pool,
-                &tenant_id,
-                &spec.content_hash,
-                &message,
-            )
-            .await;
+            let _ =
+                dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
             let (status, code) = match error {
                 BuildError::TooLarge(_) => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "dev_env_build_too_large")
@@ -287,13 +280,8 @@ pub async fn upload_dev_env_build(
             Ok(digest) => digest,
             Err(error) => {
                 let message = error.to_string();
-                let _ = dev_env_build::mark_build_failed(
-                    &state.pool,
-                    &tenant_id,
-                    &spec.content_hash,
-                    &message,
-                )
-                .await;
+                let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message)
+                    .await;
                 return Err(error);
             }
         };

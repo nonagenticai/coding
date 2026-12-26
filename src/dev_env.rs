@@ -21,7 +21,8 @@
 //! and images outside the registry allowlist are typed 400s. The resolved spec and its
 //! provenance are recorded in `workspace_dev_envs`; a Containerfile build is content-addressed by
 //! hash and cached in `dev_env_image_builds`, so the same content resolves to the same pinned
-//! digest without rebuilding.
+//! digest without rebuilding. A failed attempt is not a terminal cache entry: a later resolve or
+//! open enqueues a fresh builder attempt for that content.
 
 #![allow(clippy::module_name_repetitions)] // reason: the wire contract names these types after the dev-env surface (coding.dev_env_spec/1).
 
@@ -760,6 +761,27 @@ pub async fn resolve(
     persist_resolved(pool, tenant, &workspace_id, &resolved).await
 }
 
+/// Ensure the build for a resolved spec is enqueued (a completed build is a cache hit, a failed
+/// or job-less build row is retried as a fresh attempt) and apply its status onto the spec.
+///
+/// # Errors
+///
+/// Database, job-creation, context-packing and source-storage failures.
+pub async fn ensure_resolved_build(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    resolved: &mut ResolvedEnv,
+) -> Result<(), AppError> {
+    if let (Some(request), Some(context)) = (&resolved.build_request, &resolved.build_context) {
+        let status =
+            dev_env_build::ensure_build_with_context(pool, tenant, workspace_id, request, context)
+                .await?;
+        dev_env_build::apply_status(&mut resolved.spec, &status);
+    }
+    Ok(())
+}
+
 /// Write a resolved dev environment onto `workspace_dev_envs` and its build cache.
 ///
 /// Refuses with `dev_env_spec_changed` (409) when the row belongs to a live container whose
@@ -776,12 +798,7 @@ pub async fn persist_resolved(
     resolved: &ResolvedEnv,
 ) -> Result<DevEnvRecord, AppError> {
     let mut resolved = resolved.clone();
-    if let (Some(request), Some(context)) = (&resolved.build_request, &resolved.build_context) {
-        let status =
-            dev_env_build::ensure_build_with_context(pool, tenant, workspace_id, request, context)
-                .await?;
-        dev_env_build::apply_status(&mut resolved.spec, &status);
-    }
+    ensure_resolved_build(pool, tenant, workspace_id, &mut resolved).await?;
     let existing: Option<(String, Value, i64)> = sqlx::query_as(
         "SELECT state, spec, revision FROM workspace_dev_envs \
          WHERE tenant_id = $1 AND workspace_id = $2::uuid",
