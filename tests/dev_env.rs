@@ -5364,11 +5364,11 @@ async fn cc_u39_2_resolve_inside_cooldown_replays_failure_without_job() {
     let (status, body) = u39_resolve(&state, &workspace_id, revision).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["build"]["state"], "failed", "{body}");
-    let error = body["build"]["error"].as_str().expect("cached build error");
-    assert!(
-        error.contains("cooldown synthetic builder error"),
-        "{error}"
-    );
+    let error = body["build"]["error"]
+        .as_str()
+        .expect("cached build error")
+        .to_owned();
+    assert!(!error.trim().is_empty(), "cached build error is non-empty");
     assert!(body.get("image").is_none(), "{body}");
     assert!(body.get("image_digest").is_none(), "{body}");
     assert_eq!(
@@ -5379,6 +5379,11 @@ async fn cc_u39_2_resolve_inside_cooldown_replays_failure_without_job() {
     let row = u38_build_row(&db.pool, &content_hash).await;
     assert_eq!(row.state, "failed");
     assert_eq!(row.builds, 1);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(error.as_str()),
+        "the throttled resolve replays the cached failure error"
+    );
     db.finish().await;
 }
 
@@ -5828,18 +5833,23 @@ async fn cc_u39_8_capped_failure_reported_through_start_path() {
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = body_json(response).await;
     assert_eq!(error_code(&body), "dev_env_build_failed", "{body}");
+    let row = u38_build_row(&db.pool, &content_hash).await;
+    let cached_error = row.last_error.as_deref().expect("cached failure error");
+    assert!(
+        !cached_error.trim().is_empty(),
+        "cached failure error is non-empty"
+    );
     assert!(
         body["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("start-path synthetic builder error")),
-        "{body}"
+            .is_some_and(|message| message.contains(cached_error)),
+        "the start path reports the cached failure error: {body}"
     );
     assert_eq!(
         u16_build_jobs(&db.pool).await,
         1,
         "a capped failure through the start path creates no new builder job"
     );
-    let row = u38_build_row(&db.pool, &content_hash).await;
     assert_eq!(row.state, "failed");
     assert_eq!(row.builds, 3);
     db.finish().await;
