@@ -793,7 +793,7 @@ pub struct BlobRequest {
     /// Byte offset to start from; default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.
+    /// Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
     /// Read the file as recorded at this revision; omitted reads the current tree.

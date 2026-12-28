@@ -58,6 +58,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The shared workspace/archive size caps in `src/limits.rs` are raised so a large repository
+  (measured on `nonagenticai/conveyor`: 28,583 files, 534.9 MiB uncompressed, ~111 MiB gzip)
+  can be imported as a workspace: compressed archive 32 MiB → 256 MiB, uncompressed 128 MiB →
+  1 GiB, per-file 8 MiB → 32 MiB, workspace total 128 MiB → 1 GiB, workspace request body
+  16 MiB → 48 MiB (one 32 MiB file base64-inflated plus envelope). `MAX_ENTRIES` stays 100 000.
+  The `/mcp` body cap rises 2 MiB → 50 MiB (workspace request cap plus JSON-RPC slack), the web
+  console proxy body cap 34 MiB → 258 MiB (256 MiB gzip archive plus slack), and the upload
+  read/client timeouts scale with the larger archive (server 180 s → 1200 s, CLI 300 s → 1500 s).
 - Dev-container `open` and `reopen` are now asynchronous, matching `session.open`: the row moves
   to `starting` and the response returns that view at once; a detached task prepares the
   checkout, creates the Pod, waits for it to run (up to 480 s — a cold runner-image pull measured

@@ -575,7 +575,7 @@
 					{:else if up}
 						· new file
 					{/if}
-					· the shared single-file cap applies (8 MiB, mirrored from the service).
+					· the shared single-file cap applies (32 MiB, mirrored from the service).
 				</p>
 				<div class="row">
 					<ActionButton primary disabledReason={uploadProblem} onclick={() => void uploadSubmit()}>

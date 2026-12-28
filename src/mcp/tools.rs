@@ -246,7 +246,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "source_upload",
-            "description": "Pack a local git working tree under the MCP server's current directory as a gzip tar (at most 32 MiB) and upload it to POST /api/sources; returns the source id, sha256, bytes and file count. A path escaping the server cwd is refused.",
+            "description": "Pack a local git working tree under the MCP server's current directory as a gzip tar (at most 256 MiB) and upload it to POST /api/sources; returns the source id, sha256, bytes and file count. A path escaping the server cwd is refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

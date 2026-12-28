@@ -112,7 +112,8 @@ the 52 fixed tools plus 185 generated tools: 173 `git.*`/`github.gateway.*`/`wor
   `Allow: POST`; there is no SSE stream and no session DELETE.
 - **Headers** — `Content-Type` must be `application/json` (else **415**). `Accept` must include
   `application/json` or `*/*` (absent is accepted; `text/event-stream` alone is **406**).
-  Responses are always `Content-Type: application/json`. Bodies are capped at 2 MiB (**413**).
+  Responses are always `Content-Type: application/json`. Bodies are capped at 50 MiB (**413**:
+the 48 MiB workspace request cap plus 2 MiB of JSON-RPC envelope slack).
 - **Build identity** — every `/mcp` response (success and every error, including the disabled
   404 and the 405) carries `x-coding-build: <version> build <stamp>` — the same string
   `coding --version` prints, e.g. `0.1.0 build a1b2c3d4e5f6`. The stamp is the 12-character
@@ -184,7 +185,7 @@ and [Error classes](#error-classes).
 
 `tests/http_mcp.rs` drives a real listener against PostgreSQL and covers initialize, tools/list,
 synchronous calls, task handles, `tasks/get`/`tasks/cancel`, tenant isolation, the `405`/`406`/
-`413`/`415` validation cases (including an oversized >2 MiB body returning 413), invalid JSON-RPC
+`413`/`415` validation cases (including an oversized >50 MiB body returning 413), invalid JSON-RPC
 objects returning 400, HTTP rejection of local-filesystem sources, protocol version checks,
 two-replica shared state and the disabled-flag 404 (including an oversized body).
 
@@ -311,7 +312,7 @@ mid-document. Resources read no local filesystem.
 | tool | coding route |
 |---|---|
 | `workspace_open` | `POST /api/workspaces` (empty/upload/git; `local` is stdio-only; records alias, current workspace, revision) |
-| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; stdio-only; returns `id`, `sha256`, `bytes`, `files`) |
+| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 256 MiB; stdio-only; returns `id`, `sha256`, `bytes`, `files`) |
 | `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
 | `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
 | `workspace_status` | `POST /api/workspaces/status` |
@@ -343,7 +344,7 @@ the current workspace.
 cwd and packs that local git working tree with the same worktree collector as the `coding`
 CLI (`src/client/pack.rs`: tracked plus untracked-not-ignored files, secret-shaped paths and
 irregular entries skipped). The gzip tar is sent to `POST /api/sources` with
-`content-type: application/gzip`; the existing 32 MiB compressed-archive cap applies (a larger
+`content-type: application/gzip`; the existing 256 MiB compressed-archive cap applies (a larger
 tree fails with class `limit`) and the service returns `{id, sha256, bytes, files}`.
 
 The requested path is canonicalised before packing: any path resolving outside the MCP

@@ -879,8 +879,8 @@ uploaded archive (`POST /api/sources`), or from an allowlisted GitHub repository
 fetched with the App installation token, bounded and validated through `source_archive`). Files
 are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
 creation tree is kept as `workspace_base_files` for `/diff`. Every size and entry cap comes from
-one shared table in `src/limits.rs`: 32 MiB compressed archive, 128 MiB uncompressed, 100 000
-entries, 8 MiB per file and 128 MiB workspace total. Every mutation also writes an immutable
+one shared table in `src/limits.rs`: 256 MiB compressed archive, 1 GiB uncompressed, 100 000
+entries, 32 MiB per file and 1 GiB workspace total. Every mutation also writes an immutable
 revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
 `0009_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
 snapshot (`cause: base`), the initial workspace revision records the same tree (`cause: create`),
@@ -899,7 +899,7 @@ blobs referenced by revision manifests as well as by the current tree and base s
   `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
   one transaction under the workspace row lock. `expected_revision` turns a lost
   update into `409 revision_conflict`. `edit` requires a unique anchor unless `replace_all`;
-  `patch` is a strict unified diff with no fuzz. Caps: 100 000 entries, 128 MiB total, 8 MiB per
+  `patch` is a strict unified diff with no fuzz. Caps: 100 000 entries, 1 GiB total, 32 MiB per
   file.
 - `search` is literal or Rust-regex (linear time), filtered by path prefix and globs, with
   default excludes (`target/**`, `node_modules/**`, …) and bounded results/bytes. Import applies
@@ -913,7 +913,7 @@ blobs referenced by revision manifests as well as by the current tree and base s
   binary returns the capped base64 prefix with `truncated: true`. A symlink entry reads as its
   target text (`symlink: true`). `POST /api/workspaces/blob` takes `{id, path, offset?, length?}`
   and returns a base64 byte chunk (`offset`, `length`, `encoding: "base64"`, `data`, `truncated`,
-  `next_offset?`) for chunked access up to the 8 MiB file cap. `diff` compares the current tree
+  `next_offset?`) for chunked access up to the 32 MiB file cap. `diff` compares the current tree
   with the base snapshot in batches and caps the unified text at 1 MiB.
 - `tree` lists sorted entries with a keyset cursor (`after`) and each entry's `symlink` flag and
   git-style `mode` (`100644`, `100755`, `120000`). Symlinks are never followed.
@@ -1104,7 +1104,7 @@ storage.
   cross-origin writes (403), rejects paths escaping `${CODING_UPSTREAM}/api/`, forwards only
   `accept` and `idempotency-key`, injects the Keycloak access token as `Authorization: Bearer
   <access-token>` and never forwards browser `Authorization`, `Cookie`, `X-Tenant-Id` or
-  `X-Forwarded-*`. Bodies are capped at 34 MiB (32 MiB gzip archive plus slack; 413),
+  `X-Forwarded-*`. Bodies are capped at 258 MiB (256 MiB gzip archive plus slack; 413),
   `content-type` must be `application/json` or `application/gzip` (415), responses are streamed
   back with hop-by-hop and `set-cookie` headers stripped, and no CORS headers are added. Before
   calling upstream it refreshes near-expiry tokens; an upstream 401 triggers one forced refresh

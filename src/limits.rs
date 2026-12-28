@@ -6,21 +6,23 @@
 //! at another. Every boundary is inclusive: a value equal to the cap is allowed and one unit
 //! over it is refused (or skipped per entry by the workspace importer).
 
-/// The largest compressed archive accepted on the wire.
-pub const MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// The largest compressed archive accepted on the wire. Sized for the largest estate tree
+/// (`nonagenticai/conveyor`: 28,583 files, 534.9 MiB uncompressed, ~111 MiB gzip) with headroom.
+pub const MAX_COMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 /// The largest total a decompressor may emit for one archive.
-pub const MAX_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 /// The most entries one archive or workspace may carry.
 pub const MAX_ENTRIES: usize = 100_000;
 /// The largest single file inside an archive or workspace (u64 form for header/metadata sizes).
-pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The same per-file cap as a `usize` for in-memory slice checks.
-pub const MAX_FILE_BYTES_USIZE: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES_USIZE: usize = 32 * 1024 * 1024;
 /// The largest total a workspace may carry in bytes.
-pub const MAX_WORKSPACE_BYTES: u64 = 128 * 1024 * 1024;
-/// The largest JSON body the workspace routes accept: one 8 MiB file encoded as base64 plus a
-/// bounded batch envelope, so a max-size file can still be written through `/apply`.
-pub const MAX_WORKSPACE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WORKSPACE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The largest JSON body the workspace routes accept: one 32 MiB file encoded as base64
+/// (≈42.7 MiB) plus a bounded batch envelope, so a max-size file can still be written through
+/// `/apply`.
+pub const MAX_WORKSPACE_REQUEST_BYTES: usize = 48 * 1024 * 1024;
 
 /// Whether a single file of `size` bytes is within [`MAX_FILE_BYTES`].
 #[must_use]
@@ -53,17 +55,20 @@ mod tests {
     #[allow(clippy::assertions_on_constants)] // reason: this test pins the published constants.
     #[test]
     fn the_shared_limits_are_the_documented_values() {
-        assert_eq!(MAX_COMPRESSED_BYTES, 32 * 1024 * 1024);
-        assert_eq!(MAX_UNCOMPRESSED_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_COMPRESSED_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_UNCOMPRESSED_BYTES, 1024 * 1024 * 1024);
         assert_eq!(MAX_ENTRIES, 100_000);
-        assert_eq!(MAX_FILE_BYTES, 8 * 1024 * 1024);
-        assert_eq!(MAX_FILE_BYTES_USIZE, 8 * 1024 * 1024);
-        assert_eq!(MAX_WORKSPACE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_FILE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_FILE_BYTES_USIZE, 32 * 1024 * 1024);
+        assert_eq!(MAX_WORKSPACE_BYTES, 1024 * 1024 * 1024);
         assert_eq!(
             u64::try_from(MAX_FILE_BYTES_USIZE).ok(),
             Some(MAX_FILE_BYTES)
         );
-        assert!(MAX_WORKSPACE_REQUEST_BYTES > MAX_FILE_BYTES_USIZE);
+        // One max-size file base64-inflated (4/3) plus a batch envelope must fit the request cap.
+        assert!(MAX_WORKSPACE_REQUEST_BYTES >= MAX_FILE_BYTES_USIZE / 3 * 4 + 1024 * 1024);
+        // The workspace total covers one archive's worth of uncompressed bytes.
+        assert!(MAX_WORKSPACE_BYTES >= MAX_UNCOMPRESSED_BYTES);
     }
 
     #[allow(clippy::assertions_on_constants)] // reason: the boundaries are compile-time constants.

@@ -28,14 +28,22 @@ name: ci
 
 on:
   pull_request:
+  # The main ruleset carries the merge_queue rule, and a queued PR is validated on a synthetic
+  # merge-group ref: the queue waits for the required checks (`checks`, `no-private-refs`,
+  # `secret-scan`) to report on THAT ref. Without this trigger those checks never run and every
+  # queued PR sits in AWAITING_CHECKS forever (measured on PR #290/#292/#291, 2026-12-28).
+  merge_group:
   push:
     branches: [main]
   workflow_dispatch:
 
-# Never cancel a run for main: its image job is what publishes.
+# Never cancel a run for main: its image job is what publishes. Never cancel a merge_group run
+# either: the merge queue is validating that queued head through it, and a cancelled run leaves
+# the queue entry without its required checks. Only a pull_request run is superseded by its next
+# push; merge_group, push and workflow_dispatch each get a per-run group.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
