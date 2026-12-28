@@ -306,16 +306,27 @@ fn request_value<T: serde::Serialize>(req: &T) -> Result<serde_json::Value, AppE
         .map_err(|error| AppError::BadRequest(format!("invalid request body: {error}")))
 }
 
-/// Fetch an allowlisted GitHub tree for `tenant`, using the tenant's App installation and
-/// allowlists when the deployment is tenant-scoped (and the legacy environment otherwise). The
-/// access outcome is audited; tenant-scoped refusals are typed 403s before any GitHub call.
-async fn fetch_git_tree_for_tenant(
+/// The channel depth between an import's path-mapping task and the workspace store: at most
+/// two files are ever in flight between the tarball parser, the mapper and the store.
+const IMPORT_STREAM_DEPTH: usize = 2;
+
+/// The store-side stream of one workspace import and the task forwarding into it.
+type StoreStream = (
+    tokio::sync::mpsc::Receiver<Result<workspace_store::StreamItem, AppError>>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// Resolve an allowlisted GitHub tree for `tenant` as a stream, using the tenant's App
+/// installation and allowlists when the deployment is tenant-scoped (and the legacy environment
+/// otherwise). The access outcome is audited; tenant-scoped refusals are typed 403s before any
+/// GitHub call.
+async fn stream_git_tarball_for_tenant(
     state: &AppState,
     tenant: &TenantId,
     op: &str,
     repo: &str,
     git_ref: &str,
-) -> Result<workspace_git::FetchedTree, AppError> {
+) -> Result<workspace_git::TarballStream, AppError> {
     let legacy = crate::tenant_github::legacy_defaults_for_state(state);
     let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
     if let Err(error) = resolved.require_source_repo(repo) {
@@ -324,7 +335,7 @@ async fn fetch_git_tree_for_tenant(
             .await;
         return Err(error);
     }
-    match workspace_git::fetch_tree(
+    match workspace_git::stream_tarball(
         resolved.app(),
         &resolved.allowlists.source_repos,
         repo,
@@ -332,7 +343,7 @@ async fn fetch_git_tree_for_tenant(
     )
     .await
     {
-        Ok(fetched) => {
+        Ok(stream) => {
             crate::tenant_github::record_audit(
                 &state.pool,
                 tenant.as_str(),
@@ -342,7 +353,7 @@ async fn fetch_git_tree_for_tenant(
                 None,
             )
             .await;
-            Ok(fetched)
+            Ok(stream)
         }
         Err(error) => {
             let (outcome, code) = crate::tenant_github::classify_error(&error);
@@ -360,6 +371,206 @@ async fn fetch_git_tree_for_tenant(
     }
 }
 
+/// Forward a streamed repository tarball to the workspace store unchanged: a create imports the
+/// whole tree at the root, so there is no path filter or destination prefix to apply.
+fn pass_tarball_stream(
+    mut receiver: tokio::sync::mpsc::Receiver<Result<workspace_git::TarballItem, AppError>>,
+    tarball_task: tokio::task::JoinHandle<()>,
+) -> StoreStream {
+    let (sender, store_stream) = tokio::sync::mpsc::channel(IMPORT_STREAM_DEPTH);
+    let task = tokio::spawn(async move {
+        loop {
+            let Some(item) = receiver.recv().await else {
+                break;
+            };
+            let finished = matches!(&item, Ok(workspace_git::TarballItem::Finished { .. }));
+            let mapped = item.map(|item| match item {
+                workspace_git::TarballItem::File {
+                    path,
+                    data,
+                    executable,
+                    symlink,
+                } => workspace_store::StreamItem::File {
+                    path,
+                    data,
+                    executable,
+                    symlink,
+                },
+                workspace_git::TarballItem::Finished { skipped } => {
+                    workspace_store::StreamItem::Finished {
+                        skipped,
+                        entries: Vec::new(),
+                    }
+                }
+            });
+            if sender.send(mapped).await.is_err() || finished {
+                break;
+            }
+        }
+        drop(receiver);
+        let _ = tarball_task.await;
+    });
+    (store_stream, task)
+}
+
+/// Transform a streamed repository tarball into the store's stream items: apply the import's
+/// path filter and destination prefix, validate each final path, and report the skipped
+/// entries in their prefixed form. The terminal item carries the repo-relative source paths
+/// the import carried (the base record's deletion candidates).
+fn map_tarball_stream(
+    mut receiver: tokio::sync::mpsc::Receiver<Result<workspace_git::TarballItem, AppError>>,
+    tarball_task: tokio::task::JoinHandle<()>,
+    filter: PathFilter,
+    prefix: Option<String>,
+) -> StoreStream {
+    let (sender, store_stream) = tokio::sync::mpsc::channel(IMPORT_STREAM_DEPTH);
+    let task = tokio::spawn(async move {
+        let mut base_entries: Vec<String> = Vec::new();
+        let mut terminal: Option<Vec<SkippedEntry>> = None;
+        loop {
+            let Some(item) = receiver.recv().await else {
+                break;
+            };
+            match item {
+                Ok(workspace_git::TarballItem::File {
+                    path,
+                    data,
+                    executable,
+                    symlink,
+                }) => {
+                    if !filter.matches(&path) {
+                        continue;
+                    }
+                    let target = match &prefix {
+                        Some(prefix) => format!("{prefix}/{path}"),
+                        None => path.clone(),
+                    };
+                    if let Err(error) = validate_path(&target) {
+                        let _ = sender.send(Err(ws_error(&error))).await;
+                        break;
+                    }
+                    base_entries.push(path);
+                    let landed = workspace_store::StreamItem::File {
+                        path: target,
+                        data,
+                        executable,
+                        symlink,
+                    };
+                    if sender.send(Ok(landed)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(workspace_git::TarballItem::Finished { skipped }) => {
+                    let mut skipped_entries = Vec::new();
+                    let mut bad = None;
+                    for entry in skipped {
+                        if !filter.matches(&entry.path) {
+                            continue;
+                        }
+                        let path = entry.path.as_str();
+                        let target = match &prefix {
+                            Some(prefix) => format!("{prefix}/{path}"),
+                            None => path.to_owned(),
+                        };
+                        if let Err(error) = validate_path(&target) {
+                            bad = Some(ws_error(&error));
+                            break;
+                        }
+                        skipped_entries.push(SkippedEntry {
+                            path: target,
+                            reason: entry.reason,
+                            size: entry.size,
+                        });
+                    }
+                    if let Some(error) = bad {
+                        let _ = sender.send(Err(error)).await;
+                        break;
+                    }
+                    skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
+                    terminal = Some(skipped_entries);
+                    break;
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+        drop(receiver);
+        if let Some(skipped) = terminal {
+            let _ = sender
+                .send(Ok(workspace_store::StreamItem::Finished {
+                    skipped,
+                    entries: base_entries,
+                }))
+                .await;
+        }
+        let _ = tarball_task.await;
+    });
+    (store_stream, task)
+}
+
+/// Transform an uploaded archive tree into the store's stream items: apply the import's path
+/// filter and destination prefix, validate each final path, and report the skipped entries in
+/// their prefixed form. Path errors surface before the import transaction starts.
+fn upload_stream(
+    tree: Tree,
+    source_skipped: Vec<SkippedEntry>,
+    filter: &PathFilter,
+    prefix: Option<&str>,
+) -> Result<StoreStream, AppError> {
+    let mut items: Vec<workspace_store::StreamItem> = Vec::new();
+    let mut base_entries: Vec<String> = Vec::new();
+    for (path, file) in tree {
+        if !filter.matches(&path) {
+            continue;
+        }
+        let target = match prefix {
+            Some(prefix) => format!("{prefix}/{path}"),
+            None => path.clone(),
+        };
+        validate_path(&target).map_err(|error| ws_error(&error))?;
+        base_entries.push(path);
+        items.push(workspace_store::StreamItem::File {
+            path: target,
+            data: file.data,
+            executable: file.executable,
+            symlink: file.symlink,
+        });
+    }
+    let mut skipped_entries = Vec::new();
+    for entry in source_skipped {
+        if !filter.matches(&entry.path) {
+            continue;
+        }
+        let path = entry.path.as_str();
+        let target = match prefix {
+            Some(prefix) => format!("{prefix}/{path}"),
+            None => path.to_owned(),
+        };
+        validate_path(&target).map_err(|error| ws_error(&error))?;
+        skipped_entries.push(SkippedEntry {
+            path: target,
+            reason: entry.reason,
+            size: entry.size,
+        });
+    }
+    skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
+    items.push(workspace_store::StreamItem::Finished {
+        skipped: skipped_entries,
+        entries: base_entries,
+    });
+    let (sender, store_stream) = tokio::sync::mpsc::channel(IMPORT_STREAM_DEPTH);
+    let task = tokio::spawn(async move {
+        for item in items {
+            if sender.send(Ok(item)).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok((store_stream, task))
+}
+
 async fn create_workspace_inner(
     state: &AppState,
     tenant: &TenantId,
@@ -372,45 +583,69 @@ async fn create_workspace_inner(
             "name must be 1..=200 characters after trimming".to_owned(),
         ));
     }
-    let (base_kind, repo, git_ref, commit, tree): (
-        &'static str,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Tree,
-    ) = match req.from {
-        WorkspaceFrom::Empty => ("empty", None, None, None, Tree::new()),
+    match req.from {
+        WorkspaceFrom::Empty => {
+            let tree = Tree::new();
+            workspace_store::create_with_read_only(
+                &state.pool,
+                tenant.as_str(),
+                req.name.as_deref(),
+                workspace_store::NewWorkspaceBase {
+                    kind: "empty",
+                    repo: None,
+                    git_ref: None,
+                    commit: None,
+                },
+                &tree,
+                req.read_only,
+            )
+            .await
+        }
         WorkspaceFrom::Upload { id } => {
             let (tree, _skipped) = upload_tree(state, tenant, &id).await?;
-            ("upload", None, None, None, tree)
+            workspace_store::create_with_read_only(
+                &state.pool,
+                tenant.as_str(),
+                req.name.as_deref(),
+                workspace_store::NewWorkspaceBase {
+                    kind: "upload",
+                    repo: None,
+                    git_ref: None,
+                    commit: None,
+                },
+                &tree,
+                req.read_only,
+            )
+            .await
         }
         WorkspaceFrom::Git { repo, git_ref } => {
-            let fetched =
-                fetch_git_tree_for_tenant(state, tenant, "workspace_create", &repo, &git_ref)
+            let tarball =
+                stream_git_tarball_for_tenant(state, tenant, "workspace_create", &repo, &git_ref)
                     .await?;
-            (
-                "git",
-                Some(repo),
-                Some(git_ref),
-                Some(fetched.commit),
-                fetched.tree,
+            let workspace_git::TarballStream {
+                commit,
+                receiver,
+                task,
+            } = tarball;
+            let (stream, forward) = pass_tarball_stream(receiver, task);
+            let result = workspace_store::create_from_stream(
+                &state.pool,
+                tenant.as_str(),
+                req.name.as_deref(),
+                workspace_store::NewWorkspaceBase {
+                    kind: "git",
+                    repo: Some(repo.as_str()),
+                    git_ref: Some(git_ref.as_str()),
+                    commit: Some(commit.as_str()),
+                },
+                req.read_only,
+                stream,
             )
+            .await;
+            let _ = forward.await;
+            result
         }
-    };
-    workspace_store::create_with_read_only(
-        &state.pool,
-        tenant.as_str(),
-        req.name.as_deref(),
-        workspace_store::NewWorkspaceBase {
-            kind: base_kind,
-            repo: repo.as_deref(),
-            git_ref: git_ref.as_deref(),
-            commit: commit.as_deref(),
-        },
-        &tree,
-        req.read_only,
-    )
-    .await
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1284,17 +1519,15 @@ pub async fn workspace_import(
                 }
                 _ => None,
             };
-            let (source, source_skipped, git_base): (
-                Tree,
-                Vec<SkippedEntry>,
-                Option<(String, String, String)>,
-            ) = match &req.from {
+            let base_root = prefix.clone().unwrap_or_default();
+            let (stream, forward, git_base) = match &req.from {
                 ImportSource::Upload { id } => {
                     let (tree, skipped) = upload_tree(&state, &tenant, id).await?;
-                    (tree, skipped, None)
+                    let (rx, handle) = upload_stream(tree, skipped, &filter, prefix.as_deref())?;
+                    (rx, handle, None::<(String, String, String)>)
                 }
                 ImportSource::Git { repo, git_ref } => {
-                    let fetched = fetch_git_tree_for_tenant(
+                    let tarball = stream_git_tarball_for_tenant(
                         &state,
                         &tenant,
                         "workspace_import",
@@ -1302,56 +1535,24 @@ pub async fn workspace_import(
                         git_ref,
                     )
                     .await?;
-                    (
-                        fetched.tree,
-                        fetched.skipped,
-                        Some((repo.clone(), git_ref.clone(), fetched.commit)),
-                    )
+                    let workspace_git::TarballStream {
+                        commit,
+                        receiver,
+                        task,
+                    } = tarball;
+                    let (rx, handle) = map_tarball_stream(receiver, task, filter, prefix);
+                    (rx, handle, Some((repo.clone(), git_ref.clone(), commit)))
                 }
             };
-            let mut merged = Tree::new();
-            let mut base_entries: Vec<String> = Vec::new();
-            for (path, file) in &source {
-                if !filter.matches(path) {
-                    continue;
-                }
-                let target = match &prefix {
-                    Some(prefix) => format!("{prefix}/{path}"),
-                    None => path.clone(),
-                };
-                validate_path(&target).map_err(|error| ws_error(&error))?;
-                merged.insert(target, file.clone());
-                base_entries.push(path.clone());
-            }
-            let base_root = prefix.clone().unwrap_or_default();
             let base =
                 git_base
                     .as_ref()
-                    .map(|(repo, git_ref, commit)| workspace_store::ImportBase {
-                        repo,
-                        git_ref: Some(git_ref),
-                        commit,
+                    .map(|(repo, git_ref, commit)| workspace_store::StreamBase {
+                        repo: repo.as_str(),
+                        git_ref: Some(git_ref.as_str()),
+                        commit: commit.as_str(),
                         root: &base_root,
-                        entries: &base_entries,
                     });
-            let mut skipped_entries = Vec::new();
-            for entry in source_skipped {
-                if !filter.matches(&entry.path) {
-                    continue;
-                }
-                let path = entry.path.as_str();
-                let target = match &prefix {
-                    Some(prefix) => format!("{prefix}/{path}"),
-                    None => path.to_owned(),
-                };
-                validate_path(&target).map_err(|error| ws_error(&error))?;
-                skipped_entries.push(SkippedEntry {
-                    path: target,
-                    reason: entry.reason,
-                    size: entry.size,
-                });
-            }
-            skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
             let root_meta = workspace_store::ImportRoot {
                 root: &base_root,
                 origin_kind: match &req.from {
@@ -1363,17 +1564,19 @@ pub async fn workspace_import(
                 commit: git_base.as_ref().map(|(_, _, commit)| commit.as_str()),
                 read_only: req.read_only,
             };
-            let outcome = workspace_store::import_with_root(
+            let result = workspace_store::import_from_stream(
                 &state.pool,
                 tenant.as_str(),
                 &req.id,
                 req.expected_revision,
-                &merged,
                 req.replace,
-                base.as_ref(),
+                base,
                 Some(&root_meta),
+                stream,
             )
-            .await?;
+            .await;
+            let _ = forward.await;
+            let (outcome, skipped_entries) = result?;
             serde_json::to_value(ImportResponse {
                 id: req.id.clone(),
                 revision: outcome.revision,
