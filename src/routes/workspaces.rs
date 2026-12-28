@@ -90,9 +90,25 @@ fn request_hash(action: &str, value: &serde_json::Value) -> String {
     workspace::sha256_hex(format!("{action}\n{value}").as_bytes())
 }
 
+/// Aborts the claim's heartbeat when the task that owns it ends — including on unwind — so a
+/// finished, failed or panicking run never leaves the heartbeat touching the claim forever.
+struct BeatGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for BeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run a mutating handler under its `Idempotency-Key`, when one is supplied: the first call runs
 /// it and stores the response; a replay with the same key and request returns the stored
 /// response and does not run again; the same key with a different request is 409.
+///
+/// The work and the claim settlement run in a detached task. Dropping the handler future (the
+/// client disconnected) therefore neither cancels a transaction mid-commit nor releases a claim
+/// whose work was committed: the task finishes the work, stores the answer under the key (or
+/// releases the claim when the work failed), and the retry replays the stored answer instead of
+/// running the work a second time.
 async fn idempotent(
     state: &AppState,
     tenant: &TenantId,
@@ -100,7 +116,7 @@ async fn idempotent(
     action: &str,
     request: &serde_json::Value,
     ok_status: StatusCode,
-    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>>,
+    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>> + Send + 'static,
 ) -> Result<Response, AppError> {
     let Some(key) = idempotency_key(headers)? else {
         let body = run.await?;
@@ -130,7 +146,7 @@ async fn idempotent(
         workspace_store::IdempotencyState::Fresh => {
             // Keep the claim fresh while a long mutation is still running, so a live request is
             // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
-            let pool = state.pool.clone();
+            let beat_pool = state.pool.clone();
             let beat_tenant = tenant.as_str().to_owned();
             let beat_key = key.clone();
             let beat_hash = hash.clone();
@@ -140,7 +156,7 @@ async fn idempotent(
                 loop {
                     ticker.tick().await;
                     let _ = workspace_store::idempotency_touch(
-                        &pool,
+                        &beat_pool,
                         &beat_tenant,
                         &beat_key,
                         &beat_hash,
@@ -148,31 +164,42 @@ async fn idempotent(
                     .await;
                 }
             });
-            let result = run.await;
-            beat.abort();
-            match result {
-                Ok(body) => {
-                    workspace_store::idempotency_finish(
-                        &state.pool,
-                        tenant.as_str(),
-                        &key,
-                        &hash,
-                        i32::from(ok_status.as_u16()),
+            let pool = state.pool.clone();
+            let task_tenant = tenant.as_str().to_owned();
+            let task_key = key.clone();
+            let task_hash = hash.clone();
+            let status = i32::from(ok_status.as_u16());
+            let worker = tokio::spawn(async move {
+                let _beat = BeatGuard(beat);
+                match run.await {
+                    Ok(body) => workspace_store::idempotency_finish(
+                        &pool,
+                        &task_tenant,
+                        &task_key,
+                        &task_hash,
+                        status,
                         &body,
                     )
-                    .await?;
-                    Ok((ok_status, Json(body)).into_response())
+                    .await
+                    .map(|()| body),
+                    Err(error) => {
+                        let _ = workspace_store::idempotency_release(
+                            &pool,
+                            &task_tenant,
+                            &task_key,
+                            &task_hash,
+                        )
+                        .await;
+                        Err(error)
+                    }
                 }
-                Err(error) => {
-                    let _ = workspace_store::idempotency_release(
-                        &state.pool,
-                        tenant.as_str(),
-                        &key,
-                        &hash,
-                    )
-                    .await;
-                    Err(error)
-                }
+            });
+            match worker.await {
+                Ok(Ok(body)) => Ok((ok_status, Json(body)).into_response()),
+                Ok(Err(error)) => Err(error),
+                Err(join_error) => Err(AppError::Unavailable(format!(
+                    "the keyed request task failed: {join_error}"
+                ))),
             }
         }
     }
@@ -278,6 +305,8 @@ pub async fn create_workspace(
     let result = async {
         let req = parse_body(payload)?;
         let request_value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -285,8 +314,8 @@ pub async fn create_workspace(
             "workspace.create",
             &request_value,
             StatusCode::CREATED,
-            async {
-                let meta = create_workspace_inner(&state, &tenant, req).await?;
+            async move {
+                let meta = create_workspace_inner(&run_state, &run_tenant, req).await?;
                 serde_json::to_value(meta).map_err(|_| {
                     AppError::Unavailable("workspace metadata could not be serialised".to_owned())
                 })
@@ -1380,6 +1409,8 @@ pub async fn workspace_apply(
 ) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
     let value = request_value(&req)?;
+    let run_state = state.clone();
+    let run_tenant = tenant.clone();
     idempotent(
         &state,
         &tenant,
@@ -1387,10 +1418,10 @@ pub async fn workspace_apply(
         "workspace.apply",
         &value,
         StatusCode::OK,
-        async {
+        async move {
             let (revision, results) = workspace_store::apply(
-                &state.pool,
-                tenant.as_str(),
+                &run_state.pool,
+                run_tenant.as_str(),
                 &req.id,
                 req.expected_revision,
                 &req.ops,
@@ -1501,6 +1532,8 @@ pub async fn workspace_import(
 ) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
     let value = request_value(&req)?;
+    let run_state = state.clone();
+    let run_tenant = tenant.clone();
     idempotent(
         &state,
         &tenant,
@@ -1508,7 +1541,7 @@ pub async fn workspace_import(
         "workspace.import",
         &value,
         StatusCode::OK,
-        async {
+        async move {
             let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
@@ -1522,14 +1555,14 @@ pub async fn workspace_import(
             let base_root = prefix.clone().unwrap_or_default();
             let (stream, forward, git_base) = match &req.from {
                 ImportSource::Upload { id } => {
-                    let (tree, skipped) = upload_tree(&state, &tenant, id).await?;
+                    let (tree, skipped) = upload_tree(&run_state, &run_tenant, id).await?;
                     let (rx, handle) = upload_stream(tree, skipped, &filter, prefix.as_deref())?;
                     (rx, handle, None::<(String, String, String)>)
                 }
                 ImportSource::Git { repo, git_ref } => {
                     let tarball = stream_git_tarball_for_tenant(
-                        &state,
-                        &tenant,
+                        &run_state,
+                        &run_tenant,
                         "workspace_import",
                         repo,
                         git_ref,
@@ -1565,8 +1598,8 @@ pub async fn workspace_import(
                 read_only: req.read_only,
             };
             let result = workspace_store::import_from_stream(
-                &state.pool,
-                tenant.as_str(),
+                &run_state.pool,
+                run_tenant.as_str(),
                 &req.id,
                 req.expected_revision,
                 req.replace,
@@ -1697,6 +1730,8 @@ pub async fn workspace_delete(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1704,15 +1739,15 @@ pub async fn workspace_delete(
             "workspace.delete",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 crate::dev_container::runtime::teardown_for_workspace(
-                    &state,
-                    tenant.as_str(),
+                    &run_state,
+                    run_tenant.as_str(),
                     &req.id,
                     "workspace_deleted",
                 )
                 .await;
-                if workspace_store::delete(&state.pool, tenant.as_str(), &req.id).await? {
+                if workspace_store::delete(&run_state.pool, run_tenant.as_str(), &req.id).await? {
                     serde_json::to_value(DeleteWorkspaceResponse {
                         id: req.id,
                         deleted: true,
@@ -1790,6 +1825,8 @@ pub async fn workspace_restore(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1797,15 +1834,15 @@ pub async fn workspace_restore(
             "workspace.restore",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 let paths = if req.paths.is_empty() {
                     None
                 } else {
                     Some(req.paths.as_slice())
                 };
                 let outcome = workspace_store::restore(
-                    &state.pool,
-                    tenant.as_str(),
+                    &run_state.pool,
+                    run_tenant.as_str(),
                     &req.id,
                     req.expected_revision,
                     req.revision,
@@ -1816,8 +1853,8 @@ pub async fn workspace_restore(
                 // container holds a checkout of the discarded tree, so tear it down and verify
                 // the Pod is gone.
                 crate::dev_container::runtime::teardown_for_workspace(
-                    &state,
-                    tenant.as_str(),
+                    &run_state,
+                    run_tenant.as_str(),
                     &req.id,
                     "workspace_restored",
                 )
@@ -1973,6 +2010,8 @@ pub async fn workspace_checkpoint(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1980,7 +2019,7 @@ pub async fn workspace_checkpoint(
             "workspace.checkpoint",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 let label = req.label.as_deref().ok_or_else(|| {
                     AppError::coded(
                         StatusCode::BAD_REQUEST,
@@ -1989,8 +2028,8 @@ pub async fn workspace_checkpoint(
                     )
                 })?;
                 let entry = workspace_store::checkpoint(
-                    &state.pool,
-                    tenant.as_str(),
+                    &run_state.pool,
+                    run_tenant.as_str(),
                     &req.id,
                     req.revision,
                     label,
