@@ -521,6 +521,15 @@ fn handle(
         let reply = handle_graphql(state, body);
         return json_reply(200, reply);
     }
+    if method == "GET" && path.starts_with("/orgs/") && path.ends_with("/repos") {
+        return json_reply(
+            200,
+            json!([
+                {"full_name": "acme/app", "private": true},
+                {"full_name": "elsewhere/secret", "private": true}
+            ]),
+        );
+    }
     if method == "GET" && path.starts_with("/repos/") && path.matches('/').count() == 3 {
         let meta = if path.ends_with("/no-automerge") {
             state.no_auto_repo_meta.clone()
@@ -998,6 +1007,23 @@ async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Valu
         .body(Body::from(body.to_string()))
         .expect("request");
     let response = app(state).oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body bytes");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn post_gateway_as(state: &AppState, tenant: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/github")
+        .header("content-type", "application/json")
+        .header("x-tenant-id", tenant)
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = app(state.clone()).oneshot(request).await.expect("response");
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -2745,6 +2771,84 @@ async fn update_branch_and_rate_limit_honesty() {
         }
         other => panic!("expected coded rate-limit error, got {other:?}"),
     }
+    let _ = fake.take_requests();
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U12-05
+/// Scenario: `repos_list` honours the global wildcard for its own tenant only
+#[tokio::test]
+async fn repos_list_global_wildcard_is_tenant_scoped_and_keeps_filtering() {
+    let db = TestDb::new().await;
+    let fake = Fake::new();
+    let base = serve(fake.clone()).await;
+    let root = tenant_seed::SeedKeyRoot::new("github-gateway-wildcard");
+    let key_a = tenant_seed::write_test_key(root.path(), TENANT, "private-key.pem");
+    tenant_seed::seed_tenant_app(&db.pool, TENANT, "1", "2", &key_a).await;
+    tenant_seed::seed_tenant_allowlists(&db.pool, TENANT, &["*/*"], &["*/*"], Some(&["*/*"]), &[])
+        .await;
+    let other_tenant = "tenant-b";
+    let key_b = tenant_seed::write_test_key(root.path(), other_tenant, "private-key.pem");
+    tenant_seed::seed_tenant_app(&db.pool, other_tenant, "3", "4", &key_b).await;
+    tenant_seed::seed_tenant_allowlists(
+        &db.pool,
+        other_tenant,
+        &["tenant-b/*"],
+        &["tenant-b/*"],
+        Some(&["tenant-b/*"]),
+        &[],
+    )
+    .await;
+    let state = AppState {
+        pool: db.pool.clone(),
+        default_tenant: None,
+        source_repos: vec!["*/*".to_owned()],
+        output_repos: vec!["*/*".to_owned()],
+        github_app: Some(Arc::new(app_for(&base))),
+        create_orgs: Vec::new(),
+        github_admin_repos: vec!["*/*".to_owned()],
+        mcp_http: None,
+        github_key_root: Some(root.path().to_path_buf()),
+    };
+
+    // The `*/*` tenant may list any organisation; the returned repositories still pass
+    // `repo_allowed` (under `*/*` that admits every repository the credential can access).
+    let (status, value) =
+        post_gateway_as(&state, TENANT, json!({"op": "repos_list", "owner": "acme"})).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let listed = value.as_array().expect("array");
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
+    // Another tenant's allowlist is unaffected: `tenant-b/*` refuses the acme owner.
+    let (status, value) = post_gateway_as(
+        &state,
+        other_tenant,
+        json!({"op": "repos_list", "owner": "acme"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value["error"]["code"], "github_permission_denied");
+
+    // Its own owner listing still filters out repositories outside `tenant-b/*`.
+    let (status, value) = post_gateway_as(
+        &state,
+        other_tenant,
+        json!({"op": "repos_list", "owner": "tenant-b"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value.as_array().map(Vec::len), Some(0), "{value}");
+
+    // A write stays governed by the tenant's output allowlist, not by the listing wildcard.
+    let (status, value) = post_gateway_as(
+        &state,
+        other_tenant,
+        json!({"op": "issues_create", "repo": "acme/app", "title": "x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value["error"]["code"], "github_permission_denied");
+
     let _ = fake.take_requests();
     assert_eq!(fake.unexpected(), 0);
 }
