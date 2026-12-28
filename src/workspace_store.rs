@@ -312,7 +312,16 @@ fn workspace_not_found(id: &str) -> AppError {
 }
 
 /// Blob GC is serialized against workspace mutations: every transaction that adds a blob
-/// reference takes the shared lock, and delete/reap take the exclusive lock around their sweep.
+/// reference takes the shared lock and holds it until commit, and the garbage collection takes
+/// the exclusive lock around the delete of the orphan blobs.
+///
+/// The collector never WAITS for the exclusive lock. It reads the orphan candidates without the
+/// lock and then takes the lock with `pg_try_advisory_xact_lock`, skipping the collection for
+/// this pass when any reader or writer holds the shared lock. Waiting would queue the collector
+/// ahead of every later shared request (PostgreSQL grants advisory locks in request order), so
+/// one long snapshot read or streamed import would stall every workspace write behind the
+/// waiting collector — measured live on a 561 MB workspace: 66-209 s shared-lock waits and a
+/// workspace write blocked for over 6 minutes.
 const BLOB_GC_LOCK: i64 = 4_204_171_001;
 
 async fn lock_blobs_shared(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), AppError> {
@@ -323,14 +332,92 @@ async fn lock_blobs_shared(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Re
     Ok(())
 }
 
-async fn lock_blobs_exclusive(
+/// Take the exclusive blob-GC lock only when it is free right now. `false` means a reader or
+/// writer holds the shared lock: the collector skips this pass and the next pass collects the
+/// orphans, so it never queues behind a long reader and never blocks a later reader or writer
+/// behind itself.
+async fn try_lock_blobs_exclusive(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), AppError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+) -> Result<bool, AppError> {
+    let (locked,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_xact_lock($1)")
         .bind(BLOB_GC_LOCK)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
-    Ok(())
+    Ok(locked)
+}
+
+/// The blobs no file table references — the GC's candidates. `$1` is an optional tenant filter
+/// (`NULL` = every tenant). Read without the GC lock; [`collect_orphan_blobs`] re-checks every
+/// candidate under the lock before deleting it.
+const ORPHAN_BLOB_SELECT: &str = r"
+    SELECT b.tenant_id, b.sha256
+    FROM workspace_blobs b
+    WHERE ($1::text IS NULL OR b.tenant_id = $1)
+      AND NOT EXISTS (
+          SELECT 1 FROM workspace_files f
+          WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM workspace_base_files f
+          WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM workspace_revision_files f
+          WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+      )
+";
+
+/// Delete the orphan blobs (for one tenant when `tenant` is `Some`, every tenant otherwise) and
+/// return how many were deleted.
+///
+/// The candidates are read without the lock. The delete itself runs only when the exclusive
+/// lock is free right now ([`try_lock_blobs_exclusive`]); while it is held no transaction that
+/// could add a reference is in flight, and the `NOT EXISTS` re-check drops any candidate a
+/// transaction referenced between the scan and the lock. A skipped pass deletes nothing and the
+/// next [`reap_expired`] pass collects the orphans.
+async fn collect_orphan_blobs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Option<&str>,
+) -> Result<u64, AppError> {
+    let candidates: Vec<(String, String)> = sqlx::query_as(ORPHAN_BLOB_SELECT)
+        .bind(tenant)
+        .fetch_all(&mut **tx)
+        .await?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    if !try_lock_blobs_exclusive(tx).await? {
+        return Ok(0);
+    }
+    let tenants: Vec<String> = candidates
+        .iter()
+        .map(|(tenant, _)| tenant.clone())
+        .collect();
+    let shas: Vec<String> = candidates.iter().map(|(_, sha)| sha.clone()).collect();
+    let deleted = sqlx::query(
+        r"
+        DELETE FROM workspace_blobs b
+        WHERE (b.tenant_id, b.sha256) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_files f
+              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_base_files f
+              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_revision_files f
+              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+          )
+        ",
+    )
+    .bind(&tenants)
+    .bind(&shas)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(deleted)
 }
 
 /// What a new workspace's base snapshot came from.
@@ -2584,12 +2671,17 @@ pub async fn idempotency_release(
 
 /// Delete a workspace and its orphaned blobs. Returns `false` when the tenant does not own it.
 ///
+/// The workspace rows are deleted first, without the blob-GC lock; the orphan-blob collection
+/// ([`collect_orphan_blobs`]) then runs only when no reader or writer holds the shared lock, so
+/// a delete never waits for a long reader and never blocks later readers or writers behind
+/// itself. Orphans left behind by a skipped collection are removed by the next
+/// [`reap_expired`] pass.
+///
 /// # Errors
 ///
 /// `AppError::BadRequest` for a malformed id and `AppError::Database` when a query fails.
 pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppError> {
     let mut tx = pool.begin().await?;
-    lock_blobs_exclusive(&mut tx).await?;
     let outcome = sqlx::query("DELETE FROM workspaces WHERE id = $2::uuid AND tenant_id = $1")
         .bind(tenant)
         .bind(id)
@@ -2600,27 +2692,7 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
         tx.rollback().await?;
         return Ok(false);
     }
-    sqlx::query(
-        r"
-        DELETE FROM workspace_blobs b
-        WHERE b.tenant_id = $1
-          AND NOT EXISTS (
-              SELECT 1 FROM workspace_files f
-              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM workspace_base_files f
-              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM workspace_revision_files f
-              WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-          )
-        ",
-    )
-    .bind(tenant)
-    .execute(&mut *tx)
-    .await?;
+    collect_orphan_blobs(&mut tx, Some(tenant)).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -2628,58 +2700,47 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
 /// Delete workspaces untouched for `older_than_seconds` that no queued or running job references,
 /// then drop blobs no surviving workspace file, base snapshot or revision manifest references.
 ///
+/// Expired workspaces are selected `FOR UPDATE SKIP LOCKED`: a workspace a reader or writer is
+/// using is left for the next pass instead of stalling the sweep. The orphan-blob collection
+/// runs on every pass — it also picks up orphans a [`delete`] left behind when its collection
+/// was skipped while a reader or writer was active — and never waits on the blob-GC lock.
+///
 /// # Errors
 ///
-/// `AppError::Database` when either query fails.
+/// `AppError::Database` when a query fails.
 pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64, AppError> {
     let mut tx = pool.begin().await?;
-    lock_blobs_exclusive(&mut tx).await?;
     let deleted = sqlx::query(
         r"
         DELETE FROM workspaces w
-        WHERE w.updated_at < now() - make_interval(secs => $1::int)
-          AND NOT EXISTS (
-              SELECT 1 FROM jobs j
-              WHERE j.status IN ('queued', 'running')
-                AND (
-                    j.workspace_id = w.id
-                    OR (j.input->'source'->>'kind' = 'workspace'
-                        AND j.input->'source'->>'id' = w.id::text)
-                    OR EXISTS (
-                        SELECT 1
-                        FROM jsonb_array_elements(COALESCE(j.input->'sources', '[]'::jsonb)) s
-                        WHERE s->'source'->>'kind' = 'workspace'
-                          AND s->'source'->>'id' = w.id::text
+        WHERE w.id IN (
+            SELECT w2.id
+            FROM workspaces w2
+            WHERE w2.updated_at < now() - make_interval(secs => $1::int)
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j
+                  WHERE j.status IN ('queued', 'running')
+                    AND (
+                        j.workspace_id = w2.id
+                        OR (j.input->'source'->>'kind' = 'workspace'
+                            AND j.input->'source'->>'id' = w2.id::text)
+                        OR EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements(COALESCE(j.input->'sources', '[]'::jsonb)) s
+                            WHERE s->'source'->>'kind' = 'workspace'
+                              AND s->'source'->>'id' = w2.id::text
+                        )
                     )
-                )
-          )
+              )
+            FOR UPDATE SKIP LOCKED
+        )
         ",
     )
     .bind(older_than_seconds)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    if deleted > 0 {
-        sqlx::query(
-            r"
-            DELETE FROM workspace_blobs b
-            WHERE NOT EXISTS (
-                SELECT 1 FROM workspace_files f
-                WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-            )
-              AND NOT EXISTS (
-                SELECT 1 FROM workspace_base_files f
-                WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM workspace_revision_files f
-                WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
-              )
-            ",
-        )
-        .execute(&mut *tx)
-        .await?;
-    }
+    collect_orphan_blobs(&mut tx, None).await?;
     tx.commit().await?;
     Ok(deleted)
 }
