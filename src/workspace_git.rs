@@ -48,6 +48,15 @@ pub const MAX_HISTORY_OBJECTS: usize = 50_000;
 /// Largest total uncompressed object bytes decoded from one history pack.
 pub const MAX_HISTORY_UNCOMPRESSED_BYTES: u64 = limits::MAX_UNCOMPRESSED_BYTES;
 
+/// Total deadline for a GitHub API request whose response is a small JSON document (commit
+/// resolution, tree listing, blob read) and for waiting for the response headers of a streamed
+/// body.
+const GITHUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a streamed response body may go without a chunk from the network before the
+/// download is treated as stalled. A streamed body is paced by its consumer (blob inserts take
+/// seconds per batch), so it carries no total request timeout; only a stall fails it.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A base branch's real git history fetched into the bounded bare mirror.
 pub struct FetchedHistory {
     /// Real base commit SHA-1 (the branch head or the recorded import commit).
@@ -131,23 +140,18 @@ pub async fn fetch_history(
         .token_and_api_for(repo)
         .await
         .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .redirect(redirect::Policy::none())
-        .build()
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not build the GitHub client: {err}"),
-            )
-        })?;
+    let client = streaming_client()?;
     let want = match commit
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         Some(value) => value.to_ascii_lowercase(),
-        None => resolve_commit(&client, &api, &token, repo, git_ref).await?,
+        None => {
+            api_deadline(
+                resolve_commit(&client, &api, &token, repo, git_ref),
+                &format!("resolving {repo}@{git_ref}"),
+            )
+            .await?
+        }
     };
     let mut body = Vec::new();
     body.extend(pkt_line("command=fetch\n"));
@@ -165,23 +169,36 @@ pub async fn fetch_history(
         "Basic {}",
         crate::workspace::base64_encode(format!("x-access-token:{token}").as_bytes())
     );
-    let response = client
-        .post(&url)
-        .header("Authorization", auth)
-        .header("Git-Protocol", "version=2")
-        .header("Content-Type", "application/x-git-upload-pack-request")
-        .header("Accept", "application/x-git-upload-pack-result")
-        .header("User-Agent", "coding-git")
-        .body(body)
-        .send()
-        .await
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not fetch base history for {repo}: {err}"),
-            )
-        })?;
+    let response = tokio::time::timeout(
+        GITHUB_REQUEST_TIMEOUT,
+        client
+            .post(&url)
+            .header("Authorization", auth)
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .header("Accept", "application/x-git-upload-pack-result")
+            .header("User-Agent", "coding-git")
+            .body(body)
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "could not fetch base history for {repo}: no response within {}s",
+                GITHUB_REQUEST_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("could not fetch base history for {repo}: {err}"),
+        )
+    })?;
     if !response.status().is_success() {
         return Err(git_error(
             "workspace_git_unavailable",
@@ -194,13 +211,10 @@ pub async fn fetch_history(
     }
     let mut raw: Vec<u8> = Vec::new();
     let mut response = response;
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("the history pack download for {repo} failed: {err}"),
-        )
-    })? {
+    let what = format!("the history pack download for {repo}");
+    while let Some(chunk) =
+        next_chunk_with_idle(response.chunk(), STREAM_IDLE_TIMEOUT, &what).await?
+    {
         if raw.len() + chunk.len() > MAX_HISTORY_RESPONSE_BYTES {
             return Err(AppError::coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -673,6 +687,73 @@ fn git_error(code: &'static str, status: StatusCode, message: impl Into<String>)
     AppError::coded(status, code, message)
 }
 
+/// Build the GitHub client for a request whose response body is streamed (the repository
+/// tarball, the history pack). It keeps only the connect timeout: a total request timeout would
+/// cover the body and abort a download that is merely paced by a slow consumer.
+fn streaming_client() -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not build the GitHub client: {err}"),
+            )
+        })
+}
+
+/// Await a GitHub request under the total API deadline (headers or a small JSON body), mapping
+/// an elapsed deadline to `workspace_git_unavailable` like any other transport failure.
+async fn api_deadline<T>(
+    future: impl std::future::Future<Output = Result<T, AppError>>,
+    what: &str,
+) -> Result<T, AppError> {
+    tokio::time::timeout(GITHUB_REQUEST_TIMEOUT, future)
+        .await
+        .map_err(|_| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{what} did not complete within {}s",
+                    GITHUB_REQUEST_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+}
+
+/// Await the next chunk of a streamed body under the idle deadline: a stream that keeps
+/// delivering chunks never times out, however long the consumer takes between reads, while a
+/// stream that sits idle for `idle_timeout` fails as `workspace_git_unavailable`. Transport
+/// errors map to the same class.
+async fn next_chunk_with_idle<T, E>(
+    future: impl std::future::Future<Output = Result<T, E>>,
+    idle_timeout: Duration,
+    what: &str,
+) -> Result<T, AppError>
+where
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(idle_timeout, future)
+        .await
+        .map_err(|_| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("{what} stalled: no data for {}s", idle_timeout.as_secs()),
+            )
+        })?
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("{what} failed: {err}"),
+            )
+        })
+}
+
 /// Fetch a repository at a ref and return its commit, tree and skipped-entry report.
 ///
 /// # Errors
@@ -715,21 +796,18 @@ pub async fn fetch_tree(
         .token_and_api_for(repo)
         .await
         .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .redirect(redirect::Policy::none())
-        .build()
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not build the GitHub client: {err}"),
-            )
-        })?;
+    let client = streaming_client()?;
 
-    let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
-    let response = open_tarball(&client, &api, &token, repo, &commit).await?;
+    let commit = api_deadline(
+        resolve_commit(&client, &api, &token, repo, git_ref),
+        &format!("resolving {repo}@{git_ref}"),
+    )
+    .await?;
+    let response = api_deadline(
+        open_tarball(&client, &api, &token, repo, &commit),
+        &format!("opening the tarball for {repo}@{commit}"),
+    )
+    .await?;
     let (tree, walk) = run_tarball_walk(
         response,
         repo,
@@ -828,20 +906,17 @@ pub async fn stream_tarball(
         .token_and_api_for(repo)
         .await
         .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .redirect(redirect::Policy::none())
-        .build()
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not build the GitHub client: {err}"),
-            )
-        })?;
-    let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
-    let response = open_tarball(&client, &api, &token, repo, &commit).await?;
+    let client = streaming_client()?;
+    let commit = api_deadline(
+        resolve_commit(&client, &api, &token, repo, git_ref),
+        &format!("resolving {repo}@{git_ref}"),
+    )
+    .await?;
+    let response = api_deadline(
+        open_tarball(&client, &api, &token, repo, &commit),
+        &format!("opening the tarball for {repo}@{commit}"),
+    )
+    .await?;
     let (tx, receiver) = mpsc::channel::<Result<TarballItem, AppError>>(TARBALL_STREAM_DEPTH);
     let item_tx = tx.clone();
     let repo_owned = repo.to_owned();
@@ -1335,7 +1410,10 @@ async fn open_tarball(
 }
 
 /// Stream one tarball response body into `tx` in bounded chunks, counting compressed bytes so
-/// the cap is enforced on what arrives instead of after buffering the whole tarball.
+/// the cap is enforced on what arrives instead of after buffering the whole tarball. Each read
+/// is bounded by [`STREAM_IDLE_TIMEOUT`], not by a total request timeout: the pump pauses
+/// while the consumer inserts a blob batch, and a stream that keeps delivering chunks must not
+/// fail however long the import takes.
 async fn pump_tarball(
     mut response: reqwest::Response,
     repo: &str,
@@ -1343,14 +1421,10 @@ async fn pump_tarball(
     tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<(), AppError> {
     let mut received: usize = 0;
+    let what = format!("the tarball download for {repo}@{commit}");
     loop {
-        let Some(chunk) = response.chunk().await.map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("the tarball download for {repo}@{commit} failed: {err}"),
-            )
-        })?
+        let Some(chunk) =
+            next_chunk_with_idle(response.chunk(), STREAM_IDLE_TIMEOUT, &what).await?
         else {
             break;
         };
@@ -2109,5 +2183,45 @@ mod tests {
             first * 2 < total,
             "the first file is visited after {first} of {total} compressed bytes: the walk buffered the archive"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_allows_a_stream_whose_chunks_keep_arriving() {
+        // Each chunk takes 150 ms while the idle deadline is 500 ms, and the four chunks
+        // together outlast the deadline: only a total timeout would fail this stream.
+        let idle = Duration::from_millis(500);
+        let mut received = 0usize;
+        for _ in 0..4 {
+            let chunk = next_chunk_with_idle(
+                async {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    Ok::<Option<Vec<u8>>, &'static str>(Some(vec![7u8; 8]))
+                },
+                idle,
+                "the test stream",
+            )
+            .await
+            .expect("a stream whose chunks keep arriving must not time out");
+            received += chunk.map_or(0, |chunk| chunk.len());
+        }
+        assert_eq!(received, 32);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_fails_a_stalled_stream_as_git_unavailable() {
+        let error = next_chunk_with_idle(
+            std::future::pending::<Result<Option<Vec<u8>>, &'static str>>(),
+            Duration::from_millis(50),
+            "the tarball download for owner/repo@deadbeef",
+        )
+        .await
+        .expect_err("an idle stream must fail");
+        let (code, message) = coded(&error);
+        assert_eq!(code, "workspace_git_unavailable");
+        assert!(message.contains("stalled"), "message: {message}");
+        match &error {
+            AppError::Coded { status, .. } => assert_eq!(*status, StatusCode::BAD_GATEWAY),
+            other => panic!("expected a coded error, got {other}"),
+        }
     }
 }
