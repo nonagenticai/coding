@@ -265,7 +265,7 @@ async fn stdio_jsonrpc_and_tools_list() {
 }
 
 /// COD.MCP.LOCAL: `source_upload` packs a local working tree confined under the MCP server cwd
-/// into a gzip tar <= 32 MiB and posts it to `/api/sources`; `workspace_open` with a local source
+/// into a gzip tar <= 256 MiB and posts it to `/api/sources`; `workspace_open` with a local source
 /// uploads then opens the returned upload id; paths escaping the cwd are refused before upload.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one local-upload journey over pack, open and refusals.

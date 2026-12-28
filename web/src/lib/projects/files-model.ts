@@ -286,7 +286,7 @@ export interface RestoreWorkspaceResponse {
 export type { WorkspaceMeta };
 
 /** Single-file cap mirrored from src/limits.rs (`MAX_FILE_BYTES`). */
-export const MAX_WORKSPACE_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_WORKSPACE_FILE_BYTES = 32 * 1024 * 1024;
 /** Per-read text cap mirrored from `MAX_READ_FILE_BYTES` in src/workspace.rs. */
 export const MAX_READ_FILE_BYTES = 512 * 1024;
 
@@ -584,7 +584,7 @@ export function buildRevisionDiffRequest(
 
 /**
  * Build a `POST /api/workspaces/blob` request (src/routes/workspaces.rs `BlobRequest`):
- * `id`, `path`, optional `offset` (default 0), `length` (default 512 KiB, max 8 MiB) and
+ * `id`, `path`, optional `offset` (default 0), `length` (default 512 KiB, max 32 MiB) and
  * `revision` (read the recorded revision's bytes; omitted reads the current tree).
  */
 export function buildBlobRequest(
@@ -1602,7 +1602,7 @@ export function describeBlobError(error: unknown): string {
 			return `Path rejected: ${error.message}. Paths must be relative POSIX paths without leading "/", backslashes or ".." segments.`;
 		}
 		if (error.code === 'workspace_invalid') {
-			return `Blob request rejected: ${error.message}. Offsets must be non-negative; chunk length must be 1 byte to 8 MiB.`;
+			return `Blob request rejected: ${error.message}. Offsets must be non-negative; chunk length must be 1 byte to 32 MiB.`;
 		}
 		if (error.code === 'workspace_not_found') {
 			return `Workspace not found: ${error.message}.`;
