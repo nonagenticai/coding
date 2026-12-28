@@ -80,7 +80,7 @@ const POLL_INTERVAL_FAST: Duration = Duration::from_millis(500);
 const POLL_FAST_WINDOW: Duration = Duration::from_secs(5);
 /// Per-request timeout. The upload gets its own, longer one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(1500);
+const UPLOAD_TIMEOUT: Duration = Duration::from_mins(25);
 /// Poll statuses worth retrying: an ingress 502/503/504 while the app's pods restart, and a 500
 /// from the database pool while it reconnects (measured 2026-11-19: the gate's own CI job hit a
 /// 503, then a 500 "database error", during the app's image-automation rollout). A persistent one

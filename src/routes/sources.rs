@@ -34,7 +34,7 @@ const UPLOAD_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30)
 /// How long the body may take to arrive once the slot is held. A slot is a memory guard, so a
 /// client that connects and trickles must not hold one forever; 1200 s still lets a 256 MiB archive
 /// arrive over a ~1.8 Mbit/s link, and the client's own upload timeout is longer.
-const UPLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200);
+const UPLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
 /// The process-wide upload gate. A `OnceLock` because the limit is a property of the process's
 /// memory, not of a request or of the database handle.

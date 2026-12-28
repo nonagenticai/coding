@@ -192,7 +192,7 @@ impl CodingHttp {
             .post(url)
             .header("x-tenant-id", &self.tenant)
             .header("content-type", "application/gzip")
-            .timeout(Duration::from_secs(1500))
+            .timeout(Duration::from_mins(25))
             .body(blob);
         if let Some(token) = &self.token {
             request = request.header("authorization", format!("Bearer {token}"));

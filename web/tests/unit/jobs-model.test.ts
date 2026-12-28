@@ -621,7 +621,7 @@ describe('error mapping', () => {
 		});
 		expect(errors[3]!.title).toBe('Job conflict');
 		expect(errors[4]).toMatchObject({ status: 413, title: 'Source too large' });
-		expect(errors[4]!.nextStep).toContain('32 MiB');
+		expect(errors[4]!.nextStep).toContain('256 MiB');
 		expect(errors[5]!.title).toBe('Invalid job request');
 
 		const mapped403 = describeSubmitError({ status: 403, code: 'app_route_mismatch', message: 'raw' });
@@ -635,7 +635,7 @@ describe('error mapping', () => {
 	it('maps upload errors with actionable next steps', () => {
 		const tooLarge = describeUploadError({ status: 413, message: 'too big' });
 		expect(tooLarge.title).toBe('Archive too large');
-		expect(tooLarge.nextStep).toContain('32 MiB');
+		expect(tooLarge.nextStep).toContain('256 MiB');
 		const badType = describeUploadError({ status: 415, message: 'expected gzip' });
 		expect(badType.title).toBe('Archive rejected');
 		expect(badType.nextStep).toMatch(/tar\.gz/);
