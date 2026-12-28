@@ -1362,6 +1362,155 @@ async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker(
     db.finish().await;
 }
 
+/// A repository tarball with `files` distinct good entries followed by a repeated path: the
+/// archive is refused whole, after the first blob batch was already inserted into the
+/// transaction.
+fn duplicate_path_tarball(files: usize) -> Vec<u8> {
+    use std::io::Write;
+    let mut builder = tar::Builder::new(Vec::new());
+    for index in 0..files {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        let data = format!("ok {index}\n");
+        header.set_size(u64::try_from(data.len()).expect("fits"));
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        builder
+            .append_data(
+                &mut header,
+                format!("repo-bad/file{index}.txt"),
+                data.as_bytes(),
+            )
+            .expect("append");
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(4);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    builder
+        .append_data(&mut header, "repo-bad/file0.txt", &b"dup\n"[..])
+        .expect("append duplicate");
+    let raw = builder.into_inner().expect("tar");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).expect("gzip raw tar");
+    encoder.finish().expect("finish gzip")
+}
+
+#[allow(clippy::too_many_lines)] // reason: one streamed multi-file import plus one rollback assertion.
+#[tokio::test]
+async fn git_import_streams_a_multi_file_tree_and_rolls_back_a_broken_one() {
+    let db = TestDb::new().await;
+    let stub = GitStub::default();
+    let files: Vec<PackFile> = (0..700)
+        .map(|index| PackFile {
+            path: format!("repo-big/dir{}/file{index}.txt", index % 10),
+            data: format!("file {index}\n").repeat(300).into_bytes(),
+            executable: index == 0,
+            symlink: false,
+        })
+        .collect();
+    let expected_bytes: i64 = files
+        .iter()
+        .map(|file| i64::try_from(file.data.len()).unwrap_or(0))
+        .sum();
+    *stub.tarball.lock().unwrap() = source_archive::pack(&files).expect("pack large fixture");
+    let api = serve_git_stub(stub.clone()).await;
+    let github_app = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let mut state = state_for(&db.pool);
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["fixture/repo"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    state.github_app = Some(github_app);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["files"], 700, "{created}");
+    assert_eq!(created["bytes"], expected_bytes, "{created}");
+    let id = created["id"].as_str().expect("workspace id").to_owned();
+
+    // Contents arrive intact across the streamed blob batches.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "dir3/file3.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["files"][0]["text"],
+        "file 3\n".repeat(300)
+    );
+
+    // Every distinct blob landed once and every file row was written.
+    let blobs: (i64,) = sqlx::query_as("SELECT count(*) FROM workspace_blobs WHERE tenant_id = $1")
+        .bind(TENANT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("blob count");
+    assert_eq!(blobs.0, 700);
+    let rows: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("file count");
+    assert_eq!(rows.0, 700);
+
+    // A tarball valid until a repeated path fails the whole import after a blob batch (512
+    // files) was already inserted into the transaction: no workspace row and no blob row from
+    // the failed attempt survives the rollback.
+    *stub.tarball.lock().unwrap() = duplicate_path_tarball(600);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "workspace_invalid");
+    let workspaces: (i64,) = sqlx::query_as("SELECT count(*) FROM workspaces WHERE tenant_id = $1")
+        .bind(TENANT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("workspace count");
+    assert_eq!(workspaces.0, 1, "the failed import must leave no workspace");
+    let blobs: (i64,) = sqlx::query_as("SELECT count(*) FROM workspace_blobs WHERE tenant_id = $1")
+        .bind(TENANT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("blob count after rollback");
+    assert_eq!(blobs.0, 700, "the failed import must leave no blobs");
+    db.finish().await;
+}
+
 #[allow(clippy::too_many_lines)] // reason: one sequence over inline-read base64 and chunked blob access.
 #[tokio::test]
 async fn binary_read_and_blob_chunks() {

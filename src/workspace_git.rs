@@ -27,6 +27,7 @@ use axum::http::StatusCode;
 use reqwest::{Method, StatusCode as HttpStatus, redirect};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use tokio::sync::mpsc;
 
 use crate::dev_container::git_checkout::{HistoryObject, object_sha_hex};
 use crate::error::AppError;
@@ -728,12 +729,162 @@ pub async fn fetch_tree(
         })?;
 
     let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
-    let tarball = download_tarball(&client, &api, &token, repo, &commit).await?;
-    let imported = tree_from_tarball(&tarball)?;
+    let response = open_tarball(&client, &api, &token, repo, &commit).await?;
+    let (tree, walk) = run_tarball_walk(
+        response,
+        repo,
+        &commit,
+        Tree::new(),
+        |tree: &mut Tree, path: &str, data: Vec<u8>, executable: bool, symlink: bool| {
+            tree.insert(
+                path.to_owned(),
+                TreeFile {
+                    data,
+                    executable,
+                    symlink,
+                },
+            );
+            Ok(())
+        },
+    )
+    .await?;
     Ok(FetchedTree {
         commit,
-        tree: imported.tree,
-        skipped: imported.skipped,
+        tree,
+        skipped: walk.skipped,
+    })
+}
+
+/// One item from a streamed repository tarball: a validated file to store, or the end of the
+/// archive with its per-entry skipped report.
+pub enum TarballItem {
+    /// A landed file, its path already stripped of the tarball's root directory.
+    File {
+        path: String,
+        data: Vec<u8>,
+        executable: bool,
+        symlink: bool,
+    },
+    /// The archive ended cleanly; `skipped` is the per-entry skipped report.
+    Finished { skipped: Vec<SkippedEntry> },
+}
+
+/// A repository tarball being streamed and validated: `receiver` yields one landed file at a
+/// time and then one terminal item ([`TarballItem::Finished`] or an error), and `task` drives
+/// the background download and parse to completion.
+pub struct TarballStream {
+    /// The commit the tarball was fetched at.
+    pub commit: String,
+    /// Landed files and the terminal item, one at a time.
+    pub receiver: mpsc::Receiver<Result<TarballItem, AppError>>,
+    /// The background pump and parser; await it after the receiver is drained or dropped.
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// The channel depth between the tarball parser and its consumer: at most two landed files are
+/// buffered, so a repository far larger than memory streams through without materialising.
+const TARBALL_STREAM_DEPTH: usize = 2;
+
+/// Resolve a repository ref, open its tarball response and stream it through the archive
+/// validator. Returns as soon as the commit is resolved and the tarball response is open; the
+/// files arrive on [`TarballStream::receiver`] one at a time.
+///
+/// # Errors
+///
+/// The same classes as [`fetch_tree`].
+#[allow(clippy::too_many_lines)] // reason: auth, request framing and stream setup in one flow.
+pub async fn stream_tarball(
+    github_app: Option<&GitHubApp>,
+    allowlist: &[String],
+    repo: &str,
+    git_ref: &str,
+) -> Result<TarballStream, AppError> {
+    validate_repo(repo)?;
+    if !crate::allowlist::repo_allowed(allowlist, repo) {
+        return Err(git_error(
+            "source_repo_not_allowed",
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{repo} is not on {}; a workspace may only import an allowlisted repository",
+                crate::allowlist::SOURCE_REPOS_ENV
+            ),
+        ));
+    }
+    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "input.from.ref must be 1..=255 non-whitespace characters",
+        ));
+    }
+    let app = github_app.ok_or_else(|| {
+        git_error(
+            "workspace_git_not_configured",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the GitHub App is not configured, so a repository cannot be imported",
+        )
+    })?;
+    let (token, api) = app
+        .token_and_api_for(repo)
+        .await
+        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
+    let response = open_tarball(&client, &api, &token, repo, &commit).await?;
+    let (tx, receiver) = mpsc::channel::<Result<TarballItem, AppError>>(TARBALL_STREAM_DEPTH);
+    let item_tx = tx.clone();
+    let repo_owned = repo.to_owned();
+    let commit_owned = commit.clone();
+    let task = tokio::spawn(async move {
+        let walked = run_tarball_walk(
+            response,
+            &repo_owned,
+            &commit_owned,
+            item_tx,
+            |tx: &mut mpsc::Sender<Result<TarballItem, AppError>>,
+             path: &str,
+             data: Vec<u8>,
+             executable: bool,
+             symlink: bool| {
+                tx.blocking_send(Ok(TarballItem::File {
+                    path: path.to_owned(),
+                    data,
+                    executable,
+                    symlink,
+                }))
+                .map_err(|_| {
+                    git_error(
+                        "workspace_git_unavailable",
+                        StatusCode::BAD_GATEWAY,
+                        "the tarball stream was closed by its consumer",
+                    )
+                })
+            },
+        )
+        .await;
+        let terminal = match walked {
+            Ok((_sender, walk)) => Ok(TarballItem::Finished {
+                skipped: walk.skipped,
+            }),
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(terminal).await;
+    });
+    Ok(TarballStream {
+        commit,
+        receiver,
+        task,
     })
 }
 
@@ -1096,13 +1247,16 @@ fn allowed_redirect(location: &str, api: &str) -> bool {
             || host.ends_with(".github.com"))
 }
 
-async fn download_tarball(
+/// Open the repository tarball response for `commit`: follow GitHub's redirect to codeload only
+/// when it stays on GitHub's own hosts (re-attaching the token explicitly), and return the
+/// successful response whose body the caller streams.
+async fn open_tarball(
     client: &reqwest::Client,
     api: &str,
     token: &str,
     repo: &str,
     commit: &str,
-) -> Result<Vec<u8>, AppError> {
+) -> Result<reqwest::Response, AppError> {
     let url = format!("{api}/repos/{repo}/tarball/{commit}");
     let response = client
         .get(&url)
@@ -1165,16 +1319,31 @@ async fn download_tarball(
             ),
         ));
     }
-    let mut response = response;
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("the tarball download for {repo} failed: {err}"),
-        )
-    })? {
-        if body.len() + chunk.len() > MAX_GIT_TARBALL_BYTES {
+    Ok(response)
+}
+
+/// Stream one tarball response body into `tx` in bounded chunks, counting compressed bytes so
+/// the cap is enforced on what arrives instead of after buffering the whole tarball.
+async fn pump_tarball(
+    mut response: reqwest::Response,
+    repo: &str,
+    commit: &str,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Result<(), AppError> {
+    let mut received: usize = 0;
+    loop {
+        let Some(chunk) = response.chunk().await.map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("the tarball download for {repo}@{commit} failed: {err}"),
+            )
+        })?
+        else {
+            break;
+        };
+        received = received.saturating_add(chunk.len());
+        if received > MAX_GIT_TARBALL_BYTES {
             return Err(git_error(
                 "workspace_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1183,89 +1352,242 @@ async fn download_tarball(
                 ),
             ));
         }
-        body.extend_from_slice(&chunk);
+        if tx.send(chunk.to_vec()).await.is_err() {
+            break;
+        }
     }
-    Ok(body)
+    Ok(())
 }
 
-/// Validate a GitHub tarball, strip its single top-level directory (`owner-repo-sha/`), and
-/// return the landed tree with the per-entry skipped report.
-///
-/// # Errors
-///
-/// `workspace_invalid` for an archive that breaks the shared archive rules, and
-/// `workspace_too_large` when the tree exceeds the workspace caps.
-pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
-    let archive = source_archive::read_tree(blob).map_err(|err| {
-        AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "workspace_invalid",
-            format!("the repository tarball is not a valid source archive: {err}"),
-        )
-    })?;
-    let first_path = archive
-        .files
-        .first()
-        .map(|entry| entry.path.as_str())
-        .or_else(|| archive.skipped.first().map(|entry| entry.path.as_str()));
-    let prefix = first_path
-        .and_then(|path| path.split_once('/'))
-        .map(|(prefix, _)| prefix.to_owned());
-    let Some(prefix) = prefix else {
-        return Err(AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "workspace_invalid",
-            "the repository tarball carries no root directory",
-        ));
-    };
-    let root = format!("{prefix}/");
-    let mut tree = Tree::new();
-    let mut total: u64 = 0;
-    let mut extra_skipped: Vec<SkippedEntry> = Vec::new();
-    for entry in archive.files {
-        let Some(rest) = entry.path.strip_prefix(&root) else {
-            return Err(AppError::coded(
-                StatusCode::BAD_REQUEST,
-                "workspace_invalid",
-                "the repository tarball does not share one root directory",
-            ));
-        };
-        if rest.is_empty() {
-            continue;
+/// A blocking [`std::io::Read`] over the chunk channel a [`pump_tarball`] task fills, so the
+/// synchronous gzip/tar decoder consumes the HTTP body without the tarball being buffered.
+struct StreamReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl StreamReader {
+    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            current: Vec::new(),
+            pos: 0,
         }
-        validate_path(rest)
-            .map_err(|err| AppError::coded(StatusCode::BAD_REQUEST, err.code(), err.to_string()))?;
-        if entry.symlink {
-            // The archive's top-level directory is stripped here, which changes the link's
-            // depth in the workspace: re-check the target against its final path.
-            let safe = std::str::from_utf8(&entry.data)
-                .is_ok_and(|target| crate::workspace::safe_symlink_target(rest, target));
-            if !safe {
-                extra_skipped.push(SkippedEntry {
-                    path: rest.to_owned(),
-                    reason: REASON_UNSAFE_SYMLINK.to_owned(),
-                    size: u64::try_from(entry.data.len()).unwrap_or(u64::MAX),
-                });
-                continue;
-            }
-        }
-        total = total.saturating_add(u64::try_from(entry.data.len()).unwrap_or(u64::MAX));
-        tree.insert(
-            rest.to_owned(),
-            TreeFile {
-                data: entry.data,
-                executable: entry.executable,
-                symlink: entry.symlink,
-            },
-        );
     }
-    if !crate::limits::entries_fit(tree.len()) {
+}
+
+impl std::io::Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let remaining = self.current.len().saturating_sub(self.pos);
+            if remaining > 0 {
+                let take = remaining.min(buf.len());
+                buf[..take].copy_from_slice(&self.current[self.pos..self.pos + take]);
+                self.pos += take;
+                return Ok(take);
+            }
+            let Some(next) = self.rx.blocking_recv() else {
+                return Ok(0);
+            };
+            self.current = next;
+            self.pos = 0;
+        }
+    }
+}
+
+/// Errors inside one tarball walk: the shared archive validator's refusals and the importer's
+/// own typed errors (path rules, caps, a closed stream).
+enum TarballError {
+    Archive(source_archive::ArchiveError),
+    App(AppError),
+}
+
+impl From<source_archive::ArchiveError> for TarballError {
+    fn from(error: source_archive::ArchiveError) -> Self {
+        Self::Archive(error)
+    }
+}
+
+impl From<AppError> for TarballError {
+    fn from(error: AppError) -> Self {
+        Self::App(error)
+    }
+}
+
+impl TarballError {
+    fn into_app(self) -> AppError {
+        match self {
+            Self::Archive(error) => archive_error(&error),
+            Self::App(error) => error,
+        }
+    }
+}
+
+/// A malformed or rule-breaking repository tarball, as the route's `workspace_invalid`.
+fn archive_error(error: &source_archive::ArchiveError) -> AppError {
+    AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "workspace_invalid",
+        format!("the repository tarball is not a valid source archive: {error}"),
+    )
+}
+
+/// A tarball that breaks the single-root rule, as the route's `workspace_invalid`.
+fn archive_invalid(message: &str) -> AppError {
+    AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "workspace_invalid",
+        message.to_owned(),
+    )
+}
+
+/// What one streamed repository tarball produced after its root directory was stripped.
+struct TarballWalk {
+    skipped: Vec<SkippedEntry>,
+}
+
+/// Walk one repository tarball from a compressed stream: apply the shared archive rules, strip
+/// the single top-level directory (`owner-repo-sha/`), re-check symlinks against their final
+/// path, and hand each landed file to `visit` one entry at a time. Nothing larger than one file
+/// (at most [`limits::MAX_FILE_BYTES`]) is ever held in memory.
+#[allow(clippy::too_many_lines)] // reason: one streaming pass with explicit per-entry classification.
+fn walk_tarball<R: Read, S, F>(
+    source: R,
+    compressed_len: Option<usize>,
+    mut state: S,
+    mut visit: F,
+) -> Result<(S, TarballWalk), AppError>
+where
+    F: FnMut(&mut S, &str, Vec<u8>, bool, bool) -> Result<(), AppError>,
+{
+    let mut root: Option<String> = None;
+    let mut first_skipped: Option<String> = None;
+    let mut archive_skipped: Vec<SkippedEntry> = Vec::new();
+    let mut extra_skipped: Vec<SkippedEntry> = Vec::new();
+    let mut landed: usize = 0;
+    let mut total: u64 = 0;
+    let _summary = source_archive::walk_scanned(
+        source,
+        compressed_len,
+        |entry: &mut dyn std::io::Read,
+         path: &str,
+         class: &source_archive::EntryClass|
+         -> Result<(), TarballError> {
+            if let source_archive::EntryClass::Directory = class {
+                return Ok(());
+            }
+            // The prefix comes from the first landed entry, or from the first skipped entry
+            // when nothing lands — the same source the in-memory path used.
+            if root.is_none() {
+                if let source_archive::EntryClass::Skipped(_) = class {
+                    if first_skipped.is_none() {
+                        first_skipped = Some(path.to_owned());
+                    }
+                } else {
+                    let Some((prefix, _)) = path.split_once('/') else {
+                        return Err(archive_invalid(
+                            "the repository tarball carries no root directory",
+                        )
+                        .into());
+                    };
+                    root = Some(format!("{prefix}/"));
+                }
+            }
+            let root_ref = root.as_deref().unwrap_or_default();
+            match class {
+                source_archive::EntryClass::Directory => Ok(()),
+                source_archive::EntryClass::File { size, executable } => {
+                    let Some(rest) = path.strip_prefix(root_ref) else {
+                        return Err(archive_invalid(
+                            "the repository tarball does not share one root directory",
+                        )
+                        .into());
+                    };
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    validate_path(rest).map_err(|err| {
+                        AppError::coded(StatusCode::BAD_REQUEST, err.code(), err.to_string())
+                    })?;
+                    let mut data = Vec::with_capacity(usize::try_from(*size).unwrap_or(0));
+                    entry.read_to_end(&mut data).map_err(|err| {
+                        source_archive::ArchiveError::Io(format!("cannot read {path:?}: {err}"))
+                    })?;
+                    if u64::try_from(data.len()).unwrap_or(u64::MAX) != *size {
+                        return Err(source_archive::ArchiveError::Invalid(format!(
+                            "source archive entry {path:?} is truncated"
+                        ))
+                        .into());
+                    }
+                    total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                    landed += 1;
+                    visit(&mut state, rest, data, *executable, false)?;
+                    Ok(())
+                }
+                source_archive::EntryClass::Symlink { target } => {
+                    let Some(rest) = path.strip_prefix(root_ref) else {
+                        return Err(archive_invalid(
+                            "the repository tarball does not share one root directory",
+                        )
+                        .into());
+                    };
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    validate_path(rest).map_err(|err| {
+                        AppError::coded(StatusCode::BAD_REQUEST, err.code(), err.to_string())
+                    })?;
+                    // The archive's top-level directory is stripped here, which changes the
+                    // link's depth in the workspace: re-check the target against its final path.
+                    if !crate::workspace::safe_symlink_target(rest, target) {
+                        extra_skipped.push(SkippedEntry {
+                            path: rest.to_owned(),
+                            reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                            size: u64::try_from(target.len()).unwrap_or(u64::MAX),
+                        });
+                        return Ok(());
+                    }
+                    total = total.saturating_add(u64::try_from(target.len()).unwrap_or(u64::MAX));
+                    landed += 1;
+                    visit(&mut state, rest, target.as_bytes().to_vec(), false, true)?;
+                    Ok(())
+                }
+                source_archive::EntryClass::Skipped(skipped) => {
+                    archive_skipped.push(skipped.clone());
+                    Ok(())
+                }
+            }
+        },
+    )
+    .map_err(TarballError::into_app)?;
+    let root = match root {
+        Some(root) => root,
+        None => match first_skipped {
+            Some(path) => {
+                let Some((prefix, _)) = path.split_once('/') else {
+                    return Err(archive_invalid(
+                        "the repository tarball carries no root directory",
+                    ));
+                };
+                format!("{prefix}/")
+            }
+            None => {
+                return Err(archive_invalid(
+                    "the repository tarball carries no root directory",
+                ));
+            }
+        },
+    };
+    if !crate::limits::entries_fit(landed) {
         return Err(AppError::coded(
             StatusCode::PAYLOAD_TOO_LARGE,
             "workspace_too_large",
             format!(
-                "the repository carries {} files, over the {}-file cap",
-                tree.len(),
+                "the repository carries {landed} files, over the {}-file cap",
                 limits::MAX_ENTRIES
             ),
         ));
@@ -1280,8 +1602,7 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
             ),
         ));
     }
-    let mut skipped: Vec<SkippedEntry> = archive
-        .skipped
+    let mut skipped: Vec<SkippedEntry> = archive_skipped
         .into_iter()
         .map(|mut entry| {
             if let Some(rest) = entry.path.strip_prefix(&root) {
@@ -1293,7 +1614,79 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
     skipped.extend(extra_skipped);
     skipped.sort_by(|left, right| left.path.cmp(&right.path));
     skipped.dedup_by(|left, right| left.path == right.path);
-    Ok(ImportedTarball { tree, skipped })
+    Ok((state, TarballWalk { skipped }))
+}
+
+/// Spawn the body pump and the blocking tar walk over one open tarball response. The walk hands
+/// each landed file to `visit` on a blocking thread; the compressed cap is enforced as bytes
+/// arrive, and a pump error (cap exceeded, transport failure) wins over the decoder's own
+/// truncated-archive complaint.
+async fn run_tarball_walk<S, F>(
+    response: reqwest::Response,
+    repo: &str,
+    commit: &str,
+    state: S,
+    visit: F,
+) -> Result<(S, TarballWalk), AppError>
+where
+    S: Send + 'static,
+    F: FnMut(&mut S, &str, Vec<u8>, bool, bool) -> Result<(), AppError> + Send + 'static,
+{
+    let (chunk_sender, chunk_stream) = mpsc::channel::<Vec<u8>>(16);
+    let repo_owned = repo.to_owned();
+    let commit_owned = commit.to_owned();
+    let pump = tokio::spawn(async move {
+        pump_tarball(response, &repo_owned, &commit_owned, chunk_sender).await
+    });
+    let reader = StreamReader::new(chunk_stream);
+    let parse = tokio::task::spawn_blocking(move || walk_tarball(reader, None, state, visit));
+    let parsed = parse.await.map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("the tarball reader task failed: {err}"),
+        )
+    })?;
+    let pumped = pump.await.map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("the tarball download task failed: {err}"),
+        )
+    })?;
+    pumped?;
+    parsed
+}
+
+/// Validate a GitHub tarball, strip its single top-level directory (`owner-repo-sha/`), and
+/// return the landed tree with the per-entry skipped report. Streams the archive through the
+/// same walker as [`stream_tarball`], so the in-memory and streaming results cannot drift.
+///
+/// # Errors
+///
+/// `workspace_invalid` for an archive that breaks the shared archive rules, and
+/// `workspace_too_large` when the tree exceeds the workspace caps.
+pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
+    let (tree, walk) = walk_tarball(
+        std::io::Cursor::new(blob),
+        Some(blob.len()),
+        Tree::new(),
+        |tree: &mut Tree, path: &str, data: Vec<u8>, executable: bool, symlink: bool| {
+            tree.insert(
+                path.to_owned(),
+                TreeFile {
+                    data,
+                    executable,
+                    symlink,
+                },
+            );
+            Ok(())
+        },
+    )?;
+    Ok(ImportedTarball {
+        tree,
+        skipped: walk.skipped,
+    })
 }
 
 #[cfg(test)]
@@ -1395,6 +1788,320 @@ mod tests {
         assert_eq!(
             git_remote_base("http://127.0.0.1:1234"),
             "http://127.0.0.1:1234"
+        );
+    }
+
+    /// The in-memory implementation of `tree_from_tarball` before the streaming rewrite, kept as
+    /// the equivalence oracle: the streaming path must produce the same tree and skipped report
+    /// for the same archive.
+    #[allow(clippy::too_many_lines)] // reason: the previous in-memory implementation, kept verbatim as the oracle.
+    fn reference_tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
+        let archive = source_archive::read_tree(blob).map_err(|err| {
+            AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_invalid",
+                format!("the repository tarball is not a valid source archive: {err}"),
+            )
+        })?;
+        let first_path = archive
+            .files
+            .first()
+            .map(|entry| entry.path.as_str())
+            .or_else(|| archive.skipped.first().map(|entry| entry.path.as_str()));
+        let prefix = first_path
+            .and_then(|path| path.split_once('/'))
+            .map(|(prefix, _)| prefix.to_owned());
+        let Some(prefix) = prefix else {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_invalid",
+                "the repository tarball carries no root directory",
+            ));
+        };
+        let root = format!("{prefix}/");
+        let mut tree = Tree::new();
+        let mut total: u64 = 0;
+        let mut extra_skipped: Vec<SkippedEntry> = Vec::new();
+        for entry in archive.files {
+            let Some(rest) = entry.path.strip_prefix(&root) else {
+                return Err(AppError::coded(
+                    StatusCode::BAD_REQUEST,
+                    "workspace_invalid",
+                    "the repository tarball does not share one root directory",
+                ));
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            validate_path(rest).map_err(|err| {
+                AppError::coded(StatusCode::BAD_REQUEST, err.code(), err.to_string())
+            })?;
+            if entry.symlink {
+                let safe = std::str::from_utf8(&entry.data)
+                    .is_ok_and(|target| crate::workspace::safe_symlink_target(rest, target));
+                if !safe {
+                    extra_skipped.push(SkippedEntry {
+                        path: rest.to_owned(),
+                        reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                        size: u64::try_from(entry.data.len()).unwrap_or(u64::MAX),
+                    });
+                    continue;
+                }
+            }
+            total = total.saturating_add(u64::try_from(entry.data.len()).unwrap_or(u64::MAX));
+            tree.insert(
+                rest.to_owned(),
+                TreeFile {
+                    data: entry.data,
+                    executable: entry.executable,
+                    symlink: entry.symlink,
+                },
+            );
+        }
+        if !crate::limits::entries_fit(tree.len()) {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "workspace_too_large",
+                format!(
+                    "the repository carries {} files, over the {}-file cap",
+                    tree.len(),
+                    limits::MAX_ENTRIES
+                ),
+            ));
+        }
+        if !crate::limits::workspace_fits(total) {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "workspace_too_large",
+                format!(
+                    "the repository carries {total} bytes, over the {}-byte cap",
+                    limits::MAX_WORKSPACE_BYTES
+                ),
+            ));
+        }
+        let mut skipped: Vec<SkippedEntry> = archive
+            .skipped
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(rest) = entry.path.strip_prefix(&root) {
+                    entry.path = rest.to_owned();
+                }
+                entry
+            })
+            .collect();
+        skipped.extend(extra_skipped);
+        skipped.sort_by(|left, right| left.path.cmp(&right.path));
+        skipped.dedup_by(|left, right| left.path == right.path);
+        Ok(ImportedTarball { tree, skipped })
+    }
+
+    /// A tar written by hand, because `source_archive::pack` refuses hostile entries — the name
+    /// and link target go straight into the gnu header bytes.
+    fn raw_gzip_tar(entries: &[(&str, tar::EntryType, Option<&str>, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, link, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(u64::try_from(data.len()).expect("fits"));
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            {
+                let gnu = header.as_gnu_mut().expect("gnu header");
+                let name = path.as_bytes();
+                gnu.name[..name.len()].copy_from_slice(name);
+                if let Some(link) = link {
+                    let link = link.as_bytes();
+                    gnu.linkname[..link.len()].copy_from_slice(link);
+                }
+            }
+            header.set_cksum();
+            builder.append(&header, *data).expect("raw entry");
+        }
+        let raw = builder.into_inner().expect("tar");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).expect("gzip raw tar");
+        encoder.finish().expect("gzip")
+    }
+
+    fn pack_file(path: &str, data: &[u8], executable: bool) -> source_archive::PackFile {
+        source_archive::PackFile {
+            path: path.to_owned(),
+            data: data.to_vec(),
+            executable,
+            symlink: false,
+        }
+    }
+
+    fn coded(error: &AppError) -> (&'static str, String) {
+        match error {
+            AppError::Coded { code, message, .. } => (*code, message.clone()),
+            other => ("<other>", other.to_string()),
+        }
+    }
+
+    #[test]
+    fn streaming_tree_from_tarball_matches_the_reference_implementation() {
+        let mut fixtures: Vec<Vec<u8>> = Vec::new();
+        // A plain multi-file repository tarball, with an executable file.
+        fixtures.push(
+            source_archive::pack(&[
+                pack_file("repo-abc/Cargo.toml", b"[package]\nname = \"x\"\n", false),
+                pack_file("repo-abc/src/main.rs", b"fn main() {}\n", false),
+                pack_file("repo-abc/run.sh", b"#!/bin/sh\n", true),
+            ])
+            .expect("pack"),
+        );
+        // A raw tarball with a pax global header, directory entries, a safe symlink, an unsafe
+        // symlink, an absolute symlink and a hardlink.
+        fixtures.push(raw_gzip_tar(&[
+            (
+                "pax_global_header",
+                tar::EntryType::XGlobalHeader,
+                None,
+                b"",
+            ),
+            ("repo-abc", tar::EntryType::Directory, None, b""),
+            ("repo-abc/ok.txt", tar::EntryType::Regular, None, b"ok\n"),
+            ("repo-abc/dir", tar::EntryType::Directory, None, b""),
+            (
+                "repo-abc/dir/link.txt",
+                tar::EntryType::Symlink,
+                Some("../ok.txt"),
+                b"",
+            ),
+            (
+                "repo-abc/escape",
+                tar::EntryType::Symlink,
+                Some("../outside"),
+                b"",
+            ),
+            (
+                "repo-abc/abs",
+                tar::EntryType::Symlink,
+                Some("/etc/passwd"),
+                b"",
+            ),
+            ("repo-abc/hard", tar::EntryType::Link, Some("ok.txt"), b""),
+        ]));
+        // A skipped entry before the first landed entry: the root prefix comes from the landed
+        // file, and the skipped path outside the root is kept verbatim.
+        fixtures.push(raw_gzip_tar(&[
+            ("stray/hard", tar::EntryType::Link, Some("ok.txt"), b""),
+            ("repo-xyz/a.txt", tar::EntryType::Regular, None, b"a\n"),
+            (
+                "repo-xyz/nested/b.txt",
+                tar::EntryType::Regular,
+                None,
+                b"b\n",
+            ),
+        ]));
+        // Only skipped entries: the root prefix comes from the first skipped entry.
+        fixtures.push(raw_gzip_tar(&[(
+            "repo-only/hard",
+            tar::EntryType::Link,
+            Some("x"),
+            b"",
+        )]));
+        for (index, blob) in fixtures.iter().enumerate() {
+            let streamed =
+                tree_from_tarball(blob).unwrap_or_else(|err| panic!("fixture {index}: {err}"));
+            let reference = reference_tree_from_tarball(blob)
+                .unwrap_or_else(|err| panic!("fixture {index} reference: {err}"));
+            assert_eq!(streamed.tree, reference.tree, "fixture {index} tree");
+            assert_eq!(
+                streamed.skipped, reference.skipped,
+                "fixture {index} skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_tree_from_tarball_keeps_the_reference_errors() {
+        let fixtures: Vec<Vec<u8>> = vec![
+            b"not a gzip archive".to_vec(),
+            source_archive::pack(&[pack_file("no-root.txt", b"x", false)]).expect("pack"),
+            raw_gzip_tar(&[
+                ("root-a/a.txt", tar::EntryType::Regular, None, b"a"),
+                ("root-b/b.txt", tar::EntryType::Regular, None, b"b"),
+            ]),
+            raw_gzip_tar(&[("root/../escape.txt", tar::EntryType::Regular, None, b"x")]),
+            source_archive::pack(&[]).expect("pack"),
+        ];
+        for (index, blob) in fixtures.iter().enumerate() {
+            let streamed = tree_from_tarball(blob).expect_err("streamed error");
+            let reference = reference_tree_from_tarball(blob).expect_err("reference error");
+            assert_eq!(coded(&streamed), coded(&reference), "fixture {index}");
+        }
+    }
+
+    /// A `Read` that records how many compressed bytes have been pulled from the archive.
+    struct CountingReader<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = std::io::Read::read(&mut self.inner, buf)?;
+            self.read
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn walk_tarball_visits_files_before_the_archive_is_fully_read() {
+        let files: Vec<source_archive::PackFile> = (0..256)
+            .map(|index| {
+                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(index);
+                let mut data = Vec::with_capacity(4096);
+                for _ in 0..4096 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    data.push(u8::try_from(state & 0xff).expect("byte"));
+                }
+                pack_file(
+                    &format!("repo-sha/dir{}/file{index}.bin", index % 16),
+                    &data,
+                    false,
+                )
+            })
+            .collect();
+        let blob = source_archive::pack(&files).expect("pack");
+        let total = blob.len();
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let positions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read_at_visit = std::sync::Arc::clone(&read);
+        let positions_at_visit = std::sync::Arc::clone(&positions);
+        let mut visited = 0usize;
+        let ((), walk) = walk_tarball(
+            CountingReader {
+                inner: std::io::Cursor::new(&blob),
+                read: std::sync::Arc::clone(&read),
+            },
+            Some(blob.len()),
+            (),
+            |_state, _path, data, _executable, _symlink| {
+                assert_eq!(data.len(), 4096);
+                visited += 1;
+                positions_at_visit
+                    .lock()
+                    .expect("lock")
+                    .push(read_at_visit.load(std::sync::atomic::Ordering::Relaxed));
+                Ok(())
+            },
+        )
+        .expect("walk");
+        assert_eq!(visited, 256);
+        assert!(walk.skipped.is_empty());
+        let positions = positions.lock().expect("lock");
+        let first = positions.first().copied().unwrap_or(total);
+        assert!(
+            first * 2 < total,
+            "the first file is visited after {first} of {total} compressed bytes: the walk buffered the archive"
         );
     }
 }

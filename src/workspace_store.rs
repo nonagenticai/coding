@@ -8,14 +8,16 @@
 //! `workspace_revisions` + `workspace_revision_files` in that same transaction, with revision 0
 //! holding the creation/base snapshot.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
 use serde::Serialize;
 use sqlx::PgPool;
+use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
 use crate::error::AppError;
+use crate::source_archive::SkippedEntry;
 use crate::workspace::{
     EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_ops, is_binary, op_paths,
     path_under_root, sha256_hex, validate_path,
@@ -265,17 +267,27 @@ impl FileMeta {
 }
 
 fn file_mode(file: &TreeFile) -> i32 {
-    if file.symlink {
+    mode_of(file.executable, file.symlink)
+}
+
+fn file_binary(file: &TreeFile) -> bool {
+    binary_of(&file.data, file.symlink)
+}
+
+/// The stored file mode for a landed entry: symlink (`120000`), executable (`0755`) or regular.
+fn mode_of(executable: bool, symlink: bool) -> i32 {
+    if symlink {
         crate::workspace::SYMLINK_MODE
-    } else if file.executable {
+    } else if executable {
         493
     } else {
         420
     }
 }
 
-fn file_binary(file: &TreeFile) -> bool {
-    !file.symlink && is_binary(&file.data)
+/// Whether a landed entry is binary: a symlink is text (its target), a file is sniffed.
+fn binary_of(data: &[u8], symlink: bool) -> bool {
+    !symlink && is_binary(data)
 }
 
 fn ws_err(error: &WorkspaceError) -> AppError {
@@ -462,6 +474,120 @@ pub async fn base_entries(
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// Blobs inserted into one import transaction are buffered up to this many bytes (or files)
+/// before one batched `unnest` insert, so peak memory is bounded by the batch and never by the
+/// size of the tree.
+const BLOB_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// The most blobs one batched insert carries.
+const BLOB_BATCH_FILES: usize = 512;
+
+/// A bounded batch of content-addressed blobs for one import transaction.
+struct BlobBatch {
+    shas: Vec<String>,
+    bytes: Vec<Vec<u8>>,
+    queued_bytes: usize,
+    /// Every sha already inserted or queued in this import, so a repeated blob is not bound
+    /// twice.
+    seen: HashSet<String>,
+}
+
+impl BlobBatch {
+    fn new() -> Self {
+        Self {
+            shas: Vec::new(),
+            bytes: Vec::new(),
+            queued_bytes: 0,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Queue one blob (skipping a sha already inserted in this import) and flush the batch once
+    /// it reaches its byte or file bound.
+    async fn push(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tenant: &str,
+        sha: String,
+        data: Vec<u8>,
+    ) -> Result<(), AppError> {
+        if !self.seen.insert(sha.clone()) {
+            return Ok(());
+        }
+        self.queued_bytes = self.queued_bytes.saturating_add(data.len());
+        self.shas.push(sha);
+        self.bytes.push(data);
+        if self.queued_bytes >= BLOB_BATCH_BYTES || self.shas.len() >= BLOB_BATCH_FILES {
+            self.flush(tx, tenant).await?;
+        }
+        Ok(())
+    }
+
+    /// Insert the queued blobs in one statement and release their bytes.
+    async fn flush(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tenant: &str,
+    ) -> Result<(), AppError> {
+        if self.shas.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r"
+            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
+            SELECT $1, t.sha256, t.bytes
+            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
+            ON CONFLICT (tenant_id, sha256) DO NOTHING
+            ",
+        )
+        .bind(tenant)
+        .bind(&self.shas)
+        .bind(&self.bytes)
+        .execute(&mut **tx)
+        .await?;
+        self.shas.clear();
+        self.bytes.clear();
+        self.queued_bytes = 0;
+        Ok(())
+    }
+}
+
+/// One item from a streaming workspace import: a landed file already at its final workspace
+/// path, or the end of the stream with the skipped-entry report.
+pub enum StreamItem {
+    /// A landed file; `data` is moved into the blob batch and released once it is inserted.
+    File {
+        path: String,
+        data: Vec<u8>,
+        executable: bool,
+        symlink: bool,
+    },
+    /// The archive ended cleanly. `skipped` is the per-entry skipped report (already in final
+    /// workspace paths); `entries` are the repo-relative source paths the import carried, used
+    /// as the base record's deletion candidates.
+    Finished {
+        skipped: Vec<SkippedEntry>,
+        entries: Vec<String>,
+    },
+}
+
+/// The repository identity of a streaming import's base record; the carried paths arrive with
+/// the stream's [`StreamItem::Finished`] item.
+pub struct StreamBase<'a> {
+    pub repo: &'a str,
+    pub git_ref: Option<&'a str>,
+    pub commit: &'a str,
+    pub root: &'a str,
+}
+
+/// The error for a source stream that closed before its archive was complete.
+fn stream_incomplete() -> AppError {
+    AppError::coded(
+        StatusCode::BAD_GATEWAY,
+        "workspace_git_unavailable",
+        "the source stream ended before the archive was complete",
+    )
+}
+
 /// Create a workspace with its base snapshot. `tree` is inserted both as the current files and
 /// as the immutable base the diff compares against.
 ///
@@ -574,33 +700,172 @@ pub async fn create_with_read_only(
     )
     .await?;
 
-    // Content-addressed blobs: one statement for every distinct sha (array binds, so the
-    // workspace id and sha list never go through a per-row string/uuid cast).
-    let mut blob_shas: Vec<String> = Vec::new();
-    let mut blob_bytes: Vec<Vec<u8>> = Vec::new();
-    let mut blob_seen: BTreeSet<&str> = BTreeSet::new();
+    // Content-addressed blobs, copied into the transaction in bounded batches: one statement per
+    // batch of distinct shas (array binds, so the workspace id and sha list never go through a
+    // per-row string/uuid cast) and the copied bytes released as each batch is inserted.
+    let mut batch = BlobBatch::new();
     for (path, sha, _, _, _) in &rows {
-        if blob_seen.insert(sha.as_str()) {
-            blob_shas.push(sha.clone());
-            blob_bytes.push(tree[path].data.clone());
+        if !batch.seen.contains(sha) {
+            batch
+                .push(&mut tx, tenant, sha.clone(), tree[path].data.clone())
+                .await?;
         }
     }
-    if !blob_shas.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&blob_shas)
-        .bind(&blob_bytes)
-        .execute(&mut *tx)
-        .await?;
-    }
+    batch.flush(&mut tx, tenant).await?;
 
+    let paths: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+    let shas: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    let sizes: Vec<i64> = rows.iter().map(|row| row.2).collect();
+    let modes: Vec<i32> = rows.iter().map(|row| row.3).collect();
+    let binaries: Vec<bool> = rows.iter().map(|row| row.4).collect();
+    for target in ["workspace_files", "workspace_base_files"] {
+        let sql = format!(
+            r"
+            INSERT INTO {target} (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            "
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .bind(&id)
+            .bind(&paths)
+            .bind(&shas)
+            .bind(&sizes)
+            .bind(&modes)
+            .bind(&binaries)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Revision 0 is the immutable creation/base snapshot; the initial workspace revision records
+    // the same tree as the first history entry.
+    record_revision(&mut tx, tenant, &id, 0, "base").await?;
+    record_revision(&mut tx, tenant, &id, initial_revision, "create").await?;
+    tx.commit().await?;
+    get(pool, tenant, &id).await
+}
+
+/// Create a workspace from a streaming source tree (a GitHub tarball): each file's
+/// content-addressed blob is inserted in bounded batches inside the creation transaction, so a
+/// repository far larger than memory imports without materialising its tree. The result is
+/// identical to [`create_with_read_only`] for the same tree. A failed or truncated stream rolls
+/// the whole transaction back and leaves no workspace or blob behind.
+///
+/// # Errors
+///
+/// The same classes as [`create_with_read_only`], plus `workspace_git_unavailable` when the
+/// stream ends before the archive is complete.
+#[allow(clippy::too_many_lines)] // reason: one creation transaction over streamed blobs, files, revision and root.
+pub async fn create_from_stream(
+    pool: &PgPool,
+    tenant: &str,
+    name: Option<&str>,
+    base: NewWorkspaceBase<'_>,
+    read_only: bool,
+    mut stream: mpsc::Receiver<Result<StreamItem, AppError>>,
+) -> Result<WorkspaceMeta, AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
+    let (id, initial_revision): (String, i64) = sqlx::query_as(
+        r"
+        INSERT INTO workspaces (tenant_id, name, base_kind, base_repo, base_ref, base_commit)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id::text, revision
+        ",
+    )
+    .bind(tenant)
+    .bind(name)
+    .bind(base.kind)
+    .bind(base.repo)
+    .bind(base.git_ref)
+    .bind(base.commit)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut batch = BlobBatch::new();
+    let mut finished = false;
+    while let Some(item) = stream.recv().await {
+        match item? {
+            StreamItem::File {
+                path,
+                data,
+                executable,
+                symlink,
+            } => {
+                validate_path(&path).map_err(|error| ws_err(&error))?;
+                let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
+                    let error = WorkspaceError::TooLarge(format!(
+                        "{path}: {size} bytes is over the {}-byte file cap",
+                        crate::workspace::MAX_WORKSPACE_FILE_BYTES
+                    ));
+                    return Err(ws_err(&error));
+                }
+                total_bytes = total_bytes.saturating_add(size);
+                let sha = sha256_hex(&data);
+                let binary = binary_of(&data, symlink);
+                let mode = mode_of(executable, symlink);
+                batch.push(&mut tx, tenant, sha.clone(), data).await?;
+                rows.push((
+                    path,
+                    sha,
+                    i64::try_from(size).unwrap_or(i64::MAX),
+                    mode,
+                    binary,
+                ));
+            }
+            StreamItem::Finished { .. } => {
+                finished = true;
+                break;
+            }
+        }
+    }
+    if !finished {
+        return Err(stream_incomplete());
+    }
+    batch.flush(&mut tx, tenant).await?;
+    if rows.len() > crate::workspace::MAX_WORKSPACE_FILES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the tree carries {} files, over the {}-file cap",
+            rows.len(),
+            crate::workspace::MAX_WORKSPACE_FILES
+        ));
+        return Err(ws_err(&error));
+    }
+    if total_bytes > crate::workspace::MAX_WORKSPACE_BYTES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the tree carries {total_bytes} bytes, over the {}-byte cap",
+            crate::workspace::MAX_WORKSPACE_BYTES
+        ));
+        return Err(ws_err(&error));
+    }
+    if base.kind == "git"
+        && let (Some(repo), Some(commit)) = (base.repo, base.commit)
+    {
+        let entries: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let stored = ImportBase {
+            repo,
+            git_ref: base.git_ref,
+            commit,
+            root: "",
+            entries: &entries,
+        };
+        insert_base(&mut tx, tenant, &id, &stored).await?;
+    }
+    upsert_root(
+        &mut tx,
+        tenant,
+        &id,
+        "",
+        base.kind,
+        base.repo,
+        base.git_ref,
+        base.commit,
+        read_only,
+    )
+    .await?;
     let paths: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
     let shas: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
     let sizes: Vec<i64> = rows.iter().map(|row| row.2).collect();
@@ -1835,8 +2100,7 @@ pub async fn import_with_root(
         return Err(ws_err(&error));
     }
 
-    let mut blob_shas: Vec<String> = Vec::new();
-    let mut blob_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut batch = BlobBatch::new();
     let mut paths: Vec<String> = Vec::new();
     let mut shas: Vec<String> = Vec::new();
     let mut sizes: Vec<i64> = Vec::new();
@@ -1844,9 +2108,10 @@ pub async fn import_with_root(
     let mut binaries: Vec<bool> = Vec::new();
     for (path, file) in &writes {
         let sha = sha256_hex(&file.data);
-        if !blob_shas.iter().any(|known| known == &sha) {
-            blob_shas.push(sha.clone());
-            blob_bytes.push(file.data.clone());
+        if !batch.seen.contains(&sha) {
+            batch
+                .push(&mut tx, tenant, sha.clone(), file.data.clone())
+                .await?;
         }
         paths.push((*path).to_owned());
         shas.push(sha);
@@ -1854,21 +2119,7 @@ pub async fn import_with_root(
         modes.push(file_mode(file));
         binaries.push(file_binary(file));
     }
-    if !blob_shas.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&blob_shas)
-        .bind(&blob_bytes)
-        .execute(&mut *tx)
-        .await?;
-    }
+    batch.flush(&mut tx, tenant).await?;
     let revision = if paths.is_empty() {
         current_revision
     } else {
@@ -1935,6 +2186,237 @@ pub async fn import_with_root(
         files: final_files,
         bytes: final_bytes,
     })
+}
+
+/// Like [`import_with_root`], but from a streaming source: files arrive one at a time and
+/// their content-addressed blobs are inserted in bounded batches inside the import transaction.
+/// The result is identical to [`import_with_root`] for the same tree, while memory stays bounded
+/// by one file plus one blob batch instead of the whole tree. A failed or truncated stream rolls
+/// the transaction back and leaves the workspace unchanged. Returns the import outcome and the
+/// skipped-entry report carried by the stream's terminal item.
+///
+/// # Errors
+///
+/// The same classes as [`import_with_root`], plus `workspace_git_unavailable` when the stream
+/// ends before the archive is complete.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // reason: one transaction; every step must stay in this order.
+pub async fn import_from_stream(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+    replace: bool,
+    base: Option<StreamBase<'_>>,
+    root_meta: Option<&ImportRoot<'_>>,
+    mut stream: mpsc::Receiver<Result<StreamItem, AppError>>,
+) -> Result<(ImportOutcome, Vec<SkippedEntry>), AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    let Some((current_revision,)) = locked else {
+        return Err(workspace_not_found(id));
+    };
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!(
+                "workspace {id} is at revision {current_revision}, not the expected {expected}"
+            ),
+        )
+        .with_details(serde_json::json!({"current_revision": current_revision})));
+    }
+
+    let existing_roots = roots_in_tx(&mut tx, tenant, id).await?;
+    let existing: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT path, size FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let existing_by_path: HashMap<&str, i64> = existing
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    let existing_files = i64::try_from(existing.len()).unwrap_or(i64::MAX);
+    let existing_bytes: i64 = existing.iter().map(|(_, size)| *size).sum();
+
+    let mut imported = 0usize;
+    let mut replaced = 0usize;
+    let mut existing_skipped = 0usize;
+    let mut files_delta: i64 = 0;
+    let mut bytes_delta: i64 = 0;
+    let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::new();
+    let mut batch = BlobBatch::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut skipped: Vec<SkippedEntry> = Vec::new();
+    let mut finished = false;
+    while let Some(item) = stream.recv().await {
+        match item? {
+            StreamItem::File {
+                path,
+                data,
+                executable,
+                symlink,
+            } => {
+                validate_path(&path).map_err(|error| ws_err(&error))?;
+                let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
+                    let error = WorkspaceError::TooLarge(format!(
+                        "{path}: {size} bytes is over the {}-byte file cap",
+                        crate::workspace::MAX_WORKSPACE_FILE_BYTES
+                    ));
+                    return Err(ws_err(&error));
+                }
+                check_writable(&existing_roots, &path).map_err(|error| ws_err(&error))?;
+                let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+                match existing_by_path.get(path.as_str()) {
+                    None => {
+                        imported += 1;
+                        files_delta += 1;
+                        bytes_delta = bytes_delta.saturating_add(size_i64);
+                    }
+                    Some(old_size) if replace => {
+                        replaced += 1;
+                        bytes_delta =
+                            bytes_delta.saturating_add(size_i64.saturating_sub(*old_size));
+                    }
+                    Some(_) => {
+                        existing_skipped += 1;
+                        continue;
+                    }
+                }
+                let sha = sha256_hex(&data);
+                let binary = binary_of(&data, symlink);
+                let mode = mode_of(executable, symlink);
+                batch.push(&mut tx, tenant, sha.clone(), data).await?;
+                rows.push((path, sha, size_i64, mode, binary));
+            }
+            StreamItem::Finished {
+                skipped: streamed_skipped,
+                entries: streamed_entries,
+            } => {
+                skipped = streamed_skipped;
+                entries = streamed_entries;
+                finished = true;
+                break;
+            }
+        }
+    }
+    if !finished {
+        return Err(stream_incomplete());
+    }
+    batch.flush(&mut tx, tenant).await?;
+    let final_files = existing_files.saturating_add(files_delta);
+    let final_bytes = existing_bytes.saturating_add(bytes_delta);
+    let final_files_usize = usize::try_from(final_files).unwrap_or(usize::MAX);
+    if final_files_usize > crate::workspace::MAX_WORKSPACE_FILES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_files} files, over the {}-file cap",
+            crate::workspace::MAX_WORKSPACE_FILES
+        ));
+        return Err(ws_err(&error));
+    }
+    let final_bytes_u64 = u64::try_from(final_bytes).unwrap_or(u64::MAX);
+    if final_bytes < 0 || final_bytes_u64 > crate::workspace::MAX_WORKSPACE_BYTES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_bytes} bytes, over the {}-byte cap",
+            crate::workspace::MAX_WORKSPACE_BYTES
+        ));
+        return Err(ws_err(&error));
+    }
+
+    let paths: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+    let shas: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    let sizes: Vec<i64> = rows.iter().map(|row| row.2).collect();
+    let modes: Vec<i32> = rows.iter().map(|row| row.3).collect();
+    let binaries: Vec<bool> = rows.iter().map(|row| row.4).collect();
+    let revision = if paths.is_empty() {
+        current_revision
+    } else {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_files
+                (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            ON CONFLICT (workspace_id, path) DO UPDATE SET
+                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+                is_binary = EXCLUDED.is_binary, updated_at = now()
+            ",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&paths)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&modes)
+        .bind(&binaries)
+        .execute(&mut *tx)
+        .await?;
+        let (revision,): (i64,) = sqlx::query_as(
+            r"
+            UPDATE workspaces SET revision = revision + 1, updated_at = now()
+            WHERE id = $1::uuid AND tenant_id = $2
+            RETURNING revision
+            ",
+        )
+        .bind(id)
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        record_revision(&mut tx, tenant, id, revision, "import").await?;
+        revision
+    };
+    if let Some(base) = base
+        && !paths.is_empty()
+    {
+        let stored = ImportBase {
+            repo: base.repo,
+            git_ref: base.git_ref,
+            commit: base.commit,
+            root: base.root,
+            entries: &entries,
+        };
+        insert_base(&mut tx, tenant, id, &stored).await?;
+    }
+    if let Some(root) = root_meta {
+        upsert_root(
+            &mut tx,
+            tenant,
+            id,
+            root.root,
+            root.origin_kind,
+            root.repo,
+            root.git_ref,
+            root.commit,
+            root.read_only,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok((
+        ImportOutcome {
+            revision,
+            imported,
+            replaced,
+            existing_skipped,
+            files: final_files,
+            bytes: final_bytes,
+        },
+        skipped,
+    ))
 }
 
 /// The state of an idempotency key at the start of a mutating workspace request.

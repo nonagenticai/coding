@@ -199,7 +199,7 @@ pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
 /// when the archive is malformed or carries no valid files, and `ArchiveError::Io` when an entry
 /// cannot be read.
 pub fn validate(blob: &[u8]) -> Result<Manifest, ArchiveError> {
-    let summary = walk_scanned(blob, |entry, path, class| {
+    let summary = walk_scanned(Cursor::new(blob), Some(blob.len()), |entry, path, class| {
         if let EntryClass::File { size, .. } = class {
             let mut sink = std::io::sink();
             let copied = std::io::copy(entry, &mut sink).map_err(|err| {
@@ -234,7 +234,7 @@ pub fn unpack(blob: &[u8], dir: &Path) -> Result<Manifest, ArchiveError> {
     std::fs::create_dir_all(dir)
         .map_err(|err| ArchiveError::Io(format!("cannot create {:?}: {err}", dir.display())))?;
 
-    let summary = walk_scanned(blob, |entry, path, class| {
+    let summary = walk_scanned(Cursor::new(blob), Some(blob.len()), |entry, path, class| {
         let target_path = dir.join(path);
         match class {
             EntryClass::Directory => {
@@ -305,7 +305,7 @@ pub fn unpack(blob: &[u8], dir: &Path) -> Result<Manifest, ArchiveError> {
 /// empty `files` list with the `skipped` report rather than failing.
 pub fn read_tree(blob: &[u8]) -> Result<ArchiveTree, ArchiveError> {
     let mut files = Vec::new();
-    let summary = walk_scanned(blob, |entry, path, class| {
+    let summary = walk_scanned(Cursor::new(blob), Some(blob.len()), |entry, path, class| {
         match class {
             EntryClass::File { size, executable } => {
                 let mut data = Vec::with_capacity(usize::try_from(*size).unwrap_or(0));
@@ -379,35 +379,47 @@ pub fn safe_target(dir: &Path, path: &str) -> Result<PathBuf, ArchiveError> {
     Ok(dir.join(path))
 }
 
-/// The concrete reader stack the tar archive is read from.
-type ArchiveReader<'a> = CappedReader<GzDecoder<Cursor<&'a [u8]>>>;
+/// The concrete reader stack an archive is read from: the compressed source behind a gzip
+/// decoder behind the emitted-byte cap.
+type ArchiveReader<R> = CappedReader<GzDecoder<R>>;
 
-/// How one archive entry is classified before it is landed or skipped.
-enum EntryClass {
+/// How one archive entry is classified before it is landed or skipped. Public to the crate so
+/// the workspace importer can drive the same streaming walk over a GitHub tarball.
+pub(crate) enum EntryClass {
     Directory,
     File { size: u64, executable: bool },
     Symlink { target: String },
     Skipped(SkippedEntry),
 }
 
-struct ScanTotals {
-    entries: usize,
-    files: usize,
-    bytes: u64,
-    skipped: Vec<SkippedEntry>,
+/// What one walk over an archive found: entry count, landed files/bytes and the skipped report.
+pub(crate) struct ScanTotals {
+    pub(crate) entries: usize,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) skipped: Vec<SkippedEntry>,
 }
 
-/// Walk the entries of an archive, applying the shared rules and handing each landed entry to
-/// `visit`; skipped entries are recorded and malformed input fails the whole walk.
+/// Walk the entries of an archive read from `source` (the compressed gzip stream), applying the
+/// shared rules and handing each landed entry to `visit`; skipped entries are recorded and
+/// malformed input fails the whole walk.
+///
+/// `source` is consumed one entry at a time, so a caller streaming an HTTP body never buffers
+/// the archive. `compressed_len` is the compressed byte count when it is already known (the
+/// in-memory upload path); a streaming caller enforces the compressed cap as bytes arrive and
+/// passes `None`. `E` is the caller's error type: every [`ArchiveError`] converts into it.
 #[allow(clippy::too_many_lines)] // reason: one streaming pass with explicit per-entry classification.
-fn walk_scanned(
-    blob: &[u8],
-    mut visit: impl FnMut(&mut dyn Read, &str, &EntryClass) -> Result<(), ArchiveError>,
-) -> Result<ScanTotals, ArchiveError> {
-    if !crate::limits::compressed_fits(blob.len()) {
-        return Err(ArchiveError::TooLarge { size: blob.len() });
+pub(crate) fn walk_scanned<R: Read, E: From<ArchiveError>>(
+    source: R,
+    compressed_len: Option<usize>,
+    mut visit: impl FnMut(&mut dyn Read, &str, &EntryClass) -> Result<(), E>,
+) -> Result<ScanTotals, E> {
+    if let Some(size) = compressed_len
+        && !crate::limits::compressed_fits(size)
+    {
+        return Err(ArchiveError::TooLarge { size }.into());
     }
-    let decoder = GzDecoder::new(Cursor::new(blob));
+    let decoder = GzDecoder::new(source);
     let capped = CappedReader::new(decoder, MAX_UNCOMPRESSED_BYTES);
     let mut archive = tar::Archive::new(capped);
     let entries = archive
@@ -438,13 +450,14 @@ fn walk_scanned(
         if !crate::limits::entries_fit(totals.entries) {
             return Err(ArchiveError::invalid(format!(
                 "source archive carries more than {MAX_ENTRIES} entries"
-            )));
+            ))
+            .into());
         }
         let path = entry_path(&mut entry)?;
         if !seen.insert(path.clone()) {
-            return Err(ArchiveError::invalid(format!(
-                "source archive repeats path {path:?}"
-            )));
+            return Err(
+                ArchiveError::invalid(format!("source archive repeats path {path:?}")).into(),
+            );
         }
         let class = classify_entry(&mut entry, &path)?;
         match &class {
@@ -467,8 +480,8 @@ fn walk_scanned(
     Ok(totals)
 }
 
-fn classify_entry(
-    entry: &mut tar::Entry<'_, ArchiveReader<'_>>,
+fn classify_entry<R: Read>(
+    entry: &mut tar::Entry<'_, ArchiveReader<R>>,
     path: &str,
 ) -> Result<EntryClass, ArchiveError> {
     let kind = entry.header().entry_type();
@@ -535,7 +548,9 @@ fn classify_entry(
 }
 
 /// The validated, `/`-trimmed path of one entry.
-fn entry_path(entry: &mut tar::Entry<'_, ArchiveReader<'_>>) -> Result<String, ArchiveError> {
+fn entry_path<R: Read>(
+    entry: &mut tar::Entry<'_, ArchiveReader<R>>,
+) -> Result<String, ArchiveError> {
     let path = entry
         .path()
         .map_err(|err| ArchiveError::invalid(format!("corrupt entry path: {err}")))?;
