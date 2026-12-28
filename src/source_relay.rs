@@ -315,12 +315,11 @@ pub async fn forward(
     let addr: SocketAddr = worker_addr
         .parse()
         .map_err(|_| unavailable("its worker address is malformed".to_owned()))?;
-    let client = match CLIENT.get() {
-        Some(client) => client,
-        None => {
-            let built = client().map_err(|error| unavailable(error.to_string()))?;
-            CLIENT.get_or_init(|| built)
-        }
+    let client = if let Some(client) = CLIENT.get() {
+        client
+    } else {
+        let built = client().map_err(|error| unavailable(error.to_string()))?;
+        CLIENT.get_or_init(|| built)
     };
     let url = format!("http://{addr}/relay/{id}");
     let request = if *method == Method::HEAD {

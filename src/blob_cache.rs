@@ -219,8 +219,8 @@ impl BlobCache {
         }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(data)?;
-        let encoded = encoder.finish()?;
-        let need = disk_usage(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+        let packed = encoder.finish()?;
+        let need = disk_usage(u64::try_from(packed.len()).unwrap_or(u64::MAX));
         // Make room before the temporary file exists, so the disk never holds more than the limit
         // plus one entry.
         if !self.make_room(&mut self.state(), need, since) {
@@ -231,7 +231,7 @@ impl BlobCache {
             self.temp_seq.fetch_add(1, Ordering::Relaxed)
         ));
         let path = self.path(&key);
-        let written = std::fs::write(&temp, &encoded).and_then(|()| {
+        let written = std::fs::write(&temp, &packed).and_then(|()| {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }

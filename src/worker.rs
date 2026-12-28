@@ -2544,10 +2544,17 @@ mod tests {
             "http://github.com/o/r.git",
         ] {
             let claim = claim_with(&json!({"kind": "git", "url": url}));
-            let input = prepare_input(&pool, None, Some(&app), &["o/*".to_owned()], &claim)
-                .await
-                .expect("passes through")
-                .input;
+            let input = prepare_input(
+                &pool,
+                None,
+                Some(&app),
+                &["o/*".to_owned()],
+                &Transfer::default(),
+                &claim,
+            )
+            .await
+            .expect("passes through")
+            .input;
             assert_eq!(input["source"]["kind"], "git");
             assert_eq!(input["source"]["url"], url);
             assert!(
@@ -2566,7 +2573,16 @@ mod tests {
         let claim = claim_with(&json!({"kind": "git", "url": "https://github.com/o/r.git"}));
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let Err(error) = prepare_input(&pool, None, None, &["o/*".to_owned()], &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            None,
+            &["o/*".to_owned()],
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("a github source without a tenant App is refused");
         };
         assert_eq!(error.code, "github_app_not_installed", "{error:?}");
@@ -2587,7 +2603,16 @@ mod tests {
         };
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let Err(error) = prepare_input(&pool, None, None, &["o/*".to_owned()], &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            None,
+            &["o/*".to_owned()],
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("an unallowlisted named source is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed", "{error:?}");
@@ -2603,7 +2628,16 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["allowed/*".to_owned()];
-        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            Some(&app),
+            &allowed,
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");
