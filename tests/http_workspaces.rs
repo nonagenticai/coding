@@ -960,7 +960,7 @@ async fn workspace_writes_replay_on_idempotency_key() {
 
 /// A client that disconnects while a keyed mutation is still running must not leave the
 /// Idempotency-Key claimed: the heartbeat stops and the claim is released, so a retry with the
-/// same key runs instead of answering 409 idempotency_in_flight forever.
+/// same key runs instead of answering `409 idempotency_in_flight` forever.
 #[tokio::test]
 async fn disconnected_keyed_request_releases_its_claim() {
     let db = TestDb::new().await;
