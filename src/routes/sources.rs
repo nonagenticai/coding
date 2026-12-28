@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -187,6 +187,7 @@ pub async fn create_source(
 pub async fn source_blob(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
     let token = headers
@@ -206,7 +207,12 @@ pub async fn source_blob(
             );
             response
         }
-        Ok(None) => AppError::NotFound(format!("source {id}")).into_response(),
+        // Not stored: a worker may be holding it for its own job.
+        Ok(None) => match crate::source_relay::forward(&state.pool, &id, token, &method).await {
+            Ok(Some(response)) => response,
+            Ok(None) => AppError::NotFound(format!("source {id}")).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(error) => error.into_response(),
     }
 }
