@@ -193,6 +193,7 @@ async fn sbom_outcome(
         dir,
         target_dir,
         env: env.as_slice(),
+        no_cache: false,
     };
     let outcome = match run_child(Mode::Report, tools.syft, &args, &ctx, deadline, cancel).await {
         Ok(outcome) => outcome,
@@ -325,6 +326,7 @@ async fn sbom_vulns_outcome(
         dir,
         target_dir,
         env: syft_env.as_slice(),
+        no_cache: false,
     };
     let syft = match run_child(
         Mode::Report,
@@ -424,6 +426,7 @@ async fn sbom_vulns_outcome(
         dir,
         target_dir,
         env: grype_env.as_slice(),
+        no_cache: false,
     };
     let outcome = match run_child(
         Mode::Report,
@@ -677,6 +680,7 @@ async fn trivy_image_findings(
         dir,
         target_dir: dir,
         env: env.as_slice(),
+        no_cache: false,
     };
     let outcome = match run_child(Mode::Report, tools.trivy, &args, &ctx, deadline, cancel).await {
         Ok(outcome) => outcome,

@@ -787,10 +787,24 @@ async fn a_log_read_failure_after_success_is_infrastructure_not_a_runner_failure
 async fn failed_reports_the_reason_and_the_log_tail() {
     let stub = stub(StubInner {
         pod: Some(json!({
+            "metadata": { "uid": "pod-uid-1" },
+            "spec": { "nodeName": "worker3" },
             "status": {
                 "phase": "Failed",
                 "containerStatuses": [{
-                    "state": { "terminated": { "reason": "Error", "exitCode": 101 } }
+                    "name": "runner",
+                    "state": { "terminated": {
+                        "reason": "Error",
+                        "exitCode": 101,
+                        "startedAt": "2026-12-28T10:00:00Z",
+                        "finishedAt": "2026-12-28T10:01:00Z"
+                    } }
+                }],
+                "conditions": [{
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "ContainersNotReady",
+                    "message": "containers with unready status: [runner]"
                 }]
             }
         })),
@@ -805,12 +819,146 @@ async fn failed_reports_the_reason_and_the_log_tail() {
     assert_eq!(error.code, "runner_failed");
     assert!(!error.retryable, "a runner failure is not retryable");
     assert_eq!(error.message, "Error (exit 101)");
-    assert_eq!(error.details, Some(Value::String("boom\n".to_owned())));
+    let details = error.details.expect("failed pod details");
+    assert_eq!(details["log_tail"], "boom\n");
+    assert_eq!(details["log_truncated"], false);
+    let status = &details["pod_status"];
+    assert_eq!(status["reason"], "Error (exit 101)");
+    assert_eq!(status["exit_code"], 101);
+    assert_eq!(status["terminated_reason"], "Error");
+    assert_eq!(status["started_at"], "2026-12-28T10:00:00Z");
+    assert_eq!(status["finished_at"], "2026-12-28T10:01:00Z");
+    assert_eq!(status["container"], "runner");
+    assert_eq!(status["node_name"], "worker3");
+    assert_eq!(status["pod_uid"], "pod-uid-1");
+    assert_eq!(status["conditions"][0]["type"], "Ready");
+    assert_eq!(status["conditions"][0]["status"], "False");
     assert_eq!(
         stub.inner.lock().expect("stub lock").deletes,
         vec!["coding-run-job-1".to_owned()],
         "the pod is deleted before returning"
     );
+}
+
+/// The kata shim dying (`Error (exit 255)`, `Dead agent`), a SIGKILL (137) or a SIGTERM (143)
+/// says nothing about the code: the failure is retryable infrastructure, not terminal
+/// `runner_failed`, and the last pod status is persisted with the log tail.
+#[tokio::test]
+async fn infrastructure_pod_failures_are_retryable_and_persist_the_pod_status() {
+    for (name, pod, log) in [
+        (
+            "kata exit 255",
+            json!({
+                "metadata": { "uid": "uid-255" },
+                "spec": { "nodeName": "mf1" },
+                "status": {
+                    "phase": "Failed",
+                    "containerStatuses": [{
+                        "state": { "terminated": {
+                            "reason": "Error", "exitCode": 255,
+                            "startedAt": "2026-12-28T21:47:00Z",
+                            "finishedAt": "2026-12-28T21:47:29Z"
+                        } }
+                    }]
+                }
+            }),
+            "cargo build ...\n",
+        ),
+        (
+            "killed 137",
+            json!({
+                "status": {
+                    "phase": "Failed",
+                    "containerStatuses": [{
+                        "state": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
+                    }]
+                }
+            }),
+            "",
+        ),
+        (
+            "terminated 143",
+            json!({
+                "status": {
+                    "phase": "Failed",
+                    "containerStatuses": [{
+                        "state": { "terminated": { "reason": "Error", "exitCode": 143 } }
+                    }]
+                }
+            }),
+            "",
+        ),
+        (
+            "kata dead agent message",
+            json!({
+                "status": {
+                    "phase": "Failed",
+                    "reason": "Error",
+                    "message": "failed to ping agent: DeadlineExceeded: context deadline exceeded; Dead agent",
+                    "containerStatuses": [{
+                        "state": { "terminated": { "reason": "Error", "exitCode": 255 } }
+                    }]
+                }
+            }),
+            "",
+        ),
+    ] {
+        let stub = stub(StubInner {
+            pod: Some(pod),
+            log: log.to_owned(),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&stub).await;
+        let error = run_job(&sandbox, claim("job-1", JobKind::Build, 30))
+            .await
+            .expect_err("a failed pod is a failed job");
+        assert_eq!(error.code, "runner_infrastructure", "{name}");
+        assert!(error.retryable, "{name}: infrastructure is retryable");
+        let details = error.details.expect("details");
+        assert!(
+            details["pod_status"]["exit_code"].is_number(),
+            "{name}: the terminated exit code is persisted: {details}"
+        );
+        assert_eq!(details["log_tail"], log, "{name}");
+    }
+}
+
+/// A dead-agent message in the pod status alone (without an exit code) is infrastructure too.
+#[tokio::test]
+async fn a_dead_agent_status_without_an_exit_code_is_retryable_infrastructure() {
+    let stub = stub(StubInner {
+        pod: Some(json!({
+            "status": {
+                "phase": "Failed",
+                "message": "failed to ping agent: DeadlineExceeded: Dead agent"
+            }
+        })),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let error = run_job(&sandbox, claim("job-1", JobKind::Build, 30))
+        .await
+        .expect_err("a failed pod is a failed job");
+    assert_eq!(error.code, "runner_infrastructure");
+    assert!(error.retryable);
+}
+
+/// The full-log read has no `tailLines` limit and still honours an explicit byte cap.
+#[tokio::test]
+async fn the_full_log_read_keeps_the_tail_and_marks_truncation() {
+    let cap = LOG_TRUNCATION_MARKER.len() + 32;
+    let stub = stub(StubInner {
+        log: format!("{}tail\n", "x".repeat(cap * 2)),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let log = sandbox
+        .logs_all_capped_in("coding-runs", "coding-run-job-1", cap)
+        .await
+        .expect("full log");
+    assert!(log.len() <= cap, "cap enforced: {}", log.len());
+    assert!(log.starts_with(LOG_TRUNCATION_MARKER));
+    assert!(log.ends_with("tail\n"));
 }
 
 /// Every upload source of a multi-source job is prepared with its own fetch URL, capability

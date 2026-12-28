@@ -25,8 +25,8 @@ use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
     CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
-    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES, ReportArtifact,
-    RunnerResult, SourceInfo, Status,
+    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES,
+    MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult, SourceInfo, Status, failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -121,6 +121,11 @@ pub(crate) struct Outcome {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) tail: String,
+    /// The tail hit its byte cap and dropped earlier output.
+    pub(crate) tail_truncated: bool,
+    /// The first error lines from the start of the stream, captured even when the tail dropped
+    /// the beginning of the output.
+    pub(crate) first_error: Option<String>,
     /// The report capture hit its byte cap; the parsed findings are a prefix of the real set.
     pub(crate) truncated: bool,
     /// The bounded stdout capture hit its cap.
@@ -402,6 +407,7 @@ async fn run_test_discovery(
                     dir: &plan_dir,
                     target_dir: &target_dir,
                     env: env.as_slice(),
+                    no_cache: false,
                 },
                 deadline,
                 cancel,
@@ -432,7 +438,11 @@ async fn run_test_discovery(
                         exit_code: code,
                         duration_ms,
                         output_tail: if step_failed {
-                            Some(outcome.tail.clone()).filter(|tail| !tail.is_empty())
+                            failed_output_tail(
+                                &outcome.tail,
+                                outcome.tail_truncated,
+                                outcome.first_error.as_deref(),
+                            )
                         } else {
                             None
                         },
@@ -1196,6 +1206,9 @@ pub async fn run_in_with(
     let mut private_redis_url: Option<String> = None;
     let mut coverage_reports: Vec<(Option<String>, crate::runner::coverage::CoverageReport)> =
         Vec::new();
+    // Set when the compilation cache failed once: later steps run without `RUSTC_WRAPPER` so a
+    // broken cache can never turn the rest of the plan into failures about the code.
+    let mut cache_disabled = false;
     // One plan per source, in the order the job declared them. The throwaway Postgres and Redis
     // are the job's, not a source's: they start lazily at the first step anywhere that needs one
     // and every later step of every later source reuses them.
@@ -1319,6 +1332,8 @@ pub async fn run_in_with(
             }
             let mut attempt: u32 = 0;
             let mut duration_ms = 0u64;
+            // Whether this step already re-ran once without the compilation cache.
+            let mut cache_retry_used = false;
             'attempt: loop {
                 attempt += 1;
                 if step.needs_database && database.available() {
@@ -1592,6 +1607,7 @@ pub async fn run_in_with(
                         dir: &plan_dir,
                         target_dir: &target_dir,
                         env: env.as_slice(),
+                        no_cache: cache_disabled,
                     },
                     deadline,
                     cancel,
@@ -1614,6 +1630,42 @@ pub async fn run_in_with(
                     Stop::Exited(code) => {
                         let stdout_empty = outcome.stdout.trim().is_empty();
                         let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
+                        // A compilation-cache failure (sccache or cargo's cache) is
+                        // infrastructure, never a verdict about the code. sccache can be
+                        // bypassed: re-run the step once without the wrapper; a failure that
+                        // persists, or a cargo-cache failure, is an infrastructure result (the
+                        // client exits 3 and fails open, never "your code is wrong").
+                        let cache_failure = is_cache_failure(&outcome.tail)
+                            || outcome.first_error.as_deref().is_some_and(is_cache_failure);
+                        let wrapper_failure = is_sccache_failure(&outcome.tail)
+                            || outcome
+                                .first_error
+                                .as_deref()
+                                .is_some_and(is_sccache_failure);
+                        if failed && cache_failure {
+                            if wrapper_failure
+                                && !cache_disabled
+                                && sccache_available()
+                                && !cache_retry_used
+                            {
+                                cache_disabled = true;
+                                cache_retry_used = true;
+                                // Do not spend a service-restart attempt on the cache retry.
+                                attempt = attempt.saturating_sub(1);
+                                println!(
+                                    "== cache: the compilation cache failed during {label}; \
+                                     re-running without it"
+                                );
+                                continue 'attempt;
+                            }
+                            result.status = Status::Failed;
+                            result.summary = format!("the compilation cache failed during {label}");
+                            result.error = Some(format!(
+                                "the compilation cache failed during {label}: {}",
+                                crate::runner::security::first_line(&outcome.tail)
+                            ));
+                            return result;
+                        }
                         // A step that needed a database and failed while nothing was listening is an
                         // infrastructure failure, not a verdict about the repository. The probe
                         // decides, never the child's exit code: a test can fail for its own reasons
@@ -1855,7 +1907,11 @@ pub async fn run_in_with(
                             exit_code: code,
                             duration_ms,
                             output_tail: if failed {
-                                Some(outcome.tail.clone()).filter(|tail| !tail.is_empty())
+                                failed_output_tail(
+                                    &outcome.tail,
+                                    outcome.tail_truncated,
+                                    outcome.first_error.as_deref(),
+                                )
                             } else {
                                 None
                             },
@@ -3101,6 +3157,7 @@ async fn materialise(
                 dir,
                 target_dir,
                 env: git_env.as_slice(),
+                no_cache: false,
             };
             run_git(&["init", "-q"], &ctx, deadline, cancel).await?;
             run_git(&["remote", "add", "origin", url], &ctx, deadline, cancel).await?;
@@ -3335,6 +3392,9 @@ pub(crate) struct ChildCtx<'a> {
     pub(crate) target_dir: &'a Path,
     /// Extra environment for this child only (the GitHub App header, currently).
     pub(crate) env: &'a [(&'a str, &'a str)],
+    /// Drop `RUSTC_WRAPPER` for this child: the compilation cache is unavailable or already
+    /// failed, and a broken cache must never be reported as a verdict about the code.
+    pub(crate) no_cache: bool,
 }
 
 /// One fixed git command. A non-zero exit is a setup failure carrying the stderr tail.
@@ -3432,6 +3492,45 @@ fn cargo_jobs_from(raw: Option<&str>) -> String {
     raw.and_then(crate::sandbox::cargo_jobs_from_env)
         .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
         .to_string()
+}
+
+/// Lower-cased markers of an sccache wrapper failure. A retry without `RUSTC_WRAPPER` bypasses
+/// these.
+const SCCACHE_FAILURE_MARKERS: &[&str] = &[
+    "sccache: error",
+    "sccache: fatal",
+    "sccache server",
+    "failed to start sccache",
+    "failed to connect to sccache",
+    "connection to sccache",
+    "sccache: compile terminated",
+];
+/// Lower-cased markers of a cargo cache/registry failure (scratch disk, registry download).
+/// Infrastructure either way: the compile never got to judge the code.
+const CARGO_CACHE_FAILURE_MARKERS: &[&str] = &[
+    "error: failed to download from",
+    "error: failed to update the registry",
+    "failed to create directory `/tmp/cargo",
+    "failed to open `/tmp/cargo",
+    "failed to write `/tmp/cargo",
+    "no space left on device",
+];
+
+fn matches_any_marker(output: &str, markers: &[&str]) -> bool {
+    let lower = output.to_ascii_lowercase();
+    markers.iter().any(|marker| lower.contains(marker))
+}
+
+/// Whether the failure is specifically the sccache wrapper, which a retry without the wrapper can
+/// bypass.
+fn is_sccache_failure(output: &str) -> bool {
+    matches_any_marker(output, SCCACHE_FAILURE_MARKERS)
+}
+
+/// Whether a failed step's output names a compilation-cache failure (sccache or cargo cache).
+/// Such a failure is infrastructure, never a verdict about the code.
+pub(crate) fn is_cache_failure(output: &str) -> bool {
+    is_sccache_failure(output) || matches_any_marker(output, CARGO_CACHE_FAILURE_MARKERS)
 }
 
 /// Whether this image carries `sccache`. Answered once per process: a binary cannot appear
@@ -3538,7 +3637,8 @@ pub(crate) async fn run_child(
     // A cache that cannot work must never fail a check. The Pod environment carries
     // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
     // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
-    if !sccache_available() {
+    // A step retried after a cache failure drops it too (`ctx.no_cache`).
+    if ctx.no_cache || !sccache_available() {
         command.env_remove("RUSTC_WRAPPER");
     }
     // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
@@ -3562,14 +3662,24 @@ pub(crate) async fn run_child(
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = command.spawn()?;
             let buffer = OutputBuffer::new(MAX_CHECK_OUTPUT_BYTES);
-            let out = child
-                .stdout
-                .take()
-                .map(|stdout| tokio::spawn(pump(stdout, tokio::io::stdout(), buffer.clone())));
-            let err = child
-                .stderr
-                .take()
-                .map(|stderr| tokio::spawn(pump(stderr, tokio::io::stderr(), buffer.clone())));
+            let out_capture = FirstErrorCapture::new();
+            let err_capture = FirstErrorCapture::new();
+            let out = child.stdout.take().map(|stdout| {
+                tokio::spawn(pump(
+                    stdout,
+                    tokio::io::stdout(),
+                    buffer.clone(),
+                    out_capture.clone(),
+                ))
+            });
+            let err = child.stderr.take().map(|stderr| {
+                tokio::spawn(pump(
+                    stderr,
+                    tokio::io::stderr(),
+                    buffer.clone(),
+                    err_capture.clone(),
+                ))
+            });
             let stop = tokio::select! {
                 status = child.wait() => Stop::Exited(status?.code()),
                 () = tokio::time::sleep_until(deadline) => {
@@ -3592,11 +3702,14 @@ pub(crate) async fn run_child(
                     task.abort();
                 }
             }
+            let (tail, tail_truncated) = buffer.snapshot_info();
             Ok(Outcome {
                 stop,
                 stdout: String::new(),
                 stderr: String::new(),
-                tail: buffer.snapshot(),
+                tail,
+                tail_truncated,
+                first_error: combine_first_error(&err_capture, &out_capture),
                 truncated: false,
                 stdout_truncated: false,
                 stderr_truncated: false,
@@ -3607,18 +3720,25 @@ pub(crate) async fn run_child(
             let mut child = command.spawn()?;
             let buffer = OutputBuffer::new(MAX_CHECK_OUTPUT_BYTES);
             let captured = CaptureBuffer::new(REPORT_CAPTURE_CAP);
+            let out_capture = FirstErrorCapture::new();
+            let err_capture = FirstErrorCapture::new();
             let out = child.stdout.take().map(|stdout| {
                 tokio::spawn(pump_captured(
                     stdout,
                     tokio::io::stdout(),
                     buffer.clone(),
                     captured.clone(),
+                    out_capture.clone(),
                 ))
             });
-            let err = child
-                .stderr
-                .take()
-                .map(|stderr| tokio::spawn(pump(stderr, tokio::io::stderr(), buffer.clone())));
+            let err = child.stderr.take().map(|stderr| {
+                tokio::spawn(pump(
+                    stderr,
+                    tokio::io::stderr(),
+                    buffer.clone(),
+                    err_capture.clone(),
+                ))
+            });
             let stop = tokio::select! {
                 status = child.wait() => Stop::Exited(status?.code()),
                 () = tokio::time::sleep_until(deadline) => {
@@ -3638,11 +3758,14 @@ pub(crate) async fn run_child(
                 }
             }
             let (stdout, truncated) = captured.snapshot();
+            let (tail, tail_truncated) = buffer.snapshot_info();
             Ok(Outcome {
                 stop,
                 stdout,
                 stderr: String::new(),
-                tail: buffer.snapshot(),
+                tail,
+                tail_truncated,
+                first_error: combine_first_error(&err_capture, &out_capture),
                 truncated,
                 stdout_truncated: false,
                 stderr_truncated: false,
@@ -3658,6 +3781,8 @@ pub(crate) async fn run_child(
                         stdout: String::new(),
                         stderr: String::new(),
                         tail: String::new(),
+                        tail_truncated: false,
+                        first_error: None,
                         truncated: false,
                         stdout_truncated: false,
                         stderr_truncated: false,
@@ -3669,6 +3794,8 @@ pub(crate) async fn run_child(
                         stdout: String::new(),
                         stderr: String::new(),
                         tail: String::new(),
+                        tail_truncated: false,
+                        first_error: None,
                         truncated: false,
                         stdout_truncated: false,
                         stderr_truncated: false,
@@ -3680,6 +3807,8 @@ pub(crate) async fn run_child(
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 tail: String::new(),
+                tail_truncated: false,
+                first_error: None,
                 truncated: false,
                 stdout_truncated: false,
                 stderr_truncated: false,
@@ -3697,8 +3826,15 @@ pub(crate) async fn run_child(
             })?;
             let stderr = child.stderr.take();
             let errbuf = OutputBuffer::new(MAX_CHECK_OUTPUT_BYTES);
-            let err_task =
-                stderr.map(|stderr| tokio::spawn(pump(stderr, tokio::io::sink(), errbuf.clone())));
+            let err_capture = FirstErrorCapture::new();
+            let err_task = stderr.map(|stderr| {
+                tokio::spawn(pump(
+                    stderr,
+                    tokio::io::sink(),
+                    errbuf.clone(),
+                    err_capture.clone(),
+                ))
+            });
             let mut out: Vec<u8> = Vec::new();
             let mut truncated = false;
             let mut chunk = vec![0u8; 64 * 1024];
@@ -3737,11 +3873,16 @@ pub(crate) async fn run_child(
             {
                 task.abort();
             }
+            let (tail, tail_truncated) = errbuf.snapshot_info();
             Ok(Outcome {
                 stop,
                 stdout: String::from_utf8_lossy(&out).into_owned(),
                 stderr: String::new(),
-                tail: errbuf.snapshot(),
+                tail,
+                tail_truncated,
+                first_error: err_capture
+                    .captured_error()
+                    .or_else(|| err_capture.head_excerpt()),
                 truncated,
                 stdout_truncated: truncated,
                 stderr_truncated: false,
@@ -3788,6 +3929,8 @@ pub(crate) async fn run_child(
                 stdout,
                 stderr,
                 tail: String::new(),
+                tail_truncated: false,
+                first_error: None,
                 truncated: stdout_truncated || stderr_truncated,
                 stdout_truncated,
                 stderr_truncated,
@@ -3799,14 +3942,23 @@ pub(crate) async fn run_child(
 /// A bounded tail of a streamed child's output: the last `cap` bytes, across both streams.
 #[derive(Clone)]
 struct OutputBuffer {
-    inner: Arc<Mutex<VecDeque<u8>>>,
+    inner: Arc<Mutex<OutputBufferInner>>,
     cap: usize,
+}
+
+struct OutputBufferInner {
+    bytes: VecDeque<u8>,
+    /// Some byte was dropped because the cap was exceeded.
+    truncated: bool,
 }
 
 impl OutputBuffer {
     fn new(cap: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VecDeque::with_capacity(cap))),
+            inner: Arc::new(Mutex::new(OutputBufferInner {
+                bytes: VecDeque::with_capacity(cap),
+                truncated: false,
+            })),
             cap,
         }
     }
@@ -3815,22 +3967,142 @@ impl OutputBuffer {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        inner.extend(chunk.iter().copied());
-        while inner.len() > self.cap {
+        inner.bytes.extend(chunk.iter().copied());
+        while inner.bytes.len() > self.cap {
             // Dropping the oldest bytes may split a UTF-8 sequence at the front; the tail is
             // decoded lossily, so a replacement character there is expected and harmless.
-            let excess = inner.len() - self.cap;
-            inner.drain(..excess);
+            let excess = inner.bytes.len() - self.cap;
+            inner.bytes.drain(..excess);
+            inner.truncated = true;
         }
     }
 
-    fn snapshot(&self) -> String {
+    /// The bounded tail and whether earlier bytes were dropped.
+    fn snapshot_info(&self) -> (String, bool) {
         let Ok(inner) = self.inner.lock() else {
-            return String::new();
+            return (String::new(), false);
         };
-        let bytes: Vec<u8> = inner.iter().copied().collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        let bytes: Vec<u8> = inner.bytes.iter().copied().collect();
+        (
+            String::from_utf8_lossy(&bytes).into_owned(),
+            inner.truncated,
+        )
     }
+}
+
+/// Lower-cased markers that make a line an error line (rustc/cargo, nextest, pytest, ...).
+const ERROR_LINE_MARKERS: &[&str] = &[
+    "##[error]",
+    "error[",
+    "error:",
+    " error ",
+    "panicked at",
+    "traceback (most recent call last)",
+    "fatal:",
+    "failed:",
+    "assertion failed",
+];
+/// A single line longer than this is not scanned for error markers past its head.
+const MAX_ERROR_SCAN_LINE_BYTES: usize = 2048;
+
+/// Whether one output line looks like an error line.
+fn is_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ERROR_LINE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Captures the first error lines of one child stream as they arrive, bounded at
+/// [`MAX_FIRST_ERROR_BYTES`], so the beginning of a large log survives when the tail buffer
+/// drops it. The head is kept as a fallback when no error line matches.
+#[derive(Clone)]
+struct FirstErrorCapture {
+    inner: Arc<Mutex<FirstErrorInner>>,
+}
+
+struct FirstErrorInner {
+    pending: Vec<u8>,
+    head: Vec<u8>,
+    captured: Vec<u8>,
+    capturing: bool,
+    done: bool,
+}
+
+impl FirstErrorCapture {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FirstErrorInner {
+                pending: Vec::new(),
+                head: Vec::new(),
+                captured: Vec::new(),
+                capturing: false,
+                done: false,
+            })),
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        for &byte in chunk {
+            if inner.head.len() < MAX_FIRST_ERROR_BYTES {
+                inner.head.push(byte);
+            }
+            if inner.done {
+                continue;
+            }
+            if byte == b'\n' {
+                let line = String::from_utf8_lossy(&inner.pending).into_owned();
+                inner.pending.clear();
+                if !inner.capturing && is_error_line(&line) {
+                    inner.capturing = true;
+                }
+                if inner.capturing {
+                    inner.captured.extend_from_slice(line.as_bytes());
+                    inner.captured.push(b'\n');
+                    if inner.captured.len() >= MAX_FIRST_ERROR_BYTES {
+                        inner.captured.truncate(MAX_FIRST_ERROR_BYTES);
+                        inner.done = true;
+                    }
+                }
+            } else if inner.pending.len() < MAX_ERROR_SCAN_LINE_BYTES {
+                inner.pending.push(byte);
+            }
+        }
+    }
+
+    /// The first error lines captured from the stream, if an error line matched.
+    fn captured_error(&self) -> Option<String> {
+        let Ok(inner) = self.inner.lock() else {
+            return None;
+        };
+        if inner.captured.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&inner.captured).into_owned())
+    }
+
+    /// The first bytes of the stream, used when no error line matched.
+    fn head_excerpt(&self) -> Option<String> {
+        let Ok(inner) = self.inner.lock() else {
+            return None;
+        };
+        if inner.head.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&inner.head).into_owned())
+    }
+}
+
+/// Prefer the stderr first error, then stdout's, then the stderr head, then stdout's.
+fn combine_first_error(stderr: &FirstErrorCapture, stdout: &FirstErrorCapture) -> Option<String> {
+    stderr
+        .captured_error()
+        .or_else(|| stdout.captured_error())
+        .or_else(|| stderr.head_excerpt())
+        .or_else(|| stdout.head_excerpt())
 }
 
 /// A bounded capture of one child stream: keeps the first `cap` bytes and drains the rest.
@@ -3930,12 +4202,14 @@ impl CaptureBuffer {
     }
 }
 
-/// Copy stdout to `sink`, the shared tail buffer and the bounded head capture.
+/// Copy stdout to `sink`, the shared tail buffer, the bounded head capture and the first-error
+/// capture.
 async fn pump_captured<R, W>(
     mut reader: R,
     mut sink: W,
     buffer: OutputBuffer,
     captured: CaptureBuffer,
+    first_error: FirstErrorCapture,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -3949,14 +4223,20 @@ async fn pump_captured<R, W>(
                 let _ = sink.flush().await;
                 buffer.push(&chunk[..read]);
                 captured.push(&chunk[..read]);
+                first_error.push(&chunk[..read]);
             }
         }
     }
 }
 
-/// Copy one child stream to `sink` and to the shared tail buffer until the pipe closes.
-async fn pump<R, W>(mut reader: R, mut sink: W, buffer: OutputBuffer)
-where
+/// Copy one child stream to `sink`, the shared tail buffer and the first-error capture until
+/// the pipe closes.
+async fn pump<R, W>(
+    mut reader: R,
+    mut sink: W,
+    buffer: OutputBuffer,
+    first_error: FirstErrorCapture,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -3968,6 +4248,7 @@ where
                 let _ = sink.write_all(&chunk[..read]).await;
                 let _ = sink.flush().await;
                 buffer.push(&chunk[..read]);
+                first_error.push(&chunk[..read]);
             }
         }
     }
@@ -3984,6 +4265,7 @@ mod tests {
     use super::*;
     use crate::runner::result::{
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
+        OUTPUT_TRUNCATED_MARKER,
     };
 
     #[test]
@@ -4014,6 +4296,104 @@ mod tests {
             CheckStatus::Passed,
             "a non-test step with no test report keeps its exit-code verdict"
         );
+    }
+
+    #[test]
+    fn compilation_cache_failures_are_classified_as_infrastructure() {
+        for output in [
+            "sccache: error: Server sent an error: connection refused\n",
+            "sccache: error: failed to connect to the sccache server\n",
+            "sccache: Compile terminated by signal 9\n",
+            "error: failed to download from `https://index.crates.io/...`\n",
+            "error: failed to update the registry\n",
+            "error: No space left on device (os error 28)\n",
+        ] {
+            assert!(
+                is_cache_failure(output),
+                "{output:?} must be a cache failure"
+            );
+        }
+        assert!(
+            is_sccache_failure("sccache: error: Server sent an error\n"),
+            "the sccache wrapper failure is retryable without the wrapper"
+        );
+        assert!(
+            !is_sccache_failure("error: failed to download from `https://index.crates.io/`\n"),
+            "a cargo registry failure is not an sccache wrapper failure"
+        );
+        // A real compile error is never a cache failure.
+        for output in [
+            "error[E0425]: cannot find value `x` in this scope\n",
+            "error: could not compile `sample` (lib) due to 1 previous error\n",
+            "test result: FAILED. 1 passed; 1 failed\n",
+        ] {
+            assert!(
+                !is_cache_failure(output),
+                "{output:?} is a verdict about the code, not a cache failure"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_error_is_captured_when_the_tail_drops_the_beginning() {
+        let tail = OutputBuffer::new(64);
+        let capture = FirstErrorCapture::new();
+        let chunks: [&[u8]; 4] = [
+            b"Compiling many crates\n",
+            b"error[E0433]: failed to resolve: use of undeclared crate `foo`\n",
+            b"  --> src/lib.rs:3:5\n",
+            b"this line is long enough to push the earlier bytes out of the tail buffer\n",
+        ];
+        for chunk in chunks {
+            tail.push(chunk);
+            capture.push(chunk);
+        }
+        let (tail_text, truncated) = tail.snapshot_info();
+        assert!(truncated, "the 64-byte tail dropped earlier output");
+        assert!(
+            !tail_text.contains("error[E0433]"),
+            "the tail lost the first error"
+        );
+        let first = capture
+            .captured_error()
+            .expect("the first error line was captured");
+        assert!(
+            first.contains("error[E0433]: failed to resolve"),
+            "first error: {first}"
+        );
+        assert!(first.contains("src/lib.rs:3:5"), "context follows: {first}");
+        let combined = failed_output_tail(&tail_text, truncated, Some(first.as_str()))
+            .expect("a truncated failed tail is built");
+        assert!(combined.len() <= MAX_CHECK_OUTPUT_BYTES, "bounded");
+        assert!(combined.starts_with(OUTPUT_TRUNCATED_MARKER));
+        assert!(
+            combined.contains("error[E0433]: failed to resolve"),
+            "{combined}"
+        );
+        assert!(combined.ends_with(&tail_text), "the tail is kept");
+    }
+
+    #[test]
+    fn a_truncated_tail_without_an_error_line_falls_back_to_the_head() {
+        let capture = FirstErrorCapture::new();
+        capture.push(b"first line\nsecond line\n");
+        assert!(capture.captured_error().is_none());
+        let head = capture.head_excerpt().expect("head fallback");
+        assert!(head.contains("first line"));
+        let combined = failed_output_tail("last line\n", true, Some(head.as_str()))
+            .expect("truncated output is marked");
+        assert!(combined.starts_with(OUTPUT_TRUNCATED_MARKER));
+        assert!(combined.contains("first line"));
+        assert!(combined.ends_with("last line\n"));
+    }
+
+    #[test]
+    fn an_untruncated_failed_tail_is_returned_unchanged() {
+        assert_eq!(
+            failed_output_tail("boom\n", false, Some("error: boom\n")),
+            Some("boom\n".to_owned())
+        );
+        assert_eq!(failed_output_tail("", false, None), None);
     }
 
     #[test]
