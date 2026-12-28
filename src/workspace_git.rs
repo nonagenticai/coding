@@ -1503,7 +1503,6 @@ where
             }
             let root_ref = root.as_deref().unwrap_or_default();
             match class {
-                source_archive::EntryClass::Directory => Ok(()),
                 source_archive::EntryClass::File { size, executable } => {
                     let Some(rest) = path.strip_prefix(root_ref) else {
                         return Err(archive_invalid(
@@ -1561,8 +1560,11 @@ where
                     Ok(())
                 }
                 // `walk_scanned` records skipped entries in its totals rather than handing them
-                // to the visitor; they are reported from `summary.skipped` below.
-                source_archive::EntryClass::Skipped(_) => Ok(()),
+                // to the visitor; they are reported from `summary.skipped` below. Directories
+                // were already returned above and carry no payload.
+                source_archive::EntryClass::Directory | source_archive::EntryClass::Skipped(_) => {
+                    Ok(())
+                }
             }
         },
     )
