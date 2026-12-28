@@ -91,6 +91,8 @@ struct SearchBody {
     context_lines: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_results: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -449,6 +451,7 @@ fn build_search(values: &Map<String, Value>) -> Result<ActionRequest, ActionErro
         exclude: build::string_list(values, "exclude"),
         context_lines: usize_field(values, "context_lines")?,
         max_results: usize_field(values, "max_results")?,
+        cursor: build::string(values, "cursor"),
     };
     finish(WorkspaceAction::Search, &request)
 }
@@ -944,7 +947,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             WorkspaceAction::Search,
             "Search workspace",
-            "Searches a workspace's text files for a literal or regular expression.",
+            "Searches all of a workspace's text files for a literal or regular expression. When complete is false, pass next_cursor as cursor to continue.",
             vec![
                 id(),
                 FieldDescriptor::string(
@@ -982,6 +985,11 @@ pub fn entries() -> Vec<ActionEntry> {
                     "Maximum hits to return (1..=500).",
                     1,
                     500,
+                ),
+                FieldDescriptor::string(
+                    "cursor",
+                    "Cursor",
+                    "next_cursor of an incomplete result, to continue the same search.",
                 ),
             ],
             build_search,

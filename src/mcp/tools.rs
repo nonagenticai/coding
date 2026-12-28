@@ -406,7 +406,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "grep",
-            "description": "Search workspace text files for a literal or regular expression.",
+            "description": "Search all workspace text files for a literal or regular expression. The result covers every file only when complete is true. Otherwise incomplete_reason says why it stopped: repeat the same call with cursor set to next_cursor to continue, or narrow path_prefix or include.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -418,7 +418,8 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
                     "context_lines": {"type": "integer"},
-                    "max_results": {"type": "integer"}
+                    "max_results": {"type": "integer"},
+                    "cursor": {"type": "string"}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -2344,6 +2345,7 @@ async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterE
             "exclude",
             "context_lines",
             "max_results",
+            "cursor",
         ],
     )?;
     let id = resolve_workspace_id(ctx, map).await?;
@@ -2362,6 +2364,7 @@ async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterE
     for key in ["context_lines", "max_results"] {
         insert_opt(&mut body, key, opt_u64(map, key)?.map(Value::from));
     }
+    insert_str(&mut body, "cursor", opt_str(map, "cursor")?);
     ctx.http
         .post("/api/workspaces/search", &Value::Object(body), None)
         .await

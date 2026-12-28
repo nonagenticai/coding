@@ -270,6 +270,12 @@ fn is_dependency_file(name: &str) -> bool {
     )
 }
 
+/// Whether the dependency inventory may read the file at `path`.
+#[must_use]
+pub fn may_read_dependency_file(path: &str) -> bool {
+    is_dependency_file(&path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase())
+}
+
 fn collect_manifests(tree: &Tree) -> (Vec<ManifestFile>, Vec<String>) {
     let mut manifests = Vec::new();
     let mut degraded = Vec::new();

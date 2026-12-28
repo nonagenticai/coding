@@ -5,6 +5,8 @@
 //! and reads no database. Parse failures and unsupported languages are returned as typed
 //! non-valid reports, never as passes.
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -17,13 +19,16 @@ use utoipa_axum::routes;
 use crate::AppState;
 use crate::error::AppError;
 use crate::intelligence::analysis_ext::{self, DocsFormat};
+use crate::intelligence::claim_references;
 use crate::intelligence::rules::{self, RuleSpec};
+use crate::intelligence::snippet_binding;
 use crate::intelligence::stats;
 use crate::intelligence::validation::{self, SnippetItem, SnippetMode};
 use crate::intelligence::{Scope, build_graph};
 use crate::tenant::{TenantHeader, TenantId};
-use crate::workspace::validate_path;
-use crate::workspace_store;
+use crate::workspace::{Tree, validate_path};
+use crate::workspace_store::FileMeta;
+use crate::workspace_view::{self, NotText};
 
 /// Parse a JSON body, turning rejection details into the service's error envelope.
 fn parse_body<T: serde::de::DeserializeOwned>(
@@ -53,16 +58,68 @@ fn ws_error(error: &crate::workspace::WorkspaceError) -> AppError {
     AppError::coded(error.status(), error.code(), error.to_string())
 }
 
-async fn load_tree(
+/// The workspace tree with only the contents `plan` names; every other path is listed but
+/// unread. Each handler plans exactly what its check opens.
+async fn load_planned<P>(
     state: &AppState,
     tenant: &TenantId,
     id: &str,
-) -> Result<crate::workspace::Tree, AppError> {
-    let (_meta, tree) = workspace_store::load_snapshot(&state.pool, tenant.as_str(), id).await?;
-    Ok(tree)
+    plan: P,
+) -> Result<Tree, AppError>
+where
+    P: Fn(&[FileMeta], &NotText) -> BTreeSet<String> + Send + Sync,
+{
+    let view = workspace_view::load_view(&state.pool, tenant.as_str(), id, plan).await?;
+    Ok(view.tree)
 }
 
-fn require_file(tree: &crate::workspace::Tree, id: &str, path: &str) -> Result<(), AppError> {
+/// The workspace tree with the contents `scope` selects.
+async fn load_scope(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+    scope: &Scope,
+) -> Result<Tree, AppError> {
+    let view =
+        workspace_view::load_scoped(&state.pool, tenant.as_str(), id, scope, |_| false).await?;
+    Ok(view.tree)
+}
+
+/// The workspace tree for snippet checks. Only Python binding and the `file` mode comparison
+/// open workspace files: the default scope (reference index, call sites), Python modules and
+/// dependency declarations, and the target files. Any other snippet needs the path list alone.
+async fn load_for_snippets(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+    items: &[SnippetItem],
+) -> Result<Tree, AppError> {
+    let opens_files = items.iter().any(|item| {
+        item.mode == Some(SnippetMode::File)
+            || item
+                .language
+                .as_deref()
+                .is_none_or(validation::is_python_snippet)
+    });
+    if !opens_files {
+        return load_planned(state, tenant, id, |_, _| BTreeSet::new()).await;
+    }
+    let targets: BTreeSet<&str> = items
+        .iter()
+        .filter_map(|item| item.path.as_deref())
+        .collect();
+    let view = workspace_view::load_scoped(
+        &state.pool,
+        tenant.as_str(),
+        id,
+        &Scope::default(),
+        |path| targets.contains(path) || snippet_binding::may_read_for_python_imports(path),
+    )
+    .await?;
+    Ok(view.tree)
+}
+
+fn require_file(tree: &Tree, id: &str, path: &str) -> Result<(), AppError> {
     validate_path(path).map_err(|error| ws_error(&error))?;
     if !tree.contains_key(path) {
         return Err(AppError::coded(
@@ -383,7 +440,10 @@ pub async fn validation_syntax(
     payload: Result<Json<SyntaxRequest>, JsonRejection>,
 ) -> Result<Json<validation::SyntaxReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let tree = load_planned(&state, &tenant, &req.id, |_, _| {
+        BTreeSet::from([req.path.clone()])
+    })
+    .await?;
     require_file(&tree, &req.id, &req.path)?;
     Ok(Json(validation::validate_workspace_path(
         &tree,
@@ -431,21 +491,30 @@ pub async fn validation_snippet(
                 AppError::coded(StatusCode::BAD_REQUEST, "invalid_request", message)
             })?;
     check_snippet_cap(req.code.len())?;
+    let item = SnippetItem {
+        name: None,
+        language: Some(language),
+        code: req.code,
+        path: req.path,
+        mode: Some(mode),
+    };
     let tree = match &req.id {
-        Some(id) => Some(load_tree(&state, &tenant, id).await?),
+        Some(id) => {
+            Some(load_for_snippets(&state, &tenant, id, std::slice::from_ref(&item)).await?)
+        }
         None => None,
     };
     if mode == SnippetMode::File
         && let (Some(id), Some(path), Some(tree)) =
-            (req.id.as_deref(), req.path.as_deref(), tree.as_ref())
+            (req.id.as_deref(), item.path.as_deref(), tree.as_ref())
     {
         require_file(tree, id, path)?;
     }
     Ok(Json(validation::validate_snippet_with_mode(
-        &language,
-        &req.code,
+        item.language.as_deref().unwrap_or_default(),
+        &item.code,
         tree.as_ref(),
-        req.path.as_deref(),
+        item.path.as_deref(),
         mode,
     )))
 }
@@ -522,7 +591,7 @@ pub async fn validation_snippets(
         });
     }
     let tree = match &id {
-        Some(id) => Some(load_tree(&state, &tenant, id).await?),
+        Some(id) => Some(load_for_snippets(&state, &tenant, id, &items).await?),
         None => None,
     };
     let report = validation::validate_snippets_with_tree(&items, tree.as_ref())
@@ -553,7 +622,12 @@ pub async fn validation_file_reference(
     payload: Result<Json<FileReferenceRequest>, JsonRejection>,
 ) -> Result<Json<validation::FileReferenceReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let tree = load_planned(&state, &tenant, &req.id, |_, _| {
+        claim_references::file_reference_read(&req.file_path, req.line)
+            .into_iter()
+            .collect()
+    })
+    .await?;
     let report =
         validation::validate_file_reference(&tree, &req.file_path, req.line, req.allow_dir)
             .map_err(|message| AppError::coded(StatusCode::BAD_REQUEST, "path_invalid", message))?;
@@ -583,7 +657,10 @@ pub async fn validation_function_reference(
     payload: Result<Json<FunctionReferenceRequest>, JsonRejection>,
 ) -> Result<Json<validation::FunctionReferenceReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let tree = load_planned(&state, &tenant, &req.id, |files, _| {
+        claim_references::reference_reads(files)
+    })
+    .await?;
     let report = validation::validate_function_reference(
         &tree,
         &req.function_name,
@@ -616,7 +693,10 @@ pub async fn validation_class_reference(
     payload: Result<Json<ClassReferenceRequest>, JsonRejection>,
 ) -> Result<Json<validation::ClassReferenceReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let tree = load_planned(&state, &tenant, &req.id, |files, _| {
+        claim_references::reference_reads(files)
+    })
+    .await?;
     let report =
         validation::validate_class_reference(&tree, &req.class_name, req.file_path.as_deref())
             .map_err(AppError::BadRequest)?;
@@ -739,7 +819,16 @@ pub async fn validation_code(
 ) -> Result<Json<validation::CodeValidationReport>, AppError> {
     let req = parse_body(payload)?;
     validate_path(&req.file_path).map_err(|error| ws_error(&error))?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let python = req
+        .file_path
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| snippet_binding::is_python_language(extension));
+    let tree = load_planned(&state, &tenant, &req.id, |files, _| {
+        workspace_view::paths_where(files, |path| {
+            path == req.file_path || (python && snippet_binding::may_read_for_python_imports(path))
+        })
+    })
+    .await?;
     if !tree.contains_key(&req.file_path) {
         return Err(AppError::coded(
             StatusCode::NOT_FOUND,
@@ -788,16 +877,23 @@ pub async fn validation_references(
     payload: Result<Json<ReferencesRequest>, JsonRejection>,
 ) -> Result<Json<validation::ReferenceReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
-    if let Some(path) = &req.path {
-        require_file(&tree, &req.id, path)?;
-    }
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = match &req.path {
+        Some(path) => {
+            let tree = load_planned(&state, &tenant, &req.id, |_, _| {
+                BTreeSet::from([path.clone()])
+            })
+            .await?;
+            require_file(&tree, &req.id, path)?;
+            tree
+        }
+        None => load_scope(&state, &tenant, &req.id, &scope).await?,
+    };
     let report = validation::check_references(&tree, req.path.as_deref(), &scope)
         .map_err(AppError::BadRequest)?;
     Ok(Json(report))
@@ -826,13 +922,13 @@ pub async fn validation_consistency(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<validation::ConsistencyReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = validation::consistency(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }
@@ -860,13 +956,13 @@ pub async fn validation_architecture_rules(
     payload: Result<Json<ArchitectureRulesRequest>, JsonRejection>,
 ) -> Result<Json<rules::RulesReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = rules::architecture_rules_document(&tree, &scope, &req.rules)
         .map_err(AppError::BadRequest)?;
     Ok(Json(report))
@@ -895,13 +991,13 @@ pub async fn validation_stats(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<stats::GraphStatsReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let graph = build_graph(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(stats::compute(&graph)))
 }
@@ -933,13 +1029,13 @@ pub async fn analysis_api_surface(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::ApiSurfaceReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = analysis_ext::api_surface_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }
@@ -967,13 +1063,13 @@ pub async fn analysis_data_models(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::DataModelsReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = analysis_ext::data_models_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }
@@ -1001,13 +1097,13 @@ pub async fn analysis_entrypoints(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::EntrypointsReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = analysis_ext::entrypoints_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }
@@ -1035,13 +1131,13 @@ pub async fn analysis_service_graph(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::ServiceGraphReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report =
         analysis_ext::service_graph_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
@@ -1070,13 +1166,13 @@ pub async fn analysis_call_graph(
     payload: Result<Json<ScopeRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::CallGraphReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = analysis_ext::call_graph_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }
@@ -1104,13 +1200,13 @@ pub async fn analysis_docs(
     payload: Result<Json<DocsRequest>, JsonRejection>,
 ) -> Result<Json<analysis_ext::DocumentationReport>, AppError> {
     let req = parse_body(payload)?;
-    let tree = load_tree(&state, &tenant, &req.id).await?;
     let scope = scope_from(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let format_name = req.format.as_deref().unwrap_or("markdown");
     let Some(format) = DocsFormat::parse(format_name) else {
         return Err(AppError::BadRequest(format!(

@@ -17,6 +17,8 @@
 //! `missing_signals` with a reason, and an evaluation with no available signal scores `null`
 //! with grade `insufficient_data` — never 100.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,7 +31,8 @@ use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
 use crate::workspace::Tree;
-use crate::workspace_store;
+use crate::workspace_store::{self, FileMeta};
+use crate::workspace_view::{self, NotText};
 
 /// Schema id of the quality check document.
 const QUALITY_SCHEMA: &str = "coding.quality/1";
@@ -692,8 +695,58 @@ async fn resolve_coverage_signal(
     Ok(available(base, percent, evidence))
 }
 
+/// The paths whose contents one tree signal reads, decided from metadata in path order.
+///
+/// Mirrors the walk of [`compute_complexity_signal`] and [`compute_duplication_signal`]: only
+/// text files count towards the file and byte caps, and the walk stops at either.
+fn signal_reads(
+    files: &[FileMeta],
+    not_text: &NotText,
+    supports: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let mut reads = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    for file in files {
+        if file.is_symlink() || !supports(&file.path) {
+            continue;
+        }
+        let size = usize::try_from(file.size).unwrap_or(0);
+        if size > MAX_QUALITY_FILE_BYTES {
+            continue;
+        }
+        if reads.len() >= MAX_QUALITY_FILES
+            || total_bytes.saturating_add(size) > MAX_QUALITY_TOTAL_BYTES
+        {
+            break;
+        }
+        if file.binary || not_text.contains(&file.path) {
+            continue;
+        }
+        total_bytes += size;
+        reads.insert(file.path.clone());
+    }
+    reads
+}
+
+/// Stored sizes by path, so the signals weigh a file they did not read by its real size.
+fn sizes(files: &[FileMeta]) -> BTreeMap<&str, usize> {
+    files
+        .iter()
+        .map(|file| {
+            (
+                file.path.as_str(),
+                usize::try_from(file.size).unwrap_or(usize::MAX),
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::cast_precision_loss)] // reason: bounded function counts converted for a score.
-fn compute_complexity_signal(tree: &Tree, weight: i64) -> QualitySignal {
+fn compute_complexity_signal(
+    tree: &Tree,
+    sizes: &BTreeMap<&str, usize>,
+    weight: i64,
+) -> QualitySignal {
     let base = signal("complexity", weight);
     let mut files_read = 0usize;
     let mut total_bytes = 0usize;
@@ -708,7 +761,7 @@ fn compute_complexity_signal(tree: &Tree, weight: i64) -> QualitySignal {
             truncated = true;
             break;
         }
-        let bytes = file.data.len();
+        let bytes = sizes.get(path.as_str()).copied().unwrap_or(0);
         if bytes > MAX_QUALITY_FILE_BYTES {
             skipped_large += 1;
             continue;
@@ -778,7 +831,11 @@ fn compute_complexity_signal(tree: &Tree, weight: i64) -> QualitySignal {
     available(base, score, evidence)
 }
 
-fn compute_duplication_signal(tree: &Tree, weight: i64) -> QualitySignal {
+fn compute_duplication_signal(
+    tree: &Tree,
+    sizes: &BTreeMap<&str, usize>,
+    weight: i64,
+) -> QualitySignal {
     let base = signal("duplication", weight);
     let mut inputs: Vec<crate::runner::duplication::InputFile> = Vec::new();
     let mut total_bytes = 0usize;
@@ -795,7 +852,7 @@ fn compute_duplication_signal(tree: &Tree, weight: i64) -> QualitySignal {
             truncated = true;
             break;
         }
-        let bytes = file.data.len();
+        let bytes = sizes.get(path.as_str()).copied().unwrap_or(0);
         if bytes > MAX_QUALITY_FILE_BYTES {
             continue;
         }
@@ -1011,8 +1068,21 @@ pub(crate) async fn check_quality(
 ) -> Result<QualityCheckResponse, AppError> {
     ensure_workspace_uuid(&req.workspace_id)?;
     let weights = weights_from_request(req)?;
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.workspace_id).await?;
+    let view = workspace_view::load_view(
+        &state.pool,
+        tenant.as_str(),
+        &req.workspace_id,
+        |files, not_text| {
+            let mut reads = signal_reads(files, not_text, |_| true);
+            reads.extend(signal_reads(
+                files,
+                not_text,
+                crate::runner::duplication::supports_path,
+            ));
+            reads
+        },
+    )
+    .await?;
     let lint = resolve_lint_signal(
         &state.pool,
         tenant.as_str(),
@@ -1021,8 +1091,9 @@ pub(crate) async fn check_quality(
         weights.lint,
     )
     .await?;
-    let complexity = compute_complexity_signal(&tree, weights.complexity);
-    let duplication = compute_duplication_signal(&tree, weights.duplication);
+    let sizes = sizes(&view.files);
+    let complexity = compute_complexity_signal(&view.tree, &sizes, weights.complexity);
+    let duplication = compute_duplication_signal(&view.tree, &sizes, weights.duplication);
     let coverage = resolve_coverage_signal(
         &state.pool,
         tenant.as_str(),

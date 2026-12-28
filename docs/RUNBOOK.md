@@ -35,6 +35,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 |---|---|---|
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
+| `CODING_API_CONTENT_CACHE_MB` | api | memory budget in MiB for workspace file contents the API reuses between calls, per process, keyed by tenant and sha256; default 256, `0` disables it. Keep it well under the container memory limit |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
 | `CODING_GITHUB_BOOTSTRAP_TENANTS` | api, worker | comma/space-separated tenant ids whose GitHub App/user-token credential and allowlists the startup bootstrap materialises once from the environment (`CODING_GITHUB_*` and `CODING_SOURCE_REPOS`/`CODING_OUTPUT_REPOS`/`CODING_GITHUB_ADMIN_REPOS`/`CODING_CREATE_ORGS`) as `legacy:` rows; unset or empty bootstraps `default` only. List every tenant the deployment serves: the licence edge injects the licence tenant's id as `X-Tenant-Id`, and `CODING_DEFAULT_TENANT` serves headerless in-cluster callers. Existing rows (API-saved or already bootstrapped) are never overwritten; any tenant with no rows still fails closed `github_app_not_installed` |
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
