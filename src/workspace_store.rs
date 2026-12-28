@@ -382,6 +382,9 @@ pub fn reset_blob_gc_skipped_passes_for_test() {
 async fn bounded_lock_blobs_exclusive(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<bool, AppError> {
+    let (previous,): (String,) = sqlx::query_as("SELECT current_setting('lock_timeout')")
+        .fetch_one(&mut **tx)
+        .await?;
     sqlx::query("SAVEPOINT blob_gc_lock_attempt")
         .execute(&mut **tx)
         .await?;
@@ -411,7 +414,8 @@ async fn bounded_lock_blobs_exclusive(
         }
         Err(error) => return Err(error.into()),
     };
-    sqlx::query("SELECT set_config('lock_timeout', '0', true)")
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(&previous)
         .execute(&mut **tx)
         .await?;
     Ok(locked)
@@ -446,11 +450,12 @@ const ORPHAN_BLOB_SELECT: &str = r"
 /// `NOT EXISTS` under the exclusive lock — while it is held no transaction that could add a
 /// reference is in flight — so a blob that came back into use is kept.
 ///
-/// The lock is taken with [`try_lock_blobs_exclusive`] first, so a busy app never makes a
-/// reader or writer wait. A run of skips is counted ([`BLOB_GC_SKIPPED_PASSES`]) and logged;
-/// after [`BLOB_GC_SKIP_LIMIT`] skips in a row one pass makes the short bounded attempt of
+/// The lock is taken with [`try_lock_blobs_exclusive`] first, so a pass does not make a reader
+/// or writer wait. A run of skips is counted ([`BLOB_GC_SKIPPED_PASSES`]) and logged; after
+/// [`BLOB_GC_SKIP_LIMIT`] skips in a row one pass makes the short bounded attempt of
 /// [`bounded_lock_blobs_exclusive`] instead, so continuous load cannot defer the collection
-/// without end.
+/// without end. That one attempt queues later shared requests behind it for at most
+/// [`BLOB_GC_LOCK_TIMEOUT_MS`], by design and bounded.
 async fn delete_orphan_candidates_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     candidates: &[(String, String)],
