@@ -315,13 +315,15 @@ fn workspace_not_found(id: &str) -> AppError {
 /// reference takes the shared lock and holds it until commit, and the garbage collection takes
 /// the exclusive lock around the delete of the orphan blobs.
 ///
-/// The collector never WAITS for the exclusive lock. It reads the orphan candidates without the
-/// lock and then takes the lock with `pg_try_advisory_xact_lock`, skipping the collection for
-/// this pass when any reader or writer holds the shared lock. Waiting would queue the collector
-/// ahead of every later shared request (PostgreSQL grants advisory locks in request order), so
-/// one long snapshot read or streamed import would stall every workspace write behind the
-/// waiting collector — measured live on a 561 MB workspace: 66-209 s shared-lock waits and a
-/// workspace write blocked for over 6 minutes.
+/// The collector does not queue behind readers or writers. It reads the orphan candidates
+/// without the lock and then takes the lock with `pg_try_advisory_xact_lock`, skipping the
+/// collection for this pass when any reader or writer holds the shared lock. An unconditional
+/// wait would queue the collector ahead of every later shared request (PostgreSQL grants
+/// advisory locks in request order), so one long snapshot read or streamed import stalled every
+/// workspace write behind the waiting collector — measured live on a 561 MB workspace: 66-209 s
+/// shared-lock waits and a workspace write blocked for over 6 minutes. After
+/// [`BLOB_GC_SKIP_LIMIT`] skipped passes in a row one pass makes a short bounded wait
+/// ([`BLOB_GC_LOCK_TIMEOUT_MS`]) so continuous load cannot defer the collection without end.
 const BLOB_GC_LOCK: i64 = 4_204_171_001;
 
 async fn lock_blobs_shared(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), AppError> {
@@ -342,6 +344,75 @@ async fn try_lock_blobs_exclusive(
     let (locked,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_xact_lock($1)")
         .bind(BLOB_GC_LOCK)
         .fetch_one(&mut **tx)
+        .await?;
+    Ok(locked)
+}
+
+/// How many consecutive passes may skip the orphan-blob collection while readers or writers hold
+/// the shared lock before one pass makes a short bounded attempt to take the exclusive lock. At
+/// the reaper's 30 s tick this is about five minutes of continuous load.
+pub const BLOB_GC_SKIP_LIMIT: u32 = 10;
+
+/// The bound on that attempt's wait, in milliseconds. A waiting exclusive request queues later
+/// shared requests behind it (PostgreSQL grants advisory locks in request order), so the wait is
+/// kept short: a pass that cannot take the lock within this budget gives up and the skip count
+/// starts again.
+pub const BLOB_GC_LOCK_TIMEOUT_MS: u64 = 500;
+
+/// Consecutive passes that skipped the collection while readers or writers held the shared lock.
+/// Reset by any pass that collects, finds nothing to collect, or makes the bounded attempt.
+static BLOB_GC_SKIPPED_PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The current run of skipped blob-GC passes (0 when the last pass collected or had nothing to
+/// collect). Exposed so the skip run is observable and testable.
+#[must_use]
+pub fn blob_gc_skipped_passes() -> u32 {
+    BLOB_GC_SKIPPED_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reset the skipped-pass counter. Tests call this to start from a known run length.
+#[doc(hidden)]
+pub fn reset_blob_gc_skipped_passes_for_test() {
+    BLOB_GC_SKIPPED_PASSES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Take the exclusive blob-GC lock with a bounded wait: at most [`BLOB_GC_LOCK_TIMEOUT_MS`].
+/// Returns `false` when the wait timed out. The attempt runs inside a savepoint so a timeout
+/// leaves the caller's transaction usable.
+async fn bounded_lock_blobs_exclusive(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, AppError> {
+    sqlx::query("SAVEPOINT blob_gc_lock_attempt")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{BLOB_GC_LOCK_TIMEOUT_MS}ms"))
+        .execute(&mut **tx)
+        .await?;
+    let waited = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BLOB_GC_LOCK)
+        .execute(&mut **tx)
+        .await;
+    let locked = match waited {
+        Ok(_) => {
+            sqlx::query("RELEASE SAVEPOINT blob_gc_lock_attempt")
+                .execute(&mut **tx)
+                .await?;
+            true
+        }
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+            sqlx::query("ROLLBACK TO SAVEPOINT blob_gc_lock_attempt")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT blob_gc_lock_attempt")
+                .execute(&mut **tx)
+                .await?;
+            false
+        }
+        Err(error) => return Err(error.into()),
+    };
+    sqlx::query("SELECT set_config('lock_timeout', '0', true)")
+        .execute(&mut **tx)
         .await?;
     Ok(locked)
 }
@@ -373,15 +444,62 @@ const ORPHAN_BLOB_SELECT: &str = r"
 /// The candidates come from an unlocked scan and may be stale: a mutation can commit a reference
 /// to one of them between the scan and this call. Every candidate is therefore re-checked with
 /// `NOT EXISTS` under the exclusive lock — while it is held no transaction that could add a
-/// reference is in flight — so a blob that came back into use is kept. When any reader or writer
-/// holds the shared lock this takes nothing and returns 0.
+/// reference is in flight — so a blob that came back into use is kept.
+///
+/// The lock is taken with [`try_lock_blobs_exclusive`] first, so a busy app never makes a
+/// reader or writer wait. A run of skips is counted ([`BLOB_GC_SKIPPED_PASSES`]) and logged;
+/// after [`BLOB_GC_SKIP_LIMIT`] skips in a row one pass makes the short bounded attempt of
+/// [`bounded_lock_blobs_exclusive`] instead, so continuous load cannot defer the collection
+/// without end.
 async fn delete_orphan_candidates_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     candidates: &[(String, String)],
 ) -> Result<u64, AppError> {
-    if candidates.is_empty() || !try_lock_blobs_exclusive(tx).await? {
+    use std::sync::atomic::Ordering;
+
+    if candidates.is_empty() {
+        BLOB_GC_SKIPPED_PASSES.store(0, Ordering::Relaxed);
         return Ok(0);
     }
+    if try_lock_blobs_exclusive(tx).await? {
+        BLOB_GC_SKIPPED_PASSES.store(0, Ordering::Relaxed);
+        return delete_candidate_blobs(tx, candidates).await;
+    }
+    let skipped = BLOB_GC_SKIPPED_PASSES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if skipped < BLOB_GC_SKIP_LIMIT {
+        tracing::info!(
+            skipped_passes = skipped,
+            candidates = candidates.len(),
+            "blob GC: skipped this pass; readers or writers hold the shared lock"
+        );
+        return Ok(0);
+    }
+    // Continuous load: one short bounded attempt, then the skip count starts again.
+    BLOB_GC_SKIPPED_PASSES.store(0, Ordering::Relaxed);
+    tracing::warn!(
+        skipped_passes = skipped,
+        candidates = candidates.len(),
+        timeout_ms = BLOB_GC_LOCK_TIMEOUT_MS,
+        "blob GC: bounded exclusive-lock attempt after repeated skips"
+    );
+    if !bounded_lock_blobs_exclusive(tx).await? {
+        tracing::warn!(
+            candidates = candidates.len(),
+            "blob GC: bounded exclusive-lock attempt timed out; the next pass retries"
+        );
+        return Ok(0);
+    }
+    delete_candidate_blobs(tx, candidates).await
+}
+
+/// Delete the candidate blobs that are still unreferenced, under the exclusive lock the caller
+/// already holds, and return how many were deleted.
+async fn delete_candidate_blobs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidates: &[(String, String)],
+) -> Result<u64, AppError> {
     let tenants: Vec<String> = candidates
         .iter()
         .map(|(tenant, _)| tenant.clone())
@@ -418,9 +536,10 @@ async fn delete_orphan_candidates_in(
 ///
 /// The candidates are normally read by [`collect_orphan_blobs`] without the lock; this entry
 /// point takes a candidate list as given (it may be stale) and is the under-lock re-check that
-/// keeps a blob which came back into use between the scan and the delete. It never waits: when
-/// any reader or writer holds the shared lock it takes nothing and returns 0, and the next
-/// [`reap_expired`] pass collects the orphans.
+/// keeps a blob which came back into use between the scan and the delete. It skips without
+/// waiting when any reader or writer holds the shared lock (returning 0), except that a run of
+/// [`BLOB_GC_SKIP_LIMIT`] skipped passes is followed by one short bounded attempt
+/// ([`BLOB_GC_LOCK_TIMEOUT_MS`]); the next [`reap_expired`] pass collects the orphans.
 ///
 /// # Errors
 ///
@@ -2737,7 +2856,9 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
 /// Expired workspaces are selected `FOR UPDATE SKIP LOCKED`: a workspace a reader or writer is
 /// using is left for the next pass instead of stalling the sweep. The orphan-blob collection
 /// runs on every pass — it also picks up orphans a [`delete`] left behind when its collection
-/// was skipped while a reader or writer was active — and never waits on the blob-GC lock.
+/// was skipped while a reader or writer was active — and skips the blob-GC lock while readers
+/// or writers hold the shared lock (with the bounded fallback described on
+/// [`delete_orphan_candidates_in`]).
 ///
 /// # Errors
 ///

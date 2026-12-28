@@ -28,6 +28,9 @@ const BLOB_GC_LOCK: i64 = 4_204_171_001;
 /// hang here; the bound turns that into a fast, legible failure.
 const PROMPT: Duration = Duration::from_secs(2);
 
+/// The skipped-pass counter is process-global; tests that read or drive it run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TestDb {
     pool: PgPool,
     admin: PgPool,
@@ -133,6 +136,16 @@ async fn blob_count(pool: &PgPool) -> i64 {
     count
 }
 
+async fn insert_blob(pool: &PgPool, sha: &str, bytes: &[u8]) {
+    sqlx::query("INSERT INTO workspace_blobs (tenant_id, sha256, bytes) VALUES ($1, $2, $3)")
+        .bind(TENANT)
+        .bind(sha)
+        .bind(bytes)
+        .execute(pool)
+        .await
+        .expect("insert blob");
+}
+
 /// A transaction holding the shared blob lock, as every snapshot read and workspace mutation
 /// does for its lifetime.
 async fn hold_shared(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
@@ -147,6 +160,7 @@ async fn hold_shared(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres
 
 #[tokio::test]
 async fn reap_expired_does_not_wait_for_a_shared_lock_holder() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let meta = create_workspace(&db.pool, &[("a.txt", "alpha\n")]).await;
     age_workspace(&db.pool, &meta).await;
@@ -188,6 +202,7 @@ async fn reap_expired_does_not_wait_for_a_shared_lock_holder() {
 
 #[tokio::test]
 async fn a_shared_lock_is_not_blocked_behind_the_reaper() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let meta = create_workspace(&db.pool, &[("a.txt", "alpha\n")]).await;
     age_workspace(&db.pool, &meta).await;
@@ -226,6 +241,7 @@ async fn a_shared_lock_is_not_blocked_behind_the_reaper() {
 
 #[tokio::test]
 async fn delete_does_not_wait_for_a_shared_lock_holder() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
     let doomed = create_workspace(&db.pool, &[("gone.txt", "gone\n")]).await;
@@ -274,6 +290,7 @@ async fn delete_does_not_wait_for_a_shared_lock_holder() {
 
 #[tokio::test]
 async fn gc_never_deletes_a_blob_a_concurrent_mutation_references() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
     let doomed = create_workspace(&db.pool, &[("gone.txt", "gone\n")]).await;
@@ -332,6 +349,7 @@ async fn gc_never_deletes_a_blob_a_concurrent_mutation_references() {
 
 #[tokio::test]
 async fn stale_candidate_referenced_after_the_scan_is_kept() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
     let reused = coding::workspace::sha256_hex(b"reused\n");
@@ -398,6 +416,7 @@ async fn stale_candidate_referenced_after_the_scan_is_kept() {
 
 #[tokio::test]
 async fn deferred_collection_gets_its_turn_after_a_busy_stretch() {
+    let _serial = SERIAL.lock().await;
     let db = TestDb::new().await;
     let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
     let doomed = create_workspace(&db.pool, &[("gone.txt", "gone\n")]).await;
@@ -441,5 +460,94 @@ async fn deferred_collection_gets_its_turn_after_a_busy_stretch() {
         .await
         .expect("the kept workspace still loads");
     assert_eq!(tree.get("keep.txt").expect("file").data, b"keep\n".to_vec());
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn skipped_passes_are_counted_and_a_bounded_attempt_follows_the_limit() {
+    let _serial = SERIAL.lock().await;
+    let db = TestDb::new().await;
+    workspace_store::reset_blob_gc_skipped_passes_for_test();
+    let orphan = coding::workspace::sha256_hex(b"orphan\n");
+    insert_blob(&db.pool, &orphan, b"orphan\n").await;
+    let candidates = vec![(TENANT.to_owned(), orphan.clone())];
+    let holder = hold_shared(&db.pool).await;
+
+    for expected in 1..workspace_store::BLOB_GC_SKIP_LIMIT {
+        let deleted = workspace_store::delete_orphan_candidates(&db.pool, &candidates)
+            .await
+            .expect("skipped pass");
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            workspace_store::blob_gc_skipped_passes(),
+            expected,
+            "each skipped pass is counted"
+        );
+    }
+
+    // The next pass is the bounded attempt: with the holder still active it waits at most the
+    // timeout and gives up instead of blocking forever.
+    let started = std::time::Instant::now();
+    let deleted = workspace_store::delete_orphan_candidates(&db.pool, &candidates)
+        .await
+        .expect("bounded attempt");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        deleted, 0,
+        "the bounded attempt gives up while the holder stays active"
+    );
+    assert!(
+        elapsed
+            >= Duration::from_millis(workspace_store::BLOB_GC_LOCK_TIMEOUT_MS.saturating_sub(100)),
+        "the bounded attempt waits for the lock (elapsed {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the bounded attempt is short (elapsed {elapsed:?})"
+    );
+    assert_eq!(
+        workspace_store::blob_gc_skipped_passes(),
+        0,
+        "the skip run restarts after the bounded attempt"
+    );
+    holder.commit().await.expect("commit holder");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn bounded_attempt_collects_when_the_holder_releases_within_the_timeout() {
+    let _serial = SERIAL.lock().await;
+    let db = TestDb::new().await;
+    workspace_store::reset_blob_gc_skipped_passes_for_test();
+    let orphan = coding::workspace::sha256_hex(b"orphan\n");
+    insert_blob(&db.pool, &orphan, b"orphan\n").await;
+    let candidates = vec![(TENANT.to_owned(), orphan.clone())];
+    let holder = hold_shared(&db.pool).await;
+    for _ in 1..workspace_store::BLOB_GC_SKIP_LIMIT {
+        assert_eq!(
+            workspace_store::delete_orphan_candidates(&db.pool, &candidates)
+                .await
+                .expect("skipped pass"),
+            0
+        );
+    }
+
+    let pool = db.pool.clone();
+    let handed = candidates.clone();
+    let attempt =
+        tokio::spawn(
+            async move { workspace_store::delete_orphan_candidates(&pool, &handed).await },
+        );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    holder.commit().await.expect("commit holder");
+    let deleted = tokio::time::timeout(Duration::from_secs(3), attempt)
+        .await
+        .expect("the bounded attempt finishes once the holder released")
+        .expect("join")
+        .expect("collect");
+    assert_eq!(
+        deleted, 1,
+        "the bounded attempt collects once the holder releases within the timeout"
+    );
     db.finish().await;
 }
