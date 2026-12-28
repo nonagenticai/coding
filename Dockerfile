@@ -7,6 +7,11 @@ ARG RUST_TOOLCHAIN=1.100.0
 
 FROM debian:13-slim AS build
 ARG RUST_TOOLCHAIN
+# The commit the image is built from. `.dockerignore` drops `.git/`, so `build.rs` cannot ask
+# git and reads `CODING_GIT_SHA` instead; CI passes `GIT_SHA=$GITHUB_SHA` as a build arg. A local
+# `docker build` without the arg stamps `unknown` — never an invented sha.
+ARG GIT_SHA=unknown
+ENV CODING_GIT_SHA=${GIT_SHA}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # cmake/perl: aws-lc-sys (rustls' default crypto provider, via sqlx tls-rustls).
 # hadolint ignore=DL3008

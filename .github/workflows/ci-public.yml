@@ -370,7 +370,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: build
-        run: docker build --file Dockerfile --tag "$IMG" .
+        run: docker build --file Dockerfile --build-arg "GIT_SHA=${{ github.sha }}" --tag "$IMG" .
 
       # ⛔ NO PIPE on the openapi check. `grep -q` exits at its first match, so whoever is
       # writing the document dies on SIGPIPE and the step goes red on a document it produced.
@@ -378,7 +378,10 @@ jobs:
       - name: smoke
         run: |
           set -euo pipefail
-          docker run --rm "$IMG" --version
+          version="$(docker run --rm "$IMG" --version)"
+          printf '%s\n' "$version"
+          # The image must name the commit it was built from: build.rs <- CODING_GIT_SHA.
+          [[ "$version" == *"${GITHUB_SHA::12}"* ]]
           out="$(docker run --rm "$IMG" --print-openapi)"
           [[ "$out" == *'"openapi"'* ]]
 

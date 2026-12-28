@@ -114,7 +114,7 @@ pub(crate) fn initialize_response(ctx: &Context, id: &Value, params: &Value) -> 
         &json!({
             "protocolVersion": version,
             "capabilities": capabilities,
-            "serverInfo": {"name": "coding-mcp", "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": "coding-mcp", "version": crate::BUILD_VERSION}
         }),
     );
     (session, response)
@@ -184,7 +184,7 @@ fn discover_result(ctx: &Context) -> Value {
         "_meta": {
             "io.modelcontextprotocol/serverInfo": {
                 "name": "coding-mcp",
-                "version": env!("CARGO_PKG_VERSION")
+                "version": crate::BUILD_VERSION
             }
         }
     })

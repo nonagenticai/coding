@@ -56,6 +56,27 @@ use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+/// The package version (`Cargo.toml`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The build stamp from `build.rs`: the 12-character commit sha the binary was built from, with
+/// a `-dirty` suffix for an unclean checkout, or `unknown` when the build carried neither git
+/// metadata nor an explicit stamp.
+pub const BUILD_STAMP: &str = env!("CODING_BUILD_STAMP");
+
+/// The one build identity the binary reports everywhere — `coding --version`, the `/health`
+/// body and the MCP surface: `<version> build <stamp>`.
+///
+/// The version string carries the commit it was built from (`build.rs`). A developer machine
+/// runs a COPY of one build, and nothing ties that copy to `origin/main`: a client from before
+/// #17 failed a push open on a 500 the current client rides out, and both printed `0.1.0`.
+/// Reporting the build makes a stale client identifiable from a log instead of from a mystery.
+pub const BUILD_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " build ",
+    env!("CODING_BUILD_STAMP")
+);
+
 /// Shared state handed to every handler.
 #[derive(Clone)]
 pub struct AppState {
