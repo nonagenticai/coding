@@ -20,7 +20,7 @@ pub mod merge;
 pub mod pr_validation;
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::Read;
 use std::time::Duration;
 
 use axum::http::StatusCode;
