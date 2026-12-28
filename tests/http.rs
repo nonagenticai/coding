@@ -79,7 +79,7 @@ async fn health_returns_ok_with_build_identity() {
         coding::BUILD_VERSION,
         format!("{} build {}", coding::VERSION, coding::BUILD_STAMP)
     );
-    assert!(!coding::BUILD_STAMP.is_empty());
+    assert_ne!(coding::BUILD_STAMP, "");
     let spec = serde_json::to_value(openapi()).unwrap();
     let properties = &spec["components"]["schemas"]["Health"]["properties"];
     assert!(properties["status"].is_object(), "{spec:#}");
