@@ -367,26 +367,19 @@ const ORPHAN_BLOB_SELECT: &str = r"
       )
 ";
 
-/// Delete the orphan blobs (for one tenant when `tenant` is `Some`, every tenant otherwise) and
+/// Delete the candidate blobs that are still unreferenced, inside the caller's transaction, and
 /// return how many were deleted.
 ///
-/// The candidates are read without the lock. The delete itself runs only when the exclusive
-/// lock is free right now ([`try_lock_blobs_exclusive`]); while it is held no transaction that
-/// could add a reference is in flight, and the `NOT EXISTS` re-check drops any candidate a
-/// transaction referenced between the scan and the lock. A skipped pass deletes nothing and the
-/// next [`reap_expired`] pass collects the orphans.
-async fn collect_orphan_blobs(
+/// The candidates come from an unlocked scan and may be stale: a mutation can commit a reference
+/// to one of them between the scan and this call. Every candidate is therefore re-checked with
+/// `NOT EXISTS` under the exclusive lock — while it is held no transaction that could add a
+/// reference is in flight — so a blob that came back into use is kept. When any reader or writer
+/// holds the shared lock this takes nothing and returns 0.
+async fn delete_orphan_candidates_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: Option<&str>,
+    candidates: &[(String, String)],
 ) -> Result<u64, AppError> {
-    let candidates: Vec<(String, String)> = sqlx::query_as(ORPHAN_BLOB_SELECT)
-        .bind(tenant)
-        .fetch_all(&mut **tx)
-        .await?;
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-    if !try_lock_blobs_exclusive(tx).await? {
+    if candidates.is_empty() || !try_lock_blobs_exclusive(tx).await? {
         return Ok(0);
     }
     let tenants: Vec<String> = candidates
@@ -418,6 +411,47 @@ async fn collect_orphan_blobs(
     .await?
     .rows_affected();
     Ok(deleted)
+}
+
+/// Delete the candidate blobs that are still unreferenced, under the exclusive blob-GC lock, and
+/// return how many were deleted.
+///
+/// The candidates are normally read by [`collect_orphan_blobs`] without the lock; this entry
+/// point takes a candidate list as given (it may be stale) and is the under-lock re-check that
+/// keeps a blob which came back into use between the scan and the delete. It never waits: when
+/// any reader or writer holds the shared lock it takes nothing and returns 0, and the next
+/// [`reap_expired`] pass collects the orphans.
+///
+/// # Errors
+///
+/// `AppError::Database` when a query fails.
+pub async fn delete_orphan_candidates(
+    pool: &PgPool,
+    candidates: &[(String, String)],
+) -> Result<u64, AppError> {
+    let mut tx = pool.begin().await?;
+    let deleted = delete_orphan_candidates_in(&mut tx, candidates).await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// Collect the orphan blobs (for one tenant when `tenant` is `Some`, every tenant otherwise) and
+/// return how many were deleted.
+///
+/// The candidates are read without the lock. The delete itself runs only when the exclusive
+/// lock is free right now ([`try_lock_blobs_exclusive`]); while it is held no transaction that
+/// could add a reference is in flight, and the `NOT EXISTS` re-check drops any candidate a
+/// transaction referenced between the scan and the lock. A skipped pass deletes nothing and the
+/// next [`reap_expired`] pass collects the orphans.
+async fn collect_orphan_blobs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Option<&str>,
+) -> Result<u64, AppError> {
+    let candidates: Vec<(String, String)> = sqlx::query_as(ORPHAN_BLOB_SELECT)
+        .bind(tenant)
+        .fetch_all(&mut **tx)
+        .await?;
+    delete_orphan_candidates_in(tx, &candidates).await
 }
 
 /// What a new workspace's base snapshot came from.

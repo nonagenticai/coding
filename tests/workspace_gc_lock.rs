@@ -329,3 +329,117 @@ async fn gc_never_deletes_a_blob_a_concurrent_mutation_references() {
     );
     db.finish().await;
 }
+
+#[tokio::test]
+async fn stale_candidate_referenced_after_the_scan_is_kept() {
+    let db = TestDb::new().await;
+    let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
+    let reused = coding::workspace::sha256_hex(b"reused\n");
+    let orphan = coding::workspace::sha256_hex(b"orphan\n");
+    for (sha, bytes) in [
+        (reused.as_str(), b"reused\n".as_slice()),
+        (orphan.as_str(), b"orphan\n".as_slice()),
+    ] {
+        sqlx::query("INSERT INTO workspace_blobs (tenant_id, sha256, bytes) VALUES ($1, $2, $3)")
+            .bind(TENANT)
+            .bind(sha)
+            .bind(bytes)
+            .execute(&db.pool)
+            .await
+            .expect("insert blob");
+    }
+
+    // The scan saw both blobs as candidates; before the under-lock delete runs, a mutation
+    // commits a reference to `reused` (its transaction holds the shared lock, as every writer
+    // does). The stale candidate list handed to the collector must not delete it.
+    let mut mutation = hold_shared(&db.pool).await;
+    sqlx::query(
+        "INSERT INTO workspace_files (tenant_id, workspace_id, path, sha256, size, mode, is_binary) \
+         VALUES ($1, $2::uuid, 'reused.txt', $3, $4, 420, false)",
+    )
+    .bind(TENANT)
+    .bind(&keep)
+    .bind(&reused)
+    .bind(i64::try_from(b"reused\n".len()).expect("fits"))
+    .execute(&mut *mutation)
+    .await
+    .expect("insert file ref");
+    mutation.commit().await.expect("commit mutation");
+
+    let candidates = vec![
+        (TENANT.to_owned(), reused.clone()),
+        (TENANT.to_owned(), orphan.clone()),
+    ];
+    let deleted = workspace_store::delete_orphan_candidates(&db.pool, &candidates)
+        .await
+        .expect("collect stale candidates");
+    assert_eq!(
+        deleted, 1,
+        "only the still-unreferenced candidate is deleted"
+    );
+    let (reused_rows,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(TENANT)
+            .bind(&reused)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count reused");
+    assert_eq!(reused_rows, 1, "a blob referenced after the scan is kept");
+    let (orphan_rows,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(TENANT)
+            .bind(&orphan)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count orphan");
+    assert_eq!(orphan_rows, 0, "the orphan candidate is collected");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn deferred_collection_gets_its_turn_after_a_busy_stretch() {
+    let db = TestDb::new().await;
+    let keep = create_workspace(&db.pool, &[("keep.txt", "keep\n")]).await;
+    let doomed = create_workspace(&db.pool, &[("gone.txt", "gone\n")]).await;
+    age_workspace(&db.pool, &doomed).await;
+
+    // A busy stretch: a reader or writer holds the shared lock across several reaper passes.
+    // Every pass deletes what it can without waiting and skips the blob collection.
+    let holder = hold_shared(&db.pool).await;
+    let first = tokio::time::timeout(PROMPT, workspace_store::reap_expired(&db.pool, 60))
+        .await
+        .expect("reap does not wait while the app is busy")
+        .expect("reap");
+    assert_eq!(
+        first, 1,
+        "the expired workspace is deleted on the first busy pass"
+    );
+    for _ in 0..2 {
+        let again = tokio::time::timeout(PROMPT, workspace_store::reap_expired(&db.pool, 60))
+            .await
+            .expect("a busy pass never waits")
+            .expect("reap");
+        assert_eq!(again, 0);
+    }
+    assert_eq!(
+        blob_count(&db.pool).await,
+        2,
+        "no collection ran during the busy stretch and no orphan was lost"
+    );
+
+    // As soon as the load stops, the next pass collects the deferred orphan.
+    holder.commit().await.expect("commit holder");
+    workspace_store::reap_expired(&db.pool, 60)
+        .await
+        .expect("reap after the busy stretch");
+    assert_eq!(
+        blob_count(&db.pool).await,
+        1,
+        "the deferred collection gets its turn on the first quiet pass"
+    );
+    let (_, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &keep)
+        .await
+        .expect("the kept workspace still loads");
+    assert_eq!(tree.get("keep.txt").expect("file").data, b"keep\n".to_vec());
+    db.finish().await;
+}
