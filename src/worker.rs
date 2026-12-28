@@ -140,7 +140,7 @@ const RUNNER_LOG_FORMAT: &str = "coding.log/1";
 /// gone" decision.
 const CANCEL_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Exit codes that mean the sandbox/VM was killed or could not run the container: the kata shim
-/// died (255), the container was SIGKILLed (137, OOM or runtime) or SIGTERMed (143).
+/// died (255), the container was `SIGKILLed` (137, OOM or runtime) or `SIGTERMed` (143).
 const INFRASTRUCTURE_EXIT_CODES: [i32; 3] = [255, 137, 143];
 /// Markers the kata shim leaves when its agent is gone (pod status/message).
 const KATA_STATUS_MARKERS: [&str; 4] = [
@@ -1326,6 +1326,7 @@ async fn poll_pod(
                 };
             }
             Ok(PodState::Failed { failure }) => {
+                let failure = *failure;
                 // The Pod still exists here: the caller deletes it after this returns. Read the
                 // whole retained log, classify the failure, log a warning and persist the last
                 // status with the log tail so an infrastructure failure is never mistaken for a

@@ -1022,7 +1022,7 @@ pub enum PodState {
     /// `None`, never a fabricated `0`.
     Succeeded { exit_code: Option<i32> },
     /// The Pod failed; `failure` carries the last status the API published for it.
-    Failed { failure: PodFailure },
+    Failed { failure: Box<PodFailure> },
     /// The Pod cannot make progress: a container waiting on an image or config reason that does
     /// not resolve, or a Pod the scheduler refuses. Distinct from `Failed` because nothing about
     /// the job's code ran, so the job's error is retryable infrastructure.
@@ -1567,7 +1567,7 @@ impl Sandbox {
                 exit_code: success_exit_code(status),
             },
             Some(STATE_FAILED) => PodState::Failed {
-                failure: pod_failure(&pod),
+                failure: Box::new(pod_failure(&pod)),
             },
             Some(STATE_RUNNING) => PodState::Running,
             _ => match waiting_reason(status) {

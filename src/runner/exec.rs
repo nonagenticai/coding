@@ -116,6 +116,7 @@ pub(crate) enum Stop {
 
 /// What one child produced. `stdout`/`stderr` are only filled in capture mode; `tail` is the
 /// bounded last bytes of a streamed child, which is what a failed check reports.
+#[allow(clippy::struct_excessive_bools)] // reason: independent truncation flags for the tail, report, stdout and stderr captures.
 pub(crate) struct Outcome {
     pub(crate) stop: Stop,
     pub(crate) stdout: String,

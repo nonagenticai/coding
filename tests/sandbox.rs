@@ -821,7 +821,7 @@ async fn failed_reports_the_reason_and_the_log_tail() {
     assert_eq!(error.message, "Error (exit 101)");
     let details = error.details.expect("failed pod details");
     assert_eq!(details["log_tail"], "boom\n");
-    assert_eq!(details["log_truncated"], false);
+    assert_eq!(details["log_truncated"].as_bool(), Some(false));
     let status = &details["pod_status"];
     assert_eq!(status["reason"], "Error (exit 101)");
     assert_eq!(status["exit_code"], 101);
