@@ -388,7 +388,7 @@ async fn a_workspace_source_larger_than_one_batch_streams_byte_identically() {
     }
     // Three files whose total is over the 8 MiB batch byte budget, alongside the 256-file count
     // bound the 300 tiny files already cross: the snapshot must stream in several batches.
-    for (index, fill) in [b'a', b'b', b'c'].into_iter().enumerate() {
+    for (index, fill) in (*b"abc").into_iter().enumerate() {
         ws_tree.insert(
             format!("large/blob-{index}.bin"),
             TreeFile::regular(vec![fill; 3 * 1024 * 1024], false),

@@ -2746,6 +2746,6 @@ mod tests {
         // A single file over the byte budget is still its own batch, never an empty loop.
         let large = vec![meta("big", 100), meta("small", 1)];
         assert_eq!(batch_ranges(&large, 100, 8), vec![(0, 1), (1, 2)]);
-        assert!(batch_ranges(&[], 100, 8).is_empty());
+        assert_eq!(batch_ranges(&[], 100, 8), [] as [(usize, usize); 0]);
     }
 }
