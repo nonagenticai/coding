@@ -172,12 +172,15 @@ impl Drop for ScopedFile {
 
 /// [`run`] with the image's scanner binaries.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
-    run_in_with(
+    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
+    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
+    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
+    Box::pin(run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
-    )
+    ))
     .await
 }
 
