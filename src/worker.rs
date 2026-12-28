@@ -1050,7 +1050,7 @@ async fn prepare_workspace_source_streaming(
         })?;
     let _spool = SpoolGuard(path.clone());
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<PackMessage>(PACK_CHANNEL_DEPTH);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<PackMessage>(PACK_CHANNEL_DEPTH);
     let pack_task = tokio::task::spawn_blocking(
         move || -> Result<(String, u64), source_archive::ArchiveError> {
             let mut stream = source_archive::PackStream::new(HashingWriter::new(file));

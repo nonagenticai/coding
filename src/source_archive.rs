@@ -757,7 +757,7 @@ mod tests {
             },
         ] {
             let expected = pack(std::slice::from_ref(&bad)).expect_err("pack refuses");
-            let mut stream = PackStream::new(Vec::new());
+            let mut stream = PackStream::new(Vec::<u8>::new());
             let streamed = stream
                 .append(&bad.path, &bad.data, bad.executable, bad.symlink)
                 .expect_err("stream refuses");
