@@ -354,7 +354,7 @@ loss is reported.
 (gzip+base64, the `evaluate`/`format` shape) and can apply them as a workspace revision with
 `expected_revision`; if the workspace moved, the sync is refused 409 `revision_conflict` and no
 write happens (the caller re-reads and retries). Files under `read_only` roots are never
-returned or applied; the workspace caps (32 MiB compressed, 128 MiB uncompressed, 8 MiB file,
+returned or applied; the workspace caps (256 MiB compressed, 1 GiB uncompressed, 32 MiB file,
 100 000 entries) apply to sync. A sync reports truncation or skipped entries instead of silently
 dropping them.
 

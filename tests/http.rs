@@ -280,16 +280,16 @@ async fn capabilities_route_is_static_and_in_openapi() {
     let sources = &doc["sources"];
     assert_eq!(
         sources["upload"]["max_compressed_bytes"].as_u64(),
-        Some(32 * 1024 * 1024)
+        Some(256 * 1024 * 1024)
     );
     assert_eq!(
         sources["upload"]["max_expanded_bytes"].as_u64(),
-        Some(128 * 1024 * 1024)
+        Some(1024 * 1024 * 1024)
     );
     assert_eq!(sources["upload"]["max_entries"].as_u64(), Some(100_000));
     assert_eq!(
         sources["upload"]["max_file_bytes"].as_u64(),
-        Some(8 * 1024 * 1024)
+        Some(32 * 1024 * 1024)
     );
     assert_eq!(sources["inline"]["max_bytes"].as_u64(), Some(48 * 1024));
     assert_eq!(sources["git"]["enabled"], false);

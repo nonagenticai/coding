@@ -11,7 +11,7 @@ import {
 	type CookieJar,
 } from './session';
 
-export const MAX_BODY_BYTES = 34 * 1024 * 1024;
+export const MAX_BODY_BYTES = 258 * 1024 * 1024; // 256 MiB gzip archive + 2 MiB slack (mirrors src/limits.rs)
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const ALLOWED_BODY_TYPES = new Set(['application/json', 'application/gzip']);
 const FORWARD_HEADERS = ['accept', 'idempotency-key'] as const;
@@ -24,7 +24,7 @@ const RESPONSE_HEADERS = [
 	'etag',
 ] as const;
 const UPSTREAM_TIMEOUT_MS = 30_000;
-const UPLOAD_TIMEOUT_MS = 180_000;
+const UPLOAD_TIMEOUT_MS = 600_000;
 
 export interface ProxyEvent {
 	request: Request;

@@ -888,26 +888,32 @@ mod tests {
 
     #[test]
     fn a_decompression_bomb_is_refused_by_emitted_bytes() {
-        // Five entries that each claim — and carry — a quarter of the total cap plus a little:
-        // every single one is inside the per-file cap, and together they run past what the
-        // decompressor may emit. The archive itself is tiny once compressed: that is the bomb.
-        let chunk =
-            vec![0u8; usize::try_from(MAX_UNCOMPRESSED_BYTES / 5 + 1024).expect("fits in usize")];
-        let mut builder = tar::Builder::new(Vec::new());
-        for index in 0..5 {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_size(chunk.len() as u64);
-            header.set_mode(0o644);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_mtime(0);
-            builder
-                .append_data(&mut header, format!("big-{index}.bin"), chunk.as_slice())
-                .expect("bomb entry");
+        // Five entries that each claim — and carry — a fifth of the total cap plus a little:
+        // together they run past what the decompressor may emit. The archive itself is tiny once
+        // compressed: that is the bomb. The zero payload is streamed straight into the gzip
+        // encoder, so the fixture never holds the uncompressed gigabyte in memory.
+        let chunk_len = MAX_UNCOMPRESSED_BYTES / 5 + 1024;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for index in 0..5 {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(chunk_len);
+                header.set_mode(0o644);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_mtime(0);
+                builder
+                    .append_data(
+                        &mut header,
+                        format!("big-{index}.bin"),
+                        std::io::Read::take(std::io::repeat(0), chunk_len),
+                    )
+                    .expect("bomb entry");
+            }
         }
-        let raw = builder.into_inner().expect("tar");
-        let blob = gzip(&raw);
+        let blob = encoder.finish().expect("gzip");
         assert!(
             blob.len() < MAX_COMPRESSED_BYTES,
             "the bomb must fit the compressed cap, or this tests the wrong limit"

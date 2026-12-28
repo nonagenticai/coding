@@ -13022,12 +13022,12 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'length',
 					title: 'Length',
-					description: 'Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.',
+					description: 'Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.',
 					kind: 'integer',
 					required: false,
 					limits: {
 						min: 1,
-						max: 8388608,
+						max: 33554432,
 					},
 				},
 				{

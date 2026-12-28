@@ -142,8 +142,8 @@ What it sends: a gzip tar of the selected **snapshot**. `--snapshot worktree` (t
 every tracked file plus untracked-not-ignored files as they are on disk; `--snapshot index` sends
 exactly what `git commit` would record; `--snapshot head` sends exactly what is committed, i.e.
 what a push sends. `target/` and `.env` never travel, and a fixed set of secret-shaped names
-(`*.pem`, `*.key`, `id_rsa*`, …) is skipped with a warning. Caps: 32 MiB compressed, 128 MiB
-uncompressed, 100 000 entries, 8 MiB per file. The archive is stored once (tenant-scoped) and the
+(`*.pem`, `*.key`, `id_rsa*`, …) is skipped with a warning. Caps: 256 MiB compressed, 1 GiB
+uncompressed, 100 000 entries, 32 MiB per file. The archive is stored once (tenant-scoped) and the
 Pod fetches it back with a capability token minted per attempt, verifying its sha256.
 
 Exit codes are the contract a hook branches on:

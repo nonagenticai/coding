@@ -97,10 +97,10 @@ const CAPS: Capabilities = {
 		kinds: ['inline', 'upload', 'workspace', 'git'],
 		upload: {
 			content_type: 'application/gzip',
-			max_compressed_bytes: 32 * 1024 * 1024,
-			max_expanded_bytes: 128 * 1024 * 1024,
+			max_compressed_bytes: 256 * 1024 * 1024,
+			max_expanded_bytes: 1024 * 1024 * 1024,
 			max_entries: 100_000,
-			max_file_bytes: 8 * 1024 * 1024,
+			max_file_bytes: 32 * 1024 * 1024,
 		},
 		inline: { max_bytes: 48 * 1024 },
 		git: { enabled: true, host: 'github.com', allowlist_only: true },
@@ -171,16 +171,16 @@ function draft(overrides: Partial<ComposerDraft> = {}): ComposerDraft {
 describe('capabilities normalisation', () => {
 	it('reads limits and source kinds from capabilities, with documented defaults when missing', () => {
 		const full = normalizeSources(CAPS);
-		expect(full.upload.maxCompressedBytes).toBe(32 * 1024 * 1024);
-		expect(full.upload.maxExpandedBytes).toBe(128 * 1024 * 1024);
+		expect(full.upload.maxCompressedBytes).toBe(256 * 1024 * 1024);
+		expect(full.upload.maxExpandedBytes).toBe(1024 * 1024 * 1024);
 		expect(full.upload.maxEntries).toBe(100_000);
-		expect(full.upload.maxFileBytes).toBe(8 * 1024 * 1024);
+		expect(full.upload.maxFileBytes).toBe(32 * 1024 * 1024);
 		expect(full.inline.maxBytes).toBe(48 * 1024);
 		expect(full.git).toEqual({ enabled: true, host: 'github.com', allowlistOnly: true });
 		expect(full.kinds).toEqual(['inline', 'upload', 'workspace', 'git']);
 
 		const missing = normalizeSources({});
-		expect(missing.upload.maxCompressedBytes).toBe(32 * 1024 * 1024);
+		expect(missing.upload.maxCompressedBytes).toBe(256 * 1024 * 1024);
 		expect(missing.inline.maxBytes).toBe(48 * 1024);
 		expect(missing.git.enabled).toBe(false);
 		expect(missing.kinds).toEqual(['inline', 'upload', 'workspace']);
@@ -621,7 +621,7 @@ describe('error mapping', () => {
 		});
 		expect(errors[3]!.title).toBe('Job conflict');
 		expect(errors[4]).toMatchObject({ status: 413, title: 'Source too large' });
-		expect(errors[4]!.nextStep).toContain('32 MiB');
+		expect(errors[4]!.nextStep).toContain('256 MiB');
 		expect(errors[5]!.title).toBe('Invalid job request');
 
 		const mapped403 = describeSubmitError({ status: 403, code: 'app_route_mismatch', message: 'raw' });
@@ -635,7 +635,7 @@ describe('error mapping', () => {
 	it('maps upload errors with actionable next steps', () => {
 		const tooLarge = describeUploadError({ status: 413, message: 'too big' });
 		expect(tooLarge.title).toBe('Archive too large');
-		expect(tooLarge.nextStep).toContain('32 MiB');
+		expect(tooLarge.nextStep).toContain('256 MiB');
 		const badType = describeUploadError({ status: 415, message: 'expected gzip' });
 		expect(badType.title).toBe('Archive rejected');
 		expect(badType.nextStep).toMatch(/tar\.gz/);

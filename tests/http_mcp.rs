@@ -186,9 +186,10 @@ async fn body_text(response: reqwest::Response) -> String {
     response.text().await.expect("response body")
 }
 
-/// A syntactically valid `ping` request whose JSON body is over the 2 MiB MCP cap.
+/// A syntactically valid `ping` request whose JSON body is over the MCP body cap (the workspace
+/// request cap plus 2 MiB of JSON-RPC envelope slack).
 fn oversized_ping() -> String {
-    let pad = "a".repeat(2 * 1024 * 1024);
+    let pad = "a".repeat(coding::limits::MAX_WORKSPACE_REQUEST_BYTES + 2 * 1024 * 1024);
     format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{pad}"}}}}"#)
 }
 
