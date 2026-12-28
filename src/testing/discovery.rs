@@ -5,7 +5,7 @@
 //! `primary_profile` is the precedence-based guess the worker uses, and every test type carries
 //! the file paths that evidenced it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -15,7 +15,7 @@ use crate::domain::Profile;
 use crate::error::AppError;
 use crate::tenant::TenantId;
 use crate::workspace::Tree;
-use crate::workspace_store;
+use crate::workspace_view;
 
 /// Schema id of the discovery document.
 pub(crate) const DISCOVERY_SCHEMA: &str = "coding.testing.discovery/1";
@@ -126,8 +126,12 @@ pub(crate) async fn discover(
         }
         None => None,
     };
-    let (meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.workspace_id).await?;
+    // Markers, languages and test conventions are all in the path list: no content is read.
+    let view =
+        workspace_view::load_view(&state.pool, tenant.as_str(), &req.workspace_id, |_, _| {
+            BTreeSet::new()
+        })
+        .await?;
 
     let mut profiles = Vec::new();
     let mut primary_profile = "rust".to_owned();
@@ -141,7 +145,7 @@ pub(crate) async fn discover(
         Profile::Java,
         Profile::CSharp,
     ] {
-        let markers = profile_markers(&tree, profile);
+        let markers = profile_markers(&view.tree, profile);
         if !markers.is_empty() {
             if !primary_detected {
                 primary_detected = true;
@@ -165,16 +169,15 @@ pub(crate) async fn discover(
     let mut test_files_total = 0usize;
     let mut truncated = false;
 
-    for (path, file) in &tree {
-        if file.symlink || !prefix_matches(path, prefix.as_deref()) {
+    for file in &view.files {
+        let path = &file.path;
+        if file.is_symlink() || !prefix_matches(path, prefix.as_deref()) {
             continue;
         }
         let language = crate::symbols::language_name(path);
         let entry = language_counts.entry(language).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
-        entry.1 = entry
-            .1
-            .saturating_add(u64::try_from(file.data.len()).unwrap_or(u64::MAX));
+        entry.1 = entry.1.saturating_add(workspace_view::file_size(file));
         for kind in classify_test_path(path) {
             if let Some((count, evidence)) = test_types.get_mut(kind) {
                 *count = count.saturating_add(1);
@@ -224,8 +227,8 @@ pub(crate) async fn discover(
     test_files.dedup();
     Ok(DiscoverResponse {
         schema: DISCOVERY_SCHEMA.to_owned(),
-        workspace_id: meta.id,
-        revision: meta.revision,
+        workspace_id: req.workspace_id.to_ascii_lowercase(),
+        revision: view.revision,
         primary_profile,
         primary_detected,
         profiles,

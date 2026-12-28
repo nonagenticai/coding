@@ -494,6 +494,14 @@ pub fn validate_snippet_with_context(
     validate_snippet_with_mode(&resolved, code, tree, path, SnippetMode::Snippet)
 }
 
+/// Whether snippet checks treat `language` as Python, the one language whose snippets are bound
+/// against workspace files.
+#[must_use]
+pub fn is_python_snippet(language: &str) -> bool {
+    snippet_binding::is_python_language(language)
+        || language_canonical(language).as_deref() == Some("python")
+}
+
 /// Validate one snippet with an explicit check mode (`snippet` or `file`).
 ///
 /// `mode` selects the severity of unresolved references (`warning` in `snippet` mode, `error`

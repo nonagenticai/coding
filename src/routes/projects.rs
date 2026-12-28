@@ -22,7 +22,8 @@ use crate::projects::{
     RepoStats,
 };
 use crate::tenant::{TenantHeader, TenantId};
-use crate::workspace_store;
+use crate::workspace_store::FileMeta;
+use crate::workspace_view;
 
 fn parse_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
     match payload {
@@ -264,22 +265,33 @@ pub async fn remove_repo(
 
 struct LoadedRepo {
     name: String,
+    files: Vec<FileMeta>,
     tree: crate::workspace::Tree,
 }
 
+/// Load each repository's selected sources plus the manifests that name its packages.
 async fn load_repos(
     state: &AppState,
     tenant: &TenantId,
     project: &ProjectMeta,
+    scope: &Scope,
 ) -> (Vec<LoadedRepo>, Vec<ProjectRepoError>) {
     let mut loaded = Vec::new();
     let mut errors = Vec::new();
     for repo in &project.repos {
-        match workspace_store::load_snapshot(&state.pool, tenant.as_str(), &repo.workspace_id).await
-        {
-            Ok((_meta, tree)) => loaded.push(LoadedRepo {
+        let view = workspace_view::load_scoped(
+            &state.pool,
+            tenant.as_str(),
+            &repo.workspace_id,
+            scope,
+            projects::declares_package_name,
+        )
+        .await;
+        match view {
+            Ok(view) => loaded.push(LoadedRepo {
                 name: repo.name.clone(),
-                tree,
+                files: view.files,
+                tree: view.tree,
             }),
             Err(error) => errors.push(ProjectRepoError {
                 repo: repo.name.clone(),
@@ -321,7 +333,7 @@ pub async fn project_graph(
     let project = project_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let analyses = parse_analyses(&req.analyses)?;
     let scope = scope_from(None, &req.include, &req.exclude, &req.languages);
-    let (loaded, mut errors) = load_repos(&state, &tenant, &project).await;
+    let (loaded, mut errors) = load_repos(&state, &tenant, &project, &scope).await;
     let mut inputs = Vec::new();
     let mut packages = BTreeMap::new();
     for repo in loaded {
@@ -366,14 +378,14 @@ pub async fn project_stats(
     let req = parse_body(payload)?;
     let project = project_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = scope_from(None, &req.include, &req.exclude, &req.languages);
-    let (loaded, mut errors) = load_repos(&state, &tenant, &project).await;
+    let (loaded, mut errors) = load_repos(&state, &tenant, &project, &scope).await;
     let mut inputs = Vec::new();
     let mut packages = BTreeMap::new();
     let mut repo_stats = Vec::new();
     for repo in loaded {
         match crate::intelligence::build_graph(&repo.tree, &scope) {
             Ok(graph) => {
-                repo_stats.push(projects::stats_for(&repo.name, &repo.tree, &graph));
+                repo_stats.push(projects::stats_for(&repo.name, &repo.files, &graph));
                 packages.insert(repo.name.clone(), projects::package_names(&repo.tree));
                 inputs.push(RepoGraphInput {
                     repo: repo.name,
@@ -413,7 +425,7 @@ pub async fn project_architecture(
     let req = parse_body(payload)?;
     let project = project_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = scope_from(None, &req.include, &req.exclude, &req.languages);
-    let (loaded, mut errors) = load_repos(&state, &tenant, &project).await;
+    let (loaded, mut errors) = load_repos(&state, &tenant, &project, &scope).await;
     let mut repos = Vec::new();
     for repo in loaded {
         match crate::intelligence::architecture_document(&repo.tree, &scope) {

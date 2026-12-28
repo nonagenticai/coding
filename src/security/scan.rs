@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 use super::deps;
 use super::rules::{self, ALL_GROUPS, RuleGroup, ScanFinding, Severity, language_for_path};
 use crate::workspace::{PathFilter, Tree, is_binary, validate_path};
+use crate::workspace_store::FileMeta;
 
 /// Schema identifier of a scan result.
 pub const SCAN_SCHEMA: &str = "coding.security_scan/1";
@@ -410,6 +411,75 @@ fn select_files<'a>(
         }
     }
     selected
+}
+
+/// The paths whose contents [`scan_rules`] reads, decided from metadata.
+///
+/// `files` must be in path order. Mirrors the selection above: binary files, symlinks and other
+/// languages are skipped without their contents, and nothing is read past the file or byte cap.
+/// The file that crosses a cap is included, because the scan needs its size to report the cap.
+#[must_use]
+pub fn scan_reads(
+    files: &[FileMeta],
+    file_paths: Option<&[String]>,
+    max_files: usize,
+    language_filter: Option<&str>,
+) -> BTreeSet<String> {
+    if let Some(paths) = file_paths
+        && !paths.is_empty()
+    {
+        return paths.iter().cloned().collect();
+    }
+    let max_files = max_files.clamp(1, HARD_MAX_SCAN_FILES);
+    let filter = PathFilter::new(None, &[], &[]).ok();
+    let mut reads = BTreeSet::new();
+    let mut selected = 0usize;
+    let mut total_bytes = 0usize;
+    for file in files {
+        if selected >= max_files {
+            break;
+        }
+        if file.binary
+            || file.is_symlink()
+            || filter
+                .as_ref()
+                .is_some_and(|filter| !filter.matches(&file.path))
+            || (language_filter.is_some() && language_for_path(&file.path) != language_filter)
+        {
+            continue;
+        }
+        reads.insert(file.path.clone());
+        let size = usize::try_from(file.size).unwrap_or(0);
+        if size > MAX_SCAN_FILE_BYTES {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_SCAN_TOTAL_BYTES {
+            break;
+        }
+        selected += 1;
+    }
+    reads
+}
+
+/// The paths whose contents [`run_scan`] reads for `options`, decided from metadata.
+#[must_use]
+pub fn run_scan_reads(files: &[FileMeta], options: &ScanOptions) -> BTreeSet<String> {
+    let mut reads = scan_reads(
+        files,
+        options.file_paths.as_deref(),
+        options.max_files,
+        None,
+    );
+    if options.include_dependencies && options.scan_type != ScanType::Quick {
+        reads.extend(
+            files
+                .iter()
+                .filter(|file| deps::may_read_dependency_file(&file.path))
+                .map(|file| file.path.clone()),
+        );
+    }
+    reads
 }
 
 /// Run the compiled-in rule catalog over a workspace tree (or requested paths).

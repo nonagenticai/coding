@@ -16,6 +16,7 @@ use crate::intelligence::{
 };
 use crate::symbols::language_name;
 use crate::workspace::Tree;
+use crate::workspace_store::FileMeta;
 
 /// Schema id of the combined project graph document.
 pub const PROJECT_GRAPH_SCHEMA: &str = "coding.project_graph/1";
@@ -113,6 +114,16 @@ pub struct ProjectStatsDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<ProjectRepoError>,
     pub truncated: bool,
+}
+
+/// Whether [`package_names`] reads the file at `path`.
+#[must_use]
+pub fn declares_package_name(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "Cargo.toml" | "pyproject.toml" | "package.json" | "go.mod" | "pom.xml"
+    ) || base.strip_suffix(".csproj").is_some()
 }
 
 /// Own package names declared by a repository's manifests (for cross-repo dependency edges).
@@ -360,18 +371,18 @@ pub fn merge_graphs(
     }
 }
 
-/// Derive statistics from one repo's tree and merged graph.
+/// Derive statistics from one repo's file list and merged graph.
 #[must_use]
-pub fn stats_for(repo: &str, tree: &Tree, graph: &Graph) -> RepoStats {
+pub fn stats_for(repo: &str, files: &[FileMeta], graph: &Graph) -> RepoStats {
     let mut stats = graph_stats(graph, Some(repo));
-    for (path, file) in tree {
-        if file.symlink {
+    for file in files {
+        if file.is_symlink() {
             continue;
         }
         stats.files += 1;
-        let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(file.size).unwrap_or(0);
         stats.bytes = stats.bytes.saturating_add(bytes);
-        let language = language_name(path);
+        let language = language_name(&file.path);
         let entry = stats.languages.entry(language).or_default();
         entry.files += 1;
         entry.bytes = entry.bytes.saturating_add(bytes);

@@ -337,6 +337,7 @@ dependencies = [
  "globset",
  "http-body-util",
  "regex",
+ "regex-syntax",
  "reqwest",
  "semver",
  "serde",

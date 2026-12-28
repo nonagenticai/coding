@@ -114,6 +114,11 @@ export interface SearchResponse {
 	files_searched: number;
 	bytes_searched: number;
 	truncated: boolean;
+	/** Set when the result does not cover every file: why, and how to continue. */
+	incomplete_reason?: 'max_results' | 'time_budget';
+	files_remaining?: number;
+	next_cursor?: string;
+	hint?: string;
 }
 
 export interface SymbolsRequest {

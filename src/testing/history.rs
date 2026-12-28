@@ -23,7 +23,7 @@ use crate::error::AppError;
 use crate::intelligence::impact::{self, ImpactReport};
 use crate::store;
 use crate::tenant::TenantId;
-use crate::workspace_store;
+use crate::{workspace_store, workspace_view};
 
 /// Default number of history runs returned or analysed.
 const DEFAULT_RUN_LIMIT: u32 = 50;
@@ -1417,15 +1417,19 @@ async fn build_impact_and_nodes(
     exclude: &[String],
     languages: &[String],
 ) -> Result<(crate::intelligence::Graph, ImpactReport, Vec<String>), AppError> {
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), workspace_id).await?;
     let scope = crate::intelligence::Scope {
         path_prefix: path_prefix.map(str::to_owned),
         include: include.to_vec(),
         exclude: exclude.to_vec(),
         languages: languages.to_vec(),
     };
-    let graph = crate::intelligence::build_graph(&tree, &scope).map_err(AppError::BadRequest)?;
+    let view =
+        workspace_view::load_scoped(&state.pool, tenant.as_str(), workspace_id, &scope, |_| {
+            false
+        })
+        .await?;
+    let graph =
+        crate::intelligence::build_graph(&view.tree, &scope).map_err(AppError::BadRequest)?;
     let report = impact::compute(&graph, changed);
     Ok((graph, report, changed.to_vec()))
 }
