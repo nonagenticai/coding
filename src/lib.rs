@@ -48,8 +48,10 @@ pub mod tenant_github;
 pub mod worker;
 pub mod workspace;
 pub mod workspace_git;
+pub mod workspace_search;
 pub mod workspace_store;
 pub mod workspace_transfer;
+pub mod workspace_view;
 
 use axum::Router;
 use axum::routing::get;

@@ -75,6 +75,73 @@ pub struct Check {
 /// SIGKILL of `agent-api` arrived as `output_tail` containing nothing but the rustc argv).
 pub const MAX_CHECK_OUTPUT_BYTES: usize = 32 * 1024;
 
+/// The most bytes of the first error lines carried in a failed check's `output_tail` when the
+/// step's output exceeded [`MAX_CHECK_OUTPUT_BYTES`].
+pub const MAX_FIRST_ERROR_BYTES: usize = 4 * 1024;
+
+/// Put in front of a failed check's `output_tail` when the step wrote more than
+/// [`MAX_CHECK_OUTPUT_BYTES`]: the first error lines and the tail are kept, the middle is cut.
+pub const OUTPUT_TRUNCATED_MARKER: &str =
+    "...[output truncated: showing the first error lines and the tail of the output]...\n";
+
+/// Separator between the first-error excerpt and the tail in a truncated `output_tail`.
+const OUTPUT_TAIL_SEPARATOR: &str = "\n...[tail]...\n";
+
+/// Build the bounded `output_tail` for a failed check.
+///
+/// A tail that was not truncated is returned unchanged. When the step's output exceeded
+/// [`MAX_CHECK_OUTPUT_BYTES`], the result says so explicitly and carries the first error lines
+/// (or the head of the output when no error line was found) before the tail, so the first error
+/// is visible even when the tail had to drop the beginning of the output.
+#[must_use]
+pub fn failed_output_tail(
+    tail: &str,
+    truncated: bool,
+    first_error: Option<&str>,
+) -> Option<String> {
+    if !truncated {
+        return (!tail.is_empty()).then(|| tail.to_owned());
+    }
+    let mut out = String::new();
+    out.push_str(OUTPUT_TRUNCATED_MARKER);
+    if let Some(first) = first_error
+        .map(str::trim_end)
+        .filter(|text| !text.is_empty())
+    {
+        out.push_str(&head_excerpt(first, MAX_FIRST_ERROR_BYTES));
+        out.push_str(OUTPUT_TAIL_SEPARATOR);
+    }
+    let remaining = MAX_CHECK_OUTPUT_BYTES.saturating_sub(out.len());
+    if remaining > 0 {
+        out.push_str(&tail_excerpt(tail, remaining));
+    }
+    Some(out)
+}
+
+/// At most the first `max` bytes of `text` on a UTF-8 character boundary.
+fn head_excerpt(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// At most the last `max` bytes of `text` on a UTF-8 character boundary.
+fn tail_excerpt(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
 /// The largest result line this process will write. The worker reads the Pod log with a 256 KiB
 /// cap, and a result line cut in half is a line the worker cannot read — which must never be
 /// mistaken for a pass. A multi-source job can produce several dozen checks, so the line is

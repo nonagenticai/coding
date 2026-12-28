@@ -1354,9 +1354,10 @@ pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Resu
 
 /// Authorize listing an organisation's repositories against `CODING_SOURCE_REPOS`.
 ///
-/// The owner must have at least one allowlist entry (`owner/*` or an exact `owner/name`);
-/// individual results are filtered through [`repo_allowed`] before they are returned, so a
-/// listing never exposes a repository outside the allowlist.
+/// The owner must have at least one allowlist entry: `owner/*`, an exact `owner/name`, or the
+/// global wildcard `*` / `*/*` (same semantics as [`repo_allowed`]: any repository the GitHub
+/// credential can access). Individual results are filtered through [`repo_allowed`] before they
+/// are returned, so a listing never exposes a repository outside the allowlist.
 ///
 /// # Errors
 ///
@@ -1365,6 +1366,9 @@ pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Resu
 pub fn authorize_owner(owner: &str, lists: &GithubAllowlists<'_>) -> Result<(), AppError> {
     let allowed = lists.source.iter().any(|entry| {
         let entry = entry.trim();
+        if entry == "*" || entry == "*/*" {
+            return true;
+        }
         if let Some(org) = entry.strip_suffix("/*") {
             org.eq_ignore_ascii_case(owner)
         } else {
@@ -1377,7 +1381,7 @@ pub fn authorize_owner(owner: &str, lists: &GithubAllowlists<'_>) -> Result<(), 
         Ok(())
     } else {
         Err(permission_denied(format!(
-            "organisation {owner} has no entry on {SOURCE_REPOS_ENV}; repository listing is              refused before any GitHub call"
+            "organisation {owner} has no entry on {SOURCE_REPOS_ENV}; repository listing is refused before any GitHub call"
         )))
     }
 }
@@ -6624,6 +6628,83 @@ mod tests {
                 .is_err(),
             "page bounds still apply"
         );
+    }
+
+    #[test]
+    fn authorize_owner_honours_global_wildcards_org_patterns_and_exact_entries() {
+        let empty: Vec<String> = Vec::new();
+        let check = |source: &[String], owner: &str| {
+            let lists = GithubAllowlists {
+                source,
+                output: &empty,
+                admin: None,
+            };
+            authorize_owner(owner, &lists)
+        };
+        for entry in ["*/*", "*"] {
+            let source = vec![entry.to_owned()];
+            assert!(
+                check(&source, "nonagenticai").is_ok(),
+                "{entry} allows any owner"
+            );
+            assert!(
+                check(&source, "someone-else").is_ok(),
+                "{entry} allows any owner"
+            );
+        }
+        let org = vec!["fixture/*".to_owned()];
+        assert!(check(&org, "fixture").is_ok());
+        assert!(
+            check(&org, "FIXTURE").is_ok(),
+            "owner match is case-insensitive"
+        );
+        assert!(
+            check(&org, "other").is_err(),
+            "org wildcard is owner-scoped"
+        );
+        let exact = vec!["fixture/gateway".to_owned()];
+        assert!(check(&exact, "fixture").is_ok());
+        let error = check(&exact, "other").expect_err("unrelated owner is denied");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        assert!(
+            check(&empty, "fixture").is_err(),
+            "an empty allowlist denies every owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn repos_list_with_global_wildcard_allows_any_owner() {
+        let (base, unexpected, _) = stub_server(true).await;
+        let app = test_app(&base);
+        for entry in ["*/*", "*"] {
+            let source: Vec<String> = vec![entry.to_owned()];
+            let output: Vec<String> = vec![entry.to_owned()];
+            let admin: Vec<String> = Vec::new();
+            let lists = GithubAllowlists {
+                source: &source,
+                output: &output,
+                admin: Some(&admin),
+            };
+            let req = parse_request(json!({"op": "repos_list", "owner": "other"}));
+            let value = execute(Some(&app), &lists, &req)
+                .await
+                .expect("wildcard allows any owner");
+            let listed = value.as_array().expect("array");
+            // Every returned entry still passes `repo_allowed`; under `*/*` that admits every
+            // repository the credential can access (the stub returns two).
+            assert_eq!(listed.len(), 2, "{entry}: {listed:?}");
+            assert!(listed.iter().all(|item| {
+                item["full_name"]
+                    .as_str()
+                    .is_some_and(|name| repo_allowed(&source, name))
+            }));
+            assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+        }
     }
 
     const CLAIM_BASE_SHA: &str = "1111111111111111111111111111111111111111";

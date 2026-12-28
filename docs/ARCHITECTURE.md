@@ -88,6 +88,16 @@ never exposed to browser code.
    NDJSON line: `{"coding_result": …}`. It carries no cluster credential and no docker.
 4. The worker reads the result line (bounded at 192 KiB), records the verdict, deletes the Pod.
    A Pod that succeeded without a result line is `runner_failed` — never an invented pass.
+   A Pod that reached `Failed` is read before the delete: the worker logs a warning and
+   persists `error.details.pod_status` (terminated container reason/exitCode/startedAt/finishedAt,
+   conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
+   is the retryable `runner_infrastructure` (requeued within `max_attempts`), anything else is
+   the terminal `runner_failed`. A failed job's retained log (up to 4 MiB) is stored as the
+   `runner_log` artifact (`coding.log/1`) so it stays fetchable through `POST /api/jobs/artifacts`;
+   a failed check's `output_tail` carries the first error lines and the tail with an explicit
+   truncation marker when the step wrote more than 32 KiB. A compilation-cache (sccache or cargo
+   cache) failure re-runs the step once without the cache and otherwise ends the job as an
+   infrastructure error, never a failed check.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
 and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,

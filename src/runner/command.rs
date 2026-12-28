@@ -888,6 +888,7 @@ pub async fn run_unit(
             dir: &cwd,
             target_dir,
             env,
+            no_cache: false,
         },
         deadline,
         cancel,

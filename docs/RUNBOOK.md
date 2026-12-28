@@ -35,6 +35,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 |---|---|---|
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
+| `CODING_API_CONTENT_CACHE_MB` | api | memory budget in MiB for workspace file contents the API reuses between calls, per process, keyed by tenant and sha256; default 256, `0` disables it. Keep it well under the container memory limit |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
 | `CODING_GITHUB_BOOTSTRAP_TENANTS` | api, worker | comma/space-separated tenant ids whose GitHub App/user-token credential and allowlists the startup bootstrap materialises once from the environment (`CODING_GITHUB_*` and `CODING_SOURCE_REPOS`/`CODING_OUTPUT_REPOS`/`CODING_GITHUB_ADMIN_REPOS`/`CODING_CREATE_ORGS`) as `legacy:` rows; unset or empty bootstraps `default` only. List every tenant the deployment serves: the licence edge injects the licence tenant's id as `X-Tenant-Id`, and `CODING_DEFAULT_TENANT` serves headerless in-cluster callers. Existing rows (API-saved or already bootstrapped) are never overwritten; any tenant with no rows still fails closed `github_app_not_installed` |
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
@@ -140,9 +141,12 @@ external `$ref`, a malformed node), not infrastructure.
 | 400 / 422 `invalid_job_input` | the closed contract refused the body; read the message |
 | `sandbox_not_configured` | the job needs a runner capability whose flag is off |
 | `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
-| exit 3 | a throwaway PostgreSQL/Redis died or never started — infrastructure, not the code |
-| `runner_failed` | the Pod ended without a result line |
+| exit 3 | a throwaway PostgreSQL/Redis died or never started, or the compilation cache (sccache/cargo cache) failed — infrastructure, not the code |
+| `runner_infrastructure` | the Pod failed with exit 255 (kata shim `Dead agent`), 137 (SIGKILL) or 143 (SIGTERM); retryable, requeued within `max_attempts`; `error.details.pod_status` holds the terminated container's reason/exitCode/startedAt/finishedAt, conditions, node name and pod UID, with `log_tail` |
+| `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
+| check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
+| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of a failed job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |

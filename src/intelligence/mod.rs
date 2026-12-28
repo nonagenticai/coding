@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::symbols::UnsupportedFile;
 use crate::workspace::{PathFilter, Tree, sha256_hex};
+use crate::workspace_store::FileMeta;
 
 /// Schema identifier of the code graph document.
 pub const GRAPH_SCHEMA: &str = "coding.graph/1";
@@ -226,7 +227,101 @@ pub struct ScopeSelection<'a> {
     pub reason: Option<String>,
 }
 
+/// Running totals of a selection against the file and byte caps. [`Scope::select_reported`] and
+/// [`Scope::plan_reads`] share it, so a plan made from metadata stops exactly where the
+/// selection over the contents will.
+#[derive(Debug, Default)]
+struct SelectionCaps {
+    files: usize,
+    bytes: u64,
+    files_truncated: bool,
+    bytes_truncated: bool,
+}
+
+/// What the caps say about one more eligible file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offer {
+    Take,
+    /// Over the byte cap; a later, smaller file may still fit.
+    Skip,
+    /// The file cap is reached; nothing after this file is selected.
+    Stop,
+}
+
+impl SelectionCaps {
+    fn offer(&mut self, bytes: u64) -> Offer {
+        if self.files >= MAX_INTELLIGENCE_FILES {
+            self.files_truncated = true;
+            return Offer::Stop;
+        }
+        if self.bytes.saturating_add(bytes) > MAX_INTELLIGENCE_BYTES {
+            self.bytes_truncated = true;
+            return Offer::Skip;
+        }
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Offer::Take
+    }
+}
+
 impl Scope {
+    fn wanted_languages(&self) -> BTreeSet<String> {
+        self.languages
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The paths whose contents [`Scope::select_reported`] needs, decided from metadata alone.
+    ///
+    /// `files` must be in path order (byte order, as a [`Tree`] iterates). `not_text` names
+    /// files already found not to be text although their metadata does not say so. The result is
+    /// the selection itself plus, when a cap is hit, the one file that proves it: with those
+    /// contents present and every other file unreadable, the selection and its truncation report
+    /// equal those over the full tree.
+    ///
+    /// # Errors
+    ///
+    /// A message when a glob or prefix is invalid.
+    pub fn plan_reads(
+        &self,
+        files: &[FileMeta],
+        not_text: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, String> {
+        let filter = PathFilter::new(self.path_prefix.as_deref(), &self.include, &self.exclude)
+            .map_err(|error| error.to_string())?;
+        let wanted = self.wanted_languages();
+        let mut caps = SelectionCaps::default();
+        let mut reads = BTreeSet::new();
+        for file in files {
+            if file.binary
+                || file.is_symlink()
+                || not_text.contains(&file.path)
+                || !filter.matches(&file.path)
+                || (!wanted.is_empty() && !language_matches(&file.path, &wanted))
+            {
+                continue;
+            }
+            let overflowed = caps.bytes_truncated;
+            match caps.offer(u64::try_from(file.size).unwrap_or(0)) {
+                Offer::Take => {
+                    reads.insert(file.path.clone());
+                }
+                Offer::Skip => {
+                    if !overflowed {
+                        reads.insert(file.path.clone());
+                    }
+                }
+                Offer::Stop => {
+                    reads.insert(file.path.clone());
+                    break;
+                }
+            }
+        }
+        Ok(reads)
+    }
+
     /// Read `tree` into a filtered, size-bounded set of UTF-8 text files.
     ///
     /// # Errors
@@ -245,16 +340,9 @@ impl Scope {
     pub fn select_reported<'a>(&self, tree: &'a Tree) -> Result<ScopeSelection<'a>, String> {
         let filter = PathFilter::new(self.path_prefix.as_deref(), &self.include, &self.exclude)
             .map_err(|error| error.to_string())?;
-        let wanted: BTreeSet<String> = self
-            .languages
-            .iter()
-            .map(|name| name.trim().to_ascii_lowercase())
-            .filter(|name| !name.is_empty())
-            .collect();
+        let wanted = self.wanted_languages();
         let mut selected = BTreeMap::new();
-        let mut total_bytes: u64 = 0;
-        let mut files_truncated = false;
-        let mut bytes_truncated = false;
+        let mut caps = SelectionCaps::default();
         for (path, file) in tree {
             if file.symlink || !filter.matches(path) {
                 continue;
@@ -268,19 +356,15 @@ impl Scope {
             if !wanted.is_empty() && !language_matches(path, &wanted) {
                 continue;
             }
-            if selected.len() >= MAX_INTELLIGENCE_FILES {
-                files_truncated = true;
-                break;
+            match caps.offer(u64::try_from(file.data.len()).unwrap_or(u64::MAX)) {
+                Offer::Take => {
+                    selected.insert(path.as_str(), text);
+                }
+                Offer::Skip => {}
+                Offer::Stop => break,
             }
-            let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
-            if total_bytes.saturating_add(bytes) > MAX_INTELLIGENCE_BYTES {
-                bytes_truncated = true;
-                continue;
-            }
-            total_bytes = total_bytes.saturating_add(bytes);
-            selected.insert(path.as_str(), text);
         }
-        let (truncated, reason) = match (files_truncated, bytes_truncated) {
+        let (truncated, reason) = match (caps.files_truncated, caps.bytes_truncated) {
             (false, false) => (false, None),
             (true, false) => (
                 true,

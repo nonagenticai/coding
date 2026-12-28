@@ -1152,6 +1152,135 @@ async fn fail_job_maps_a_timeout_to_timed_out() {
     db.finish().await;
 }
 
+/// A retryable infrastructure failure is requeued and retried within `max_attempts`; the second
+/// attempt's success completes the job.
+#[tokio::test]
+async fn a_retryable_failure_is_requeued_and_retried() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor: Box<worker::JobExecutor> = {
+        let calls = Arc::clone(&calls);
+        Box::new(move |_claim: JobClaim| -> ExecutorFuture {
+            let calls = Arc::clone(&calls);
+            Box::pin(async move {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt == 1 {
+                    Err(JobError {
+                        code: "runner_infrastructure".to_owned(),
+                        message: "kata shim died (exit 255)".to_owned(),
+                        details: None,
+                        retryable: true,
+                    })
+                } else {
+                    Ok(json!({"status": "succeeded", "summary": "ok"}))
+                }
+            })
+        })
+    };
+    let (mut handle, stop) = spawn_worker(&db.pool, "w-retry", fast_settings(), executor);
+    tokio::select! {
+        result = &mut handle => panic!("worker exited before finishing: {result:?}"),
+        () = wait_terminal(&db.pool, &ids, Duration::from_secs(30)) => {}
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = $1::uuid")
+            .bind(&ids[0])
+            .fetch_one(&db.pool)
+            .await
+            .expect("read job");
+    assert_eq!(
+        row,
+        ("succeeded".to_owned(), 2),
+        "the retry ran once and succeeded"
+    );
+    let retried: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_events WHERE job_id = $1::uuid AND kind = 'retrying'",
+    )
+    .bind(&ids[0])
+    .fetch_one(&db.pool)
+    .await
+    .expect("count retrying events");
+    assert_eq!(retried, 1, "one retrying event was recorded");
+    db.finish().await;
+}
+
+/// The attempt budget bounds retries: a retryable failure that keeps failing ends `failed` once
+/// `max_attempts` is spent.
+#[tokio::test]
+async fn a_retryable_failure_stops_at_the_attempt_budget() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    sqlx::query("UPDATE jobs SET max_attempts = 2 WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("lower the attempt budget");
+    let executor: Box<worker::JobExecutor> = Box::new(|_claim: JobClaim| -> ExecutorFuture {
+        Box::pin(async {
+            Err(JobError {
+                code: "runner_infrastructure".to_owned(),
+                message: "kata shim died (exit 255)".to_owned(),
+                details: None,
+                retryable: true,
+            })
+        })
+    });
+    let (mut handle, stop) = spawn_worker(&db.pool, "w-budget", fast_settings(), executor);
+    tokio::select! {
+        result = &mut handle => panic!("worker exited before finishing: {result:?}"),
+        () = wait_terminal(&db.pool, &ids, Duration::from_secs(30)) => {}
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    let row: (String, i32, Option<String>) =
+        sqlx::query_as("SELECT status, attempts, error ->> 'code' FROM jobs WHERE id = $1::uuid")
+            .bind(&ids[0])
+            .fetch_one(&db.pool)
+            .await
+            .expect("read job");
+    assert_eq!(row.0, "failed");
+    assert_eq!(row.1, 2, "two attempts were spent");
+    assert_eq!(row.2.as_deref(), Some("runner_infrastructure"));
+    db.finish().await;
+}
+
+/// A timeout keeps its terminal `timed_out` status and is never requeued.
+#[tokio::test]
+async fn a_timeout_is_not_requeued() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let executor: Box<worker::JobExecutor> = Box::new(|_claim: JobClaim| -> ExecutorFuture {
+        Box::pin(async {
+            Err(JobError {
+                code: "timeout".to_owned(),
+                message: "the runner pod did not finish within 60s".to_owned(),
+                details: None,
+                retryable: true,
+            })
+        })
+    });
+    let (mut handle, stop) = spawn_worker(&db.pool, "w-timeout", fast_settings(), executor);
+    tokio::select! {
+        result = &mut handle => panic!("worker exited before finishing: {result:?}"),
+        () = wait_terminal(&db.pool, &ids, Duration::from_secs(30)) => {}
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = $1::uuid")
+            .bind(&ids[0])
+            .fetch_one(&db.pool)
+            .await
+            .expect("read job");
+    assert_eq!(row, ("timed_out".to_owned(), 1));
+    db.finish().await;
+}
+
 fn analyze_claim(workspace_id: &str, base_revision: i64) -> JobClaim {
     JobClaim {
         id: "00000000-0000-4000-8000-000000000250".to_owned(),

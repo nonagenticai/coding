@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ use tree_sitter::{Language, Node, Parser};
 
 use crate::symbols::{self, Outline};
 use crate::workspace::{Tree, validate_path};
+use crate::workspace_store::FileMeta;
 
 use super::{digest_value, truncate};
 
@@ -476,6 +478,30 @@ struct FileInfo {
     uses_rust: BTreeMap<String, String>,
 }
 
+/// Count of workspace symbol index builds in this process (test observability hook).
+static INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of workspace symbol index builds since process start (exposed for tests that assert
+/// one index build is reused across many reference validations).
+#[must_use]
+pub fn symbol_index_build_count_for_test() -> usize {
+    INDEX_BUILDS.load(Ordering::Relaxed)
+}
+
+/// A prebuilt workspace symbol index, reusable across many reference validations over one tree.
+pub(crate) struct SymbolIndex {
+    index: Index,
+}
+
+impl SymbolIndex {
+    /// Build the symbol index once over `tree`.
+    pub(crate) fn build(tree: &Tree) -> Self {
+        Self {
+            index: Index::build(tree),
+        }
+    }
+}
+
 struct Index {
     files: BTreeMap<String, FileInfo>,
     all_paths: BTreeSet<String>,
@@ -484,8 +510,53 @@ struct Index {
     truncation_note: Option<String>,
 }
 
+/// The paths whose contents a function or class reference check reads, decided from metadata.
+///
+/// Mirrors [`Index::build`], including where its caps stop it. A file flagged binary may still
+/// be readable there (only a NUL byte makes it binary), so it is read but not counted: the plan
+/// can only stop later than the index, never earlier.
+#[must_use]
+pub fn reference_reads(files: &[FileMeta]) -> BTreeSet<String> {
+    let mut reads = BTreeSet::new();
+    let mut counted = 0usize;
+    let mut bytes: u64 = 0;
+    for file in files {
+        if is_vendor_path(&file.path) {
+            continue;
+        }
+        if language_of_path(&file.path).is_some() {
+            if counted >= MAX_REFERENCE_FILES {
+                break;
+            }
+            if file.is_symlink() {
+                continue;
+            }
+            reads.insert(file.path.clone());
+            if file.binary {
+                continue;
+            }
+            bytes = bytes.saturating_add(u64::try_from(file.size).unwrap_or(0));
+            if bytes > MAX_REFERENCE_BYTES {
+                break;
+            }
+            counted += 1;
+        } else if !file.is_symlink() && is_unsearched_source(&file.path) {
+            reads.insert(file.path.clone());
+        }
+    }
+    reads
+}
+
+/// The one path whose contents a file-reference check reads: only a claimed line needs them.
+#[must_use]
+pub fn file_reference_read(file_path: &str, line: Option<u32>) -> Option<String> {
+    line?;
+    normalize_workspace_path(file_path).ok()
+}
+
 impl Index {
     fn build(tree: &Tree) -> Self {
+        INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut files = BTreeMap::new();
         let mut all_paths = BTreeSet::new();
         let mut other_texts = BTreeMap::new();
@@ -2720,7 +2791,30 @@ pub fn validate_function_reference(
     file_path: Option<&str>,
 ) -> Result<FunctionReferenceReport, String> {
     validate_reference_name(function_name, true)?;
-    let report = validate_symbol_reference(tree, function_name, RefKind::Function, file_path)?;
+    let index = SymbolIndex::build(tree);
+    function_reference_report(&index.index, function_name, file_path)
+}
+
+/// Validate a function or method reference claim against a prebuilt [`SymbolIndex`].
+///
+/// # Errors
+///
+/// A message when the name or `file_path` is invalid.
+pub(crate) fn validate_function_reference_with_index(
+    index: &SymbolIndex,
+    function_name: &str,
+    file_path: Option<&str>,
+) -> Result<FunctionReferenceReport, String> {
+    validate_reference_name(function_name, true)?;
+    function_reference_report(&index.index, function_name, file_path)
+}
+
+fn function_reference_report(
+    index: &Index,
+    function_name: &str,
+    file_path: Option<&str>,
+) -> Result<FunctionReferenceReport, String> {
+    let report = validate_symbol_reference(index, function_name, RefKind::Function, file_path)?;
     let mut report = FunctionReferenceReport {
         schema: FUNCTION_REFERENCE_SCHEMA.to_owned(),
         valid: report.valid,
@@ -2754,10 +2848,33 @@ pub fn validate_class_reference(
     file_path: Option<&str>,
 ) -> Result<ClassReferenceReport, String> {
     validate_reference_name(class_name, true)?;
+    let index = SymbolIndex::build(tree);
+    class_reference_report(&index.index, class_name, file_path)
+}
+
+/// Validate a class or type reference claim against a prebuilt [`SymbolIndex`].
+///
+/// # Errors
+///
+/// A message when the name or `file_path` is invalid.
+pub(crate) fn validate_class_reference_with_index(
+    index: &SymbolIndex,
+    class_name: &str,
+    file_path: Option<&str>,
+) -> Result<ClassReferenceReport, String> {
+    validate_reference_name(class_name, true)?;
+    class_reference_report(&index.index, class_name, file_path)
+}
+
+fn class_reference_report(
+    index: &Index,
+    class_name: &str,
+    file_path: Option<&str>,
+) -> Result<ClassReferenceReport, String> {
     if class_name.contains('.') {
-        return validate_dotted_class_reference(tree, class_name, file_path);
+        return validate_dotted_class_reference(index, class_name, file_path);
     }
-    let report = validate_symbol_reference(tree, class_name, RefKind::Class, file_path)?;
+    let report = validate_symbol_reference(index, class_name, RefKind::Class, file_path)?;
     let mut report = ClassReferenceReport {
         schema: CLASS_REFERENCE_SCHEMA.to_owned(),
         valid: report.valid,
@@ -2800,7 +2917,7 @@ fn validate_reference_name(name: &str, allow_dots: bool) -> Result<(), String> {
 
 #[allow(clippy::too_many_lines)]
 fn validate_symbol_reference(
-    tree: &Tree,
+    index: &Index,
     name: &str,
     kind: RefKind,
     file_path: Option<&str>,
@@ -2827,25 +2944,24 @@ fn validate_symbol_reference(
                 )),
             });
         };
-        let index = Index::build(tree);
         if language != "python" {
             let mut visited = BTreeSet::new();
             let result = if index.files.contains_key(path) || index.all_paths.contains(path) {
-                match_in_file(&index, path, name, kind, 0, &mut visited)
+                match_in_file(index, path, name, kind, 0, &mut visited)
             } else {
                 MatchResult::absent(Some(format!("'{path}' does not exist in the workspace.")))
             };
             let member = name.rsplit('.').next().unwrap_or(name);
             return Ok(outcome_from_match(
                 result,
-                &index,
+                index,
                 Some(path),
                 &language,
                 member,
             ));
         }
         // Python located: decide module qualification, then in_file on the named file.
-        let (local_name, qualified_error) = python_located_name(&index, path, name);
+        let (local_name, qualified_error) = python_located_name(index, path, name);
         if let Some(reason) = qualified_error {
             return Ok(SymbolOutcome {
                 valid: Some(false),
@@ -2860,8 +2976,8 @@ fn validate_symbol_reference(
             });
         }
         let mut visited = BTreeSet::new();
-        let local = match_in_file(&index, path, &local_name, kind, 0, &mut visited);
-        let workspace = scan_workspace(&index, &local_name, kind, false);
+        let local = match_in_file(index, path, &local_name, kind, 0, &mut visited);
+        let workspace = scan_workspace(index, &local_name, kind, false);
         let mut found_in: BTreeSet<String> = workspace
             .definitions
             .iter()
@@ -2922,9 +3038,8 @@ fn validate_symbol_reference(
         });
     }
 
-    let index = Index::build(tree);
     // Module-qualified function/class name: verify the module prefix first.
-    let split_candidate = module_qualified_candidate(&index, name, kind);
+    let split_candidate = module_qualified_candidate(index, name, kind);
     let lookup_owned = split_candidate.as_ref().map(|(_, rest)| rest.clone());
     let lookup_name = lookup_owned.as_deref().unwrap_or(name);
     if let Some((module_prefix, rest)) = split_candidate {
@@ -2953,7 +3068,7 @@ fn validate_symbol_reference(
         let mut undecided = false;
         for module_file in &module_files {
             let mut visited = BTreeSet::new();
-            let result = match_in_file(&index, module_file, &rest, kind, 0, &mut visited);
+            let result = match_in_file(index, module_file, &rest, kind, 0, &mut visited);
             match result.verdict {
                 Some(true) => found_defs.extend(result.definitions),
                 Some(false) => {
@@ -3023,10 +3138,10 @@ fn validate_symbol_reference(
         });
     }
 
-    let scan = scan_workspace(&index, lookup_name, kind, true);
+    let scan = scan_workspace(index, lookup_name, kind, true);
     let mut outcome = outcome_from_match(
         scan,
-        &index,
+        index,
         None,
         "",
         lookup_name.rsplit('.').next().unwrap_or(lookup_name),
@@ -3391,7 +3506,7 @@ fn outcome_from_match(
 
 #[allow(clippy::too_many_lines)]
 fn validate_dotted_class_reference(
-    tree: &Tree,
+    index: &Index,
     class_name: &str,
     file_path: Option<&str>,
 ) -> Result<ClassReferenceReport, String> {
@@ -3439,7 +3554,6 @@ fn validate_dotted_class_reference(
     };
     report.module = Some(module.to_owned());
     report.name = Some(name.to_owned());
-    let index = Index::build(tree);
     let module_files = index.module_files(module);
     if !module_files.is_empty() {
         report.module_resolution = Some("in_repo".to_owned());
@@ -3448,7 +3562,7 @@ fn validate_dotted_class_reference(
         let mut absent_notes = Vec::new();
         for module_file in &module_files {
             let mut visited = BTreeSet::new();
-            let result = match_in_file(&index, module_file, name, RefKind::Class, 0, &mut visited);
+            let result = match_in_file(index, module_file, name, RefKind::Class, 0, &mut visited);
             match result.verdict {
                 Some(true) => definitions.extend(result.definitions),
                 Some(false) => {
@@ -3521,7 +3635,7 @@ fn validate_dotted_class_reference(
         report.module_resolution = Some("in_repo".to_owned());
         let mut visited = BTreeSet::new();
         let result = match_in_file(
-            &index,
+            index,
             &owner_files[0],
             class_name,
             RefKind::Class,

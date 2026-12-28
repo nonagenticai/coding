@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `POST /api/workspaces/search` (MCP `grep`) covers the whole workspace instead of stopping after
+  64 MiB of text. A response that stops early (`max_results`, or a 25 s time budget) has
+  `complete: false`, `incomplete_reason`, `files_remaining` and a `next_cursor` that continues it
+  on the same revision.
 - Dev-container `setup` commands now run once at the first successful container start, in
   order, under the exec supervisor with per-command (`setup[i].timeout`, default 120 s) and
   total (600 s) timeouts and bounded output (8 KiB stdout / 4 KiB stderr). The per-command
@@ -64,6 +68,10 @@ All notable changes to this project are documented here. The format follows
   archive to the runner through the API from memory instead of storing it in Postgres, with the
   stored transport as the fallback (`CODING_WORKER_BLOB_CACHE_BYTES`,
   `CODING_WORKER_BLOB_CACHE_DIR`, `CODING_WORKER_RELAY_BYTES`).
+- API calls that need the path list, one file or a bounded selection of a workspace no longer load
+  every file's contents: workspace analyses, validation, projects, packages, security, testing
+  discovery and quality load the file list first and then only what they read. Contents are reused
+  between calls and revisions, per tenant, within `CODING_API_CONTENT_CACHE_MB` (default 256).
 - The shared workspace/archive size caps in `src/limits.rs` are raised so a large repository
   (measured on `nonagenticai/conveyor`: 28,583 files, 534.9 MiB uncompressed, ~111 MiB gzip)
   can be imported as a workspace: compressed archive 32 MiB → 256 MiB, uncompressed 128 MiB →
