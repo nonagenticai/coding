@@ -1175,6 +1175,18 @@ pub struct ImportedTarball {
     pub skipped: Vec<SkippedEntry>,
 }
 
+impl std::fmt::Debug for ImportedTarball {
+    /// Bounded: reports counts and sizes, never the file contents.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes: usize = self.tree.values().map(|file| file.data.len()).sum();
+        f.debug_struct("ImportedTarball")
+            .field("files", &self.tree.len())
+            .field("bytes", &bytes)
+            .field("skipped", &self.skipped.len())
+            .finish()
+    }
+}
+
 async fn resolve_commit(
     client: &reqwest::Client,
     api: &str,
@@ -2053,9 +2065,9 @@ mod tests {
 
     #[test]
     fn walk_tarball_visits_files_before_the_archive_is_fully_read() {
-        let files: Vec<source_archive::PackFile> = (0..256)
+        let files: Vec<source_archive::PackFile> = (0..256u64)
             .map(|index| {
-                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(index);
+                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ index;
                 let mut data = Vec::with_capacity(4096);
                 for _ in 0..4096 {
                     state ^= state << 13;
