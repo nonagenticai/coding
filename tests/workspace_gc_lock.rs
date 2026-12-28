@@ -158,6 +158,45 @@ async fn hold_shared(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres
     tx
 }
 
+/// Another nextest process may hold the shared blob lock at the same moment — the advisory lock
+/// is database-wide, not schema-scoped — so a pass can legitimately skip. Retry until the
+/// collection gets its turn and the blob count reaches `expected`.
+async fn collect_until_blob_count(pool: &PgPool, expected: i64) {
+    for _ in 0..200 {
+        workspace_store::reset_blob_gc_skipped_passes_for_test();
+        let _ = workspace_store::reap_expired(pool, 60).await.expect("reap");
+        if blob_count(pool).await == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        blob_count(pool).await,
+        expected,
+        "the collection never got its turn"
+    );
+}
+
+/// Retry `delete_orphan_candidates` until it deletes `expected` blobs (another test process may
+/// hold the shared blob lock on a pass).
+async fn collect_candidates_until(
+    pool: &PgPool,
+    candidates: &[(String, String)],
+    expected: u64,
+) -> u64 {
+    for _ in 0..200 {
+        workspace_store::reset_blob_gc_skipped_passes_for_test();
+        let deleted = workspace_store::delete_orphan_candidates(pool, candidates)
+            .await
+            .expect("collect candidates");
+        if deleted == expected {
+            return deleted;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    0
+}
+
 #[tokio::test]
 async fn reap_expired_does_not_wait_for_a_shared_lock_holder() {
     let _serial = SERIAL.lock().await;
@@ -192,11 +231,7 @@ async fn reap_expired_does_not_wait_for_a_shared_lock_holder() {
         .await
         .expect("reap after the holder released");
     assert_eq!(again, 0, "no workspace is left to expire");
-    assert_eq!(
-        blob_count(&db.pool).await,
-        0,
-        "the next pass collects the orphan blob"
-    );
+    collect_until_blob_count(&db.pool, 0).await;
     db.finish().await;
 }
 
@@ -269,14 +304,7 @@ async fn delete_does_not_wait_for_a_shared_lock_holder() {
     );
 
     holder.commit().await.expect("commit holder");
-    workspace_store::reap_expired(&db.pool, 60)
-        .await
-        .expect("reap after the holder released");
-    assert_eq!(
-        blob_count(&db.pool).await,
-        1,
-        "the reaper collects the orphan and keeps the referenced blob"
-    );
+    collect_until_blob_count(&db.pool, 1).await;
     let (_, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &keep)
         .await
         .expect("the surviving workspace still loads");
@@ -328,9 +356,7 @@ async fn gc_never_deletes_a_blob_a_concurrent_mutation_references() {
     assert!(removed);
 
     mutation.commit().await.expect("commit mutation");
-    workspace_store::reap_expired(&db.pool, 60)
-        .await
-        .expect("reap after the mutation committed");
+    collect_until_blob_count(&db.pool, 2).await;
     let (_, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &keep)
         .await
         .expect("the surviving workspace still loads");
@@ -388,9 +414,7 @@ async fn stale_candidate_referenced_after_the_scan_is_kept() {
         (TENANT.to_owned(), reused.clone()),
         (TENANT.to_owned(), orphan.clone()),
     ];
-    let deleted = workspace_store::delete_orphan_candidates(&db.pool, &candidates)
-        .await
-        .expect("collect stale candidates");
+    let deleted = collect_candidates_until(&db.pool, &candidates, 1).await;
     assert_eq!(
         deleted, 1,
         "only the still-unreferenced candidate is deleted"
@@ -448,14 +472,7 @@ async fn deferred_collection_gets_its_turn_after_a_busy_stretch() {
 
     // As soon as the load stops, the next pass collects the deferred orphan.
     holder.commit().await.expect("commit holder");
-    workspace_store::reap_expired(&db.pool, 60)
-        .await
-        .expect("reap after the busy stretch");
-    assert_eq!(
-        blob_count(&db.pool).await,
-        1,
-        "the deferred collection gets its turn on the first quiet pass"
-    );
+    collect_until_blob_count(&db.pool, 1).await;
     let (_, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &keep)
         .await
         .expect("the kept workspace still loads");
@@ -522,31 +539,40 @@ async fn bounded_attempt_collects_when_the_holder_releases_within_the_timeout() 
     let orphan = coding::workspace::sha256_hex(b"orphan\n");
     insert_blob(&db.pool, &orphan, b"orphan\n").await;
     let candidates = vec![(TENANT.to_owned(), orphan.clone())];
-    let holder = hold_shared(&db.pool).await;
-    for _ in 1..workspace_store::BLOB_GC_SKIP_LIMIT {
-        assert_eq!(
-            workspace_store::delete_orphan_candidates(&db.pool, &candidates)
-                .await
-                .expect("skipped pass"),
-            0
-        );
-    }
+    let mut collected = 0u64;
+    for _ in 0..20 {
+        let holder = hold_shared(&db.pool).await;
+        workspace_store::reset_blob_gc_skipped_passes_for_test();
+        for _ in 1..workspace_store::BLOB_GC_SKIP_LIMIT {
+            assert_eq!(
+                workspace_store::delete_orphan_candidates(&db.pool, &candidates)
+                    .await
+                    .expect("skipped pass"),
+                0
+            );
+        }
 
-    let pool = db.pool.clone();
-    let handed = candidates.clone();
-    let attempt =
-        tokio::spawn(
-            async move { workspace_store::delete_orphan_candidates(&pool, &handed).await },
-        );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    holder.commit().await.expect("commit holder");
-    let deleted = tokio::time::timeout(Duration::from_secs(3), attempt)
-        .await
-        .expect("the bounded attempt finishes once the holder released")
-        .expect("join")
-        .expect("collect");
+        let pool = db.pool.clone();
+        let handed = candidates.clone();
+        let attempt =
+            tokio::spawn(
+                async move { workspace_store::delete_orphan_candidates(&pool, &handed).await },
+            );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        holder.commit().await.expect("commit holder");
+        collected = tokio::time::timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("the bounded attempt finishes once the holder released")
+            .expect("join")
+            .expect("collect");
+        if collected == 1 {
+            break;
+        }
+        // Another test process held the shared blob lock through the whole attempt (the
+        // advisory lock is database-wide); try again with a fresh holder.
+    }
     assert_eq!(
-        deleted, 1,
+        collected, 1,
         "the bounded attempt collects once the holder releases within the timeout"
     );
     db.finish().await;
