@@ -1601,99 +1601,149 @@ pub fn tree_from_files<S: std::hash::BuildHasher>(
     Ok(tree)
 }
 
-/// A consistent snapshot of one workspace: its metadata at the same instant as its full tree.
+/// A consistent snapshot of one workspace's file metadata, held open so its blobs can be read in
+/// bounded batches instead of all at once.
 ///
-/// The workspace row is locked `FOR SHARE` for the duration of the reading transaction so a
-/// concurrent `apply` cannot move the revision between reading the metadata and reading the
-/// files. The reaper touch (`updated_at`) runs AFTER that transaction commits as its own
-/// statement, never inside it: a concurrent snapshot holds `FOR SHARE` on the same row, so an
-/// in-transaction `UPDATE` would make both readers request the conflicting row lock and
-/// deadlock each other (live: the console's parallel Insights fan-out, U37). The touch skips a
-/// row another transaction is already writing, so a reader never waits on a writer.
-///
-/// # Errors
-///
-/// `workspace_not_found` for a missing or foreign workspace, and `AppError::Database` when a
-/// query fails.
-pub async fn load_snapshot(
-    pool: &PgPool,
-    tenant: &str,
-    id: &str,
-) -> Result<(WorkspaceMeta, Tree), AppError> {
-    let mut tx = pool.begin().await?;
-    lock_blobs_shared(&mut tx).await?;
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR SHARE",
-    )
-    .bind(tenant)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| map_uuid(error, "workspace", id))?;
-    if row.is_none() {
-        return Err(workspace_not_found(id));
-    }
-    let files: Vec<FileMeta> = sqlx::query_as(
-        r#"
-        SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
-        WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path
-        "#,
-    )
-    .bind(tenant)
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let shas: BTreeSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
-    let list: Vec<String> = shas.into_iter().collect();
-    let blobs: HashMap<String, Vec<u8>> = if list.is_empty() {
-        HashMap::new()
-    } else {
-        sqlx::query_as::<_, (String, Vec<u8>)>(
-            "SELECT sha256, bytes FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = ANY($2)",
+/// The workspace row is locked `FOR SHARE` for the duration of the reading transaction and the
+/// blob-GC advisory lock is held shared, so a concurrent `apply` cannot move the revision and a
+/// concurrent delete/reap cannot drop a referenced blob while the caller streams the tree. The
+/// caller MUST call [`finish`](Self::finish) on success; dropping the value rolls the snapshot
+/// back.
+pub struct SnapshotStream {
+    pool: PgPool,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    tenant: String,
+    workspace_id: String,
+    /// Workspace metadata at the snapshot's revision.
+    pub meta: WorkspaceMeta,
+    /// File metadata sorted by path in Rust byte order, the same order
+    /// [`crate::source_archive::pack`] uses.
+    pub files: Vec<FileMeta>,
+}
+
+impl SnapshotStream {
+    /// Open a consistent snapshot of the workspace's current revision.
+    ///
+    /// # Errors
+    ///
+    /// `workspace_not_found` for a missing or foreign workspace, `AppError::BadRequest` for a
+    /// malformed id, and `AppError::Database` when a query fails.
+    pub async fn open(pool: &PgPool, tenant: &str, id: &str) -> Result<Self, AppError> {
+        let mut tx = pool.begin().await?;
+        lock_blobs_shared(&mut tx).await?;
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR SHARE",
         )
         .bind(tenant)
-        .bind(&list)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| map_uuid(error, "workspace", id))?;
+        if row.is_none() {
+            return Err(workspace_not_found(id));
+        }
+        let mut files: Vec<FileMeta> = sqlx::query_as(
+            r#"
+            SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path
+            "#,
+        )
+        .bind(tenant)
+        .bind(id)
         .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .collect()
-    };
-    // Read the metadata inside the same locked transaction as its files: a concurrent apply
-    // waits for this snapshot's row lock, so revision and tree can never disagree.
-    let meta_row: Option<MetaRow> = sqlx::query_as(
-        r#"
-        SELECT w.id::text AS id,
-               w.name,
-               w.base_kind,
-               w.base_repo,
-               w.base_ref,
-               w.base_commit,
-               w.revision,
-               COALESCE((SELECT count(*) FROM workspace_files f
-                         WHERE f.workspace_id = w.id), 0)::bigint AS files,
-               COALESCE((SELECT sum(f.size) FROM workspace_files f
-                         WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
-               to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
-               to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
-        FROM workspaces w
-        WHERE w.id = $2::uuid AND w.tenant_id = $1
-    "#,
-    )
-    .bind(tenant)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| map_uuid(error, "workspace", id))?;
-    let meta = meta_row
-        .map(WorkspaceMeta::from)
-        .ok_or_else(|| workspace_not_found(id))?;
-    tx.commit().await?;
+        .await?;
+        // Postgres orders by the database collation; `pack` sorts by Rust's byte order. Sort here
+        // so a streamed archive has exactly the bytes `pack` would produce.
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        // Read the metadata inside the same locked transaction as its files: a concurrent apply
+        // waits for this snapshot's row lock, so revision and files can never disagree.
+        let meta_row: Option<MetaRow> = sqlx::query_as(
+            r#"
+            SELECT w.id::text AS id,
+                   w.name,
+                   w.base_kind,
+                   w.base_repo,
+                   w.base_ref,
+                   w.base_commit,
+                   w.revision,
+                   COALESCE((SELECT count(*) FROM workspace_files f
+                             WHERE f.workspace_id = w.id), 0)::bigint AS files,
+                   COALESCE((SELECT sum(f.size) FROM workspace_files f
+                             WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+                   to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+                   to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+            FROM workspaces w
+            WHERE w.id = $2::uuid AND w.tenant_id = $1
+        "#,
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| map_uuid(error, "workspace", id))?;
+        let meta = meta_row
+            .map(WorkspaceMeta::from)
+            .ok_or_else(|| workspace_not_found(id))?;
+        Ok(Self {
+            pool: pool.clone(),
+            tx,
+            tenant: tenant.to_owned(),
+            workspace_id: id.to_owned(),
+            meta,
+            files,
+        })
+    }
 
-    // A snapshot is a read of the workspace; touch it so the reaper does not reap a workspace a
-    // running job is actively reading. Outside the snapshot transaction on purpose (see the fn
-    // doc), and `SKIP LOCKED` so a row a writer (or another reader's touch) holds is skipped
-    // instead of waited on: an active writer already keeps the workspace alive, and readers must
-    // never serialise behind one.
+    /// Load the blobs for `shas` inside the snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Database` when the query fails.
+    pub async fn load_blobs(
+        &mut self,
+        shas: &[String],
+    ) -> Result<HashMap<String, Vec<u8>>, AppError> {
+        if shas.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list: Vec<String> = shas.to_vec();
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT sha256, bytes FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = ANY($2)",
+        )
+        .bind(&self.tenant)
+        .bind(&list)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Commit the snapshot and touch the workspace so the reaper does not reap it.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Database` when the commit or the touch fails.
+    pub async fn finish(self) -> Result<(), AppError> {
+        let Self {
+            pool,
+            tx,
+            tenant,
+            workspace_id,
+            ..
+        } = self;
+        tx.commit().await?;
+        touch_workspace(&pool, &tenant, &workspace_id).await
+    }
+}
+
+/// Touch one workspace's `updated_at` so the reaper leaves it alone.
+///
+/// A snapshot is a read of the workspace; the touch runs OUTSIDE the snapshot transaction on
+/// purpose (a concurrent snapshot holds `FOR SHARE` on the same row, so an in-transaction `UPDATE`
+/// would make both readers request the conflicting row lock and deadlock each other — live: the
+/// console's parallel Insights fan-out, U37), and `SKIP LOCKED` so a row a writer (or another
+/// reader's touch) holds is skipped instead of waited on: an active writer already keeps the
+/// workspace alive, and readers must never serialise behind one.
+async fn touch_workspace(pool: &PgPool, tenant: &str, id: &str) -> Result<(), AppError> {
     sqlx::query(
         r"
         WITH locked AS (
@@ -1709,7 +1759,36 @@ pub async fn load_snapshot(
     .bind(id)
     .execute(pool)
     .await?;
+    Ok(())
+}
 
+/// A consistent snapshot of one workspace: its metadata at the same instant as its full tree.
+///
+/// The workspace row is locked `FOR SHARE` for the duration of the reading transaction so a
+/// concurrent `apply` cannot move the revision between reading the metadata and reading the
+/// files. The reaper touch (`updated_at`) runs AFTER that transaction commits as its own
+/// statement, never inside it (see [`touch_workspace`]).
+///
+/// # Errors
+///
+/// `workspace_not_found` for a missing or foreign workspace, and `AppError::Database` when a
+/// query fails.
+pub async fn load_snapshot(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+) -> Result<(WorkspaceMeta, Tree), AppError> {
+    let mut snapshot = SnapshotStream::open(pool, tenant, id).await?;
+    let shas: BTreeSet<String> = snapshot
+        .files
+        .iter()
+        .map(|file| file.sha256.clone())
+        .collect();
+    let list: Vec<String> = shas.into_iter().collect();
+    let blobs = snapshot.load_blobs(&list).await?;
+    let meta = snapshot.meta.clone();
+    let files = std::mem::take(&mut snapshot.files);
+    snapshot.finish().await?;
     let tree = tree_from_files(id, files, blobs)?;
     Ok((meta, tree))
 }

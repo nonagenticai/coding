@@ -6,14 +6,18 @@
 //! only ever touched through [`Sandbox`], so the loop's tests never need a cluster.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
@@ -747,13 +751,10 @@ async fn prepare_source(
                 .ok_or_else(|| invalid_spec("a workspace source must name its id".to_owned()))?
                 .to_owned();
             let revision = parse_revision_pin(source)?;
-            let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
-                .await
-                .map_err(app_to_job)?;
-            check_revision_pin(&id, meta.revision, revision)?;
-            let uploaded = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+            let (uploaded, current_revision) =
+                prepare_workspace_source_streaming(pool, api_url, claim, &id, revision).await?;
             *source = uploaded;
-            Ok(Some(json!({"id": id, "revision": meta.revision})))
+            Ok(Some(json!({"id": id, "revision": current_revision})))
         }
         Some("git") => {
             let url = source
@@ -836,6 +837,326 @@ async fn workspace_upload_source(
     let mut source = json!({"kind": "upload", "id": source_id});
     prepare_upload_source(pool, api_url, claim, &mut source).await?;
     Ok(source)
+}
+
+/// Blobs held in memory for one batch while streaming a workspace snapshot into an archive.
+/// A single file can be up to [`crate::limits::MAX_FILE_BYTES`], so the budget is soft: a batch
+/// always carries at least one file.
+const SNAPSHOT_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// The most files one batch carries, so a tree of many tiny files is still streamed in bounded
+/// chunks.
+const SNAPSHOT_BATCH_FILES: usize = 256;
+/// How many batches can sit in the channel between the DB reader and the blocking packer.
+const PACK_CHANNEL_DEPTH: usize = 2;
+
+/// One workspace archive is assembled and stored at a time: each holds its compressed archive
+/// and its `sqlx` bind buffer, so concurrent packs multiply the worker's peak memory.
+static PACK_SLOTS: OnceLock<Semaphore> = OnceLock::new();
+/// Makes the spool file name unique within this process.
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn pack_slots() -> &'static Semaphore {
+    PACK_SLOTS.get_or_init(|| Semaphore::new(1))
+}
+
+/// One entry handed from the async DB reader to the blocking tar/gzip writer.
+struct StreamEntry {
+    path: String,
+    data: Vec<u8>,
+    executable: bool,
+    symlink: bool,
+}
+
+/// What the async reader sends to the blocking packer.
+enum PackMessage {
+    Entries(Vec<StreamEntry>),
+    Finish,
+}
+
+/// Writes through to the spool file while hashing the compressed bytes and counting them.
+struct HashingWriter<W: std::io::Write> {
+    inner: W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Flush and return the writer, the lowercase hex sha256 and the byte count.
+    fn finish(mut self) -> std::io::Result<(W, String, u64)> {
+        use std::fmt::Write as _;
+        std::io::Write::flush(&mut self.inner)?;
+        let digest = self.hasher.finalize();
+        let mut sha256 = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(sha256, "{byte:02x}");
+        }
+        Ok((self.inner, sha256, self.bytes))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = std::io::Write::write(&mut self.inner, buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
+/// Removes the spool file on every exit path.
+struct SpoolGuard(PathBuf);
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn spool_path(claim: &JobClaim) -> PathBuf {
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "coding-source-{}-{}-{seq}.tar.gz",
+        std::process::id(),
+        claim.id
+    ))
+}
+
+/// Split `files` (sorted by path) into batches bounded by file count and declared bytes. A file
+/// whose own size exceeds the byte budget still lands in a batch of its own.
+fn batch_ranges(
+    files: &[workspace_store::FileMeta],
+    max_files: usize,
+    max_bytes: u64,
+) -> Vec<(usize, usize)> {
+    let max_files = max_files.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < files.len() {
+        let mut end = start;
+        let mut bytes: u64 = 0;
+        while end < files.len() && end - start < max_files {
+            let size = u64::try_from(files[end].size.max(0)).unwrap_or(u64::MAX);
+            if end > start && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            end += 1;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// Turn one batch's metadata and loaded blobs into entries ready for the packer, moving a blob
+/// whose sha256 is used once in the batch and cloning one shared by several files.
+fn stream_entries(
+    workspace_id: &str,
+    batch: &[workspace_store::FileMeta],
+    mut blobs: HashMap<String, Vec<u8>>,
+) -> Result<Vec<StreamEntry>, JobError> {
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for file in batch {
+        *uses.entry(file.sha256.as_str()).or_insert(0) += 1;
+    }
+    let mut entries = Vec::with_capacity(batch.len());
+    for file in batch {
+        let shared = uses.get(file.sha256.as_str()).copied().unwrap_or(0) > 1;
+        let data = if shared {
+            blobs.get(&file.sha256).cloned()
+        } else {
+            blobs.remove(&file.sha256)
+        }
+        .ok_or_else(|| {
+            app_to_job(workspace_store::blob_missing(
+                workspace_id,
+                Some(&file.sha256),
+                &file.path,
+            ))
+        })?;
+        entries.push(StreamEntry {
+            path: file.path.clone(),
+            data,
+            executable: file.executable(),
+            symlink: file.is_symlink(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Resolve a workspace source by streaming its snapshot straight into an uploaded archive.
+///
+/// Unlike [`workspace_upload_source`], this never materialises the whole tree: the snapshot's
+/// blobs are read in bounded batches inside the snapshot transaction, tarred and gzipped on a
+/// blocking thread into a spool file, hashed while writing, and only the compressed archive is
+/// read back for the `sources` insert. Peak memory is one batch plus the compressed archive,
+/// instead of the uncompressed tree, a cloned `Vec<PackFile>` and the archive.
+#[allow(clippy::too_many_lines)] // reason: one linear open, stream, spool and store flow.
+async fn prepare_workspace_source_streaming(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    claim: &JobClaim,
+    workspace_id: &str,
+    revision_pin: Option<i64>,
+) -> Result<(Value, i64), JobError> {
+    let Ok(_permit) = pack_slots().acquire().await else {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: the source pack gate is closed"
+        )));
+    };
+    let mut snapshot = workspace_store::SnapshotStream::open(pool, &claim.tenant_id, workspace_id)
+        .await
+        .map_err(app_to_job)?;
+    let current_revision = snapshot.meta.revision;
+    check_revision_pin(workspace_id, current_revision, revision_pin)?;
+    if snapshot.files.is_empty() {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} is empty; there is nothing to run against"
+        )));
+    }
+    if !crate::limits::entries_fit(snapshot.files.len()) {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: source tree carries {} entries, over \
+             the {}-entry cap",
+            snapshot.files.len(),
+            crate::limits::MAX_ENTRIES
+        )));
+    }
+
+    let path = spool_path(claim);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| {
+            invalid_spec(format!(
+                "workspace {workspace_id} cannot be packed: cannot create the archive spool \
+                 file: {error}"
+            ))
+        })?;
+    let _spool = SpoolGuard(path.clone());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<PackMessage>(PACK_CHANNEL_DEPTH);
+    let pack_task = tokio::task::spawn_blocking(
+        move || -> Result<(String, u64), source_archive::ArchiveError> {
+            let mut stream = source_archive::PackStream::new(HashingWriter::new(file));
+            while let Some(message) = rx.blocking_recv() {
+                match message {
+                    PackMessage::Entries(entries) => {
+                        for entry in entries {
+                            stream.append(
+                                &entry.path,
+                                &entry.data,
+                                entry.executable,
+                                entry.symlink,
+                            )?;
+                        }
+                    }
+                    PackMessage::Finish => {
+                        let writer = stream.finish()?;
+                        let (_file, sha256, bytes) = writer.finish().map_err(|error| {
+                            source_archive::ArchiveError::Io(format!(
+                                "cannot flush the archive spool file: {error}"
+                            ))
+                        })?;
+                        return Ok((sha256, bytes));
+                    }
+                }
+            }
+            Err(source_archive::ArchiveError::Io(
+                "the archive stream closed before it finished".to_owned(),
+            ))
+        },
+    );
+
+    let files = std::mem::take(&mut snapshot.files);
+    let sent: Result<(), JobError> = async {
+        for (start, end) in batch_ranges(&files, SNAPSHOT_BATCH_FILES, SNAPSHOT_BATCH_BYTES) {
+            let batch = &files[start..end];
+            let mut batch_shas: Vec<String> = Vec::new();
+            for file in batch {
+                if !batch_shas.iter().any(|sha| sha == &file.sha256) {
+                    batch_shas.push(file.sha256.clone());
+                }
+            }
+            let blobs = snapshot.load_blobs(&batch_shas).await.map_err(app_to_job)?;
+            let entries = stream_entries(workspace_id, batch, blobs)?;
+            tx.send(PackMessage::Entries(entries)).await.map_err(|_| {
+                invalid_spec(format!(
+                    "workspace {workspace_id} cannot be packed: the archive writer stopped early"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = sent {
+        drop(tx);
+        let _ = pack_task.await;
+        return Err(error);
+    }
+    if let Err(error) = snapshot.finish().await {
+        drop(tx);
+        let _ = pack_task.await;
+        return Err(app_to_job(error));
+    }
+    if tx.send(PackMessage::Finish).await.is_err() {
+        let _ = pack_task.await;
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: the archive writer stopped early"
+        )));
+    }
+    drop(tx);
+    let outcome = pack_task
+        .await
+        .map_err(|error| {
+            invalid_spec(format!(
+                "workspace {workspace_id} cannot be packed: the archive task failed: {error}"
+            ))
+        })?
+        .map_err(|error| {
+            invalid_spec(format!(
+                "workspace {workspace_id} cannot be packed: {error}"
+            ))
+        })?;
+    let (sha256, _) = outcome;
+    let archive = tokio::fs::read(&path).await.map_err(|error| {
+        invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: cannot read the archive spool file: \
+             {error}"
+        ))
+    })?;
+    if !crate::limits::compressed_fits(archive.len()) {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: {}",
+            source_archive::ArchiveError::TooLarge {
+                size: archive.len()
+            }
+        )));
+    }
+    let bytes = i64::try_from(archive.len()).unwrap_or(i64::MAX);
+    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
+    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &archive)
+        .await
+        .map_err(app_to_job)?;
+    let mut source = json!({"kind": "upload", "id": source_id});
+    prepare_upload_source(pool, api_url, claim, &mut source).await?;
+    Ok((source, current_revision))
 }
 
 /// Map a workspace-store refusal onto the job error envelope.
@@ -2396,5 +2717,35 @@ mod tests {
         let error = sandbox_job_error(&crate::sandbox::SandboxError::AnalyzeOptionsNotEnabled);
         assert_eq!(error.code, "sandbox_not_configured");
         assert!(!error.retryable);
+    }
+
+    fn meta(path: &str, size: i64) -> workspace_store::FileMeta {
+        workspace_store::FileMeta {
+            path: path.to_owned(),
+            sha256: "0".repeat(64),
+            size,
+            mode: 420,
+            binary: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_batches_bound_both_file_count_and_declared_bytes() {
+        let files: Vec<workspace_store::FileMeta> =
+            (0..5).map(|index| meta(&format!("f{index}"), 4)).collect();
+        assert_eq!(
+            batch_ranges(&files, 2, 1024),
+            vec![(0, 2), (2, 4), (4, 5)],
+            "the file-count bound splits the tree"
+        );
+        assert_eq!(
+            batch_ranges(&files, 100, 8),
+            vec![(0, 2), (2, 4), (4, 5)],
+            "the byte bound splits the tree"
+        );
+        // A single file over the byte budget is still its own batch, never an empty loop.
+        let large = vec![meta("big", 100), meta("small", 1)];
+        assert_eq!(batch_ranges(&large, 100, 8), vec![(0, 1), (1, 2)]);
+        assert_eq!(batch_ranges(&[], 100, 8), [] as [(usize, usize); 0]);
     }
 }
