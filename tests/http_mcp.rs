@@ -198,6 +198,15 @@ async fn body_json(response: reqwest::Response) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("not JSON ({error}): {text}"))
 }
 
+/// The `/health` body every replica serves: status plus the build identity.
+fn health_body() -> Value {
+    json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": coding::BUILD_STAMP,
+    })
+}
+
 fn assert_rpc_result(response: &Value) -> &Value {
     response
         .get("result")
@@ -376,6 +385,7 @@ async fn initialize_advertises_tools_and_tasks_only_when_negotiated() {
         json!({})
     );
     assert_eq!(result["serverInfo"]["name"], "coding-mcp");
+    assert_eq!(result["serverInfo"]["version"], coding::BUILD_VERSION);
 
     // Older version: no tasks extension, even though the client declared it.
     let older = replica
@@ -402,6 +412,81 @@ async fn initialize_advertises_tools_and_tasks_only_when_negotiated() {
         result["capabilities"].get("extensions").is_none(),
         "{plain}"
     );
+}
+
+/// Every `/mcp` response — success and every error path, plus the disabled 404 and the 405 —
+/// carries `x-coding-build` naming the build that served it, so a client identifies the
+/// deployed commit from headers alone.
+#[tokio::test]
+async fn every_mcp_response_carries_the_build_header() {
+    let pool = test_pool().await;
+    let replica = spawn_replica(&pool, true).await;
+    let tenant = unique_tenant("build-header");
+    let header = |response: &reqwest::Response| {
+        response
+            .headers()
+            .get("x-coding-build")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    let ok = replica
+        .mcp(&tenant, &initialize_body(1, TASK_VERSION, true))
+        .await;
+    assert_eq!(ok.status().as_u16(), 200);
+    assert_eq!(header(&ok).as_deref(), Some(coding::BUILD_VERSION));
+
+    // 415 wrong content type.
+    let unsupported = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "text/plain"),
+            ],
+            Some("{}"),
+        )
+        .await;
+    assert_eq!(unsupported.status().as_u16(), 415);
+    assert_eq!(header(&unsupported).as_deref(), Some(coding::BUILD_VERSION));
+
+    // 400 unknown tool-filter token.
+    let bad_filter = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                ("x-coding-mcp-tools", "bogus"),
+            ],
+            Some(&initialize_body(2, TASK_VERSION, false).to_string()),
+        )
+        .await;
+    assert_eq!(bad_filter.status().as_u16(), 400);
+    assert_eq!(header(&bad_filter).as_deref(), Some(coding::BUILD_VERSION));
+
+    // 405 wrong method.
+    let method = replica
+        .send(
+            reqwest::Method::GET,
+            "/mcp",
+            &[("x-tenant-id", tenant.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(method.status().as_u16(), 405);
+    assert_eq!(header(&method).as_deref(), Some(coding::BUILD_VERSION));
+
+    // 404 when the HTTP transport is disabled.
+    let disabled = spawn_disabled(&pool).await;
+    let off = disabled
+        .mcp(&tenant, &initialize_body(3, TASK_VERSION, false))
+        .await;
+    assert_eq!(off.status().as_u16(), 404);
+    assert_eq!(header(&off).as_deref(), Some(coding::BUILD_VERSION));
 }
 
 // The deployed endpoint's shape: a client that sends no `MCP-Protocol-Version` header and proposes
@@ -928,7 +1013,7 @@ async fn disabled_flag_returns_404_for_every_method() {
         .send(reqwest::Method::GET, "/api/health", &[], None)
         .await;
     assert_eq!(health.status().as_u16(), 200);
-    assert_eq!(body_json(health).await, json!({"status": "ok"}));
+    assert_eq!(body_json(health).await, health_body());
 }
 
 #[tokio::test]
@@ -1327,7 +1412,7 @@ async fn existing_api_routes_and_openapi_are_unchanged() {
         .send(reqwest::Method::GET, "/api/health", &[], None)
         .await;
     assert_eq!(health.status().as_u16(), 200);
-    assert_eq!(body_json(health).await, json!({"status": "ok"}));
+    assert_eq!(body_json(health).await, health_body());
 
     let spec = serde_json::to_value(openapi()).expect("openapi json");
     assert!(

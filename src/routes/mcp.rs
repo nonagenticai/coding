@@ -2,7 +2,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
@@ -14,10 +14,26 @@ use crate::tenant::TenantId;
 pub(crate) const MAX_BODY_BYTES: usize =
     crate::limits::MAX_WORKSPACE_REQUEST_BYTES + 2 * 1024 * 1024;
 
+/// Response header on every `/mcp` response carrying [`crate::BUILD_VERSION`], so an MCP client
+/// can read the deployed build from headers without parsing the JSON-RPC body.
+pub const BUILD_HEADER: &str = "x-coding-build";
+
 /// Streamable-HTTP MCP endpoint. Enabled only when `CODING_MCP_HTTP` is truthy; otherwise every
 /// method answers 404 before the tenant is extracted or the body is read or limited. Only POST is
 /// served (no GET stream, no session DELETE).
+///
+/// Every response — success or error, including the disabled 404 and the 405 — carries the
+/// `x-coding-build` header naming the build that served it.
 pub async fn mcp_endpoint(State(state): State<AppState>, request: Request) -> Response {
+    let mut response = respond(state, request).await;
+    response.headers_mut().insert(
+        HeaderName::from_static(BUILD_HEADER),
+        HeaderValue::from_static(crate::BUILD_VERSION),
+    );
+    response
+}
+
+async fn respond(state: AppState, request: Request) -> Response {
     let Some(config) = state.mcp_http.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };

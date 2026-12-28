@@ -702,7 +702,8 @@ the document does not document itself. The mounted route modules are `src/routes
 testing, session, package, annotation and evidence routes are static-path `POST`s with the id in
 the JSON body):
 
-- **health / meta**: `GET /health`, `/api/health`, `/api/health/ready`, `/api/capabilities`
+- **health / meta**: `GET /health`, `/api/health` (`{status, version, build}` — `build` is the
+  12-char commit sha from `build.rs`, `unknown` when unavailable), `/api/health/ready`, `/api/capabilities`
   (static profile/tool/kind/schema document), `/api/openapi.json`, `/docs/openapi.json` (same
   document, unauthenticated).
 - **actions**: `GET /api/actions` (static action catalog), `POST /api/actions/build`

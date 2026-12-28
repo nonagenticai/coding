@@ -10,6 +10,12 @@ use crate::error::AppError;
 pub struct Health {
     /// Always `ok` when the process is serving HTTP.
     pub status: String,
+    /// Package version, e.g. `0.1.0`.
+    pub version: String,
+    /// Commit the binary was built from: the 12-character short sha (`-dirty` for an unclean
+    /// checkout, `unknown` when the build carried no git metadata and no explicit stamp). The
+    /// same stamp appears in `coding --version` and the `x-coding-build` MCP response header.
+    pub build: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -32,6 +38,8 @@ pub struct Readiness {
 pub async fn health() -> Json<Health> {
     Json(Health {
         status: "ok".to_owned(),
+        version: crate::VERSION.to_owned(),
+        build: crate::BUILD_STAMP.to_owned(),
     })
 }
 

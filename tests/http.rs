@@ -57,15 +57,34 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn health_returns_ok() {
+async fn health_returns_ok_with_build_identity() {
     for path in ["/health", "/api/health"] {
         let resp = app(state())
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
-        assert_eq!(body_json(resp).await, serde_json::json!({ "status": "ok" }));
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "build": coding::BUILD_STAMP,
+            }),
+            "{path}"
+        );
     }
+    // One build identity everywhere: `<version> build <stamp>`.
+    assert_eq!(
+        coding::BUILD_VERSION,
+        format!("{} build {}", coding::VERSION, coding::BUILD_STAMP)
+    );
+    assert_ne!(coding::BUILD_STAMP, "");
+    let spec = serde_json::to_value(openapi()).unwrap();
+    let properties = &spec["components"]["schemas"]["Health"]["properties"];
+    assert!(properties["status"].is_object(), "{spec:#}");
+    assert!(properties["version"].is_object(), "{spec:#}");
+    assert!(properties["build"].is_object(), "{spec:#}");
 }
 
 #[tokio::test]

@@ -114,6 +114,14 @@ the 52 fixed tools plus 185 generated tools: 173 `git.*`/`github.gateway.*`/`wor
   `application/json` or `*/*` (absent is accepted; `text/event-stream` alone is **406**).
   Responses are always `Content-Type: application/json`. Bodies are capped at 50 MiB (**413**:
 the 48 MiB workspace request cap plus 2 MiB of JSON-RPC envelope slack).
+- **Build identity** — every `/mcp` response (success and every error, including the disabled
+  404 and the 405) carries `x-coding-build: <version> build <stamp>` — the same string
+  `coding --version` prints, e.g. `0.1.0 build a1b2c3d4e5f6`. The stamp is the 12-character
+  commit sha (`-dirty` on an unclean checkout, `unknown` when the build carried no git metadata
+  and no `GIT_SHA` build arg). `serverInfo.version` on `initialize` and
+  `_meta["io.modelcontextprotocol/serverInfo"].version` on `server/discover` carry the same
+  string. `GET /health` and `GET /api/health` report it as JSON:
+  `{"status":"ok","version":"0.1.0","build":"a1b2c3d4e5f6"}`.
 - **JSON-RPC mapping** — a request with an `id` returns **200** with a JSON-RPC result or error
   (`-32601` unknown method, `-32602` bad params/task not found, `-32021` missing capability,
   `-32022` unsupported protocol version); all JSON-RPC errors are 200 with the same bodies as

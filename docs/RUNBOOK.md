@@ -86,8 +86,16 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 ```bash
 kubectl -n coding get deploy,pods
 kubectl -n coding get deploy coding-worker -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}'
-kubectl -n coding port-forward deploy/coding 8687:8687   # then: curl -s localhost:8687/health
+kubectl -n coding port-forward deploy/coding 8687:8687
+# then: curl -s localhost:8687/health
+#   -> {"status":"ok","version":"0.1.0","build":"<12-char commit sha>"}
+# The same build is on every /mcp response as the `x-coding-build` header
+# (`<version> build <stamp>`) and in serverInfo.version.
 ```
+
+The build stamp comes from `build.rs`: the checkout's short commit sha, or for the image
+(`.git` is excluded) the `GIT_SHA` build arg CI passes as `CODING_GIT_SHA`; `unknown` when
+neither exists. A deployed Pod whose `build` is not an ancestor of your merge is stale.
 
 Read the values back; a flag in git is not a flag in the Pod. After a Flux merge, confirm the
 Kustomization's `lastAppliedRevision` names a commit your merge is an ancestor of.
