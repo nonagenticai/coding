@@ -1477,12 +1477,10 @@ where
     F: FnMut(&mut S, &str, Vec<u8>, bool, bool) -> Result<(), AppError>,
 {
     let mut root: Option<String> = None;
-    let mut first_skipped: Option<String> = None;
-    let mut archive_skipped: Vec<SkippedEntry> = Vec::new();
     let mut extra_skipped: Vec<SkippedEntry> = Vec::new();
     let mut landed: usize = 0;
     let mut total: u64 = 0;
-    let _summary = source_archive::walk_scanned(
+    let summary = source_archive::walk_scanned(
         source,
         compressed_len,
         |entry: &mut dyn std::io::Read,
@@ -1495,19 +1493,13 @@ where
             // The prefix comes from the first landed entry, or from the first skipped entry
             // when nothing lands — the same source the in-memory path used.
             if root.is_none() {
-                if let source_archive::EntryClass::Skipped(_) = class {
-                    if first_skipped.is_none() {
-                        first_skipped = Some(path.to_owned());
-                    }
-                } else {
-                    let Some((prefix, _)) = path.split_once('/') else {
-                        return Err(archive_invalid(
-                            "the repository tarball carries no root directory",
-                        )
-                        .into());
-                    };
-                    root = Some(format!("{prefix}/"));
-                }
+                let Some((prefix, _)) = path.split_once('/') else {
+                    return Err(archive_invalid(
+                        "the repository tarball carries no root directory",
+                    )
+                    .into());
+                };
+                root = Some(format!("{prefix}/"));
             }
             let root_ref = root.as_deref().unwrap_or_default();
             match class {
@@ -1568,19 +1560,18 @@ where
                     visit(&mut state, rest, target.as_bytes().to_vec(), false, true)?;
                     Ok(())
                 }
-                source_archive::EntryClass::Skipped(skipped) => {
-                    archive_skipped.push(skipped.clone());
-                    Ok(())
-                }
+                // `walk_scanned` records skipped entries in its totals rather than handing them
+                // to the visitor; they are reported from `summary.skipped` below.
+                source_archive::EntryClass::Skipped(_) => Ok(()),
             }
         },
     )
     .map_err(TarballError::into_app)?;
     let root = match root {
         Some(root) => root,
-        None => match first_skipped {
-            Some(path) => {
-                let Some((prefix, _)) = path.split_once('/') else {
+        None => match summary.skipped.first() {
+            Some(entry) => {
+                let Some((prefix, _)) = entry.path.split_once('/') else {
                     return Err(archive_invalid(
                         "the repository tarball carries no root directory",
                     ));
@@ -1614,7 +1605,8 @@ where
             ),
         ));
     }
-    let mut skipped: Vec<SkippedEntry> = archive_skipped
+    let mut skipped: Vec<SkippedEntry> = summary
+        .skipped
         .into_iter()
         .map(|mut entry| {
             if let Some(rest) = entry.path.strip_prefix(&root) {
