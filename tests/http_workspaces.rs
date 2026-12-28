@@ -958,6 +958,114 @@ async fn workspace_writes_replay_on_idempotency_key() {
     db.finish().await;
 }
 
+/// A client that disconnects while a keyed mutation is still running must not leave the
+/// Idempotency-Key claimed: the heartbeat stops and the claim is released, so a retry with the
+/// same key runs instead of answering 409 idempotency_in_flight forever.
+#[tokio::test]
+async fn disconnected_keyed_request_releases_its_claim() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    // Hold the workspace row so the keyed apply blocks inside its transaction.
+    let mut blocker = db.pool.begin().await.expect("begin blocker");
+    sqlx::query(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&mut *blocker)
+    .await
+    .expect("lock the workspace row");
+
+    let apply_body = json!({
+        "id": id,
+        "ops": [{"op": "write", "path": "a.txt", "text": "after reconnect\n"}]
+    });
+    let request = Request::post("/api/workspaces/apply")
+        .header("content-type", "application/json")
+        .header("x-tenant-id", TENANT)
+        .header("idempotency-key", "disconnect-1")
+        .body(Body::from(apply_body.to_string()))
+        .expect("request");
+    let in_flight = tokio::spawn(app(state.clone()).oneshot(request));
+
+    // Wait until the handler has claimed the key (it is now blocked on the row lock).
+    let mut claimed = false;
+    for _ in 0..100 {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count claims");
+        if count == 1 {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        claimed,
+        "the handler claims the Idempotency-Key before blocking"
+    );
+
+    // The client goes away: the response future is dropped mid-request.
+    in_flight.abort();
+    let _ = in_flight.await;
+    blocker.rollback().await.expect("release the blocker");
+
+    // The claim must be released, not left in flight.
+    let mut released = false;
+    for _ in 0..100 {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count claims");
+        if count == 0 {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        released,
+        "a dropped request releases its Idempotency-Key claim instead of leaving it in flight"
+    );
+
+    // A retry with the same key runs and applies.
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        &[("idempotency-key", "disconnect-1")],
+        apply_body,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the retry must not be answered 409 idempotency_in_flight"
+    );
+    let applied = body_json(resp).await;
+    assert_eq!(applied["revision"], 2);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "a.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn workspace_git_import_uses_the_read_allowlist_only() {
     let db = TestDb::new().await;

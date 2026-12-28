@@ -90,6 +90,51 @@ fn request_hash(action: &str, value: &serde_json::Value) -> String {
     workspace::sha256_hex(format!("{action}\n{value}").as_bytes())
 }
 
+/// Owns the claim's heartbeat and releases the claim when the request future is dropped before
+/// the run finishes (the client disconnected or the task was cancelled).
+///
+/// Without it the detached heartbeat keeps touching the claim forever, so the row never becomes
+/// stale and every retry with the same key answers `409 idempotency_in_flight`. Dropping the
+/// guard stops the heartbeat and releases the claim, so a retry claims the key again and runs.
+struct ClaimGuard {
+    beat: Option<tokio::task::JoinHandle<()>>,
+    pool: sqlx::PgPool,
+    tenant: String,
+    key: String,
+    hash: String,
+    armed: bool,
+}
+
+impl ClaimGuard {
+    /// Stop the heartbeat and disarm the guard: the caller finishes or releases the claim itself.
+    fn settle(&mut self) {
+        self.armed = false;
+        if let Some(beat) = self.beat.take() {
+            beat.abort();
+        }
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(beat) = self.beat.take() {
+            beat.abort();
+        }
+        let pool = self.pool.clone();
+        let tenant = self.tenant.clone();
+        let key = self.key.clone();
+        let hash = self.hash.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = workspace_store::idempotency_release(&pool, &tenant, &key, &hash).await;
+            });
+        }
+    }
+}
+
 /// Run a mutating handler under its `Idempotency-Key`, when one is supplied: the first call runs
 /// it and stores the response; a replay with the same key and request returns the stored
 /// response and does not run again; the same key with a different request is 409.
@@ -148,8 +193,18 @@ async fn idempotent(
                     .await;
                 }
             });
+            // If the request future is dropped while `run` is in flight (the client
+            // disconnected), the guard stops the heartbeat and releases the claim.
+            let mut guard = ClaimGuard {
+                beat: Some(beat),
+                pool: state.pool.clone(),
+                tenant: tenant.as_str().to_owned(),
+                key: key.clone(),
+                hash: hash.clone(),
+                armed: true,
+            };
             let result = run.await;
-            beat.abort();
+            guard.settle();
             match result {
                 Ok(body) => {
                     workspace_store::idempotency_finish(
