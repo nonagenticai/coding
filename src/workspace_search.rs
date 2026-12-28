@@ -376,13 +376,13 @@ impl Scan<'_> {
             let rest = &self.files[index..];
             let chunk = &rest[..batch_len(rest, self.budget.scan_files, self.budget.scan_bytes)];
             if index > first && self.out_of_time() {
-                return Ok((hits, Some(self.time_stop(index))));
+                return Ok((hits, Some(Self::time_stop(index))));
             }
             let skip = self.ruled_out(chunk).await?;
             let mut done = 0;
             while done < chunk.len() {
                 if index + done > first && self.out_of_time() {
-                    return Ok((hits, Some(self.time_stop(index + done))));
+                    return Ok((hits, Some(Self::time_stop(index + done))));
                 }
                 let (len, candidates) = self.next_fetch(&chunk[done..], &skip);
                 let contents =
@@ -414,7 +414,7 @@ impl Scan<'_> {
         self.started.elapsed() >= self.budget.time
     }
 
-    fn time_stop(&self, index: usize) -> Stop {
+    fn time_stop(index: usize) -> Stop {
         Stop {
             index,
             line: 0,
