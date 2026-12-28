@@ -98,6 +98,113 @@ pub struct PackFile {
     pub symlink: bool,
 }
 
+/// A streaming counterpart to [`pack`]: entries are appended one at a time to a gzip tar writing
+/// into `W`, so a caller can pack a tree it never holds in memory.
+///
+/// The header layout, path and symlink rules and entry/file/total caps are the same code as
+/// [`pack`], and for the same entries in path order the bytes are identical. The caller sorts by
+/// path (a stream cannot reorder entries already written); [`pack`] sorts its input first.
+pub struct PackStream<W: std::io::Write> {
+    builder: tar::Builder<GzEncoder<W>>,
+    entries: usize,
+    total: u64,
+}
+
+impl<W: std::io::Write> PackStream<W> {
+    /// Start a gzip-compressed tar stream writing into `writer`.
+    #[must_use]
+    pub fn new(writer: W) -> Self {
+        Self {
+            builder: tar::Builder::new(GzEncoder::new(writer, Compression::new(6))),
+            entries: 0,
+            total: 0,
+        }
+    }
+
+    /// Append one entry, applying the same path, symlink and size rules as [`pack`].
+    ///
+    /// # Errors
+    ///
+    /// `ArchiveError::Invalid` for an unsafe path or symlink target or a cap exceeded, and
+    /// `ArchiveError::Io` when the tar stream cannot be written.
+    pub fn append(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        executable: bool,
+        symlink: bool,
+    ) -> Result<(), ArchiveError> {
+        self.entries += 1;
+        if !crate::limits::entries_fit(self.entries) {
+            return Err(ArchiveError::invalid(format!(
+                "source tree carries {} entries, over the {MAX_ENTRIES}-entry cap",
+                self.entries
+            )));
+        }
+        validate_inner_path(path)?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if !crate::limits::file_fits(size) {
+            return Err(ArchiveError::invalid(format!(
+                "file {path:?} is {size} bytes, over the {MAX_FILE_BYTES}-byte per-file cap"
+            )));
+        }
+        self.total = self.total.saturating_add(size);
+        if !crate::limits::workspace_fits(self.total) {
+            return Err(ArchiveError::invalid(format!(
+                "source tree carries {} bytes, over the {}-byte cap",
+                self.total,
+                crate::limits::MAX_WORKSPACE_BYTES
+            )));
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        if symlink {
+            let target = std::str::from_utf8(data).map_err(|_| {
+                ArchiveError::invalid(format!("symlink {path:?} has a non-UTF-8 target"))
+            })?;
+            if !crate::workspace::safe_symlink_target(path, target) {
+                return Err(ArchiveError::invalid(format!(
+                    "symlink {path:?} -> {target:?} is absolute or escapes the tree"
+                )));
+            }
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_link_name(target).map_err(|err| {
+                ArchiveError::Io(format!("cannot set link target for {path:?}: {err}"))
+            })?;
+            self.builder
+                .append_data(&mut header, path, std::io::empty())
+                .map_err(|err| ArchiveError::Io(format!("cannot pack {path:?}: {err}")))?;
+        } else {
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(size);
+            header.set_mode(if executable { 0o755 } else { 0o644 });
+            self.builder
+                .append_data(&mut header, path, data)
+                .map_err(|err| ArchiveError::Io(format!("cannot pack {path:?}: {err}")))?;
+        }
+        Ok(())
+    }
+
+    /// Finish the tar and gzip streams and return the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// `ArchiveError::Io` when the tar or gzip stream cannot be finished.
+    pub fn finish(self) -> Result<W, ArchiveError> {
+        let encoder = self
+            .builder
+            .into_inner()
+            .map_err(|err| ArchiveError::Io(format!("cannot finish the tar stream: {err}")))?;
+        encoder
+            .finish()
+            .map_err(|err| ArchiveError::Io(format!("cannot finish the gzip stream: {err}")))
+    }
+}
+
 /// Pack files into a reproducible gzip tar.
 ///
 /// Reproducible on purpose: paths are sorted, and mtime, uid, gid and every mode other than the
@@ -110,7 +217,6 @@ pub struct PackFile {
 /// tree, or the tree exceeds the shared entry/file/byte caps; `ArchiveError::Io` when the tar or
 /// gzip stream cannot be written; and `ArchiveError::TooLarge` when the compressed blob exceeds
 /// the cap.
-#[allow(clippy::too_many_lines)] // reason: header construction is one linear per-file loop.
 pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
     if !crate::limits::entries_fit(files.len()) {
         return Err(ArchiveError::invalid(format!(
@@ -120,70 +226,11 @@ pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
     }
     let mut sorted: Vec<&PackFile> = files.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let mut total: u64 = 0;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
-    {
-        let mut builder = tar::Builder::new(&mut encoder);
-        for file in sorted {
-            validate_inner_path(&file.path)?;
-            let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
-            if !crate::limits::file_fits(size) {
-                return Err(ArchiveError::invalid(format!(
-                    "file {:?} is {size} bytes, over the {MAX_FILE_BYTES}-byte per-file cap",
-                    file.path
-                )));
-            }
-            total = total.saturating_add(size);
-            if !crate::limits::workspace_fits(total) {
-                return Err(ArchiveError::invalid(format!(
-                    "source tree carries {total} bytes, over the {}-byte cap",
-                    crate::limits::MAX_WORKSPACE_BYTES
-                )));
-            }
-            let mut header = tar::Header::new_gnu();
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_mtime(0);
-            if file.symlink {
-                let target = std::str::from_utf8(&file.data).map_err(|_| {
-                    ArchiveError::invalid(format!("symlink {:?} has a non-UTF-8 target", file.path))
-                })?;
-                if !crate::workspace::safe_symlink_target(&file.path, target) {
-                    return Err(ArchiveError::invalid(format!(
-                        "symlink {:?} -> {target:?} is absolute or escapes the tree",
-                        file.path
-                    )));
-                }
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_size(0);
-                header.set_mode(0o777);
-                header.set_link_name(target).map_err(|err| {
-                    ArchiveError::Io(format!("cannot set link target for {:?}: {err}", file.path))
-                })?;
-                builder
-                    .append_data(&mut header, &file.path, std::io::empty())
-                    .map_err(|err| {
-                        ArchiveError::Io(format!("cannot pack {:?}: {err}", file.path))
-                    })?;
-            } else {
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(size);
-                header.set_mode(if file.executable { 0o755 } else { 0o644 });
-                builder
-                    .append_data(&mut header, &file.path, file.data.as_slice())
-                    .map_err(|err| {
-                        ArchiveError::Io(format!("cannot pack {:?}: {err}", file.path))
-                    })?;
-            }
-        }
-        builder
-            .into_inner()
-            .map_err(|err| ArchiveError::Io(format!("cannot finish the tar stream: {err}")))?;
+    let mut stream = PackStream::new(Vec::new());
+    for file in sorted {
+        stream.append(&file.path, &file.data, file.executable, file.symlink)?;
     }
-    let blob = encoder
-        .finish()
-        .map_err(|err| ArchiveError::Io(format!("cannot finish the gzip stream: {err}")))?;
+    let blob = stream.finish()?;
     if !crate::limits::compressed_fits(blob.len()) {
         return Err(ArchiveError::TooLarge { size: blob.len() });
     }
@@ -664,6 +711,58 @@ mod tests {
         let b = pack(&[pack_file("b.txt", "b"), pack_file("a.txt", "a")]).expect("pack");
         assert_eq!(a, b);
         assert_eq!(sha256_hex(&a), sha256_hex(&b));
+    }
+
+    #[test]
+    fn streaming_pack_is_byte_identical_to_pack() {
+        let files = vec![
+            pack_file("b.txt", "beta\n"),
+            PackFile {
+                path: "bin/tool".to_owned(),
+                data: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                symlink: false,
+            },
+            PackFile {
+                path: "link".to_owned(),
+                data: b"b.txt".to_vec(),
+                executable: false,
+                symlink: true,
+            },
+            pack_file("a.txt", "alpha\n"),
+        ];
+        let expected = pack(&files).expect("pack");
+        let mut sorted: Vec<&PackFile> = files.iter().collect();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut stream = PackStream::new(Vec::new());
+        for file in sorted {
+            stream
+                .append(&file.path, &file.data, file.executable, file.symlink)
+                .expect("append");
+        }
+        let streamed = stream.finish().expect("finish");
+        assert_eq!(streamed, expected);
+        assert_eq!(sha256_hex(&streamed), sha256_hex(&expected));
+    }
+
+    #[test]
+    fn streaming_pack_applies_the_same_refusals_as_pack() {
+        for bad in [
+            pack_file("../escape.txt", "x"),
+            PackFile {
+                path: "link".to_owned(),
+                data: b"/etc/passwd".to_vec(),
+                executable: false,
+                symlink: true,
+            },
+        ] {
+            let expected = pack(std::slice::from_ref(&bad)).expect_err("pack refuses");
+            let mut stream = PackStream::new(Vec::new());
+            let streamed = stream
+                .append(&bad.path, &bad.data, bad.executable, bad.symlink)
+                .expect_err("stream refuses");
+            assert_eq!(streamed, expected);
+        }
     }
 
     #[test]
