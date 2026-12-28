@@ -484,7 +484,7 @@ describe('whole-file edit ops and upload encoding', () => {
 		expect(isProbablyBinary(new Uint8Array([0xff, 0xfe]))).toBe(true);
 	});
 
-	it('encodes uploads as text or base64 and enforces the 8 MiB file cap', () => {
+	it('encodes uploads as text or base64 and enforces the 32 MiB file cap', () => {
 		const text = encodeUploadOp('notes.txt', new TextEncoder().encode('hi\n'));
 		expect(text.ok).toBe(true);
 		expect(text.binary).toBe(false);

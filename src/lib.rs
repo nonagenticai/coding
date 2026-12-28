@@ -184,7 +184,7 @@ fn job_files_router() -> OpenApiRouter<AppState> {
 }
 
 /// The workspace routes, wrapped with a larger body limit: an `apply` batch of edits can carry
-/// one 8 MiB file (base64-inflated) plus its envelope, so the shared workspace request cap is
+/// one 32 MiB file (base64-inflated) plus its envelope, so the shared workspace request cap is
 /// used here (the other routes keep axum's 2 MiB default).
 fn workspace_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()

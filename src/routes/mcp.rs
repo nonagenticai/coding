@@ -9,8 +9,10 @@ use crate::AppState;
 use crate::mcp::http;
 use crate::tenant::TenantId;
 
-/// Maximum accepted `POST /mcp` request body: 2 MiB (413 above it).
-pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum accepted `POST /mcp` request body: the workspace request cap plus 2 MiB of JSON-RPC
+/// envelope slack (413 above it), so a max-size `workspace_apply` fits through the MCP transport.
+pub(crate) const MAX_BODY_BYTES: usize =
+    crate::limits::MAX_WORKSPACE_REQUEST_BYTES + 2 * 1024 * 1024;
 
 /// Streamable-HTTP MCP endpoint. Enabled only when `CODING_MCP_HTTP` is truthy; otherwise every
 /// method answers 404 before the tenant is extracted or the body is read or limited. Only POST is

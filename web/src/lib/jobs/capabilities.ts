@@ -31,10 +31,10 @@ export interface NormalizedSources {
 /** Documented shared limits (mirrored in the service's `limits.rs`). */
 export const DEFAULT_LIMITS = {
 	contentType: 'application/gzip',
-	maxCompressedBytes: 32 * 1024 * 1024,
-	maxExpandedBytes: 128 * 1024 * 1024,
+	maxCompressedBytes: 256 * 1024 * 1024,
+	maxExpandedBytes: 1024 * 1024 * 1024,
 	maxEntries: 100_000,
-	maxFileBytes: 8 * 1024 * 1024,
+	maxFileBytes: 32 * 1024 * 1024,
 	inlineMaxBytes: 48 * 1024,
 } as const;
 

@@ -281,7 +281,7 @@
 					step="1"
 					value={lengthInput}
 					oninput={(event) => (lengthInput = event.currentTarget.value)}
-					placeholder="default 512 KiB (max 8 MiB)"
+					placeholder="default 512 KiB (max 32 MiB)"
 					autocomplete="off"
 				/>
 			</div>

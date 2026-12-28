@@ -933,9 +933,9 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::integer(
                     "length",
                     "Length",
-                    "Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.",
+                    "Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.",
                     1,
-                    8 * 1024 * 1024,
+                    i64::try_from(crate::limits::MAX_FILE_BYTES_USIZE).unwrap_or(i64::MAX),
                 ),
                 historical_revision_field(),
             ],

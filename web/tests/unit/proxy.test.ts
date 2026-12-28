@@ -464,7 +464,7 @@ describe('proxy request forwarding', () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it('rejects bodies over 34 MiB with 413 by streaming byte count', async () => {
+	it('rejects bodies over the cap with 413 by streaming byte count', async () => {
 		const fetchMock = vi.fn();
 		const chunk = new Uint8Array(1024 * 1024);
 		let remaining = MAX_BODY_BYTES + 1;

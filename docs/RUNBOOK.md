@@ -206,8 +206,8 @@ run.
   whose workspace receives the trial changes.
 - Workspace `write` accepts `encoding: "gzip+base64"` with `base64`, so a job result's
   `files[].data` applies directly.
-- Shared limits (`src/limits.rs`): 32 MiB compressed, 128 MiB uncompressed, 100 000 entries,
-  8 MiB per file, 128 MiB workspace total. `POST /api/workspaces/import` skips oversize or
+- Shared limits (`src/limits.rs`): 256 MiB compressed, 1 GiB uncompressed, 100 000 entries,
+  32 MiB per file, 1 GiB workspace total. `POST /api/workspaces/import` skips oversize or
   unsupported entries and reports them in `skipped: [{path, reason, size}]` (existing collisions
   are `existing_skipped`); only malformed archives fail the import. Safe relative symlinks are
   stored as link entries (target text, git mode `120000`) and never followed; escaping links are
@@ -215,7 +215,7 @@ run.
 - Binary reads: `/api/workspaces/read` returns `encoding: "base64"` with `data`, `sha256` and
   `truncated` for binaries (capped at 512 KiB inline); a symlink reads as its target text. Use
   static `POST /api/workspaces/blob` with `{id, path, offset?, length?}` for base64 chunks up to
-  the 8 MiB file cap (`truncated`, `next_offset`).
+  the 32 MiB file cap (`truncated`, `next_offset`).
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports,
   Bun's JUnit reporter, CTest's `--output-junit` report, Maven surefire / Gradle JUnit XML
   (falling back to their console summaries), Go's `go test -json` stream and dotnet's TRX report
