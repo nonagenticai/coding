@@ -3098,14 +3098,20 @@ async fn gc_keeps_concurrently_referenced_blobs() {
     let deleter = tokio::spawn(async move {
         coding::workspace_store::delete(&delete_pool, TENANT, &delete_id).await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(
-        !deleter.is_finished(),
-        "GC must wait for a mutation holding the shared blob lock"
-    );
-    tx.commit().await.expect("commit mutation");
-    let removed = deleter.await.expect("join").expect("delete");
+    // The delete never waits for the mutation holding the shared blob lock: it removes the
+    // workspace at once and skips the blob collection for this pass (the reaper collects the
+    // orphan later).
+    let removed = tokio::time::timeout(std::time::Duration::from_secs(2), deleter)
+        .await
+        .expect("delete must not wait for a mutation holding the shared blob lock")
+        .expect("join")
+        .expect("delete");
     assert!(removed);
+    tx.commit().await.expect("commit mutation");
+    // The mutation referenced the blob, so the reaper's collection pass keeps it.
+    coding::workspace_store::reap_expired(&db.pool, 60)
+        .await
+        .expect("reap");
     let (_, tree) = coding::workspace_store::load_snapshot(&db.pool, TENANT, &a)
         .await
         .expect("the surviving workspace's blob is readable");
