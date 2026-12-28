@@ -31,7 +31,7 @@ use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
 use crate::workspace::Tree;
-use crate::workspace_store::FileMeta;
+use crate::workspace_store::{self, FileMeta};
 use crate::workspace_view::{self, NotText};
 
 /// Schema id of the quality check document.
