@@ -355,6 +355,109 @@ async fn a_workspace_source_is_snapshotted_into_the_upload_transport() {
         .expect("lib.rs");
     assert_eq!(lib.data, b"pub fn f() -> i32 { 7 }\n");
 
+    let (_, expected_tree) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+        .await
+        .expect("load snapshot");
+    let expected_files: Vec<PackFile> = expected_tree
+        .iter()
+        .map(|(path, file)| PackFile {
+            path: path.clone(),
+            data: file.data.clone(),
+            executable: file.executable,
+            symlink: file.symlink,
+        })
+        .collect();
+    let expected = source_archive::pack(&expected_files).expect("pack");
+    assert_eq!(
+        blob, expected,
+        "the streamed archive must match the in-memory pack byte-for-byte"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_workspace_source_larger_than_one_batch_streams_byte_identically() {
+    let db = TestDb::new().await;
+    let mut ws_tree = Tree::new();
+    for index in 0..300 {
+        ws_tree.insert(
+            format!("many/file-{index:03}.txt"),
+            TreeFile::regular(format!("content {index}\n").into_bytes(), false),
+        );
+    }
+    // Three files whose total is over the 8 MiB batch byte budget, alongside the 256-file count
+    // bound the 300 tiny files already cross: the snapshot must stream in several batches.
+    for (index, fill) in (*b"abc").into_iter().enumerate() {
+        ws_tree.insert(
+            format!("large/blob-{index}.bin"),
+            TreeFile::regular(vec![fill; 3 * 1024 * 1024], false),
+        );
+    }
+    let base = workspace_store::NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+        .await
+        .expect("create workspace");
+
+    let stub = succeeded_stub();
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let id = enqueue(
+        &db.pool,
+        JobKind::Check,
+        json!({"source": {"kind": "workspace", "id": workspace.id}}),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["workspaces"][0]["revision"], 1);
+
+    let spec = first_pod_spec(&stub);
+    let source_id = spec["input"]["source"]["id"].as_str().expect("source id");
+    let blob = store::source_blob(
+        &db.pool,
+        source_id,
+        spec["input"]["source"]["token"].as_str().unwrap(),
+    )
+    .await
+    .expect("read stored snapshot")
+    .expect("snapshot exists");
+    let entries = source_archive::read_entries(&blob).expect("valid snapshot");
+    assert_eq!(entries.len(), 303);
+
+    let (_, expected_tree) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+        .await
+        .expect("load snapshot");
+    let expected_files: Vec<PackFile> = expected_tree
+        .iter()
+        .map(|(path, file)| PackFile {
+            path: path.clone(),
+            data: file.data.clone(),
+            executable: file.executable,
+            symlink: file.symlink,
+        })
+        .collect();
+    let expected = source_archive::pack(&expected_files).expect("pack");
+    assert_eq!(
+        blob, expected,
+        "a multi-batch streamed archive must match the in-memory pack byte-for-byte"
+    );
+
     db.finish().await;
 }
 
