@@ -2108,7 +2108,7 @@ mod tests {
         )
         .expect("walk");
         assert_eq!(visited, 256);
-        assert!(walk.skipped.is_empty());
+        assert_eq!(walk.skipped.len(), 0);
         let positions = positions.lock().expect("lock");
         let first = positions.first().copied().unwrap_or(total);
         assert!(
