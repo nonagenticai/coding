@@ -294,7 +294,7 @@ fn ws_err(error: &WorkspaceError) -> AppError {
     AppError::coded(error.status(), error.code(), error.to_string())
 }
 
-fn map_uuid(error: sqlx::Error, what: &str, id: &str) -> AppError {
+pub(crate) fn map_uuid(error: sqlx::Error, what: &str, id: &str) -> AppError {
     match error {
         sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22P02") => {
             AppError::BadRequest(format!("invalid {what} id: {id}"))
@@ -303,7 +303,7 @@ fn map_uuid(error: sqlx::Error, what: &str, id: &str) -> AppError {
     }
 }
 
-fn workspace_not_found(id: &str) -> AppError {
+pub(crate) fn workspace_not_found(id: &str) -> AppError {
     AppError::coded(
         StatusCode::NOT_FOUND,
         "workspace_not_found",
@@ -1743,7 +1743,7 @@ impl SnapshotStream {
 /// console's parallel Insights fan-out, U37), and `SKIP LOCKED` so a row a writer (or another
 /// reader's touch) holds is skipped instead of waited on: an active writer already keeps the
 /// workspace alive, and readers must never serialise behind one.
-async fn touch_workspace(pool: &PgPool, tenant: &str, id: &str) -> Result<(), AppError> {
+pub(crate) async fn touch_workspace(pool: &PgPool, tenant: &str, id: &str) -> Result<(), AppError> {
     sqlx::query(
         r"
         WITH locked AS (

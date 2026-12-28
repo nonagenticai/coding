@@ -58,6 +58,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A job on a workspace no longer moves the whole tree every time. The worker keeps workspace blobs
+  in a size-bounded, hash-verified disk cache per tenant and reads only missing ones from Postgres,
+  reads the tree without holding the blob-GC advisory lock or blocking edits, and serves the packed
+  archive to the runner through the API from memory instead of storing it in Postgres, with the
+  stored transport as the fallback (`CODING_WORKER_BLOB_CACHE_BYTES`,
+  `CODING_WORKER_BLOB_CACHE_DIR`, `CODING_WORKER_RELAY_BYTES`).
 - The shared workspace/archive size caps in `src/limits.rs` are raised so a large repository
   (measured on `nonagenticai/conveyor`: 28,583 files, 534.9 MiB uncompressed, ~111 MiB gzip)
   can be imported as a workspace: compressed archive 32 MiB → 256 MiB, uncompressed 128 MiB →

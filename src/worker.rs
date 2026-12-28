@@ -28,6 +28,7 @@ use crate::source_archive::{self, PackFile};
 use crate::store::{self, JobClaim, LeaseOwner};
 use crate::workspace::{self, Tree};
 use crate::workspace_store;
+use crate::workspace_transfer::{PackedArchive, Published, Transfer};
 
 /// What an executor resolves to. Boxed so the loop can be driven with a substitute in tests and
 /// so each `JobKind` can dispatch to its own implementation from M1 on.
@@ -150,18 +151,30 @@ const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// The pool rides along for one reason: a cancel must delete the running Pod while the job
 /// runs, not after it finishes. The identity for that check is the claim's own fencing token,
 /// never the process `worker_id`: a stale slot must not read the cancel flag of a re-lease.
-#[allow(clippy::too_many_lines)] // reason: one linear tenant-resolve and kind-dispatch table.
 pub fn sandbox_executor(
     sandbox: Sandbox,
     pool: PgPool,
     api_url: Option<String>,
     github_app: Option<Arc<GitHubApp>>,
 ) -> Box<JobExecutor> {
+    sandbox_executor_with(sandbox, pool, api_url, github_app, Transfer::default())
+}
+
+/// [`sandbox_executor`] with the worker's blob cache and source relay.
+#[allow(clippy::too_many_lines)] // reason: one linear tenant-resolve and kind-dispatch table.
+pub fn sandbox_executor_with(
+    sandbox: Sandbox,
+    pool: PgPool,
+    api_url: Option<String>,
+    github_app: Option<Arc<GitHubApp>>,
+    transfer: Transfer,
+) -> Box<JobExecutor> {
     Box::new(move |claim: JobClaim| -> ExecutorFuture {
         let sandbox = sandbox.clone();
         let pool = pool.clone();
         let api_url = api_url.clone();
         let github_app = github_app.clone();
+        let transfer = transfer.clone();
         Box::pin(async move {
             // Resolve the claim's tenant GitHub context once from its rows only. A tenant with
             // no rows or no active installation fails closed before any GitHub call.
@@ -254,6 +267,7 @@ pub fn sandbox_executor(
                         api_url.as_deref(),
                         app,
                         &resolved.allowlists.source_repos,
+                        &transfer,
                         claim,
                     )
                     .await
@@ -325,23 +339,32 @@ async fn prepare_input(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: &JobClaim,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
     let mut workspaces: Vec<Value> = Vec::new();
 
     if claim.kind == JobKind::Evaluate {
-        return prepare_evaluate(pool, api_url, claim, input).await;
+        return prepare_evaluate(pool, api_url, transfer, claim, input).await;
     }
     if claim.kind == JobKind::Analyze {
-        prepare_analyze_base_snapshot(pool, api_url, claim, &mut input).await?;
+        prepare_analyze_base_snapshot(pool, api_url, transfer, claim, &mut input).await?;
     }
 
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        if let Some(usage) =
-            prepare_source(pool, api_url, github_app, source_repos, claim, &mut source).await?
+        if let Some(usage) = prepare_source(
+            pool,
+            api_url,
+            github_app,
+            source_repos,
+            transfer,
+            claim,
+            &mut source,
+        )
+        .await?
         {
             workspaces.push(usage);
         }
@@ -355,9 +378,16 @@ async fn prepare_input(
             let mut entry = entry;
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
-                if let Some(usage) =
-                    prepare_source(pool, api_url, github_app, source_repos, claim, &mut source)
-                        .await?
+                if let Some(usage) = prepare_source(
+                    pool,
+                    api_url,
+                    github_app,
+                    source_repos,
+                    transfer,
+                    claim,
+                    &mut source,
+                )
+                .await?
                 {
                     workspaces.push(usage);
                 }
@@ -456,6 +486,7 @@ async fn check_evaluate_writable(
 async fn prepare_evaluate(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     mut input: Value,
 ) -> Result<Prepared, JobError> {
@@ -477,11 +508,12 @@ async fn prepare_evaluate(
                     .to_owned(),
             ));
         };
-        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
+        let (current, original) = transfer
+            .load_tree(pool, &claim.tenant_id, &id)
             .await
             .map_err(app_to_job)?;
-        check_revision_pin(&id, meta.revision, revision)?;
-        check_revision_pin(&id, meta.revision, spec.expected_revision)?;
+        check_revision_pin(&id, current, revision)?;
+        check_revision_pin(&id, current, spec.expected_revision)?;
         check_evaluate_writable(pool, &claim.tenant_id, &id, &spec.changes).await?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
@@ -495,7 +527,7 @@ async fn prepare_evaluate(
         };
         let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
         let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
-        let source = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+        let source = workspace_upload_source(pool, api_url, transfer, claim, &id, &tree).await?;
         if let Some(object) = input.as_object_mut() {
             object.remove("evaluate");
             if profile.is_rust() {
@@ -510,7 +542,7 @@ async fn prepare_evaluate(
         }
         return Ok(Prepared {
             input,
-            workspaces: vec![json!({"id": id, "revision": meta.revision})],
+            workspaces: vec![json!({"id": id, "revision": current})],
             evaluate: Some(json!({"diff": diff, "changes": outcomes})),
             kind: Some(eval_kind),
         });
@@ -577,13 +609,14 @@ async fn prepare_evaluate(
     let mut usages: Vec<Value> = Vec::new();
     let mut evaluation: Option<Value> = None;
     for id in &ids {
-        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
+        let (current, original) = transfer
+            .load_tree(pool, &claim.tenant_id, id)
             .await
             .map_err(app_to_job)?;
         let pinned = pins.get(id).copied().flatten();
-        check_revision_pin(id, meta.revision, pinned)?;
+        check_revision_pin(id, current, pinned)?;
         let tree = if *id == target_id {
-            check_revision_pin(id, meta.revision, spec.expected_revision)?;
+            check_revision_pin(id, current, spec.expected_revision)?;
             check_evaluate_writable(pool, &claim.tenant_id, id, &spec.changes).await?;
             let (tree, outcomes) = if spec.changes.is_empty() {
                 (original.clone(), Vec::new())
@@ -601,9 +634,9 @@ async fn prepare_evaluate(
         } else {
             original
         };
-        let upload = workspace_upload_source(pool, api_url, claim, id, &tree).await?;
+        let upload = workspace_upload_source(pool, api_url, transfer, claim, id, &tree).await?;
         uploads.insert(id.clone(), upload);
-        usages.push(json!({"id": id, "revision": meta.revision}));
+        usages.push(json!({"id": id, "revision": current}));
     }
     if let Some(object) = input.as_object_mut() {
         object.remove("evaluate");
@@ -681,6 +714,7 @@ fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
 async fn prepare_analyze_base_snapshot(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     input: &mut Value,
 ) -> Result<(), JobError> {
@@ -719,8 +753,15 @@ async fn prepare_analyze_base_snapshot(
     if tree.is_empty() {
         return Ok(());
     }
-    let upload =
-        workspace_upload_source(pool, api_url, claim, &format!("{id}@{revision}"), &tree).await?;
+    let upload = workspace_upload_source(
+        pool,
+        api_url,
+        transfer,
+        claim,
+        &format!("{id}@{revision}"),
+        &tree,
+    )
+    .await?;
     if let Some(analyze) = input.get_mut("analyze").and_then(Value::as_object_mut) {
         analyze.insert("base_snapshot".to_owned(), upload);
     }
@@ -736,6 +777,7 @@ async fn prepare_source(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: &JobClaim,
     source: &mut Value,
 ) -> Result<Option<Value>, JobError> {
@@ -752,7 +794,8 @@ async fn prepare_source(
                 .to_owned();
             let revision = parse_revision_pin(source)?;
             let (uploaded, current_revision) =
-                prepare_workspace_source_streaming(pool, api_url, claim, &id, revision).await?;
+                prepare_workspace_source_streaming(pool, api_url, transfer, claim, &id, revision)
+                    .await?;
             *source = uploaded;
             Ok(Some(json!({"id": id, "revision": current_revision})))
         }
@@ -790,9 +833,15 @@ async fn prepare_source(
                     crate::workspace_git::fetch_tree(Some(app), source_repos, &repo, git_ref)
                         .await
                         .map_err(app_to_job)?;
-                let uploaded =
-                    workspace_upload_source(pool, api_url, claim, "git source", &fetched.tree)
-                        .await?;
+                let uploaded = workspace_upload_source(
+                    pool,
+                    api_url,
+                    transfer,
+                    claim,
+                    "git source",
+                    &fetched.tree,
+                )
+                .await?;
                 *source = uploaded;
             }
             Ok(None)
@@ -805,6 +854,7 @@ async fn prepare_source(
 async fn workspace_upload_source(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     workspace_id: &str,
     tree: &Tree,
@@ -829,14 +879,41 @@ async fn workspace_upload_source(
         ))
     })?;
     let sha256 = source_archive::sha256_hex(&blob);
-    let bytes = i64::try_from(blob.len()).unwrap_or(i64::MAX);
-    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
-    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &blob)
+    publish_archive(pool, api_url, transfer, claim, &sha256, files.len(), blob).await
+}
+
+/// Make a packed archive fetchable by this job's runner and return the prepared upload source.
+async fn publish_archive(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    transfer: &Transfer,
+    claim: &JobClaim,
+    sha256: &str,
+    files: usize,
+    archive: Vec<u8>,
+) -> Result<Value, JobError> {
+    let published = transfer
+        .publish(
+            pool,
+            api_url,
+            PackedArchive {
+                tenant: &claim.tenant_id,
+                job_id: &claim.id,
+                sha256,
+                files,
+                data: archive,
+            },
+        )
         .await
         .map_err(app_to_job)?;
-    let mut source = json!({"kind": "upload", "id": source_id});
-    prepare_upload_source(pool, api_url, claim, &mut source).await?;
-    Ok(source)
+    match published {
+        Published::Relayed(source) => Ok(source),
+        Published::Stored(id) => {
+            let mut source = json!({"kind": "upload", "id": id});
+            prepare_upload_source(pool, api_url, claim, &mut source).await?;
+            Ok(source)
+        }
+    }
 }
 
 /// Blobs held in memory for one batch while streaming a workspace snapshot into an archive.
@@ -1000,15 +1077,16 @@ fn stream_entries(
 
 /// Resolve a workspace source by streaming its snapshot straight into an uploaded archive.
 ///
-/// Unlike [`workspace_upload_source`], this never materialises the whole tree: the snapshot's
-/// blobs are read in bounded batches inside the snapshot transaction, tarred and gzipped on a
-/// blocking thread into a spool file, hashed while writing, and only the compressed archive is
-/// read back for the `sources` insert. Peak memory is one batch plus the compressed archive,
-/// instead of the uncompressed tree, a cloned `Vec<PackFile>` and the archive.
+/// Unlike [`workspace_upload_source`], this never materialises the whole tree: the pinned
+/// revision's blobs are read in bounded batches (from the worker's cache where possible), tarred
+/// and gzipped on a blocking thread into a spool file, hashed while writing, and only the
+/// compressed archive is read back to hand it to the runner. Peak memory is one batch plus the
+/// compressed archive, instead of the uncompressed tree, a cloned `Vec<PackFile>` and the archive.
 #[allow(clippy::too_many_lines)] // reason: one linear open, stream, spool and store flow.
 async fn prepare_workspace_source_streaming(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     workspace_id: &str,
     revision_pin: Option<i64>,
@@ -1018,10 +1096,11 @@ async fn prepare_workspace_source_streaming(
             "workspace {workspace_id} cannot be packed: the source pack gate is closed"
         )));
     };
-    let mut snapshot = workspace_store::SnapshotStream::open(pool, &claim.tenant_id, workspace_id)
+    let mut snapshot = transfer
+        .open(pool, &claim.tenant_id, workspace_id)
         .await
         .map_err(app_to_job)?;
-    let current_revision = snapshot.meta.revision;
+    let current_revision = snapshot.revision;
     check_revision_pin(workspace_id, current_revision, revision_pin)?;
     if snapshot.files.is_empty() {
         return Err(invalid_spec(format!(
@@ -1149,13 +1228,16 @@ async fn prepare_workspace_source_streaming(
             }
         )));
     }
-    let bytes = i64::try_from(archive.len()).unwrap_or(i64::MAX);
-    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
-    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &archive)
-        .await
-        .map_err(app_to_job)?;
-    let mut source = json!({"kind": "upload", "id": source_id});
-    prepare_upload_source(pool, api_url, claim, &mut source).await?;
+    let source = publish_archive(
+        pool,
+        api_url,
+        transfer,
+        claim,
+        &sha256,
+        files.len(),
+        archive,
+    )
+    .await?;
     Ok((source, current_revision))
 }
 
@@ -1265,7 +1347,16 @@ pub async fn execute_sandbox(
     claim: JobClaim,
 ) -> Result<Value, JobError> {
     if !claim_needs_github(&claim) {
-        return execute_sandbox_with_context(sandbox, pool, api_url, github_app, &[], claim).await;
+        return execute_sandbox_with_context(
+            sandbox,
+            pool,
+            api_url,
+            github_app,
+            &[],
+            &Transfer::default(),
+            claim,
+        )
+        .await;
     }
     let tenant = claim.tenant_id.clone();
     let op = claim.kind.as_str();
@@ -1301,6 +1392,7 @@ pub async fn execute_sandbox(
             api_url,
             resolved.app(),
             &resolved.allowlists.source_repos,
+            &Transfer::default(),
             claim,
         )
         .await
@@ -1318,9 +1410,12 @@ async fn execute_sandbox_with_context(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: JobClaim,
 ) -> Result<Value, JobError> {
-    let prepared = prepare_input(pool, api_url, github_app, source_repos, &claim).await?;
+    // Relayed archives stay in memory until this job is done with its Pod.
+    let _held = transfer.hold(&claim.id);
+    let prepared = prepare_input(pool, api_url, github_app, source_repos, transfer, &claim).await?;
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
@@ -1807,6 +1902,7 @@ pub async fn run(
             "worker: no API url; jobs with an uploaded source will fail closed"
         );
     }
+    let transfer = Transfer::from_env(api_url.as_deref()).await;
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
         ..WorkerSettings::default()
@@ -1816,7 +1912,7 @@ pub async fn run(
         worker_id,
         shutdown,
         settings,
-        sandbox_executor(sandbox.clone(), pool, api_url, github_app),
+        sandbox_executor_with(sandbox.clone(), pool, api_url, github_app, transfer),
         sandbox,
     )
     .await
