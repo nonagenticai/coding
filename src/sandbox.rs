@@ -1202,6 +1202,59 @@ impl Sandbox {
         format!("{}-{hash:08x}", head.trim_end_matches('-'))
     }
 
+    /// The runner or builder image a Pod of this kind runs.
+    fn image_for(&self, kind: JobKind) -> Result<&str, SandboxError> {
+        if kind == JobKind::DevEnvBuild {
+            self.config
+                .builder_image
+                .as_deref()
+                .ok_or(SandboxError::BuilderNotEnabled)
+        } else {
+            Ok(self.config.runner_image.as_str())
+        }
+    }
+
+    /// The spec/image fingerprint this worker stamps on a Pod of `kind` with `spec_json`.
+    fn fingerprint_for(&self, kind: JobKind, spec_json: &Value) -> Result<String, SandboxError> {
+        Ok(spec_fingerprint(self.image_for(kind)?, kind, spec_json))
+    }
+
+    /// Probe this job's deterministic Pod name for an existing runner Pod a retry can adopt
+    /// without re-packing and re-publishing its workspace archive.
+    ///
+    /// Returns the Pod name when an earlier attempt left a Pod that is this job's own, is not
+    /// terminating, has started its container and carries the same spec/image fingerprint as
+    /// `spec_json` — the same `Adopt` decision a `409 AlreadyExists` takes in
+    /// [`Self::create_run`]. A `Pending` Pod has not fetched its source archive yet, so it is
+    /// not reported here and the caller still publishes the archive for it. Returns `None` for
+    /// an absent, terminating, `Pending`, mismatched or foreign Pod (the create path makes the
+    /// authoritative decision after the ordinary publish).
+    ///
+    /// # Errors
+    ///
+    /// `SandboxError::BuilderNotEnabled` for a builder Pod with no builder image, and
+    /// `SandboxError::Transport` or `SandboxError::Api` when the Pod read fails. Callers treat
+    /// an error as "no adoptable Pod" and prepare normally.
+    pub async fn adoptable_pod(
+        &self,
+        job_id: &str,
+        kind: JobKind,
+        spec_json: &Value,
+    ) -> Result<Option<String>, SandboxError> {
+        let fingerprint = self.fingerprint_for(kind, spec_json)?;
+        let name = Self::pod_name(job_id);
+        let namespace = self.namespace_for(kind);
+        let pod = match self.get_pod_in(namespace, &name).await {
+            Ok(pod) => pod,
+            Err(SandboxError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match Self::reattach_decision(job_id, &name, &fingerprint, &pod) {
+            Ok(Reattach::Adopt) if pod_started(&pod) => Ok(Some(name)),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
     /// The Pod manifest for one job. Public so tests can assert the Restricted-PSS fields
     /// without a cluster.
     ///
@@ -1241,14 +1294,7 @@ impl Sandbox {
                 .saturating_add(deadline)
                 .saturating_add(REAP_SLACK_SECONDS)
         });
-        let image = if kind == JobKind::DevEnvBuild {
-            self.config
-                .builder_image
-                .as_deref()
-                .ok_or(SandboxError::BuilderNotEnabled)?
-        } else {
-            self.config.runner_image.as_str()
-        };
+        let image = self.image_for(kind)?;
         let mut annotations = json!({
             (CREATED_AT_ANNOTATION): created_at.to_string(),
             (SPEC_FINGERPRINT_ANNOTATION): spec_fingerprint(image, kind, spec_json),
@@ -1933,11 +1979,6 @@ impl Sandbox {
 
     /// Decide what to do about a Pod that already holds this job's deterministic name after a
     /// `409 AlreadyExists`.
-    ///
-    /// Policy for an orphan Pod left by a dead or rolled worker: **adopt** it only when it is
-    /// this job's Pod, is not being deleted, and carries the same spec/image fingerprint as the
-    /// manifest this worker would create. A mismatched Pod is deleted and recreated; a terminating
-    /// Pod is waited for (`POD_GONE_TIMEOUT` in the caller) and logged there.
     async fn can_reattach_in(
         &self,
         namespace: &str,
@@ -1950,6 +1991,21 @@ impl Sandbox {
             Err(SandboxError::NotFound(_)) => return Ok(Reattach::Gone),
             Err(error) => return Err(error),
         };
+        Self::reattach_decision(job_id, name, fingerprint, &pod)
+    }
+
+    /// Decide what an existing Pod holding this job's deterministic name means.
+    ///
+    /// Policy for an orphan Pod left by a dead or rolled worker: **adopt** it only when it is
+    /// this job's Pod, is not being deleted, and carries the same spec/image fingerprint as the
+    /// manifest this worker would create. A mismatched Pod is deleted and recreated; a terminating
+    /// Pod is waited for (`POD_GONE_TIMEOUT` in the caller) and logged there.
+    fn reattach_decision(
+        job_id: &str,
+        name: &str,
+        fingerprint: &str,
+        pod: &Value,
+    ) -> Result<Reattach, SandboxError> {
         let found = pod["metadata"]["labels"]["coding.io/job"]
             .as_str()
             .map(str::to_owned);
@@ -1999,6 +2055,16 @@ impl Sandbox {
             .await
             .map_err(|err| SandboxError::Transport(err.to_string()))
     }
+}
+
+/// Whether a Pod's container has started. Only `Pending` (or an absent status) has not, and a
+/// `Pending` Pod has not fetched its source archive yet: a retry adopts such a Pod only after
+/// the archive is published.
+fn pod_started(pod: &Value) -> bool {
+    matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Running" | "Succeeded" | "Failed")
+    )
 }
 
 /// The per-kind resource table. Test and build legs compile things and get the larger tier;
@@ -2613,6 +2679,51 @@ mod tests {
         let mut changed = spec.clone();
         changed["input"]["command"] = json!(["cargo", "check"]);
         assert_ne!(base, spec_fingerprint(image, JobKind::Build, &changed));
+    }
+
+    /// The dry pre-publish probe must fingerprint a retry spec the same way attempt 1 did: a
+    /// published upload source normalizes to its `kind`, while an unprepared workspace source
+    /// would not — so the probe replaces it with the upload placeholder.
+    #[test]
+    fn spec_fingerprint_treats_a_published_upload_source_like_its_placeholder() {
+        let image = "registry.example.com:5000/coding-runner@sha256:abc";
+        let published = json!({
+            "job_id": "job-1",
+            "tenant_id": "tenant-1",
+            "kind": "check",
+            "attempt": 2,
+            "input": { "source": {
+                "kind": "upload",
+                "id": "11111111-1111-4111-8111-111111111111",
+                "url": "http://api.test/api/sources/11111111-1111-4111-8111-111111111111/blob",
+                "token": "minted-for-attempt-1",
+                "sha256": "abc",
+            }},
+            "deadline_seconds": 30,
+        });
+        let dry = json!({
+            "job_id": "job-1",
+            "tenant_id": "tenant-1",
+            "kind": "check",
+            "attempt": 1,
+            "input": { "source": { "kind": "upload" } },
+            "deadline_seconds": 30,
+        });
+        assert_eq!(
+            spec_fingerprint(image, JobKind::Check, &published),
+            spec_fingerprint(image, JobKind::Check, &dry)
+        );
+        let workspace = json!({
+            "job_id": "job-1",
+            "tenant_id": "tenant-1",
+            "kind": "check",
+            "input": { "source": { "kind": "workspace", "id": "ws-1", "revision": 3 } },
+            "deadline_seconds": 30,
+        });
+        assert_ne!(
+            spec_fingerprint(image, JobKind::Check, &published),
+            spec_fingerprint(image, JobKind::Check, &workspace)
+        );
     }
 
     /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 20Gi per container. A value above it

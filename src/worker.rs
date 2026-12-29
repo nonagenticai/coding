@@ -359,6 +359,18 @@ struct Prepared {
     kind: Option<JobKind>,
 }
 
+/// Whether preparing a job's sources packs and publishes the archives its Pod fetches, or only
+/// resolves their fingerprint-equivalent shape for a pre-publish adoption probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareMode {
+    /// Pack and publish every source the Pod fetches.
+    Publish,
+    /// Resolve and validate the sources without packing or publishing; a workspace, upload or
+    /// allowlisted GitHub source becomes the `{"kind":"upload"}` placeholder the spec
+    /// fingerprint normalizes a published upload to.
+    FingerprintOnly,
+}
+
 async fn prepare_input(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -366,15 +378,16 @@ async fn prepare_input(
     source_repos: &[String],
     transfer: &Transfer,
     claim: &JobClaim,
+    mode: PrepareMode,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
     let mut workspaces: Vec<Value> = Vec::new();
 
     if claim.kind == JobKind::Evaluate {
-        return prepare_evaluate(pool, api_url, transfer, claim, input).await;
+        return prepare_evaluate(pool, api_url, transfer, claim, input, mode).await;
     }
     if claim.kind == JobKind::Analyze {
-        prepare_analyze_base_snapshot(pool, api_url, transfer, claim, &mut input).await?;
+        prepare_analyze_base_snapshot(pool, api_url, transfer, claim, &mut input, mode).await?;
     }
 
     // The pre-multi-source form: one source, prepared exactly as it always was.
@@ -388,6 +401,7 @@ async fn prepare_input(
             transfer,
             claim,
             &mut source,
+            mode,
         )
         .await?
         {
@@ -411,6 +425,7 @@ async fn prepare_input(
                     transfer,
                     claim,
                     &mut source,
+                    mode,
                 )
                 .await?
                 {
@@ -514,6 +529,7 @@ async fn prepare_evaluate(
     transfer: &Transfer,
     claim: &JobClaim,
     mut input: Value,
+    mode: PrepareMode,
 ) -> Result<Prepared, JobError> {
     let parsed: JobInput = serde_json::from_value(claim.input.clone())
         .map_err(|err| invalid_spec(format!("evaluate input is not a valid JobInput: {err}")))?;
@@ -552,7 +568,8 @@ async fn prepare_evaluate(
         };
         let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
         let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
-        let source = workspace_upload_source(pool, api_url, transfer, claim, &id, &tree).await?;
+        let source =
+            workspace_upload_source(pool, api_url, transfer, claim, &id, &tree, mode).await?;
         if let Some(object) = input.as_object_mut() {
             object.remove("evaluate");
             if profile.is_rust() {
@@ -659,7 +676,8 @@ async fn prepare_evaluate(
         } else {
             original
         };
-        let upload = workspace_upload_source(pool, api_url, transfer, claim, id, &tree).await?;
+        let upload =
+            workspace_upload_source(pool, api_url, transfer, claim, id, &tree, mode).await?;
         uploads.insert(id.clone(), upload);
         usages.push(json!({"id": id, "revision": current}));
     }
@@ -742,6 +760,7 @@ async fn prepare_analyze_base_snapshot(
     transfer: &Transfer,
     claim: &JobClaim,
     input: &mut Value,
+    mode: PrepareMode,
 ) -> Result<(), JobError> {
     let Some(base) = input
         .pointer("/analyze/changed/base_revision")
@@ -785,6 +804,7 @@ async fn prepare_analyze_base_snapshot(
         claim,
         &format!("{id}@{revision}"),
         &tree,
+        mode,
     )
     .await?;
     if let Some(analyze) = input.get_mut("analyze").and_then(Value::as_object_mut) {
@@ -797,6 +817,10 @@ async fn prepare_analyze_base_snapshot(
 /// and hash, a workspace snapshot turned into an upload, or a github.com clone fetched
 /// service-side as an uploaded archive. Returns the `{id, revision}` of a workspace source for
 /// the job result.
+///
+/// In [`PrepareMode::FingerprintOnly`] every source is resolved to the upload placeholder the
+/// spec fingerprint normalizes a published upload to, without packing, publishing or cloning.
+#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the source being prepared.
 async fn prepare_source(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -805,8 +829,12 @@ async fn prepare_source(
     transfer: &Transfer,
     claim: &JobClaim,
     source: &mut Value,
+    mode: PrepareMode,
 ) -> Result<Option<Value>, JobError> {
     match source.get("kind").and_then(Value::as_str) {
+        // The fingerprint normalizes a published upload source to its `kind`, so an upload
+        // needs neither its minted token nor its hash for the probe.
+        Some("upload") if mode == PrepareMode::FingerprintOnly => Ok(None),
         Some("upload") => {
             prepare_upload_source(pool, api_url, claim, source).await?;
             Ok(None)
@@ -818,9 +846,10 @@ async fn prepare_source(
                 .ok_or_else(|| invalid_spec("a workspace source must name its id".to_owned()))?
                 .to_owned();
             let revision = parse_revision_pin(source)?;
-            let (uploaded, current_revision) =
-                prepare_workspace_source_streaming(pool, api_url, transfer, claim, &id, revision)
-                    .await?;
+            let (uploaded, current_revision) = prepare_workspace_source_streaming(
+                pool, api_url, transfer, claim, &id, revision, mode,
+            )
+            .await?;
             *source = uploaded;
             Ok(Some(json!({"id": id, "revision": current_revision})))
         }
@@ -844,7 +873,6 @@ async fn prepare_source(
                 // An installation token never enters a Pod: fetch the tree here and hand the Pod
                 // the ordinary uploaded-archive transport, whose capability token only reaches
                 // this service.
-                let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
                 let app = github_app.ok_or_else(|| JobError {
                     code: crate::tenant_github::APP_NOT_INSTALLED_CODE.to_owned(),
                     message: format!(
@@ -854,6 +882,13 @@ async fn prepare_source(
                     details: None,
                     retryable: false,
                 })?;
+                if mode == PrepareMode::FingerprintOnly {
+                    // The fingerprint normalizes a published upload to its kind; skip the
+                    // clone and the archive publish.
+                    *source = json!({ "kind": "upload" });
+                    return Ok(None);
+                }
+                let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
                 let fetched =
                     crate::workspace_git::fetch_tree(Some(app), source_repos, &repo, git_ref)
                         .await
@@ -865,6 +900,7 @@ async fn prepare_source(
                     claim,
                     "git source",
                     &fetched.tree,
+                    mode,
                 )
                 .await?;
                 *source = uploaded;
@@ -876,6 +912,8 @@ async fn prepare_source(
 }
 
 /// Snapshot a workspace tree as a stored upload source and return its prepared upload value.
+/// In [`PrepareMode::FingerprintOnly`] the tree is not packed or published: the value is the
+/// upload placeholder the spec fingerprint normalizes a published upload to.
 async fn workspace_upload_source(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -883,11 +921,15 @@ async fn workspace_upload_source(
     claim: &JobClaim,
     workspace_id: &str,
     tree: &Tree,
+    mode: PrepareMode,
 ) -> Result<Value, JobError> {
     if tree.is_empty() {
         return Err(invalid_spec(format!(
             "workspace {workspace_id} is empty; there is nothing to run against"
         )));
+    }
+    if mode == PrepareMode::FingerprintOnly {
+        return Ok(json!({ "kind": "upload" }));
     }
     let files: Vec<PackFile> = tree
         .iter()
@@ -1115,12 +1157,8 @@ async fn prepare_workspace_source_streaming(
     claim: &JobClaim,
     workspace_id: &str,
     revision_pin: Option<i64>,
+    mode: PrepareMode,
 ) -> Result<(Value, i64), JobError> {
-    let Ok(_permit) = pack_slots().acquire().await else {
-        return Err(invalid_spec(format!(
-            "workspace {workspace_id} cannot be packed: the source pack gate is closed"
-        )));
-    };
     let mut snapshot = transfer
         .open(pool, &claim.tenant_id, workspace_id)
         .await
@@ -1140,6 +1178,16 @@ async fn prepare_workspace_source_streaming(
             crate::limits::MAX_ENTRIES
         )));
     }
+    if mode == PrepareMode::FingerprintOnly {
+        // Resolve and pin the revision without packing, spooling or publishing an archive.
+        snapshot.finish().await.map_err(app_to_job)?;
+        return Ok((json!({ "kind": "upload" }), current_revision));
+    }
+    let Ok(_permit) = pack_slots().acquire().await else {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: the source pack gate is closed"
+        )));
+    };
 
     let path = spool_path(claim);
     let file = std::fs::OpenOptions::new()
@@ -1442,116 +1490,96 @@ async fn execute_sandbox_with_context(
 ) -> Result<Value, JobError> {
     // Relayed archives stay in memory until this job is done with its Pod.
     let _held = transfer.hold(&claim.id);
-    let prepared = prepare_input(pool, api_url, github_app, source_repos, transfer, &claim).await?;
+    // A retry first checks whether an earlier attempt left a runner Pod it can adopt, before
+    // `prepare_input` publishes: an adopted Pod already has its archive, so the retry must not
+    // pack and publish it again.
+    let (prepared, adopted_pod) = if claim.attempts > 1 {
+        match probe_adoptable_pod(
+            sandbox, pool, api_url, github_app, source_repos, transfer, &claim,
+        )
+        .await
+        {
+            Some((pod, prepared)) => {
+                tracing::info!(
+                    job_id = %claim.id,
+                    pod = %pod,
+                    attempt = claim.attempts,
+                    "workspace transfer: skipped archive publish; adopting existing runner pod"
+                );
+                (prepared, Some(pod))
+            }
+            None => (
+                prepare_input(
+                    pool,
+                    api_url,
+                    github_app,
+                    source_repos,
+                    transfer,
+                    &claim,
+                    PrepareMode::Publish,
+                )
+                .await?,
+                None,
+            ),
+        }
+    } else {
+        (
+            prepare_input(
+                pool,
+                api_url,
+                github_app,
+                source_repos,
+                transfer,
+                &claim,
+                PrepareMode::Publish,
+            )
+            .await?,
+            None,
+        )
+    };
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
-    let files_upload = if needs_files_transport(spec_kind, &prepared.input) {
-        match api_url {
-            Some(base) => {
-                let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-                let token = store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl)
-                    .await
-                    .map_err(app_to_job)?
-                    .ok_or_else(|| {
-                        invalid_spec(format!(
-                            "job {} has no row for an artifact upload token",
-                            claim.id
-                        ))
-                    })?;
-                Some(json!({
-                    "url": format!("{}/api/jobs/files/upload", base.trim_end_matches('/')),
-                    "token": token,
-                }))
-            }
-            None => None,
-        }
+    let (pod, pod_namespace) = if let Some(pod) = adopted_pod {
+        let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
+        (pod, pod_namespace)
     } else {
-        None
-    };
-    let mut spec = json!({
-        "job_id": &claim.id,
-        "tenant_id": &claim.tenant_id,
-        "kind": spec_kind.as_str(),
-        "workspace_id": &claim.workspace_id,
-        "attempt": claim.attempts,
-        "input": prepared.input,
-        // The runner self-times out just before the worker's own poll deadline, so its final
-        // result line is still written and readable before the Pod is deleted.
-        "deadline_seconds": claim
-            .timeout_seconds
-            .saturating_sub(RUNNER_DEADLINE_MARGIN_SECONDS)
-            .max(1),
-    });
-    if let Some(upload) = files_upload {
-        spec["files_upload"] = upload;
-    }
-    if spec_kind == JobKind::DevEnvBuild {
-        let base = api_url.ok_or_else(|| {
-            invalid_spec(format!(
-                "job {} is a dev_env_build but this worker has no API URL",
-                claim.id
-            ))
-        })?;
-        let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-        let token = store::mint_dev_env_build_token(pool, &claim.tenant_id, &claim.id, ttl)
-            .await
-            .map_err(app_to_job)?
-            .ok_or_else(|| {
-                invalid_spec(format!(
-                    "job {} has no row for a dev-env build upload token",
-                    claim.id
-                ))
-            })?;
-        spec["build_upload"] = json!({
-            "url": format!("{}/api/jobs/dev-env-build/upload", base.trim_end_matches('/')),
-            "token": token,
-        });
-    }
-    if needs_report_artifact(spec_kind, &prepared.input) && sandbox.analyze_options_enabled() {
-        let base = api_url.ok_or_else(|| {
-            invalid_spec(format!(
-                "job {} requests a complete report artifact but this worker has no API URL",
-                claim.id
-            ))
-        })?;
-        let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-        let token = store::mint_job_artifact_token(pool, &claim.tenant_id, &claim.id, ttl)
-            .await
-            .map_err(app_to_job)?
-            .ok_or_else(|| {
-                invalid_spec(format!(
-                    "job {} has no row for a report artifact upload token",
-                    claim.id
-                ))
-            })?;
-        spec["artifact_upload"] = json!({
-            "url": format!("{}/api/jobs/artifacts/upload", base.trim_end_matches('/')),
-            "token": token,
-        });
-    }
-
-    if let Some(cache) = crate::dependency_cache::configured() {
-        let workspace_ref = crate::dependency_cache::workspace_ref(
+        let mut spec = job_spec(
+            sandbox,
             pool,
+            api_url,
             &claim,
-            &prepared.workspaces,
+            spec_kind,
+            prepared.input.clone(),
+            true,
         )
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(job_id = %claim.id, %error, "dependency cache: no workspace ref");
-            None
-        });
-        if let Some(offer) = cache.offer(&claim, workspace_ref.as_deref(), spec.to_string().len()) {
-            spec["dependency_cache"] = offer;
-        }
-    }
+        .await?;
 
-    let pod = sandbox
-        .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
-        .await
-        .map_err(|error| sandbox_job_error(&error))?;
-    let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
+        if let Some(cache) = crate::dependency_cache::configured() {
+            let workspace_ref = crate::dependency_cache::workspace_ref(
+                pool,
+                &claim,
+                &prepared.workspaces,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(job_id = %claim.id, %error, "dependency cache: no workspace ref");
+                None
+            });
+            if let Some(offer) =
+                cache.offer(&claim, workspace_ref.as_deref(), spec.to_string().len())
+            {
+                spec["dependency_cache"] = offer;
+            }
+        }
+
+        let pod = sandbox
+            .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
+            .await
+            .map_err(|error| sandbox_job_error(&error))?;
+        let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
+        (pod, pod_namespace)
+    };
 
     let mut outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
 
@@ -1578,6 +1606,205 @@ async fn execute_sandbox_with_context(
         settle_build_outcome(pool, &claim, &outcome).await;
     }
     Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Build the runner Pod spec for a prepared job.
+///
+/// With `mint_tokens` false the per-attempt upload capability tokens are omitted and only their
+/// URLs kept: the spec is then used to probe for an adoptable Pod and never sent to the API. The
+/// spec fingerprint strips `token` keys and normalizes an upload source to its `kind`, so the
+/// minted and dry forms fingerprint identically.
+#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the prepared input.
+async fn job_spec(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    api_url: Option<&str>,
+    claim: &JobClaim,
+    spec_kind: JobKind,
+    input: Value,
+    mint_tokens: bool,
+) -> Result<Value, JobError> {
+    let files_upload = if needs_files_transport(spec_kind, &input) {
+        match api_url {
+            Some(base) => {
+                let mut upload = json!({
+                    "url": format!("{}/api/jobs/files/upload", base.trim_end_matches('/')),
+                });
+                if mint_tokens {
+                    let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+                    let token = store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl)
+                        .await
+                        .map_err(app_to_job)?
+                        .ok_or_else(|| {
+                            invalid_spec(format!(
+                                "job {} has no row for an artifact upload token",
+                                claim.id
+                            ))
+                        })?;
+                    upload["token"] = json!(token);
+                }
+                Some(upload)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let build_upload = if spec_kind == JobKind::DevEnvBuild {
+        let base = api_url.ok_or_else(|| {
+            invalid_spec(format!(
+                "job {} is a dev_env_build but this worker has no API URL",
+                claim.id
+            ))
+        })?;
+        let mut upload = json!({
+            "url": format!("{}/api/jobs/dev-env-build/upload", base.trim_end_matches('/')),
+        });
+        if mint_tokens {
+            let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+            let token = store::mint_dev_env_build_token(pool, &claim.tenant_id, &claim.id, ttl)
+                .await
+                .map_err(app_to_job)?
+                .ok_or_else(|| {
+                    invalid_spec(format!(
+                        "job {} has no row for a dev-env build upload token",
+                        claim.id
+                    ))
+                })?;
+            upload["token"] = json!(token);
+        }
+        Some(upload)
+    } else {
+        None
+    };
+    let artifact_upload =
+        if needs_report_artifact(spec_kind, &input) && sandbox.analyze_options_enabled() {
+            let base = api_url.ok_or_else(|| {
+                invalid_spec(format!(
+                    "job {} requests a complete report artifact but this worker has no API URL",
+                    claim.id
+                ))
+            })?;
+            let mut upload = json!({
+                "url": format!("{}/api/jobs/artifacts/upload", base.trim_end_matches('/')),
+            });
+            if mint_tokens {
+                let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+                let token = store::mint_job_artifact_token(pool, &claim.tenant_id, &claim.id, ttl)
+                    .await
+                    .map_err(app_to_job)?
+                    .ok_or_else(|| {
+                        invalid_spec(format!(
+                            "job {} has no row for a report artifact upload token",
+                            claim.id
+                        ))
+                    })?;
+                upload["token"] = json!(token);
+            }
+            Some(upload)
+        } else {
+            None
+        };
+    let mut spec = json!({
+        "job_id": &claim.id,
+        "tenant_id": &claim.tenant_id,
+        "kind": spec_kind.as_str(),
+        "workspace_id": &claim.workspace_id,
+        "attempt": claim.attempts,
+        "input": input,
+        // The runner self-times out just before the worker's own poll deadline, so its final
+        // result line is still written and readable before the Pod is deleted.
+        "deadline_seconds": claim
+            .timeout_seconds
+            .saturating_sub(RUNNER_DEADLINE_MARGIN_SECONDS)
+            .max(1),
+    });
+    if let Some(upload) = files_upload {
+        spec["files_upload"] = upload;
+    }
+    if let Some(upload) = build_upload {
+        spec["build_upload"] = upload;
+    }
+    if let Some(upload) = artifact_upload {
+        spec["artifact_upload"] = upload;
+    }
+    Ok(spec)
+}
+
+/// Look for an existing runner Pod an earlier attempt left that this retry can adopt without
+/// re-packing and re-publishing its workspace archive.
+///
+/// Runs the sources through a [`PrepareMode::FingerprintOnly`] preparation (validating pins,
+/// workspaces and allowlists without packing or publishing) and fingerprints the spec the retry
+/// would create. Returns the Pod name and that prepared context when the sandbox reports a live,
+/// started, fingerprint-matching Pod of this job; otherwise `None` and the caller prepares and
+/// publishes as usual. An error anywhere in the probe is logged and treated as `None`, so the
+/// optimisation never turns a working create path into a failure.
+#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the transfer handle.
+async fn probe_adoptable_pod(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    api_url: Option<&str>,
+    github_app: Option<&GitHubApp>,
+    source_repos: &[String],
+    transfer: &Transfer,
+    claim: &JobClaim,
+) -> Option<(String, Prepared)> {
+    let prepared = match prepare_input(
+        pool,
+        api_url,
+        github_app,
+        source_repos,
+        transfer,
+        claim,
+        PrepareMode::FingerprintOnly,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::debug!(
+                job_id = %claim.id,
+                code = %error.code,
+                "workspace transfer: no adoptable runner pod probe; preparing normally"
+            );
+            return None;
+        }
+    };
+    let spec_kind = prepared.kind.unwrap_or(claim.kind);
+    let spec = match job_spec(
+        sandbox,
+        pool,
+        api_url,
+        claim,
+        spec_kind,
+        prepared.input.clone(),
+        false,
+    )
+    .await
+    {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::debug!(
+                job_id = %claim.id,
+                code = %error.code,
+                "workspace transfer: no adoptable runner pod probe; preparing normally"
+            );
+            return None;
+        }
+    };
+    match sandbox.adoptable_pod(&claim.id, spec_kind, &spec).await {
+        Ok(Some(pod)) => Some((pod, prepared)),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                job_id = %claim.id,
+                error = %error,
+                "workspace transfer: existing runner pod probe failed; preparing normally"
+            );
+            None
+        }
+    }
 }
 
 /// Reconcile the `dev_env_image_builds` row after a builder Pod reaches a terminal outcome.
@@ -2981,6 +3208,7 @@ mod tests {
                 &["o/*".to_owned()],
                 &Transfer::default(),
                 &claim,
+                PrepareMode::Publish,
             )
             .await
             .expect("passes through")
@@ -3010,6 +3238,7 @@ mod tests {
             &["o/*".to_owned()],
             &Transfer::default(),
             &claim,
+            PrepareMode::Publish,
         )
         .await
         else {
@@ -3040,6 +3269,7 @@ mod tests {
             &["o/*".to_owned()],
             &Transfer::default(),
             &claim,
+            PrepareMode::Publish,
         )
         .await
         else {
@@ -3065,6 +3295,7 @@ mod tests {
             &allowed,
             &Transfer::default(),
             &claim,
+            PrepareMode::Publish,
         )
         .await
         else {
