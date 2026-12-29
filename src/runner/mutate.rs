@@ -393,9 +393,9 @@ pub async fn run_unit(
         Stop::Cancelled => {
             return Outcome::Cancelled(format!("the job was cancelled during {check_name}"));
         }
-        Stop::Exited(_) => {}
+        Stop::Exited { .. } => {}
     }
-    if outcome.stop != Stop::Exited(Some(0)) {
+    if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
         return Outcome::Changed {
             checks: vec![failed(
                 source,
@@ -432,6 +432,7 @@ pub async fn run_unit(
             name: check_name.to_owned(),
             status: CheckStatus::Passed,
             exit_code: Some(0),
+            signal: None,
             duration_ms: elapsed_millis(started),
             output_tail: None,
             findings: None,
@@ -648,9 +649,9 @@ pub async fn run_upgrade(
                     "the job was cancelled during the dependency upgrade".to_owned(),
                 );
             }
-            Stop::Exited(_) => {}
+            Stop::Exited { .. } => {}
         }
-        if outcome.stop != Stop::Exited(Some(0)) {
+        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
             return Outcome::Changed {
                 checks: vec![failed(
                     source,
@@ -687,6 +688,7 @@ pub async fn run_upgrade(
             name: "upgrade".to_owned(),
             status: CheckStatus::Passed,
             exit_code: Some(0),
+            signal: None,
             duration_ms: elapsed_millis(started),
             output_tail: None,
             findings: None,
@@ -939,6 +941,7 @@ fn failed(source: Option<&str>, name: &str, reason: String, tail: &str, started:
         name: name.to_owned(),
         status: CheckStatus::Failed,
         exit_code: None,
+        signal: None,
         duration_ms: elapsed_millis(started),
         output_tail: if tail.is_empty() {
             None
@@ -967,8 +970,10 @@ fn bounded_tail(text: &str) -> String {
 
 fn exit_text(stop: Stop) -> String {
     match stop {
-        Stop::Exited(Some(code)) => code.to_string(),
-        Stop::Exited(None) => "by signal".to_owned(),
+        Stop::Exited {
+            code: Some(code), ..
+        } => code.to_string(),
+        Stop::Exited { .. } => "by signal".to_owned(),
         Stop::TimedOut | Stop::Cancelled => "without an exit status".to_owned(),
     }
 }

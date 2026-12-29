@@ -929,7 +929,7 @@ pub async fn run_unit(
             stderr_truncated,
             ..Outcome::plain(Status::Cancelled, String::new(), None)
         },
-        Stop::Exited(code) => {
+        Stop::Exited { code, .. } => {
             let succeeded = code == Some(0);
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let files = if succeeded && spec.mutates {
@@ -944,6 +944,7 @@ pub async fn run_unit(
                                     name: "command".to_owned(),
                                     status: CheckStatus::Failed,
                                     exit_code: code,
+                                    signal: None,
                                     duration_ms,
                                     output_tail: Some(reason.clone()),
                                     findings: None,
@@ -981,6 +982,7 @@ pub async fn run_unit(
                     CheckStatus::Passed
                 },
                 exit_code: code,
+                signal: None,
                 duration_ms,
                 output_tail,
                 findings: None,

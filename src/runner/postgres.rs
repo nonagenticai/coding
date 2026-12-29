@@ -236,6 +236,65 @@ pub fn cgroup_memory() -> String {
     format!("cgroup_oom_kill={oom_kill} cgroup_peak={peak}")
 }
 
+/// How many OOM kills the kernel has performed in this job's cgroup, when the counter is
+/// readable. `None` on a host without cgroup v2 (a developer's Mac) — an absent counter is a hole
+/// in the evidence, never a zero that reads like "no OOM happened".
+#[must_use]
+pub fn cgroup_oom_kills() -> Option<u64> {
+    let text = std::fs::read_to_string("/sys/fs/cgroup/memory.events").ok()?;
+    parse_oom_kills(&text)
+}
+
+/// Parse the `oom_kill` counter from a cgroup v2 `memory.events` document.
+#[must_use]
+pub fn parse_oom_kills(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// The cgroup's memory limit in MiB (`memory.max`), when it sets a numeric limit.
+#[must_use]
+pub fn cgroup_memory_limit_mib() -> Option<u64> {
+    let raw = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+    parse_memory_max_mib(&raw)
+}
+
+/// Parse a cgroup v2 `memory.max` value: bytes, or the literal `max` (no limit).
+#[must_use]
+pub fn parse_memory_max_mib(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let bytes: u64 = trimmed.parse().ok()?;
+    (bytes > 0).then_some(bytes / (1024 * 1024))
+}
+
+/// The memory available to this job in MiB: the cgroup's `memory.max` when it sets one, else the
+/// guest/host's `/proc/meminfo` `MemTotal`. `None` where neither is readable (a developer's Mac).
+#[must_use]
+pub fn memory_limit_mib() -> Option<u64> {
+    cgroup_memory_limit_mib().or_else(|| {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_mem_total_mib(&text)
+    })
+}
+
+/// Parse the `MemTotal` line of `/proc/meminfo` (reported in kB) into MiB.
+#[must_use]
+pub fn parse_mem_total_mib(text: &str) -> Option<u64> {
+    let kib: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib / 1024)
+}
+
 /// The last `keep` bytes of `text`, moved forward to a character boundary.
 ///
 /// A byte slice at `len - keep` panics when a multi-byte character straddles the cut, and the
@@ -418,6 +477,25 @@ async fn wait_for_socket(port: u16) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cgroup_counters_parse_and_absent_evidence_is_not_zero() {
+        let events = "low 0\nhigh 1\nmax 0\noom 3\noom_kill 2\noom_group_kill 0\n";
+        assert_eq!(parse_oom_kills(events), Some(2));
+        assert_eq!(parse_oom_kills("low 0\n"), None);
+        assert_eq!(parse_oom_kills("oom_kill nope\n"), None);
+
+        // 10 GiB is the compile tier's limit; `max` means unlimited, not a number.
+        assert_eq!(parse_memory_max_mib("10737418240\n"), Some(10_240));
+        assert_eq!(parse_memory_max_mib("max\n"), None);
+        assert_eq!(parse_memory_max_mib("not a number\n"), None);
+        assert_eq!(parse_memory_max_mib("0\n"), None);
+
+        let meminfo = "MemTotal:       10240000 kB\nMemFree:           1 kB\n";
+        assert_eq!(parse_mem_total_mib(meminfo), Some(10_000));
+        assert_eq!(parse_mem_total_mib("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_total_mib("MemTotal: nope kB\n"), None);
+    }
 
     #[test]
     fn the_url_matches_what_ci_hands_to_the_same_harnesses() {

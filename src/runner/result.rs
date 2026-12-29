@@ -50,6 +50,9 @@ pub struct Check {
     /// The child's exit code when it exited normally.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The terminating signal when the kernel killed the child instead of it exiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     /// Wall time for this step.
     pub duration_ms: u64,
     /// The tail of the check's own output, last [`MAX_CHECK_OUTPUT_BYTES`] bytes, on a failure
@@ -2917,6 +2920,7 @@ mod tests {
             name: "cargo test".to_owned(),
             status: CheckStatus::Failed,
             exit_code: Some(101),
+            signal: None,
             duration_ms: 812,
             output_tail: Some("assertion failed".to_owned()),
             findings: None,
@@ -2929,7 +2933,27 @@ mod tests {
         assert!(value.get("source").is_none());
         assert!(value.get("sources").is_none());
         assert!(value["checks"][0].get("source").is_none());
+        assert!(value["checks"][0].get("signal").is_none());
         assert!(value.get("error").is_none());
+    }
+
+    #[test]
+    fn a_signal_killed_check_carries_its_signal_only_when_present() {
+        let mut result = RunnerResult::new(Status::Failed, "1 of 1 checks failed");
+        result.checks.push(Check {
+            source: None,
+            name: "cargo clippy".to_owned(),
+            status: CheckStatus::Failed,
+            exit_code: None,
+            signal: Some(9),
+            duration_ms: 10,
+            output_tail: None,
+            findings: None,
+            reason: None,
+        });
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["checks"][0]["signal"], 9);
+        assert!(value["checks"][0].get("exit_code").is_none());
     }
 
     #[test]
@@ -2954,6 +2978,7 @@ mod tests {
             name: "cargo fmt".to_owned(),
             status: CheckStatus::Passed,
             exit_code: Some(0),
+            signal: None,
             duration_ms: 4,
             output_tail: None,
             findings: None,
@@ -2976,6 +3001,7 @@ mod tests {
                 name: "cargo test".to_owned(),
                 status: CheckStatus::Failed,
                 exit_code: Some(101),
+                signal: None,
                 duration_ms: 1,
                 output_tail: Some("x".repeat(MAX_CHECK_OUTPUT_BYTES)),
                 findings: None,
@@ -3814,6 +3840,7 @@ mod tests {
             name: "contract.check".to_owned(),
             status: CheckStatus::Passed,
             exit_code: None,
+            signal: None,
             duration_ms: 1,
             output_tail: None,
             findings: None,

@@ -15,7 +15,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::allowlist::OUTPUT_REPOS_ENV;
-use crate::dev_container::git_checkout;
+use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::github_gateway::is_protected_branch;
@@ -48,6 +48,149 @@ fn encode_path(input: &str) -> String {
         }
     }
     out
+}
+
+/// One non-directory entry of a remote base tree, keyed by path for delta comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseTreeEntry {
+    mode: String,
+    sha: String,
+    kind: String,
+}
+
+/// One change sent against a base tree: a local file to write or a base entry to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeDelta<'a> {
+    Write {
+        path: &'a str,
+        mode: &'static str,
+        blob_sha: &'a str,
+    },
+    Delete {
+        path: &'a str,
+        mode: &'a str,
+        kind: &'a str,
+    },
+}
+
+/// Compute the minimal delta from `base` to `files`.
+///
+/// Entries identical in path, git mode, kind (`blob`) and git blob sha are skipped so the
+/// GitHub tree POST body stays `O(changed files)` instead of `O(tree)`. Base entries absent from
+/// `files` are deleted, including `commit` (submodule) entries; directory `tree` entries are
+/// never part of `base`.
+fn compute_tree_delta<'a>(
+    files: &'a [GitTreeFile],
+    base: &'a BTreeMap<String, BaseTreeEntry>,
+) -> Vec<TreeDelta<'a>> {
+    let mut local_paths: BTreeSet<&'a str> = BTreeSet::new();
+    let mut delta = Vec::new();
+    for (path, mode, blob_sha) in files {
+        let path = path.as_str();
+        local_paths.insert(path);
+        let unchanged = base.get(path).is_some_and(|entry| {
+            entry.kind == "blob"
+                && entry.mode.as_str() == *mode
+                && entry.sha.as_str() == blob_sha.as_str()
+        });
+        if !unchanged {
+            delta.push(TreeDelta::Write {
+                path,
+                mode,
+                blob_sha: blob_sha.as_str(),
+            });
+        }
+    }
+    for (path, entry) in base {
+        if (entry.kind == "blob" || entry.kind == "commit") && !local_paths.contains(path.as_str())
+        {
+            delta.push(TreeDelta::Delete {
+                path: path.as_str(),
+                mode: entry.mode.as_str(),
+                kind: entry.kind.as_str(),
+            });
+        }
+    }
+    delta
+}
+
+/// The base-tree view of a local tree already materialised remotely: every local file is a
+/// `blob` entry at the git blob sha GitHub stores for it.
+fn base_entries_from_files(files: &[GitTreeFile]) -> BTreeMap<String, BaseTreeEntry> {
+    files
+        .iter()
+        .map(|(path, mode, blob_sha)| {
+            (
+                path.clone(),
+                BaseTreeEntry {
+                    mode: (*mode).to_owned(),
+                    sha: blob_sha.clone(),
+                    kind: "blob".to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Ancestor directory paths of `path`, excluding `path` itself.
+fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(index, _)| &path[..index])
+}
+
+/// Whether a delta moves a path between blob and directory (for example blob `a` becomes
+/// `a/b` or directory `a/b` becomes blob `a`).
+///
+/// GitHub's create-tree applies `base_tree` and the delta together, which cannot hold the same
+/// path as both a blob and a directory; such a delta is sent in two steps (deletions first) so
+/// the intermediate tree never carries both shapes.
+fn delta_has_dir_conflict(delta: &[TreeDelta<'_>]) -> bool {
+    let mut deleted: BTreeSet<&str> = BTreeSet::new();
+    let mut written: BTreeSet<&str> = BTreeSet::new();
+    for change in delta {
+        match change {
+            TreeDelta::Delete { path, .. } => {
+                deleted.insert(*path);
+            }
+            TreeDelta::Write { path, .. } => {
+                written.insert(*path);
+            }
+        }
+    }
+    if deleted.is_empty() || written.is_empty() {
+        return false;
+    }
+    written
+        .iter()
+        .any(|path| path_ancestors(path).any(|prefix| deleted.contains(prefix)))
+        || deleted
+            .iter()
+            .any(|path| path_ancestors(path).any(|prefix| written.contains(prefix)))
+}
+
+/// Create a GitHub tree from `base_tree` plus `entries` and return its sha.
+async fn create_tree(
+    rest: &Rest<'_>,
+    trees_path: &str,
+    base_tree: &str,
+    entries: &[Value],
+) -> Result<String, AppError> {
+    let tree_new = rest
+        .expect_ok(
+            Method::POST,
+            trees_path,
+            Some(&json!({
+                "base_tree": base_tree,
+                "tree": entries,
+            })),
+        )
+        .await?;
+    tree_new["sha"].as_str().map(str::to_owned).ok_or_else(|| {
+        AppError::coded(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            "GitHub returned no tree sha".to_owned(),
+        )
+    })
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -792,7 +935,7 @@ pub async fn push(
             ),
         ));
     }
-    let mut base_entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let mut base_entries: BTreeMap<String, BaseTreeEntry> = BTreeMap::new();
     let mut existing_blobs: BTreeSet<String> = BTreeSet::new();
     for item in &items {
         let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) else {
@@ -804,7 +947,14 @@ pub async fn push(
             if kind == "blob" {
                 existing_blobs.insert(sha.to_owned());
             }
-            base_entries.insert(path.to_owned(), (sha.to_owned(), mode, kind));
+            base_entries.insert(
+                path.to_owned(),
+                BaseTreeEntry {
+                    mode,
+                    sha: sha.to_owned(),
+                    kind,
+                },
+            );
         }
     }
 
@@ -827,21 +977,28 @@ pub async fn push(
     let mut uploaded_blobs: BTreeMap<String, String> = BTreeMap::new();
     let mut tree_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut created: BTreeMap<String, String> = BTreeMap::new();
+    // (base_tree sha, base tree entries) for the next commit in the chain: the first commit
+    // deltas against the remote base tree, every later commit against the tree just created.
+    let mut previous_tree: Option<(String, BTreeMap<String, BaseTreeEntry>)> = None;
     let mut head_paths: BTreeSet<String> = BTreeSet::new();
     let mut files_written = 0usize;
     let blob_path = format!("/repos/{}/git/blobs", req.repo);
     let trees_path = format!("/repos/{}/git/trees", req.repo);
     let commits_path = format!("/repos/{}/git/commits", req.repo);
     for commit in &chain {
-        let tree = state::load_tree(
+        let meta_rows = state::load_tree_meta(
             pool,
             tenant,
             &meta.id,
             TreeSource::Revision(commit.revision),
         )
         .await?;
-        head_paths = tree.keys().cloned().collect();
-        let (local_tree_sha, files) = git_checkout::git_tree_entries(&tree)?;
+        let meta_by_path: BTreeMap<&str, &state::TreeMetaRow> = meta_rows
+            .iter()
+            .map(|row| (row.path.as_str(), row))
+            .collect();
+        head_paths = meta_rows.iter().map(|row| row.path.clone()).collect();
+        let (local_tree_sha, files) = state::git_tree_entries_from_meta(&meta_rows)?;
         if files.len() > MAX_PUSH_BLOBS {
             return Err(AppError::coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -855,57 +1012,88 @@ pub async fn push(
         let github_tree_sha = if let Some(cached) = tree_cache.get(&local_tree_sha) {
             cached.clone()
         } else {
-            let mut entries: Vec<Value> = Vec::with_capacity(files.len());
-            for (path, mode, blob_sha) in &files {
-                let remote_sha = if let Some(sha) = uploaded_blobs.get(blob_sha) {
-                    sha.clone()
-                } else if existing_blobs.contains(blob_sha) {
-                    blob_sha.clone()
-                } else {
-                    let Some(file) = tree.get(path) else {
-                        continue;
-                    };
-                    let blob = rest
-                        .expect_ok(
-                            Method::POST,
-                            &blob_path,
-                            Some(&json!({
-                                "content": base64_encode(&file.data),
-                                "encoding": "base64",
-                            })),
-                        )
-                        .await?;
-                    let sha = blob["sha"].as_str().ok_or_else(|| {
-                        AppError::coded(
-                            StatusCode::BAD_GATEWAY,
-                            "github_api_error",
-                            format!("GitHub returned no blob sha for {path}"),
-                        )
-                    })?;
-                    uploaded_blobs.insert(blob_sha.clone(), sha.to_owned());
-                    files_written += 1;
-                    sha.to_owned()
+            let (base_tree, base_map): (&str, &BTreeMap<String, BaseTreeEntry>) =
+                match &previous_tree {
+                    Some((sha, map)) => (sha.as_str(), map),
+                    None => (base_tree_sha.as_str(), &base_entries),
                 };
-                entries.push(json!({
-                    "path": path,
-                    "mode": mode,
-                    "type": "blob",
-                    "sha": remote_sha,
-                }));
+            let delta = compute_tree_delta(&files, base_map);
+            let mut write_entries: Vec<Value> = Vec::new();
+            let mut delete_entries: Vec<Value> = Vec::new();
+            for change in &delta {
+                match change {
+                    TreeDelta::Write {
+                        path,
+                        mode,
+                        blob_sha,
+                    } => {
+                        let remote_sha: String = if let Some(sha) = uploaded_blobs.get(*blob_sha) {
+                            sha.clone()
+                        } else if existing_blobs.contains(*blob_sha) {
+                            (*blob_sha).to_owned()
+                        } else {
+                            let Some(row) = meta_by_path.get(*path) else {
+                                continue;
+                            };
+                            let Some(data) = state::load_blob(pool, tenant, &row.sha256).await?
+                            else {
+                                return Err(workspace_store::blob_missing(
+                                    &meta.id,
+                                    Some(&row.sha256),
+                                    path,
+                                ));
+                            };
+                            let blob = rest
+                                .expect_ok(
+                                    Method::POST,
+                                    &blob_path,
+                                    Some(&json!({
+                                        "content": base64_encode(&data),
+                                        "encoding": "base64",
+                                    })),
+                                )
+                                .await?;
+                            let sha = blob["sha"].as_str().ok_or_else(|| {
+                                AppError::coded(
+                                    StatusCode::BAD_GATEWAY,
+                                    "github_api_error",
+                                    format!("GitHub returned no blob sha for {path}"),
+                                )
+                            })?;
+                            uploaded_blobs.insert((*blob_sha).to_owned(), sha.to_owned());
+                            files_written += 1;
+                            sha.to_owned()
+                        };
+                        write_entries.push(json!({
+                            "path": *path,
+                            "mode": *mode,
+                            "type": "blob",
+                            "sha": remote_sha,
+                        }));
+                    }
+                    TreeDelta::Delete { path, mode, kind } => {
+                        delete_entries.push(json!({
+                            "path": *path,
+                            "mode": *mode,
+                            "type": *kind,
+                            "sha": null,
+                        }));
+                    }
+                }
             }
-            let tree_new = rest
-                .expect_ok(Method::POST, &trees_path, Some(&json!({ "tree": entries })))
-                .await?;
-            let sha = tree_new["sha"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::coded(
-                        StatusCode::BAD_GATEWAY,
-                        "github_api_error",
-                        "GitHub returned no tree sha".to_owned(),
-                    )
-                })?
-                .to_owned();
+            let sha = if write_entries.is_empty() && delete_entries.is_empty() {
+                base_tree.to_owned()
+            } else if delete_entries.is_empty() {
+                create_tree(&rest, &trees_path, base_tree, &write_entries).await?
+            } else if write_entries.is_empty() || !delta_has_dir_conflict(&delta) {
+                let mut combined = delete_entries;
+                combined.extend(write_entries);
+                create_tree(&rest, &trees_path, base_tree, &combined).await?
+            } else {
+                let after_deletes =
+                    create_tree(&rest, &trees_path, base_tree, &delete_entries).await?;
+                create_tree(&rest, &trees_path, &after_deletes, &write_entries).await?
+            };
             if sha != local_tree_sha {
                 return Err(AppError::coded(
                     StatusCode::BAD_GATEWAY,
@@ -919,6 +1107,7 @@ pub async fn push(
             tree_cache.insert(local_tree_sha.clone(), sha.clone());
             sha
         };
+        previous_tree = Some((github_tree_sha.clone(), base_entries_from_files(&files)));
         let mut parents: Vec<String> = Vec::new();
         for declared in state::commit_parents(commit) {
             if let Some(created_sha) = created.get(&declared) {
@@ -1050,9 +1239,7 @@ pub async fn push(
     }
     let files_deleted = base_entries
         .iter()
-        .filter(|(path, (_, _, kind))| {
-            kind.as_str() == "blob" && !head_paths.contains(path.as_str())
-        })
+        .filter(|(path, entry)| entry.kind == "blob" && !head_paths.contains(path.as_str()))
         .count();
     record_pushed(
         pool,
@@ -1125,5 +1312,187 @@ mod tests {
     fn base64_matches_known_vector() {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    fn base_entry(mode: &str, sha: &str, kind: &str) -> BaseTreeEntry {
+        BaseTreeEntry {
+            mode: mode.to_owned(),
+            sha: sha.to_owned(),
+            kind: kind.to_owned(),
+        }
+    }
+
+    fn file(path: &str, mode: &'static str, sha: &str) -> GitTreeFile {
+        (path.to_owned(), mode, sha.to_owned())
+    }
+
+    #[test]
+    fn delta_skips_unchanged_and_emits_modified_added_deleted() {
+        let base = BTreeMap::from([
+            ("keep.txt".to_owned(), base_entry("100644", "aaa", "blob")),
+            ("edit.txt".to_owned(), base_entry("100644", "old", "blob")),
+            ("gone.txt".to_owned(), base_entry("100755", "bbb", "blob")),
+            ("sub".to_owned(), base_entry("160000", "ccc", "commit")),
+        ]);
+        let files = vec![
+            file("keep.txt", "100644", "aaa"),
+            file("edit.txt", "100644", "new"),
+            file("added.txt", "120000", "ddd"),
+        ];
+        let delta = compute_tree_delta(&files, &base);
+        assert_eq!(
+            delta,
+            vec![
+                TreeDelta::Write {
+                    path: "edit.txt",
+                    mode: "100644",
+                    blob_sha: "new",
+                },
+                TreeDelta::Write {
+                    path: "added.txt",
+                    mode: "120000",
+                    blob_sha: "ddd",
+                },
+                TreeDelta::Delete {
+                    path: "gone.txt",
+                    mode: "100755",
+                    kind: "blob",
+                },
+                TreeDelta::Delete {
+                    path: "sub",
+                    mode: "160000",
+                    kind: "commit",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn delta_treats_mode_change_and_submodule_replacement_as_writes() {
+        let base = BTreeMap::from([
+            ("run.sh".to_owned(), base_entry("100644", "aaa", "blob")),
+            ("link".to_owned(), base_entry("120000", "bbb", "blob")),
+            ("mod".to_owned(), base_entry("160000", "ccc", "commit")),
+        ]);
+        let files = vec![
+            file("run.sh", "100755", "aaa"),
+            file("link", "100644", "bbb"),
+            file("mod", "100644", "ddd"),
+        ];
+        let delta = compute_tree_delta(&files, &base);
+        assert_eq!(delta.len(), 3);
+        assert!(
+            delta
+                .iter()
+                .all(|change| matches!(change, TreeDelta::Write { .. }))
+        );
+    }
+
+    #[test]
+    fn delta_is_empty_when_local_matches_base() {
+        let base = BTreeMap::from([
+            ("a.txt".to_owned(), base_entry("100644", "aaa", "blob")),
+            ("bin/run".to_owned(), base_entry("100755", "bbb", "blob")),
+        ]);
+        let files = vec![
+            file("a.txt", "100644", "aaa"),
+            file("bin/run", "100755", "bbb"),
+        ];
+        let delta = compute_tree_delta(&files, &base);
+        assert_eq!(delta.len(), 0);
+        assert!(!delta_has_dir_conflict(&delta));
+    }
+
+    #[test]
+    fn delta_from_empty_local_tree_deletes_base_entries() {
+        let base = BTreeMap::from([
+            ("a.txt".to_owned(), base_entry("100644", "aaa", "blob")),
+            ("b.txt".to_owned(), base_entry("100644", "bbb", "blob")),
+        ]);
+        let files: Vec<GitTreeFile> = Vec::new();
+        let delta = compute_tree_delta(&files, &base);
+        assert_eq!(
+            delta,
+            vec![
+                TreeDelta::Delete {
+                    path: "a.txt",
+                    mode: "100644",
+                    kind: "blob",
+                },
+                TreeDelta::Delete {
+                    path: "b.txt",
+                    mode: "100644",
+                    kind: "blob",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dir_conflict_detects_file_directory_transitions() {
+        let file_to_dir = vec![
+            TreeDelta::Delete {
+                path: "a",
+                mode: "100644",
+                kind: "blob",
+            },
+            TreeDelta::Write {
+                path: "a/b.txt",
+                mode: "100644",
+                blob_sha: "x",
+            },
+        ];
+        assert!(delta_has_dir_conflict(&file_to_dir));
+        let dir_to_file = vec![
+            TreeDelta::Delete {
+                path: "a/b.txt",
+                mode: "100644",
+                kind: "blob",
+            },
+            TreeDelta::Write {
+                path: "a",
+                mode: "100644",
+                blob_sha: "x",
+            },
+        ];
+        assert!(delta_has_dir_conflict(&dir_to_file));
+        let siblings = vec![
+            TreeDelta::Delete {
+                path: "ab",
+                mode: "100644",
+                kind: "blob",
+            },
+            TreeDelta::Write {
+                path: "abc",
+                mode: "100644",
+                blob_sha: "x",
+            },
+        ];
+        assert!(!delta_has_dir_conflict(&siblings));
+        let edits = vec![
+            TreeDelta::Delete {
+                path: "old.txt",
+                mode: "100644",
+                kind: "blob",
+            },
+            TreeDelta::Write {
+                path: "new.txt",
+                mode: "100644",
+                blob_sha: "x",
+            },
+        ];
+        assert!(!delta_has_dir_conflict(&edits));
+    }
+
+    #[test]
+    fn base_entries_from_files_carries_modes_and_blob_shas() {
+        let files = vec![file("a.txt", "100644", "aaa"), file("run", "100755", "bbb")];
+        let base = base_entries_from_files(&files);
+        assert_eq!(base.len(), 2);
+        assert_eq!(
+            base.get("a.txt"),
+            Some(&base_entry("100644", "aaa", "blob"))
+        );
+        assert_eq!(base.get("run"), Some(&base_entry("100755", "bbb", "blob")));
     }
 }

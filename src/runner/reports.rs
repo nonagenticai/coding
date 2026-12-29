@@ -213,7 +213,7 @@ async fn sbom_outcome(
         Stop::Cancelled => {
             Outcome::Cancelled("the job was cancelled while the sbom scan ran".to_owned())
         }
-        Stop::Exited(code) => {
+        Stop::Exited { code, .. } => {
             if code != Some(0) {
                 return sbom_failure(
                     source,
@@ -359,7 +359,7 @@ async fn sbom_vulns_outcome(
                 "the job was cancelled while the sbom vulnerability scan ran".to_owned(),
             );
         }
-        Stop::Exited(code) => {
+        Stop::Exited { code, .. } => {
             if code != Some(0) {
                 return sbom_vulns_failure(
                     source,
@@ -455,7 +455,7 @@ async fn sbom_vulns_outcome(
         Stop::Cancelled => Outcome::Cancelled(
             "the job was cancelled while the sbom vulnerability scan ran".to_owned(),
         ),
-        Stop::Exited(code) => {
+        Stop::Exited { code, .. } => {
             if code != Some(0) {
                 return sbom_vulns_failure(
                     source,
@@ -694,7 +694,7 @@ async fn trivy_image_findings(
     match outcome.stop {
         Stop::TimedOut => TrivyOutcome::TimedOut,
         Stop::Cancelled => TrivyOutcome::Cancelled,
-        Stop::Exited(code) => {
+        Stop::Exited { code, .. } => {
             if code != Some(0) {
                 return TrivyOutcome::Failed {
                     note: format!(

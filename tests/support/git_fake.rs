@@ -98,9 +98,22 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Build the canonical tree object bytes for nested entries and return `(sha, raw)`
-/// for the root tree plus every subtree.
-fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(String, Vec<u8>)>) {
+/// One stored tree entry: `(mode, type, object sha)`.
+pub type TreeEntry = (String, String, String);
+
+/// A stored tree's relative `path -> (mode, type, sha)` leaf entries.
+pub type TreeEntries = BTreeMap<String, TreeEntry>;
+
+/// One canonical git tree object: its SHA, raw body and relative leaf entries.
+struct BuiltTree {
+    sha: String,
+    body: Vec<u8>,
+    entries: TreeEntries,
+}
+
+/// Build the canonical tree objects for nested entries and return the root SHA plus every
+/// object (`root` first) with its relative flat leaf entries.
+fn build_tree_graph(entries: &[(String, String, String)]) -> (String, Vec<BuiltTree>) {
     #[derive(Default)]
     struct Node {
         files: BTreeMap<String, (String, String)>,
@@ -118,9 +131,11 @@ fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(Str
             (mode.clone(), sha.clone()),
         );
     }
-    fn emit(node: &Node, objects: &mut Vec<(String, Vec<u8>)>) -> String {
+    fn emit(node: &Node, objects: &mut Vec<BuiltTree>) -> (String, TreeEntries) {
         let mut listing: Vec<(Vec<u8>, String, String, String)> = Vec::new();
+        let mut relative: TreeEntries = BTreeMap::new();
         for (name, (mode, sha)) in &node.files {
+            relative.insert(name.clone(), (mode.clone(), "blob".to_owned(), sha.clone()));
             listing.push((
                 name.as_bytes().to_vec(),
                 mode.clone(),
@@ -129,7 +144,10 @@ fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(Str
             ));
         }
         for (name, child) in &node.dirs {
-            let sha = emit(child, objects);
+            let (sha, child_entries) = emit(child, objects);
+            for (path, entry) in child_entries {
+                relative.insert(format!("{name}/{path}"), entry);
+            }
             let mut key = name.as_bytes().to_vec();
             key.push(b'/');
             listing.push((key, "40000".to_owned(), name.clone(), sha));
@@ -144,12 +162,29 @@ fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(Str
             body.extend_from_slice(&decode_hex(&sha));
         }
         let sha = object_sha("tree", &body);
-        objects.push((sha.clone(), body));
-        sha
+        objects.push(BuiltTree {
+            sha: sha.clone(),
+            body,
+            entries: relative.clone(),
+        });
+        (sha, relative)
     }
     let mut objects = Vec::new();
-    let sha = emit(&root, &mut objects);
+    let (sha, _) = emit(&root, &mut objects);
     (sha, objects)
+}
+
+/// Build the canonical tree object bytes for nested entries and return `(sha, raw)`
+/// for the root tree plus every subtree.
+fn build_tree_objects(entries: &[(String, String, String)]) -> (String, Vec<(String, Vec<u8>)>) {
+    let (sha, trees) = build_tree_graph(entries);
+    (
+        sha,
+        trees
+            .into_iter()
+            .map(|tree| (tree.sha, tree.body))
+            .collect(),
+    )
 }
 
 /// Canonical git tree SHA-1 for a full list of `(path, mode, blob_sha)` entries.
@@ -354,6 +389,12 @@ impl FixtureRepo {
     }
 }
 
+#[derive(Clone, Default)]
+struct RemoteObjects {
+    trees: BTreeMap<String, TreeEntries>,
+    commits: BTreeMap<String, String>,
+}
+
 #[derive(Clone)]
 struct PushRemoteState {
     repo: String,
@@ -361,6 +402,7 @@ struct PushRemoteState {
     bodies: Arc<Mutex<Vec<Value>>>,
     refs: Arc<Mutex<BTreeMap<String, String>>>,
     patch_status: Arc<Mutex<Option<u16>>>,
+    objects: Arc<Mutex<RemoteObjects>>,
 }
 
 /// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
@@ -374,21 +416,53 @@ pub struct PushRemote {
     pub refs: Arc<Mutex<BTreeMap<String, String>>>,
     /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
     pub patch_status: Arc<Mutex<Option<u16>>>,
+    objects: Arc<Mutex<RemoteObjects>>,
 }
 
 impl PushRemote {
-    /// Spawn a fake GitHub API for `repo` with the given initial remote branch heads.
+    /// Spawn a fake GitHub API for `repo` with the given initial remote branch heads whose base
+    /// trees carry a single `old.txt` fixture file.
     pub async fn spawn(repo: &str, refs: BTreeMap<String, String>) -> (Self, String) {
+        Self::spawn_with_base(repo, refs, &[("old.txt", "old\n")]).await
+    }
+
+    /// Spawn a fake GitHub API for `repo` with the given initial remote branch heads, seeding
+    /// every head commit's tree with `base_files` (canonical blob and tree SHAs).
+    pub async fn spawn_with_base(
+        repo: &str,
+        refs: BTreeMap<String, String>,
+        base_files: &[(&str, &str)],
+    ) -> (Self, String) {
+        let entries: Vec<(String, String, String)> = base_files
+            .iter()
+            .map(|(path, text)| {
+                (
+                    (*path).to_owned(),
+                    "100644".to_owned(),
+                    blob_sha(text.as_bytes()),
+                )
+            })
+            .collect();
+        let (root_tree, graph) = build_tree_graph(&entries);
+        let mut objects = RemoteObjects::default();
+        for tree in graph {
+            objects.trees.insert(tree.sha, tree.entries);
+        }
+        for sha in refs.values() {
+            objects.commits.insert(sha.clone(), root_tree.clone());
+        }
         let requests = Arc::new(Mutex::new(Vec::new()));
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let refs = Arc::new(Mutex::new(refs));
         let patch_status = Arc::new(Mutex::new(None));
+        let objects = Arc::new(Mutex::new(objects));
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
             bodies: Arc::clone(&bodies),
             refs: Arc::clone(&refs),
             patch_status: Arc::clone(&patch_status),
+            objects: Arc::clone(&objects),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -404,9 +478,32 @@ impl PushRemote {
                 bodies,
                 refs,
                 patch_status,
+                objects,
             },
             format!("http://{address}"),
         )
+    }
+
+    /// Snapshot of a stored tree's relative `path -> (mode, type, sha)` entries.
+    #[must_use]
+    pub fn tree(&self, tree_sha: &str) -> Option<TreeEntries> {
+        self.objects
+            .lock()
+            .expect("objects")
+            .trees
+            .get(tree_sha)
+            .cloned()
+    }
+
+    /// Tree SHA the fake recorded for `commit_sha`, if that commit was seeded or created.
+    #[must_use]
+    pub fn commit_tree(&self, commit_sha: &str) -> Option<String> {
+        self.objects
+            .lock()
+            .expect("objects")
+            .commits
+            .get(commit_sha)
+            .cloned()
     }
 }
 
@@ -448,14 +545,34 @@ async fn push_remote_api(
         && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/commits/"))
     {
         let sha = rest.split('?').next().unwrap_or(rest);
-        return Json(json!({"tree": {"sha": format!("tree-{sha}")}})).into_response();
+        let objects = state.objects.lock().expect("objects");
+        return match objects.commits.get(sha) {
+            Some(tree) => Json(json!({"sha": sha, "tree": {"sha": tree}})).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
+        };
     }
-    if method == Method::GET && path.starts_with(&format!("{repo_prefix}/git/trees/")) {
-        return Json(json!({
-            "truncated": false,
-            "tree": [{"path": "old.txt", "mode": "100644", "type": "blob", "sha": "oldblob"}]
-        }))
-        .into_response();
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/trees/"))
+    {
+        let tree_sha = rest.split('?').next().unwrap_or(rest);
+        let objects = state.objects.lock().expect("objects");
+        return match objects.trees.get(tree_sha) {
+            Some(entries) => {
+                let tree: Vec<Value> = entries
+                    .iter()
+                    .map(|(entry_path, (mode, kind, sha))| {
+                        json!({
+                            "path": entry_path,
+                            "mode": mode,
+                            "type": kind,
+                            "sha": sha,
+                        })
+                    })
+                    .collect();
+                Json(json!({"sha": tree_sha, "truncated": false, "tree": tree})).into_response()
+            }
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
+        };
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/blobs") {
         let content = body_value
@@ -467,22 +584,81 @@ async fn push_remote_api(
         return Json(json!({"sha": blob_sha(&data)})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/trees") {
-        let items = body_value
-            .as_ref()
+        let body = body_value.as_ref();
+        let items: Vec<Value> = body
             .and_then(|body| body["tree"].as_array())
             .cloned()
             .unwrap_or_default();
-        let entries: Vec<(String, String, String)> = items
+        let base_tree = body.and_then(|body| body["base_tree"].as_str());
+        let mut objects = state.objects.lock().expect("objects");
+        let mut merged: TreeEntries = match base_tree {
+            Some(base) => match objects.trees.get(base) {
+                Some(entries) => entries.clone(),
+                None => {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"message": format!("unknown base_tree {base}")})),
+                    )
+                        .into_response();
+                }
+            },
+            None => TreeEntries::new(),
+        };
+        for item in &items {
+            let Some(entry_path) = item["path"].as_str() else {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"message": "tree entry is missing path"})),
+                )
+                    .into_response();
+            };
+            if item["sha"].is_null() {
+                // GitHub deletion entry: the path (or directory prefix) leaves the tree.
+                merged.remove(entry_path);
+                let prefix = format!("{entry_path}/");
+                merged.retain(|existing, _| !existing.starts_with(prefix.as_str()));
+                continue;
+            }
+            let Some(entry_sha) = item["sha"].as_str() else {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"message": format!("tree entry {entry_path} has no sha")})),
+                )
+                    .into_response();
+            };
+            let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
+            let kind = item["type"].as_str().unwrap_or("blob").to_owned();
+            if kind == "tree" {
+                // A posted tree entry replaces the directory with a stored subtree's leaves.
+                let prefix = format!("{entry_path}/");
+                merged.retain(|existing, _| {
+                    existing.as_str() != entry_path && !existing.starts_with(prefix.as_str())
+                });
+                let Some(subtree) = objects.trees.get(entry_sha).cloned() else {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"message": format!("unknown tree {entry_sha}")})),
+                    )
+                        .into_response();
+                };
+                for (sub_path, entry) in subtree {
+                    merged.insert(format!("{entry_path}/{sub_path}"), entry);
+                }
+            } else {
+                merged.insert(entry_path.to_owned(), (mode, kind, entry_sha.to_owned()));
+            }
+        }
+        let leaves: Vec<(String, String, String)> = merged
             .iter()
-            .filter_map(|item| {
-                Some((
-                    item["path"].as_str()?.to_owned(),
-                    item["mode"].as_str().unwrap_or("100644").to_owned(),
-                    item["sha"].as_str()?.to_owned(),
-                ))
+            .map(|(entry_path, (mode, _, entry_sha))| {
+                (entry_path.clone(), mode.clone(), entry_sha.clone())
             })
             .collect();
-        return Json(json!({"sha": tree_sha(&entries)})).into_response();
+        let (sha, graph) = build_tree_graph(&leaves);
+        for tree in graph {
+            objects.trees.insert(tree.sha, tree.entries);
+        }
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/commits") {
         let Some(body) = body_value.as_ref() else {
@@ -520,6 +696,12 @@ async fn push_remote_api(
             committer_email,
             committer_date,
         );
+        state
+            .objects
+            .lock()
+            .expect("objects")
+            .commits
+            .insert(sha.clone(), tree.to_owned());
         return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/refs") {

@@ -314,6 +314,11 @@ async fn serve_fetch_stub(files: &[(&str, &str)]) -> (String, Arc<Mutex<Vec<Stri
     (format!("http://{address}"), requests)
 }
 
+async fn serve_push_remote(base_files: &[(&str, &str)]) -> (git_fake::PushRemote, String) {
+    let refs = BTreeMap::from([("main".to_owned(), BASE_COMMIT.to_owned())]);
+    git_fake::PushRemote::spawn_with_base("write/repo", refs, base_files).await
+}
+
 async fn serve_push_stub() -> (
     String,
     Requests,
@@ -321,15 +326,49 @@ async fn serve_push_stub() -> (
     RemoteRefs,
     Arc<Mutex<Option<u16>>>,
 ) {
-    let refs = BTreeMap::from([("main".to_owned(), BASE_COMMIT.to_owned())]);
-    let (remote, api) = git_fake::PushRemote::spawn("write/repo", refs).await;
+    let (remote, api) = serve_push_remote(&[("old.txt", "old\n")]).await;
     (
         api,
-        remote.requests,
-        remote.bodies,
-        remote.refs,
-        remote.patch_status,
+        Arc::clone(&remote.requests),
+        Arc::clone(&remote.bodies),
+        Arc::clone(&remote.refs),
+        Arc::clone(&remote.patch_status),
     )
+}
+
+fn tree_sha_for_files(files: &[(&str, &str)]) -> String {
+    let entries: Vec<(String, String, String)> = files
+        .iter()
+        .map(|(path, text)| {
+            (
+                (*path).to_owned(),
+                "100644".to_owned(),
+                git_fake::blob_sha(text.as_bytes()),
+            )
+        })
+        .collect();
+    git_fake::tree_sha(&entries)
+}
+
+async fn apply_ops(
+    state: &AppState,
+    workspace_id: &str,
+    expected_revision: i64,
+    ops: Value,
+) -> i64 {
+    let (status, applied) = post_json_at(
+        state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": workspace_id,
+            "expected_revision": expected_revision,
+            "ops": ops
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "apply ops: {applied}");
+    applied["revision"].as_i64().expect("apply revision")
 }
 
 fn app_for(api: &str) -> Arc<GitHubApp> {
@@ -1666,6 +1705,415 @@ async fn ref_race_maps_to_non_fast_forward() {
             .any(|line| line.starts_with("PATCH /repos/write/repo/git/refs/heads/feature/race")),
         "{recorded:?}"
     );
+
+    db.finish().await;
+}
+
+const DELTA_BASE_FILES: &[(&str, &str)] = &[
+    ("README.md", "# base\n"),
+    ("src/keep.txt", "keep\n"),
+    ("src/change.txt", "before\n"),
+    ("src/remove.txt", "remove me\n"),
+];
+const CHAIN_BASE_FILES: &[(&str, &str)] = &[("README.md", "# base\n"), ("src/keep.txt", "keep\n")];
+
+/// @verify=CC-U18-05
+#[tokio::test]
+async fn push_tree_delta_against_remote_base() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, DELTA_BASE_FILES).await;
+    let (remote, api) = serve_push_remote(DELTA_BASE_FILES).await;
+    let mut state = state_for(&pool);
+    let root =
+        tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    state.github_app = Some(app_for(&api));
+
+    // One modified file and one deleted file; README.md and src/keep.txt stay unchanged.
+    let revision = apply_ops(
+        &state,
+        &workspace_id,
+        1,
+        json!([
+            {"op": "write", "path": "src/change.txt", "text": "after\n"},
+            {"op": "delete", "path": "src/remove.txt"}
+        ]),
+    )
+    .await;
+    let commit = commit_branch(&state, &workspace_id, "main", "delta change", revision).await;
+
+    let (status, pushed) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/push",
+        json!({
+            "workspace_id": workspace_id,
+            "branch": "main",
+            "repo": "write/repo",
+            "remote_branch": "feature/delta"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "push: {pushed}");
+    assert_eq!(pushed["commit"], commit.as_str());
+    assert_eq!(pushed["branch_created"], true);
+
+    let base_tree_sha = tree_sha_for_files(DELTA_BASE_FILES);
+    let expected_tree_sha = tree_sha_for_files(&[
+        ("README.md", "# base\n"),
+        ("src/keep.txt", "keep\n"),
+        ("src/change.txt", "after\n"),
+    ]);
+
+    let recorded = remote.bodies.lock().expect("bodies").clone();
+    let tree_bodies: Vec<&Value> = recorded
+        .iter()
+        .filter(|body| body["tree"].is_array())
+        .collect();
+    assert_eq!(
+        tree_bodies.len(),
+        1,
+        "a single commit creates one delta tree: {recorded:?}"
+    );
+    let delta_body = tree_bodies[0];
+    assert_eq!(
+        delta_body["base_tree"],
+        base_tree_sha.as_str(),
+        "delta tree names the remote base tree: {delta_body}"
+    );
+    let posted = delta_body["tree"].as_array().expect("posted entries");
+    assert_eq!(
+        posted.len(),
+        2,
+        "only the changed and deleted entries are posted: {delta_body}"
+    );
+    let changed = posted
+        .iter()
+        .find(|entry| entry["path"] == "src/change.txt")
+        .unwrap_or_else(|| panic!("missing changed entry: {delta_body}"));
+    assert_eq!(changed["mode"], "100644");
+    assert_eq!(changed["type"], "blob");
+    assert_eq!(
+        changed["sha"],
+        git_fake::blob_sha(b"after\n").as_str(),
+        "changed entry carries the new blob sha"
+    );
+    let removed = posted
+        .iter()
+        .find(|entry| entry["path"] == "src/remove.txt")
+        .unwrap_or_else(|| panic!("missing deletion entry: {delta_body}"));
+    assert!(
+        removed["sha"].is_null(),
+        "deletion entry carries sha null: {removed}"
+    );
+    assert!(
+        !posted
+            .iter()
+            .any(|entry| entry["path"] == "README.md" || entry["path"] == "src/keep.txt"),
+        "unchanged base files must not be posted: {delta_body}"
+    );
+
+    let commit_body = recorded
+        .iter()
+        .find(|body| body.get("parents").is_some() && body["tree"].is_string())
+        .expect("remote commit body");
+    assert_eq!(commit_body["tree"], expected_tree_sha.as_str());
+    assert_eq!(
+        remote.commit_tree(commit.as_str()).as_deref(),
+        Some(expected_tree_sha.as_str()),
+        "fake stored the merged tree for the created commit"
+    );
+    let merged = remote.tree(&expected_tree_sha).expect("stored merged tree");
+    assert_eq!(
+        merged.len(),
+        3,
+        "merged tree keeps the unchanged base files: {merged:?}"
+    );
+    assert_eq!(
+        merged.get("README.md"),
+        Some(&(
+            "100644".to_owned(),
+            "blob".to_owned(),
+            git_fake::blob_sha(b"# base\n")
+        ))
+    );
+    assert_eq!(
+        merged.get("src/keep.txt"),
+        Some(&(
+            "100644".to_owned(),
+            "blob".to_owned(),
+            git_fake::blob_sha(b"keep\n")
+        ))
+    );
+    assert_eq!(
+        merged.get("src/change.txt"),
+        Some(&(
+            "100644".to_owned(),
+            "blob".to_owned(),
+            git_fake::blob_sha(b"after\n")
+        ))
+    );
+    assert!(
+        !merged.contains_key("src/remove.txt"),
+        "deleted path removed from the merged tree: {merged:?}"
+    );
+    assert_eq!(
+        remote
+            .refs
+            .lock()
+            .expect("refs")
+            .get("feature/delta")
+            .map(String::as_str),
+        Some(commit.as_str())
+    );
+
+    db.finish().await;
+}
+
+/// @verify=CC-U18-06
+#[tokio::test]
+async fn push_chain_deltas_against_previous_tree() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, CHAIN_BASE_FILES).await;
+    let (remote, api) = serve_push_remote(CHAIN_BASE_FILES).await;
+    let mut state = state_for(&pool);
+    let root =
+        tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    state.github_app = Some(app_for(&api));
+
+    let revision = apply_write(&state, &workspace_id, 1, "src/first.txt", "first\n").await;
+    let (status, first) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "first change",
+            "author": "Alice <alice@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 1: {first}");
+    let c1 = first["commit"]["commit_id"]
+        .as_str()
+        .expect("first commit id")
+        .to_owned();
+    let revision = first["revision"].as_i64().expect("revision 1");
+
+    let revision = apply_write(
+        &state,
+        &workspace_id,
+        revision,
+        "src/second.txt",
+        "second\n",
+    )
+    .await;
+    let (status, second) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "second change",
+            "author": "Alice <alice@example.com>",
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit 2: {second}");
+    let c2 = second["commit"]["commit_id"]
+        .as_str()
+        .expect("second commit id")
+        .to_owned();
+    assert_eq!(second["commit"]["parents"], json!([c1.clone()]));
+
+    let (status, pushed) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/push",
+        json!({
+            "workspace_id": workspace_id,
+            "branch": "main",
+            "repo": "write/repo",
+            "remote_branch": "feature/chain-delta"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "push: {pushed}");
+    assert_eq!(pushed["commit"], c2.as_str());
+
+    let base_tree_sha = tree_sha_for_files(CHAIN_BASE_FILES);
+    let first_tree_sha = tree_sha_for_files(&[
+        ("README.md", "# base\n"),
+        ("src/keep.txt", "keep\n"),
+        ("src/first.txt", "first\n"),
+    ]);
+    let second_tree_sha = tree_sha_for_files(&[
+        ("README.md", "# base\n"),
+        ("src/keep.txt", "keep\n"),
+        ("src/first.txt", "first\n"),
+        ("src/second.txt", "second\n"),
+    ]);
+
+    let recorded = remote.bodies.lock().expect("bodies").clone();
+    let tree_bodies: Vec<&Value> = recorded
+        .iter()
+        .filter(|body| body["tree"].is_array())
+        .collect();
+    assert_eq!(
+        tree_bodies.len(),
+        2,
+        "one delta tree POST per commit: {recorded:?}"
+    );
+    assert_eq!(
+        tree_bodies[0]["base_tree"],
+        base_tree_sha.as_str(),
+        "first commit bases its delta on the remote base tree: {tree_bodies:?}"
+    );
+    assert_eq!(
+        tree_bodies[1]["base_tree"],
+        first_tree_sha.as_str(),
+        "second commit chains on the tree created for the first: {tree_bodies:?}"
+    );
+    let first_posted = tree_bodies[0]["tree"]
+        .as_array()
+        .expect("first delta entries");
+    assert_eq!(
+        first_posted.len(),
+        1,
+        "first delta carries only the added file: {tree_bodies:?}"
+    );
+    assert_eq!(first_posted[0]["path"], "src/first.txt");
+    assert_eq!(
+        first_posted[0]["sha"],
+        git_fake::blob_sha(b"first\n").as_str()
+    );
+    let second_posted = tree_bodies[1]["tree"]
+        .as_array()
+        .expect("second delta entries");
+    assert_eq!(
+        second_posted.len(),
+        1,
+        "second delta carries only its added file: {tree_bodies:?}"
+    );
+    assert_eq!(second_posted[0]["path"], "src/second.txt");
+    assert_eq!(
+        second_posted[0]["sha"],
+        git_fake::blob_sha(b"second\n").as_str()
+    );
+
+    let commits: Vec<&Value> = recorded
+        .iter()
+        .filter(|body| body.get("parents").is_some() && body["tree"].is_string())
+        .collect();
+    assert_eq!(commits.len(), 2, "{recorded:?}");
+    assert_eq!(commits[0]["tree"], first_tree_sha.as_str());
+    assert_eq!(commits[1]["tree"], second_tree_sha.as_str());
+    assert_eq!(commits[0]["parents"], json!([]));
+    assert_eq!(commits[1]["parents"], json!([c1.clone()]));
+    assert_eq!(
+        remote.commit_tree(c2.as_str()).as_deref(),
+        Some(second_tree_sha.as_str())
+    );
+    let merged = remote.tree(&second_tree_sha).expect("stored second tree");
+    assert_eq!(merged.len(), 4, "{merged:?}");
+    for path in [
+        "README.md",
+        "src/keep.txt",
+        "src/first.txt",
+        "src/second.txt",
+    ] {
+        assert!(
+            merged.contains_key(path),
+            "merged tree keeps {path}: {merged:?}"
+        );
+    }
+
+    db.finish().await;
+}
+
+/// @verify=CC-U18-07
+#[tokio::test]
+async fn commit_tree_sha_uses_the_stored_git_blob_sha1() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, &[("a.txt", "hello\n")]).await;
+    let state = state_for(&pool);
+    // A deliberately wrong 40-hex git blob sha on the stored blob. If tree metadata recomputed
+    // the sha from the bytes, the commit would carry the canonical tree; if it honours the
+    // stored value, the commit object carries a tree built from this sha.
+    let stored_blob = "1".repeat(40);
+    let updated = sqlx::query(
+        "UPDATE workspace_blobs SET git_sha1 = $3 \
+         WHERE tenant_id = $1 AND sha256 = ( \
+           SELECT sha256 FROM workspace_files \
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = 'a.txt')",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .bind(&stored_blob)
+    .execute(&pool)
+    .await
+    .expect("set stored git_sha1");
+    assert_eq!(updated.rows_affected(), 1);
+
+    let commit_id = commit_branch(&state, &workspace_id, "main", "proof", 1).await;
+
+    let (message, author, committer, created_at_epoch, parents): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Value,
+    ) = sqlx::query_as(
+        "SELECT message, author, committer, \
+                floor(extract(epoch from created_at))::bigint, parents \
+         FROM workspace_git_commits \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND commit_id = $3",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .bind(&commit_id)
+    .fetch_one(&pool)
+    .await
+    .expect("commit row");
+    let parents: Vec<String> = serde_json::from_value(parents).expect("parents");
+    let stored_tree = git_fake::tree_sha(&[("a.txt".to_owned(), "100644".to_owned(), stored_blob)]);
+    let canonical_tree = git_fake::tree_sha(&[(
+        "a.txt".to_owned(),
+        "100644".to_owned(),
+        git_fake::blob_sha(b"hello\n"),
+    )]);
+    assert_ne!(stored_tree, canonical_tree);
+    let built_from_stored = coding::dev_container::git_checkout::build_commit(
+        &stored_tree,
+        &parents,
+        &message,
+        author.as_deref(),
+        committer.as_deref(),
+        created_at_epoch,
+    )
+    .expect("build commit from stored tree")
+    .sha;
+    let built_from_canonical = coding::dev_container::git_checkout::build_commit(
+        &canonical_tree,
+        &parents,
+        &message,
+        author.as_deref(),
+        committer.as_deref(),
+        created_at_epoch,
+    )
+    .expect("build commit from canonical tree")
+    .sha;
+    assert_eq!(
+        commit_id, built_from_stored,
+        "the commit must use the stored git_sha1, not re-hash the blob"
+    );
+    assert_ne!(commit_id, built_from_canonical);
 
     db.finish().await;
 }
