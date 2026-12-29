@@ -2564,7 +2564,7 @@ mod tests {
 
     #[test]
     fn spec_fingerprint_is_stable_and_ignores_retry_volatile_fields() {
-        let image = "registry.internal:5000/coding-runner@sha256:abc";
+        let image = "registry.example.com:5000/coding-runner@sha256:abc";
         let spec = json!({
             "job_id": "job-1",
             "tenant_id": "tenant-1",
@@ -2575,13 +2575,13 @@ mod tests {
                 "sources": [{
                     "kind": "upload",
                     "id": "up-1",
-                    "url": "https://coding.internal/api/sources/up-1/blob",
+                    "url": "https://coding.example.com/api/sources/up-1/blob",
                     "token": "secret-token-1",
                     "sha256": "aaa",
                 }]
             },
             "files_upload": {
-                "url": "https://coding.internal/api/jobs/files/upload",
+                "url": "https://coding.example.com/api/jobs/files/upload",
                 "token": "files-token-1",
             },
         });
@@ -2590,7 +2590,7 @@ mod tests {
         retried["attempt"] = json!(2);
         retried["input"]["sources"][0]["id"] = json!("up-2");
         retried["input"]["sources"][0]["url"] =
-            json!("https://coding.internal/api/sources/up-2/blob");
+            json!("https://coding.example.com/api/sources/up-2/blob");
         retried["input"]["sources"][0]["token"] = json!("secret-token-2");
         retried["input"]["sources"][0]["sha256"] = json!("bbb");
         retried["files_upload"]["token"] = json!("files-token-2");
@@ -2599,7 +2599,7 @@ mod tests {
 
     #[test]
     fn spec_fingerprint_changes_with_image_kind_or_spec() {
-        let image = "registry.internal:5000/coding-runner@sha256:abc";
+        let image = "registry.example.com:5000/coding-runner@sha256:abc";
         let spec = json!({
             "job_id": "job-1",
             "tenant_id": "tenant-1",
@@ -2607,7 +2607,7 @@ mod tests {
             "input": { "command": ["cargo", "test"] },
         });
         let base = spec_fingerprint(image, JobKind::Build, &spec);
-        let other_image = "registry.internal:5000/coding-runner@sha256:def";
+        let other_image = "registry.example.com:5000/coding-runner@sha256:def";
         assert_ne!(base, spec_fingerprint(other_image, JobKind::Build, &spec));
         assert_ne!(base, spec_fingerprint(image, JobKind::Lint, &spec));
         let mut changed = spec.clone();
