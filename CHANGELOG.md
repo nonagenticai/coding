@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
+  (source archive, changed files, report artifact, builder archive), each checked with its per-job
+  token. The deployment points the worker's `CODING_API_URL` at it.
 - `POST /api/workspaces/search` (MCP `grep`) covers the whole workspace instead of stopping after
   64 MiB of text. A response that stops early (`max_results`, or a 25 s time budget) has
   `complete: false`, `incomplete_reason`, `files_remaining` and a `next_cursor` that continues it

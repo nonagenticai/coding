@@ -331,7 +331,8 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/source_archive.rs` | the gzip-tar packer and the hostile-input validator |
 | `src/client/` | `coding check` (pack → upload → poll → verdict) and `coding hook install` |
 | `src/tenant.rs` | `TenantId` extractor for the trusted `X-Tenant-Id` header |
-| `src/config.rs` | env config: `DATABASE_URL`, `BIND_ADDR` (required, no default port), optional `DATABASE_MIGRATE_URL` |
+| `src/config.rs` | env config: `DATABASE_URL`, `BIND_ADDR` (required, no default port), optional `DATABASE_MIGRATE_URL` and `CODING_SANDBOX_BIND_ADDR` |
+| `src/sandbox_listener.rs` | the separate listener for job Pods: four routes, each checked with a per-job token |
 | `src/routes/mcp.rs` | `POST /mcp` Streamable HTTP MCP endpoint (gated by `CODING_MCP_HTTP`) |
 | `src/mcp/` | shared MCP protocol/tools plus the stdio adapter (`coding-mcp`) and HTTP transport (`http.rs`) |
 | `migrations/` | `0001_init`, `0002_core` (jobs, events, workspaces), `0003_sources`, … `0013_mcp_http_state` (tenant-scoped HTTP MCP state) |

@@ -724,6 +724,9 @@ the JSON body):
   `/api/jobs/artifacts`, `/api/jobs/artifacts/upload`; `GET /api/jobs/{id}`,
   `/api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel`.
 - **sources**: `POST /api/sources`, `GET /api/sources/{id}/blob`.
+- **listener for job Pods** (`CODING_SANDBOX_BIND_ADDR`, `src/sandbox_listener.rs`): only
+  `GET /api/sources/{id}/blob` and `POST /api/jobs/{files,artifacts,dev-env-build}/upload`. Each
+  takes the job and tenant from its per-job token; tenant headers have no effect there.
 - **github**: `POST /api/github` (typed gateway, 48 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
   `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,

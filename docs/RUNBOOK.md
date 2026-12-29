@@ -34,13 +34,14 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | variable | process | meaning |
 |---|---|---|
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
+| `CODING_SANDBOX_BIND_ADDR` | api | optional second listener (`host:port`, another port than `BIND_ADDR`) with only the token-checked routes job Pods call (`src/sandbox_listener.rs`); unset serves none |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
 | `CODING_API_CONTENT_CACHE_MB` | api | memory budget in MiB for workspace file contents the API reuses between calls, per process, keyed by tenant and sha256; default 256, `0` disables it. Keep it well under the container memory limit |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
 | `CODING_GITHUB_BOOTSTRAP_TENANTS` | api, worker | comma/space-separated tenant ids whose GitHub App/user-token credential and allowlists the startup bootstrap materialises once from the environment (`CODING_GITHUB_*` and `CODING_SOURCE_REPOS`/`CODING_OUTPUT_REPOS`/`CODING_GITHUB_ADMIN_REPOS`/`CODING_CREATE_ORGS`) as `legacy:` rows; unset or empty bootstraps `default` only. List every tenant the deployment serves: the licence edge injects the licence tenant's id as `X-Tenant-Id`, and `CODING_DEFAULT_TENANT` serves headerless in-cluster callers. Existing rows (API-saved or already bootstrapped) are never overwritten; any tenant with no rows still fails closed `github_app_not_installed` |
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
-| `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
+| `CODING_API_URL` | worker | base URL the worker gives job Pods for the source archive and their uploads. With `CODING_SANDBOX_BIND_ADDR` set, point it at that listener once every API replica serves it |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |
