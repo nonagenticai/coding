@@ -3652,7 +3652,8 @@ fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if after > before)
 }
 
-/// Whether a failed step was SIGKILLed (the cgroup OOM killer), or is `cargo clippy` exiting 255.
+/// Whether a failed step was killed by `SIGKILL` (the cgroup OOM killer), or is `cargo clippy`
+/// exiting 255.
 ///
 /// `rust-clippy` maps a signal-killed inner `cargo check` to `-1 as u8` (255), so the signal
 /// itself never reaches this process. Both mean the compiler died — likely OOM — and the client
