@@ -1909,7 +1909,16 @@ async fn toolchain_bump_through_workspace_edits_is_checked_by_jobs() {
     assert_eq!(status, "succeeded", "{result:?}");
     let spec = first_pod_spec(&stub);
     assert_eq!(spec["kind"], "check");
-    assert_eq!(spec["input"]["profile"], "rust");
+    // `rust` is the default profile: `JobInput.profile` is omitted from the wire and the Pod
+    // spec for Rust (`skip_serializing_if = "Profile::is_rust"`, the mixed-rollout contract),
+    // and the runner parses the absent key back as Rust.
+    assert!(
+        spec["input"].get("profile").is_none(),
+        "the default rust profile is omitted from the wire: {spec}"
+    );
+    let parsed = coding::runner::spec::RunnerSpec::from_json(&spec.to_string())
+        .expect("the Pod spec parses as a runner spec");
+    assert_eq!(parsed.input.profile, coding::domain::Profile::Rust);
     let source_id = spec["input"]["source"]["id"].as_str().expect("source id");
     let token = spec["input"]["source"]["token"]
         .as_str()
