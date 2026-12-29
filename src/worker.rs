@@ -1495,7 +1495,13 @@ async fn execute_sandbox_with_context(
     // pack and publish it again.
     let (prepared, adopted_pod) = if claim.attempts > 1 {
         match probe_adoptable_pod(
-            sandbox, pool, api_url, github_app, source_repos, transfer, &claim,
+            sandbox,
+            pool,
+            api_url,
+            github_app,
+            source_repos,
+            transfer,
+            &claim,
         )
         .await
         {
