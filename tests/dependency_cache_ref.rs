@@ -101,10 +101,10 @@ async fn a_workspace_ref_follows_the_tree_and_not_only_the_branch_label() {
         .revision;
 
     // A new commit of the same ref keeps the archive: that is the warm case.
-    let import = async |git_ref: &str, commit: &str, text: &str| {
+    let import = async |repo: &str, git_ref: &str, commit: &str, text: &str| {
         let entries = ["Cargo.toml".to_owned()];
         let base = ImportBase {
-            repo: "o/r",
+            repo,
             git_ref: Some(git_ref),
             commit,
             root: "",
@@ -114,13 +114,21 @@ async fn a_workspace_ref_follows_the_tree_and_not_only_the_branch_label() {
             .await
             .expect("import");
     };
-    import("main", "c2", "two").await;
+    import("o/r", "main", "c2", "two").await;
     assert_eq!(current(&pool, &id).await, main);
 
     // Another ref fetched into the same branch is another archive.
-    import("untrusted", "c3", "three").await;
+    import("o/r", "untrusted", "c3", "three").await;
     let untrusted = current(&pool, &id).await;
     assert_ne!(untrusted, main);
+
+    // A fork is another archive, and going back to `main` does not return to the fork's.
+    import("fork/r", "main", "c4", "four").await;
+    let fork = current(&pool, &id).await;
+    assert_ne!(fork, main);
+    import("o/r", "main", "c5", "five").await;
+    let back = current(&pool, &id).await;
+    assert_ne!(back, fork);
 
     // So is another branch of the workspace.
     sqlx::query(
@@ -132,7 +140,7 @@ async fn a_workspace_ref_follows_the_tree_and_not_only_the_branch_label() {
     .execute(&pool)
     .await
     .expect("switch");
-    assert_ne!(current(&pool, &id).await, untrusted);
+    assert_ne!(current(&pool, &id).await, back);
 
     // No cache: a workspace that moved since it was packed, another tenant, another source.
     let job = |tenant| claim(tenant, json!({"source": {"kind": "workspace", "id": id}}));

@@ -428,8 +428,8 @@ of a workspace, so cargo finds them fresh and does none of that.
   `check` and `lint` jobs with one Rust source. Uploads and inline trees are not cached: they name
   no ref the service can check.
 - **Refs.** A job never restores what another branch left. For a git source the ref is the one the
-  job names; for a workspace it is the current branch plus the repository and ref its files were
-  fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the
+  job names; for a workspace it is the current branch plus the repositories and refs its files
+  were fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the
   jobs trust each other: use a separate workspace for code you do not trust.
 - **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
   bucket credential.

@@ -371,11 +371,12 @@ fn source_scope(claim: &JobClaim, workspace_ref: Option<&str>) -> Option<String>
     }
 }
 
-/// The ref a workspace's tree stands for: its current branch, and the repository and ref each of
-/// its roots was fetched from.
+/// The ref a workspace's tree stands for: its current branch, and the repositories and refs its
+/// files were imported from, the latest last.
 ///
 /// The branch alone is not enough: switching it does not change the files, and a fetch of another
-/// ref into the same branch does. `prepared` is the `{id, revision}` list of the trees the worker
+/// ref into the same branch does. The order matters: a workspace that imported a fork and then its
+/// own repository again must not get the archive the fork's code could write. `prepared` is the `{id, revision}` list of the trees the worker
 /// packed for this job. `None` for any other source, or when the workspace has moved since: its
 /// ref now may not be the ref of the packed tree.
 ///
@@ -406,9 +407,9 @@ pub async fn workspace_ref(
         SELECT jsonb_build_array(
                    COALESCE((SELECT g.current_branch FROM workspace_git_state g
                              WHERE g.workspace_id = w.id), $4::text),
-                   (SELECT jsonb_agg(jsonb_build_array(r.root, r.origin_repo, r.origin_ref)
-                                     ORDER BY r.root)
-                    FROM workspace_roots r WHERE r.workspace_id = w.id)
+                   (SELECT jsonb_agg(jsonb_build_array(b.repo, b.root, b.git_ref)
+                                     ORDER BY b.created_at, b.repo, b.root)
+                    FROM workspace_bases b WHERE b.workspace_id = w.id)
                )::text
         FROM workspaces w
         WHERE w.tenant_id = $1 AND w.id = $2::uuid AND w.revision = $3
