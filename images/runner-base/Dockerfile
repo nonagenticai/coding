@@ -37,7 +37,7 @@
 #
 # RUST_TOOLCHAIN must equal rust-toolchain.toml, the control-plane Dockerfile and the
 # `ARG RUST_TOOLCHAIN` default below (tests/runner_image_split.rs checks it).
-ARG RUST_TOOLCHAIN=1.100.0
+ARG RUST_TOOLCHAIN=1.101.0
 # Pinned language toolchains for the js, go, c, java and csharp profiles.
 ARG NODE_VERSION=26.15.1
 ARG PNPM_VERSION=9.15.3
