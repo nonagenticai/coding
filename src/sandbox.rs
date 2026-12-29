@@ -1587,19 +1587,55 @@ impl Sandbox {
             if response.status() != StatusCode::CONFLICT {
                 break response;
             }
-            if self.can_reattach_in(namespace, job_id, &name).await? {
-                tracing::info!(
-                    namespace = %namespace,
-                    pod = %name,
-                    job_id = %job_id,
-                    "sandbox: adopted existing runner pod after 409 AlreadyExists"
-                );
-                return Ok(name);
+            match self
+                .can_reattach_in(namespace, job_id, &name, &fingerprint)
+                .await?
+            {
+                Reattach::Adopt => {
+                    tracing::info!(
+                        namespace = %namespace,
+                        pod = %name,
+                        job_id = %job_id,
+                        "sandbox: adopted existing runner pod after 409 AlreadyExists"
+                    );
+                    return Ok(name);
+                }
+                Reattach::Mismatch { found } => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        pod = %name,
+                        expected_fingerprint = %fingerprint,
+                        found_fingerprint = ?found,
+                        "sandbox: existing runner pod has a different spec/image; deleting it to recreate"
+                    );
+                    self.delete_in(namespace, &name).await?;
+                }
+                Reattach::Terminating => {
+                    if !terminating_logged {
+                        tracing::info!(
+                            job_id = %job_id,
+                            pod = %name,
+                            wait_seconds = POD_GONE_TIMEOUT.as_secs(),
+                            "sandbox: existing runner pod is terminating; waiting for the name to free"
+                        );
+                        terminating_logged = true;
+                    }
+                }
+                Reattach::Gone => {}
             }
             if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    job_id = %job_id,
+                    pod = %name,
+                    wait_seconds = POD_GONE_TIMEOUT.as_secs(),
+                    "sandbox: existing runner pod did not disappear within the bounded wait"
+                );
                 return Err(SandboxError::Api {
                     status: StatusCode::CONFLICT.as_u16(),
-                    body: "the previous pod of this job is still terminating".to_owned(),
+                    body: format!(
+                        "the previous pod {name:?} of job {job_id:?} is still terminating after {}s",
+                        POD_GONE_TIMEOUT.as_secs()
+                    ),
                 });
             }
             tokio::time::sleep(POD_GONE_POLL).await;
