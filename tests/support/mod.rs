@@ -42,6 +42,12 @@ pub struct StubInner {
     /// Status the log endpoint answers; `0` means `200 OK` with `log`.
     pub log_status: u16,
     pub deletes: Vec<String>,
+    /// How many reads a deleted Pod still answers before it is gone; `None` keeps it for ever.
+    pub gone_after_reads: Option<u32>,
+    /// The remaining reads of a Pod that is being deleted.
+    pub terminating: Option<u32>,
+    /// The Pod a create brings into being. While any Pod exists, a create is then a `409`.
+    pub pod_on_create: Option<Value>,
     /// Every Pod manifest the client created, in order — what the worker actually sent.
     pub created: Vec<Value>,
 }
@@ -71,7 +77,8 @@ pub fn stub_app(stub: Stub) -> Router {
 
 async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Response {
     let inner = stub.inner.lock().expect("stub lock");
-    if inner.create_status == StatusCode::CONFLICT.as_u16() {
+    let name_taken = inner.pod_on_create.is_some() && inner.pod.is_some();
+    if name_taken || inner.create_status == StatusCode::CONFLICT.as_u16() {
         return (StatusCode::CONFLICT, "already exists").into_response();
     }
     if let Some(body) = &inner.create_body {
@@ -84,6 +91,10 @@ async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Re
         .to_owned();
     let mut inner = inner;
     inner.created.push(manifest);
+    if inner.pod_on_create.is_some() {
+        inner.pod = inner.pod_on_create.clone();
+        inner.terminating = None;
+    }
     (
         StatusCode::CREATED,
         Json(json!({ "metadata": { "name": name } })),
@@ -100,7 +111,12 @@ async fn get_pod(
     State(stub): State<Stub>,
     Path((_namespace, _name)): Path<(String, String)>,
 ) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
+    let mut inner = stub.inner.lock().expect("stub lock");
+    match inner.terminating {
+        Some(0) => inner.pod = None,
+        Some(reads) => inner.terminating = Some(reads - 1),
+        None => {}
+    }
     match &inner.pod {
         Some(pod) => (StatusCode::OK, Json(pod.clone())).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -124,7 +140,12 @@ async fn delete_pod(
     State(stub): State<Stub>,
     Path((_namespace, name)): Path<(String, String)>,
 ) -> Response {
-    stub.inner.lock().expect("stub lock").deletes.push(name);
+    let mut inner = stub.inner.lock().expect("stub lock");
+    inner.deletes.push(name);
+    if inner.terminating.is_none() {
+        inner.terminating = inner.gone_after_reads;
+    }
+    drop(inner);
     StatusCode::OK.into_response()
 }
 

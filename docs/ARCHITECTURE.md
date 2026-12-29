@@ -988,9 +988,13 @@ the worker pins the current revision, packs it as a gzip tar, and fills the fetc
 exactly like a client upload. The pin (`src/workspace_transfer.rs`) is a row lock on the immutable
 revision manifest: a workspace delete waits for it, edits and the blob GC do not. Blob contents come
 from a size-bounded disk cache on the worker (`src/blob_cache.rs`, per tenant, hash verified on every
-read), and only missing ones from Postgres. The archive stays in the worker's memory and the runner's
+read, removed after three days without a use), and only missing ones from Postgres. The archive stays in the worker's memory and the runner's
 `GET /api/sources/{id}/blob` is streamed through the API from that worker (`src/source_relay.rs`);
 when the worker's own check through the API fails, the archive is stored in `sources` as before.
+Archives are lost when that worker restarts. The worker that takes over the job packs the tree again
+and, when it is unchanged, serves it under the same id and token, so a Pod that is still waiting
+(the runner retries a 503 for about 165 s) continues. Otherwise the runner reports
+`source_unavailable`, and the job is requeued once with a new Pod after the old one is gone.
 The runner image and its capability flags are unchanged; the job result gains
 `workspaces: [{id, revision}]` so a caller can detect a concurrent edit. A workspace source may
 carry an optional `revision` pin (`{"kind": "workspace", "id": …, "revision": N}`), on the single
