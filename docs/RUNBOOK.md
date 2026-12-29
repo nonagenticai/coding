@@ -77,9 +77,9 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
-| `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache (see "Dependency cache") |
-| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to the key prefix |
-| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `coding/deps/` and `us-east-1` |
+| `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
+| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to this bucket |
+| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `deps/` and `us-east-1` |
 | `CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYTES` | worker | largest compressed archive (default 1.5 GiB) |
 | `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
@@ -424,11 +424,20 @@ sccache answers compiler calls, but with 0 misses cargo still updates the index,
 crate and starts one wrapper call per unit. The dependency cache stores the built registry crates
 of a workspace, so cargo finds them fresh and does none of that.
 
-- **Scope.** One object per tenant, workspace (or git URL) and kind, for `build`, `test`, `check`
-  and `lint` jobs with one Rust source. An upload without a workspace is not cached.
+- **Scope.** One object per tenant, workspace (or git URL), ref and kind, for `build`, `test`,
+  `check` and `lint` jobs with one Rust source. Uploads and inline trees are not cached: they name
+  no ref the service can check.
+- **Refs.** A job never restores what another branch left. For a git source the ref is the one the
+  job names; for a workspace it is the current branch plus the repository and ref its files were
+  fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the
+  jobs trust each other: use a separate workspace for code you do not trust.
 - **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
-  bucket credential. ⛔ The prefix must not be writable with the sccache credentials: those are
-  inside every Pod, so a tenant's code could replace another tenant's archive.
+  bucket credential.
+- **⛔ A bucket of its own.** The sccache credentials are inside the Pods, and other clients may
+  hold one for the whole sccache bucket, so no prefix there is safe. When
+  `CODING_DEPENDENCY_CACHE_BUCKET` equals `CODING_SCCACHE_BUCKET` the worker logs `dependency
+  cache: disabled by its configuration` and runs without the cache. The worker cannot see bucket
+  policies: check that no other identity reaches the new bucket.
 - **Never a verdict.** Workspace crates are never stored. Another toolchain or image, a damaged
   archive, a missing bucket or a time limit means a build without the cache; a step that fails on
   dependency files runs again without them.
@@ -436,8 +445,27 @@ of a workspace, so cargo finds them fresh and does none of that.
   the `dependency_cache` field. Then set the variables on the worker. The worker needs egress to
   the endpoint for the clean-up; the run Pods need it for the archives.
 - **Verify.** The Pod log prints `== dependency cache: restored units=… ms=…`, `not restored (…)`,
-  `saved …`, `unchanged` or `not saved (…)`. Compare the clippy step of the second and third run
-  of one workspace, not the job's exit code.
+  `saved …`, `unchanged` or `not saved (…)`.
+
+### Measure the dependency cache
+
+No speed-up has been measured. After the rollout, before the cache stays on:
+
+1. Take one large workspace, `kind: lint`, the same memory tier and `CODING_RUNNER_CARGO_JOBS`, and
+   nothing else running on the worker. Run it until sccache reports 0 misses.
+2. **Off** (bucket unset): three runs, each after an edit of one line in the same workspace crate.
+3. **Cold** (bucket set, no object yet): one run. Expect `not restored (…)` and `saved …`.
+4. **Warm**: three runs with the same edits as in step 2. Expect `restored …`; a run without that
+   line does not count.
+5. **New branch**: one run after fetching another ref. Expect `not restored (…)`.
+
+Record for every run: the `duration_ms` of the clippy step, the `ms` of restore and save, the
+Pod's start to finish, sccache hits and misses, and the time of the first `Checking <workspace
+crate>` line. Only runs whose clippy step finished count: a step killed for memory has no duration.
+
+Compare medians of the **whole job**, not of the step: restore and save are outside it. Keep the
+cache on when warm is at least 60 s faster than off and cold is at most 60 s slower. Otherwise
+unset the bucket.
 
 ## Local gate (before a push)
 

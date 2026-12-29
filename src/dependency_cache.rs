@@ -8,6 +8,11 @@
 //! * **Tenant separation.** The Pod runs a tenant's code, so it never holds a bucket credential.
 //!   The worker signs one GET and one PUT URL for exactly one object, whose key it derives from
 //!   the claim's own tenant, source and kind. A Pod cannot name another tenant's object.
+//! * **A bucket of its own.** The sccache credentials are inside the Pods, and other clients of the
+//!   sccache bucket may write all of it. No prefix in that bucket is safe from them, so a
+//!   configuration that names the sccache bucket is refused.
+//! * **Ref separation.** The key also holds the git ref the code came from: what a job of one
+//!   branch leaves behind is never restored by a job of another.
 //! * **Concurrency.** One object holds one complete archive and an S3 PUT replaces it atomically:
 //!   two jobs that save at the same time leave one of the two archives, never a mixture.
 //! * **Bound.** [`DependencyCache::sweep`] removes archives past the retention age and the oldest
@@ -22,20 +27,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::hmac;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 
 use crate::domain::JobKind;
+use crate::error::AppError;
+use crate::sandbox::SCCACHE_BUCKET_ENV;
 use crate::source_archive::sha256_hex;
 use crate::store::JobClaim;
+use crate::workspace_git::state::DEFAULT_BRANCH;
 
-/// The bucket. Unset or empty disables the dependency cache.
+/// The bucket. Unset or empty disables the dependency cache; the sccache bucket is refused.
 pub const BUCKET_ENV: &str = "CODING_DEPENDENCY_CACHE_BUCKET";
 /// The S3 endpoint. Required with a bucket.
 pub const ENDPOINT_ENV: &str = "CODING_DEPENDENCY_CACHE_ENDPOINT";
 /// The signing region; `MinIO` accepts any.
 pub const REGION_ENV: &str = "CODING_DEPENDENCY_CACHE_REGION";
-/// The object prefix. It must be one the sccache credentials inside the Pods cannot write.
+/// The object prefix inside the bucket.
 pub const KEY_PREFIX_ENV: &str = "CODING_DEPENDENCY_CACHE_KEY_PREFIX";
-/// The worker's own credential, confined to the prefix. Never placed in a Pod.
+/// The worker's own credential, the only one that reaches the bucket. Never placed in a Pod.
 pub const ACCESS_KEY_ENV: &str = "CODING_DEPENDENCY_CACHE_ACCESS_KEY";
 /// The secret half of [`ACCESS_KEY_ENV`].
 pub const SECRET_KEY_ENV: &str = "CODING_DEPENDENCY_CACHE_SECRET_KEY";
@@ -47,7 +56,7 @@ pub const TENANT_MAX_BYTES_ENV: &str = "CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES
 pub const RETENTION_SECONDS_ENV: &str = "CODING_DEPENDENCY_CACHE_RETENTION_SECONDS";
 
 const DEFAULT_REGION: &str = "us-east-1";
-const DEFAULT_KEY_PREFIX: &str = "coding/deps/";
+const DEFAULT_KEY_PREFIX: &str = "deps/";
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 1536 * 1024 * 1024;
 const DEFAULT_TENANT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const DEFAULT_RETENTION_SECONDS: u64 = 14 * 24 * 60 * 60;
@@ -121,7 +130,8 @@ impl DependencyCache {
     ///
     /// # Errors
     ///
-    /// A message naming the variable that is missing or unusable. It never carries a value.
+    /// A message naming the variable that is missing or unusable, or saying that the bucket is the
+    /// sccache bucket. It never carries a value.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let get = |name: &str| {
             lookup(name)
@@ -140,6 +150,13 @@ impl DependencyCache {
         let Some(bucket) = get(BUCKET_ENV) else {
             return Ok(None);
         };
+        // Endpoints are not compared: two spellings can name one server.
+        if get(SCCACHE_BUCKET_ENV).is_some_and(|sccache| sccache.eq_ignore_ascii_case(&bucket)) {
+            return Err(format!(
+                "{BUCKET_ENV} names the bucket of {SCCACHE_BUCKET_ENV}, which credentials inside \
+                 the run Pods can reach; the dependency cache needs a bucket of its own"
+            ));
+        }
         let endpoint = required(ENDPOINT_ENV)?;
         let (scheme, rest, default_port) = if let Some(rest) = endpoint.strip_prefix("https://") {
             ("https", rest, ":443")
@@ -179,9 +196,10 @@ impl DependencyCache {
     /// The object key for one claim, or `None` when the job has no cacheable identity.
     ///
     /// The claim is the authenticated job row: neither the tenant nor the source identity can be
-    /// chosen by the code that runs in the Pod.
+    /// chosen by the code that runs in the Pod. `workspace_ref` is what [`workspace_ref`] answered
+    /// for a workspace source; without it such a job is not cached.
     #[must_use]
-    pub fn key_for(&self, claim: &JobClaim) -> Option<String> {
+    pub fn key_for(&self, claim: &JobClaim, workspace_ref: Option<&str>) -> Option<String> {
         if !matches!(
             claim.kind,
             JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint
@@ -192,7 +210,7 @@ impl DependencyCache {
         if profile.is_some_and(|profile| profile != "rust") {
             return None;
         }
-        let scope = source_scope(claim)?;
+        let scope = source_scope(claim, workspace_ref)?;
         Some(format!(
             "{}v1/{}/{}/{}.tar.gz",
             self.prefix,
@@ -207,11 +225,16 @@ impl DependencyCache {
     /// `spec_bytes` is the size of the spec so far. A spec near its cap goes without a cache
     /// rather than being refused because of one.
     #[must_use]
-    pub fn offer(&self, claim: &JobClaim, spec_bytes: usize) -> Option<Value> {
+    pub fn offer(
+        &self,
+        claim: &JobClaim,
+        workspace_ref: Option<&str>,
+        spec_bytes: usize,
+    ) -> Option<Value> {
         if spec_bytes.saturating_add(OFFER_SPEC_BYTES) > crate::sandbox::MAX_SPEC_BYTES {
             return None;
         }
-        let key = self.key_for(claim)?;
+        let key = self.key_for(claim, workspace_ref)?;
         let lifetime = u64::try_from(claim.timeout_seconds)
             .unwrap_or(0)
             .saturating_add(URL_SLACK_SECONDS)
@@ -315,12 +338,16 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<String, String> {
         .map_err(|error| error.without_url().to_string())
 }
 
-/// What a job's dependencies belong to: its workspace, or its repository.
+/// What a job's dependencies belong to: its workspace or repository, at one ref.
 ///
-/// An upload or inline tree without a workspace has no identity that outlives the job, so it is
-/// not cached. A job with several named sources builds several target directories; it is not
-/// cached either.
-fn source_scope(claim: &JobClaim) -> Option<String> {
+/// The ref is in the key so that the code of one branch cannot influence a later job of another.
+/// Letting only the default branch write would need that branch's name from GitHub for every job,
+/// and would leave a workspace on any other branch cold for ever; this way the second job of
+/// every branch is warm.
+///
+/// An upload or inline tree names no ref the service can check, so it is not cached. A job with
+/// several named sources builds several target directories; it is not cached either.
+fn source_scope(claim: &JobClaim, workspace_ref: Option<&str>) -> Option<String> {
     let has_sources = claim
         .input
         .get("sources")
@@ -331,17 +358,69 @@ fn source_scope(claim: &JobClaim) -> Option<String> {
     }
     let source = claim.input.get("source")?;
     let text = |key: &str| source.get(key).and_then(Value::as_str);
+    // JSON, so that no spelling of one part can run into the next.
     match text("kind")? {
-        "workspace" => text("id").map(|id| format!("workspace:{id}")),
-        "git" => text("url").map(|url| {
-            let url = url.trim().trim_end_matches('/');
-            format!("git:{}", url.strip_suffix(".git").unwrap_or(url))
-        }),
-        _ => claim
-            .workspace_id
-            .as_deref()
-            .map(|id| format!("workspace:{id}")),
+        "workspace" => Some(json!(["workspace", text("id")?, workspace_ref?]).to_string()),
+        "git" => {
+            let url = text("url")?.trim().trim_end_matches('/');
+            let url = url.strip_suffix(".git").unwrap_or(url);
+            let git_ref = text("ref").unwrap_or(DEFAULT_BRANCH);
+            Some(json!(["git", url, git_ref]).to_string())
+        }
+        _ => None,
     }
+}
+
+/// The ref a workspace's tree stands for: its current branch, and the repository and ref each of
+/// its roots was fetched from.
+///
+/// The branch alone is not enough: switching it does not change the files, and a fetch of another
+/// ref into the same branch does. `prepared` is the `{id, revision}` list of the trees the worker
+/// packed for this job. `None` for any other source, or when the workspace has moved since: its
+/// ref now may not be the ref of the packed tree.
+///
+/// # Errors
+///
+/// `AppError::Database` on a query failure.
+pub async fn workspace_ref(
+    pool: &PgPool,
+    claim: &JobClaim,
+    prepared: &[Value],
+) -> Result<Option<String>, AppError> {
+    let source = &claim.input["source"];
+    if source["kind"] != "workspace" {
+        return Ok(None);
+    }
+    let Some(id) = source["id"].as_str() else {
+        return Ok(None);
+    };
+    let Some(revision) = prepared
+        .iter()
+        .find(|workspace| workspace["id"] == id)
+        .and_then(|workspace| workspace["revision"].as_i64())
+    else {
+        return Ok(None);
+    };
+    let found: Option<(String,)> = sqlx::query_as(
+        r"
+        SELECT jsonb_build_array(
+                   COALESCE((SELECT g.current_branch FROM workspace_git_state g
+                             WHERE g.workspace_id = w.id), $4::text),
+                   (SELECT jsonb_agg(jsonb_build_array(r.root, r.origin_repo, r.origin_ref)
+                                     ORDER BY r.root)
+                    FROM workspace_roots r WHERE r.workspace_id = w.id)
+               )::text
+        FROM workspaces w
+        WHERE w.tenant_id = $1 AND w.id = $2::uuid AND w.revision = $3
+        ",
+    )
+    .bind(&claim.tenant_id)
+    .bind(id)
+    .bind(revision)
+    .bind(DEFAULT_BRANCH)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.map(|(text,)| text))
 }
 
 /// The keys to delete: everything last written before `cutoff`, then each tenant's oldest
@@ -581,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn the_sccache_bucket_is_refused_whatever_the_prefix() {
+        let with = |sccache: &'static str, prefix: &'static str| {
+            DependencyCache::from_lookup(move |name| match name {
+                SCCACHE_BUCKET_ENV => Some(sccache.to_owned()),
+                KEY_PREFIX_ENV => Some(prefix.to_owned()),
+                other => lookup(other),
+            })
+        };
+        for prefix in ["deps/", "coding/deps/", "elsewhere/"] {
+            for bucket in ["cache", " cache ", "Cache"] {
+                let error = with(bucket, prefix).expect_err("a shared bucket is refused");
+                assert!(error.contains(SCCACHE_BUCKET_ENV), "{error}");
+            }
+            assert!(matches!(with("compiler-cache", prefix), Ok(Some(_))));
+        }
+    }
+
+    #[test]
     fn debug_output_never_shows_the_credential() {
         assert!(!format!("{:?}", cache()).contains("not-a-secret"));
     }
@@ -622,9 +719,11 @@ mod tests {
     #[test]
     fn keys_separate_tenants_workspaces_and_kinds() {
         let cache = cache();
-        let key = |tenant: &str, kind, id: &str| cache.key_for(&claim(tenant, kind, workspace(id)));
+        let key = |tenant: &str, kind, id: &str| {
+            cache.key_for(&claim(tenant, kind, workspace(id)), Some("main"))
+        };
         let base = key("a", JobKind::Lint, "w1").expect("cacheable");
-        assert!(base.starts_with("coding/deps/v1/"), "{base}");
+        assert!(base.starts_with("deps/v1/"), "{base}");
         assert_eq!(key("a", JobKind::Lint, "w1"), Some(base.clone()));
         assert_ne!(key("b", JobKind::Lint, "w1"), Some(base.clone()));
         assert_ne!(key("a", JobKind::Lint, "w2"), Some(base.clone()));
@@ -632,6 +731,29 @@ mod tests {
         // A tenant id is hashed, so it cannot walk to another tenant's path.
         let hostile = key("../b", JobKind::Lint, "w1").expect("cacheable");
         assert!(!hostile.contains(".."), "{hostile}");
+    }
+
+    #[test]
+    fn a_branch_never_shares_an_archive_with_another() {
+        let cache = cache();
+        let from_workspace = claim("a", JobKind::Lint, workspace("w1"));
+        let main = cache.key_for(&from_workspace, Some("main"));
+        assert!(main.is_some());
+        assert_eq!(main, cache.key_for(&from_workspace, Some("main")));
+        assert_ne!(main, cache.key_for(&from_workspace, Some("feature")));
+        // An unknown ref is a job without a cache, never a shared one.
+        assert_eq!(cache.key_for(&from_workspace, None), None);
+
+        let git = |git_ref: Option<&str>| {
+            let mut source = json!({"kind": "git", "url": "https://example.com/o/r"});
+            if let Some(git_ref) = git_ref {
+                source["ref"] = json!(git_ref);
+            }
+            cache.key_for(&claim("a", JobKind::Lint, json!({"source": source})), None)
+        };
+        assert!(git(Some("main")).is_some());
+        assert_eq!(git(None), git(Some("main")));
+        assert_ne!(git(Some("feature")), git(Some("main")));
     }
 
     #[test]
@@ -656,14 +778,24 @@ mod tests {
             ),
         ];
         for claim in none {
-            assert_eq!(cache.key_for(&claim), None, "{:?}", claim.input);
+            assert_eq!(
+                cache.key_for(&claim, Some("main")),
+                None,
+                "{:?}",
+                claim.input
+            );
         }
+        // An upload that only claims to belong to a workspace carries files nobody checked.
+        let mut upload = claim(
+            "a",
+            JobKind::Lint,
+            json!({"source": {"kind": "upload", "id": "u"}}),
+        );
+        upload.workspace_id = Some("w1".to_owned());
+        assert_eq!(cache.key_for(&upload, Some("main")), None);
         let git = |url: &str| {
-            cache.key_for(&claim(
-                "a",
-                JobKind::Lint,
-                json!({"source": {"kind": "git", "url": url}}),
-            ))
+            let input = json!({"source": {"kind": "git", "url": url}});
+            cache.key_for(&claim("a", JobKind::Lint, input), None)
         };
         assert!(git("https://example.com/o/r").is_some());
         assert_eq!(
@@ -676,8 +808,8 @@ mod tests {
     fn the_offer_names_one_object_and_never_the_secret() {
         let cache = cache();
         let claim = claim("a", JobKind::Lint, workspace("w1"));
-        let key = cache.key_for(&claim).expect("cacheable");
-        let offer = cache.offer(&claim, 0).expect("offered");
+        let key = cache.key_for(&claim, Some("main")).expect("cacheable");
+        let offer = cache.offer(&claim, Some("main"), 0).expect("offered");
         for name in ["get_url", "put_url"] {
             let url = offer[name].as_str().expect("a url");
             assert!(url.starts_with(&format!("http://127.0.0.1:9000/cache/{key}?")));
@@ -686,7 +818,10 @@ mod tests {
         }
         assert_ne!(offer["get_url"], offer["put_url"]);
         // A spec near its cap is sent without a cache instead of being refused.
-        assert_eq!(cache.offer(&claim, crate::sandbox::MAX_SPEC_BYTES), None);
+        assert_eq!(
+            cache.offer(&claim, Some("main"), crate::sandbox::MAX_SPEC_BYTES),
+            None
+        );
     }
 
     fn archive(key: &str, at: &str, bytes: u64) -> StoredArchive {

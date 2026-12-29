@@ -1530,10 +1530,20 @@ async fn execute_sandbox_with_context(
         });
     }
 
-    if let Some(cache) = crate::dependency_cache::configured()
-        && let Some(offer) = cache.offer(&claim, spec.to_string().len())
-    {
-        spec["dependency_cache"] = offer;
+    if let Some(cache) = crate::dependency_cache::configured() {
+        let workspace_ref = crate::dependency_cache::workspace_ref(
+            pool,
+            &claim,
+            &prepared.workspaces,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(job_id = %claim.id, %error, "dependency cache: no workspace ref");
+            None
+        });
+        if let Some(offer) = cache.offer(&claim, workspace_ref.as_deref(), spec.to_string().len()) {
+            spec["dependency_cache"] = offer;
+        }
     }
 
     let pod = sandbox
