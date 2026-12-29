@@ -19,6 +19,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
+use crate::runner::dependency_cache::{DependencyCache, Layout, looks_damaged};
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
 use crate::runner::postgres;
@@ -1220,6 +1221,8 @@ pub async fn run_in_with(
     // Set when the compilation cache failed once: later steps run without `RUSTC_WRAPPER` so a
     // broken cache can never turn the rest of the plan into failures about the code.
     let mut cache_disabled = false;
+    // The restored dependencies of a single-source Rust build; saved again after the checks.
+    let mut dependency_cache: Option<DependencyCache> = None;
     // One plan per source, in the order the job declared them. The throwaway Postgres and Redis
     // are the job's, not a source's: they start lazily at the first step anywhere that needs one
     // and every later step of every later source reuses them.
@@ -1229,6 +1232,24 @@ pub async fn run_in_with(
         // share one, or their builds would race in one directory.
         let plan_dir = unit_plan_dir(unit);
         let target_dir = target_dir_for(&plan_dir);
+        if let Some(offer) = &spec.dependency_cache
+            && units.len() == 1
+            && unit.profile == Profile::Rust
+            && let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        {
+            let layout = Layout {
+                target_dir: target_dir.clone(),
+                cargo_home: PathBuf::from(cargo_home),
+            };
+            let opened = DependencyCache::open(offer, &plan_dir, layout, deadline, cancel).await;
+            let Ok(cache) = opened else {
+                result.status = Status::Cancelled;
+                "the job was cancelled while restoring its dependencies"
+                    .clone_into(&mut result.summary);
+                return result;
+            };
+            dependency_cache = cache;
+        }
         let js_manager = crate::runner::detect_js_manager(&plan_dir);
         let c_build =
             crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
@@ -1641,6 +1662,23 @@ pub async fn run_in_with(
                     Stop::Exited(code) => {
                         let stdout_empty = outcome.stdout.trim().is_empty();
                         let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
+                        // Restored dependency files that turn out to be damaged are not a verdict
+                        // about the code: drop them and run the step again without them.
+                        if failed
+                            && let Some(cache) = dependency_cache.as_mut()
+                            && cache.is_restored()
+                            && (looks_damaged(&outcome.tail)
+                                || outcome.first_error.as_deref().is_some_and(looks_damaged))
+                        {
+                            cache.discard();
+                            // Do not spend a service-restart attempt on the cache retry.
+                            attempt = attempt.saturating_sub(1);
+                            println!(
+                                "== dependency cache: {label} failed on dependency files; \
+                                 re-running without the restored ones"
+                            );
+                            continue 'attempt;
+                        }
                         // A compilation-cache failure (sccache or cargo's cache) is
                         // infrastructure, never a verdict about the code. sccache can be
                         // bypassed: re-run the step once without the wrapper; a failure that
@@ -1987,6 +2025,10 @@ pub async fn run_in_with(
             stats.hits, stats.misses, stats.errors
         );
         result.cache = Some(stats);
+    }
+
+    if let Some(cache) = dependency_cache {
+        cache.save(deadline, cancel).await;
     }
 
     finish(result)

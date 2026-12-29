@@ -37,6 +37,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
         files_upload: None,
         artifact_upload: None,
         build_upload: None,
+        dependency_cache: None,
     }
 }
 

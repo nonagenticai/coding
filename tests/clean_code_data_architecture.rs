@@ -69,6 +69,7 @@ fn analyze_spec_with_base(
         files_upload: None,
         artifact_upload: None,
         build_upload: None,
+        dependency_cache: None,
     }
 }
 

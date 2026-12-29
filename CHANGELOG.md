@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional dependency cache for Rust `build`, `test`, `check` and `lint` jobs: the runner restores
+  a workspace's built registry crates and saves them when they changed. One archive per tenant,
+  workspace, git ref and kind, reached through URLs the worker signs; size limits and an hourly
+  clean-up. It needs a bucket of its own: the sccache bucket is refused.
+  Off until `CODING_DEPENDENCY_CACHE_BUCKET` is set (see the runbook).
 - `POST /api/workspaces/search` (MCP `grep`) covers the whole workspace instead of stopping after
   64 MiB of text. A response that stops early (`max_results`, or a 25 s time budget) has
   `complete: false`, `incomplete_reason`, `files_remaining` and a `next_cursor` that continues it
