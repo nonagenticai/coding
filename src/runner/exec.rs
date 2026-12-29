@@ -19,6 +19,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
+use crate::runner::Planned;
 use crate::runner::dependency_cache::{DependencyCache, Layout, looks_damaged};
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
@@ -114,12 +115,27 @@ impl Cancellation {
 /// Why a child stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// It exited on its own.
-    Exited(Option<i32>),
+    /// It exited on its own. `code` is the exit status when it exited normally; `signal` is the
+    /// terminating signal when the kernel killed it (one of the two is always `None` on unix).
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
     /// The job deadline was reached; the runner killed it.
     TimedOut,
     /// SIGTERM arrived; the runner killed it.
     Cancelled,
+}
+
+impl Stop {
+    /// The stop for a finished child, keeping both the exit code and any terminating signal.
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        Self::Exited {
+            code: status.code(),
+            signal: status.signal(),
+        }
+    }
 }
 
 /// What one child produced. `stdout`/`stderr` are only filled in capture mode; `tail` is the
@@ -350,6 +366,7 @@ async fn run_test_discovery(
                 name: check.to_owned(),
                 status: CheckStatus::Passed,
                 exit_code: Some(0),
+                signal: None,
                 duration_ms: 0,
                 output_tail: None,
                 findings: None,
@@ -437,7 +454,7 @@ async fn run_test_discovery(
                 }
             };
             match outcome.stop {
-                Stop::Exited(code) => {
+                Stop::Exited { code, signal } => {
                     let step_failed = code != Some(0);
                     checks.push(Check {
                         source: unit.name.map(str::to_owned),
@@ -448,6 +465,7 @@ async fn run_test_discovery(
                             CheckStatus::Passed
                         },
                         exit_code: code,
+                        signal,
                         duration_ms,
                         output_tail: if step_failed {
                             failed_output_tail(
@@ -1012,6 +1030,7 @@ pub async fn run_in_with(
                     name: "files".to_owned(),
                     status: CheckStatus::Failed,
                     exit_code: None,
+                    signal: None,
                     duration_ms: 0,
                     output_tail: None,
                     findings: None,
@@ -1101,6 +1120,7 @@ pub async fn run_in_with(
                         name: "unsupported".to_owned(),
                         status: CheckStatus::Unavailable,
                         exit_code: None,
+                        signal: None,
                         duration_ms: 0,
                         output_tail: None,
                         findings: None,
@@ -1351,6 +1371,7 @@ pub async fn run_in_with(
                     name: step.name.to_owned(),
                     status: CheckStatus::Unavailable,
                     exit_code: None,
+                    signal: None,
                     duration_ms: 0,
                     output_tail: None,
                     findings: None,
@@ -1574,6 +1595,12 @@ pub async fn run_in_with(
                     spec.input.options.race,
                 );
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
+                if step.program == "cargo-nextest" {
+                    // nextest spawns cargo for its build phase; pass the bounded job count as a
+                    // flag too, so it cannot fall back to the guest's reported 8 CPUs.
+                    argv.push("--build-jobs".to_owned());
+                    argv.push(cargo_jobs());
+                }
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
@@ -1604,9 +1631,11 @@ pub async fn run_in_with(
                         argv.push(format!("--junitxml={}", report_path.display()));
                     } else if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
                         let config_path = work_dir.join(format!("nextest-{unit_tag}.toml"));
-                        let body = format!(
-                            "[profile.default.junit]\npath = {:?}\n",
-                            report_path.display().to_string()
+                        let repo_config = nextest_repo_config(&plan_dir, work_dir);
+                        let body = nextest_config_body(
+                            repo_config.as_deref(),
+                            report_path,
+                            Some(MAX_NEXTEST_TEST_THREADS),
                         );
                         if let Err(error) = std::fs::write(&config_path, body) {
                             println!(
@@ -1631,6 +1660,7 @@ pub async fn run_in_with(
                 } else {
                     Mode::Stream
                 };
+                let oom_before = postgres::cgroup_oom_kills();
                 let outcome = run_child(
                     mode,
                     tools.program(step.program),
@@ -1645,6 +1675,7 @@ pub async fn run_in_with(
                     cancel,
                 )
                 .await;
+                let oom_after = postgres::cgroup_oom_kills();
                 if let Some(config_path) = nextest_config {
                     let _ = std::fs::remove_file(config_path);
                 }
@@ -1659,9 +1690,56 @@ pub async fn run_in_with(
                     }
                 };
                 match outcome.stop {
-                    Stop::Exited(code) => {
+                    Stop::Exited { code, signal } => {
                         let stdout_empty = outcome.stdout.trim().is_empty();
                         let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
+                        // A kernel OOM kill inside the job's cgroup is infrastructure, never a
+                        // verdict about the code. Check it before the cache classification:
+                        // sccache reports a SIGKILLed rustc as "Compile terminated by signal 9",
+                        // and retrying without the wrapper would only be OOM-killed again.
+                        if failed && oom_killed_during(oom_before, oom_after) {
+                            let memory = postgres::cgroup_memory();
+                            let detail = crate::runner::security::first_line(
+                                outcome
+                                    .first_error
+                                    .as_deref()
+                                    .unwrap_or(outcome.tail.as_str()),
+                            );
+                            let message = format!(
+                                "the kernel OOM-killed a process during {label} ({memory}): \
+                                 {detail}"
+                            );
+                            println!("== memory: {message}");
+                            result.status = Status::Failed;
+                            result.summary = format!("the job ran out of memory during {label}");
+                            result.error = Some(message);
+                            return result;
+                        }
+                        // A child killed by a signal, or `cargo clippy` exiting 255, is a dead
+                        // compiler rather than a verdict on the code: rust-clippy maps a
+                        // signal-killed inner `cargo check` to `-1 as u8` = 255. Report it as an
+                        // error so the client maps it to infrastructure (exit 3), and check it
+                        // before the cache classification just like the OOM branch above.
+                        if failed && is_signal_or_clippy_255_failure(step, outcome.stop) {
+                            let detail = crate::runner::security::first_line(
+                                outcome
+                                    .first_error
+                                    .as_deref()
+                                    .unwrap_or(outcome.tail.as_str()),
+                            );
+                            let message = format!(
+                                "the compiler was killed by a signal during {label}: \
+                                 rust-clippy maps a signal-killed inner `cargo check` to -1 as \
+                                 u8 (exit 255); inner cargo check killed by signal or likely \
+                                 OOM. Reported as infrastructure (exit 3): {detail}"
+                            );
+                            println!("== memory: {message}");
+                            result.status = Status::Failed;
+                            result.summary =
+                                format!("the compiler was killed by a signal during {label}");
+                            result.error = Some(message);
+                            return result;
+                        }
                         // Restored dependency files that turn out to be damaged are not a verdict
                         // about the code: drop them and run the step again without them.
                         if failed
@@ -1954,6 +2032,7 @@ pub async fn run_in_with(
                             name: step.name.to_owned(),
                             status,
                             exit_code: code,
+                            signal,
                             duration_ms,
                             output_tail: if failed {
                                 failed_output_tail(
@@ -3154,7 +3233,7 @@ impl SourceFailure {
         result.status = match self.failure.stop {
             Stop::TimedOut => Status::Timeout,
             Stop::Cancelled => Status::Cancelled,
-            Stop::Exited(_) => Status::Failed,
+            Stop::Exited { .. } => Status::Failed,
         };
         let message = match source_name {
             Some(name) => format!("source {name:?}: {}", self.failure.message),
@@ -3191,12 +3270,18 @@ async fn materialise(
                 let path = dir.join(&file.path);
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|err| Failure {
-                        stop: Stop::Exited(None),
+                        stop: Stop::Exited {
+                            code: None,
+                            signal: None,
+                        },
                         message: format!("could not create {:?}: {err}", parent.display()),
                     })?;
                 }
                 std::fs::write(&path, file.text.as_bytes()).map_err(|err| Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!("could not write {:?}: {err}", path.display()),
                 })?;
             }
@@ -3257,7 +3342,10 @@ async fn materialise(
             sha256,
         } => {
             let url = url.as_deref().ok_or_else(|| Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: "upload source has no url".to_owned(),
             })?;
             let blob =
@@ -3268,7 +3356,10 @@ async fn materialise(
                 && got != expected
             {
                 return Err(Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!(
                         "the downloaded source hashes to {got}, not the recorded {expected}"
                     ),
@@ -3276,7 +3367,10 @@ async fn materialise(
                 .into());
             }
             let manifest = crate::source_archive::unpack(&blob, dir).map_err(|err| Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: format!("uploaded source {id} could not be unpacked: {err}"),
             })?;
             Ok(Materialised {
@@ -3285,7 +3379,10 @@ async fn materialise(
             })
         }
         Source::Workspace { .. } => Err(Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message: "a workspace source is resolved by the worker; a runner never receives it"
                 .to_owned(),
         }
@@ -3312,7 +3409,10 @@ async fn download(
     cancel: &mut Cancellation,
 ) -> Result<Vec<u8>, SourceFailure> {
     let client = reqwest::Client::builder().build().map_err(|err| Failure {
-        stop: Stop::Exited(None),
+        stop: Stop::Exited {
+            code: None,
+            signal: None,
+        },
         message: format!("could not build an http client: {err}"),
     })?;
 
@@ -3408,7 +3508,10 @@ async fn fetch_once(
 ) -> Result<Vec<u8>, FetchError> {
     let setup = |message: String| FetchError {
         failure: Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message,
         },
         attempts: DOWNLOAD_ATTEMPTS,
@@ -3433,7 +3536,10 @@ async fn fetch_once(
         let message = format!("the source download answered {status}: {body}");
         return Err(FetchError {
             failure: Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message,
             },
             // A client error is the server saying no to this address and token; a 5xx or 429 is
@@ -3466,7 +3572,10 @@ async fn fetch_once(
         if blob.len() + chunk.len() > cap {
             return Err(FetchError {
                 failure: Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!("the uploaded source is over the {cap}-byte cap"),
                 },
                 attempts: 0,
@@ -3477,7 +3586,10 @@ async fn fetch_once(
     if blob.is_empty() {
         return Err(FetchError {
             failure: Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: "the source download returned no bytes".to_owned(),
             },
             attempts: DOWNLOAD_ATTEMPTS,
@@ -3508,7 +3620,10 @@ async fn run_git(
     let outcome = run_child(Mode::Capture, "git", args, ctx, deadline, cancel)
         .await
         .map_err(|err| Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message: format!("git {} could not start: {err}", args.join(" ")),
         })?;
     match outcome.stop {
@@ -3516,15 +3631,15 @@ async fn run_git(
             stop: outcome.stop,
             message: "the job stopped during the git checkout".to_owned(),
         }),
-        Stop::Exited(code) if code != Some(0) => Err(Failure {
-            stop: Stop::Exited(code),
+        Stop::Exited { code, signal } if code != Some(0) => Err(Failure {
+            stop: Stop::Exited { code, signal },
             message: format!(
                 "git {} failed (exit {code:?}): {}",
                 args.join(" "),
                 tail(&outcome.stderr)
             ),
         }),
-        Stop::Exited(_) => Ok(outcome.stdout),
+        Stop::Exited { .. } => Ok(outcome.stdout),
     }
 }
 
@@ -3535,13 +3650,19 @@ fn reset_dir(dir: &Path) -> Result<(), Failure> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: format!("could not clear {:?}: {err}", dir.display()),
             });
         }
     }
     std::fs::create_dir_all(dir).map_err(|err| Failure {
-        stop: Stop::Exited(None),
+        stop: Stop::Exited {
+            code: None,
+            signal: None,
+        },
         message: format!("could not create {:?}: {err}", dir.display()),
     })
 }
@@ -3578,21 +3699,147 @@ fn sqlalchemy_dsn(url: &str) -> String {
     }
 }
 
-/// The `CARGO_BUILD_JOBS` value for this job, read from `CODING_RUNNER_CARGO_JOBS`.
+/// The memory budgeted for one cargo compile job: the worst measured single-`rustc` peak
+/// (`agent-api` codegen at ~6.1 GiB). Two jobs in a 10 GiB VM oversubscribe it and the kernel
+/// OOM-kills `rustc`.
+const CARGO_JOB_MEMORY_MIB: u64 = 6 * 1024;
+/// Most nextest test processes allowed at once. The compile tier's CPU limit is 4, but the kata
+/// guest reports 8 CPUs whatever the limit, so nextest's `num-cpus` default would run eight test
+/// binaries at once inside a 10 GiB VM.
+const MAX_NEXTEST_TEST_THREADS: u8 = 4;
+
+/// The `CARGO_BUILD_JOBS` value for this job: `CODING_RUNNER_CARGO_JOBS` (1..=8, else 1), capped
+/// to what the cgroup's memory limit can hold at one [`CARGO_JOB_MEMORY_MIB`] per compile job.
 fn cargo_jobs() -> String {
-    cargo_jobs_from(
+    let configured = configured_cargo_jobs(
         std::env::var(crate::sandbox::CARGO_JOBS_ENV)
             .ok()
             .as_deref(),
-    )
+    );
+    capped_cargo_jobs(configured, postgres::memory_limit_mib()).to_string()
+}
+
+/// The configured compile-job count, before the memory cap.
+fn configured_cargo_jobs(raw: Option<&str>) -> u8 {
+    raw.and_then(crate::sandbox::cargo_jobs_from_env)
+        .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
+}
+
+/// Cap compile parallelism so each job keeps [`CARGO_JOB_MEMORY_MIB`] of the VM's memory: a
+/// 10 GiB VM admits one job, 12 GiB two. An unreadable limit leaves the configured count alone.
+fn capped_cargo_jobs(configured: u8, memory_limit_mib: Option<u64>) -> u8 {
+    let Some(limit) = memory_limit_mib else {
+        return configured;
+    };
+    let fit = (limit / CARGO_JOB_MEMORY_MIB).max(1);
+    let capped = u64::from(configured).min(fit);
+    u8::try_from(capped).unwrap_or(configured).max(1)
 }
 
 /// The `CARGO_BUILD_JOBS` value for a raw `CODING_RUNNER_CARGO_JOBS` value: a valid count
 /// (1..=8), else one compile job at a time.
+#[cfg(test)]
 fn cargo_jobs_from(raw: Option<&str>) -> String {
-    raw.and_then(crate::sandbox::cargo_jobs_from_env)
-        .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
-        .to_string()
+    configured_cargo_jobs(raw).to_string()
+}
+
+/// Whether the cgroup's OOM-kill counter advanced between two snapshots. Both must be readable:
+/// a missing counter is a hole in the evidence, never a zero.
+fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if after > before)
+}
+
+/// Whether a failed step was killed by `SIGKILL` (the cgroup OOM killer), or is `cargo clippy`
+/// exiting 255.
+///
+/// `rust-clippy` maps a signal-killed inner `cargo check` to `-1 as u8` (255), so the signal
+/// itself never reaches this process. Both mean the compiler died — likely OOM — and the client
+/// maps the result to infrastructure (exit 3), never a verdict on the code. Any other signal
+/// (for example a SIGSEGV in the project's own test binary) stays a normal failed check.
+fn is_signal_or_clippy_255_failure(step: &Planned, outcome: Stop) -> bool {
+    const SIGKILL: i32 = 9;
+    match outcome {
+        Stop::Exited { code, signal } => {
+            signal == Some(SIGKILL) || (step.name == "cargo clippy" && code == Some(255))
+        }
+        Stop::TimedOut | Stop::Cancelled => false,
+    }
+}
+
+/// The repository's own nextest config (`<root>/.config/nextest.toml`), searched from the unit's
+/// plan directory up to the job's work directory.
+///
+/// The runner passes `--config-file` for the `JUnit` report, and that option *replaces* the file
+/// nextest would discover. Without the merge the repository's test groups and overrides would be
+/// silently dropped — conveyor's serial browser and Redis-loss groups among them.
+fn nextest_repo_config(plan_dir: &Path, work_dir: &Path) -> Option<String> {
+    let mut dir = plan_dir.to_path_buf();
+    loop {
+        let candidate = dir.join(".config").join("nextest.toml");
+        if candidate.is_file() {
+            return std::fs::read_to_string(candidate).ok();
+        }
+        if dir == work_dir {
+            return None;
+        }
+        match dir.parent() {
+            Some(parent) if parent.starts_with(work_dir) => dir = parent.to_path_buf(),
+            _ => return None,
+        }
+    }
+}
+
+/// The generated nextest config: the repository's own config when it parses, the `JUnit` report
+/// path, and a `test-threads` cap unless the repository already asked for fewer.
+fn nextest_config_body(
+    repo_config: Option<&str>,
+    junit_path: &Path,
+    max_test_threads: Option<u8>,
+) -> String {
+    let mut root = repo_config
+        .and_then(|text| toml::from_str::<toml::Value>(text).ok())
+        .and_then(|value| value.as_table().cloned())
+        .unwrap_or_default();
+    if let Some(default) = profile_default(&mut root) {
+        if let Some(junit) = child_table(default, "junit") {
+            junit.insert(
+                "path".to_owned(),
+                toml::Value::String(junit_path.display().to_string()),
+            );
+        }
+        if let Some(max) = max_test_threads {
+            let current = default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer);
+            let keep = current.is_some_and(|threads| (1..=i64::from(max)).contains(&threads));
+            if !keep {
+                default.insert(
+                    "test-threads".to_owned(),
+                    toml::Value::Integer(i64::from(max)),
+                );
+            }
+        }
+    }
+    toml::to_string(&toml::Value::Table(root)).unwrap_or_else(|_| {
+        format!(
+            "[profile.default.junit]\npath = {:?}\n",
+            junit_path.display().to_string()
+        )
+    })
+}
+
+/// The `profile.default` table of a nextest config, created when absent.
+fn profile_default(root: &mut toml::Table) -> Option<&mut toml::Table> {
+    let profile = child_table(root, "profile")?;
+    child_table(profile, "default")
+}
+
+/// One table-valued child of `parent`, created as an empty table when absent or not a table.
+fn child_table<'a>(parent: &'a mut toml::Table, key: &str) -> Option<&'a mut toml::Table> {
+    if !matches!(parent.get(key), Some(toml::Value::Table(_))) {
+        parent.insert(key.to_owned(), toml::Value::Table(toml::Table::new()));
+    }
+    parent.get_mut(key).and_then(toml::Value::as_table_mut)
 }
 
 /// Lower-cased markers of an sccache wrapper failure. A retry without `RUSTC_WRAPPER` bypasses
@@ -3605,6 +3852,8 @@ const SCCACHE_FAILURE_MARKERS: &[&str] = &[
     "failed to connect to sccache",
     "connection to sccache",
     "sccache: compile terminated",
+    "sccache: compiler killed",
+    "sccache: encountered",
 ];
 /// Lower-cased markers of a cargo cache/registry failure (scratch disk, registry download).
 /// Infrastructure either way: the compile never got to judge the code.
@@ -3730,10 +3979,15 @@ pub(crate) async fn run_child(
         // the worker may raise the count for repos whose crates fit two at a time — never for
         // every repo at once without measuring the memory.
         .env("CARGO_BUILD_JOBS", cargo_jobs())
-        // CI's rust job sets this; without it every dev-profile artifact carries DWARF, which is
-        // what makes a target directory multi-gigabyte. The gate exists to reproduce CI's
-        // verdict, so it builds the way CI builds.
+        // CI's rust job sets these; without them every dev/test-profile artifact carries DWARF,
+        // which is what makes a target directory multi-gigabyte. The gate exists to reproduce
+        // CI's verdict, so it builds the way CI builds. `TEST` is pinned separately because a
+        // tree may pin its own test profile and the test profile does not always inherit dev.
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_PROFILE_TEST_DEBUG", "0")
+        // Incremental artefacts are a large share of a fresh target dir and are never reused in
+        // a one-job Pod; CI disables them for the same reason.
+        .env("CARGO_INCREMENTAL", "0")
         // Bound rustc's backend (codegen) parallelism: the kata guest reports 8 CPUs whatever
         // the CPU limit, and `--jobs-backend` defaults to that count. On the conveyor tree
         // (347k lines in `crates/actions`) the 8-way codegen OOM-killed the guest at the 16 GiB
@@ -3790,7 +4044,7 @@ pub(crate) async fn run_child(
                 ))
             });
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -3849,7 +4103,7 @@ pub(crate) async fn run_child(
                 ))
             });
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -3912,7 +4166,7 @@ pub(crate) async fn run_child(
                 }
             };
             Ok(Outcome {
-                stop: Stop::Exited(output.status.code()),
+                stop: Stop::from_status(output.status),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 tail: String::new(),
@@ -3953,7 +4207,7 @@ pub(crate) async fn run_child(
                         match read? {
                             0 => {
                                 let status = child.wait().await?;
-                                break Stop::Exited(status.code());
+                                break Stop::from_status(status);
                             }
                             n => {
                                 let room = REPORT_CAPTURE_CAP.saturating_sub(out.len());
@@ -4014,7 +4268,7 @@ pub(crate) async fn run_child(
                 .take()
                 .map(|stderr| tokio::spawn(pump_bounded(stderr, err_buffer.clone())));
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -4110,6 +4364,7 @@ const ERROR_LINE_MARKERS: &[&str] = &[
     "fatal:",
     "failed:",
     "assertion failed",
+    "sccache:",
 ];
 /// A single line longer than this is not scanned for error markers past its head.
 const MAX_ERROR_SCAN_LINE_BYTES: usize = 2048;
@@ -4399,6 +4654,179 @@ mod tests {
     }
 
     #[test]
+    fn cargo_jobs_are_capped_by_the_cgroup_memory_limit() {
+        // 10 GiB (the compile tier) holds one 6 GiB compile job, whatever CODING_RUNNER_CARGO_JOBS
+        // says: two jobs were measured to OOM the kata VM.
+        assert_eq!(capped_cargo_jobs(2, Some(10_240)), 1);
+        assert_eq!(capped_cargo_jobs(8, Some(10_240)), 1);
+        assert_eq!(capped_cargo_jobs(1, Some(10_240)), 1);
+        // 12 GiB admits two; a tiny limit still admits one; an unreadable limit leaves the
+        // configured count unchanged rather than pretending to know the memory.
+        assert_eq!(capped_cargo_jobs(2, Some(12_288)), 2);
+        assert_eq!(capped_cargo_jobs(4, Some(24_576)), 4);
+        assert_eq!(capped_cargo_jobs(2, Some(512)), 1);
+        assert_eq!(capped_cargo_jobs(2, None), 2);
+    }
+
+    #[test]
+    fn a_new_oom_kill_during_a_step_is_detected_from_the_cgroup_counter() {
+        assert!(oom_killed_during(Some(0), Some(1)));
+        assert!(oom_killed_during(Some(2), Some(8)));
+        assert!(
+            !oom_killed_during(Some(1), Some(1)),
+            "an unchanged counter is not a kill"
+        );
+        assert!(
+            !oom_killed_during(None, Some(1)),
+            "a missing before snapshot is not evidence"
+        );
+        assert!(
+            !oom_killed_during(Some(1), None),
+            "a missing after snapshot is not evidence"
+        );
+    }
+
+    #[test]
+    fn a_signal_kill_or_clippy_255_is_a_killed_compiler() {
+        let planned = |name: &'static str| Planned {
+            name,
+            program: "cargo",
+            args: &[],
+            needs_database: false,
+            needs_redis: false,
+            capture_stdout: false,
+            fail_on_stdout: false,
+        };
+        let clippy = planned("cargo clippy");
+        let test = planned("cargo nextest");
+        let killed = Stop::Exited {
+            code: None,
+            signal: Some(9),
+        };
+        let clippy_255 = Stop::Exited {
+            code: Some(255),
+            signal: None,
+        };
+        assert!(is_signal_or_clippy_255_failure(&clippy, killed));
+        assert!(is_signal_or_clippy_255_failure(&test, killed));
+        assert!(is_signal_or_clippy_255_failure(&clippy, clippy_255));
+        assert!(
+            !is_signal_or_clippy_255_failure(&test, clippy_255),
+            "exit 255 is only clippy's signal-mapping convention"
+        );
+        assert!(!is_signal_or_clippy_255_failure(
+            &clippy,
+            Stop::Exited {
+                code: Some(101),
+                signal: None,
+            }
+        ));
+        let segfault = Stop::Exited {
+            code: None,
+            signal: Some(11),
+        };
+        assert!(
+            !is_signal_or_clippy_255_failure(&test, segfault),
+            "a SIGSEGV in the project's own test binary is a failed check, not a killed compiler"
+        );
+        assert!(
+            !is_signal_or_clippy_255_failure(&clippy, segfault),
+            "only SIGKILL (the OOM killer) is attributed to memory"
+        );
+        assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::TimedOut));
+        assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::Cancelled));
+    }
+
+    #[test]
+    fn nextest_config_keeps_the_repository_test_groups_and_bounds_threads() {
+        let repo = r"
+[test-groups.serial-browser]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(conveyor-media) & test(/browser/)'
+test-group = 'serial-browser'
+
+[profile.default]
+test-threads = 16
+";
+        let path = Path::new("/tmp/nextest.xml");
+        let body = nextest_config_body(Some(repo), path, Some(MAX_NEXTEST_TEST_THREADS));
+        let parsed: toml::Value = toml::from_str(&body).expect("valid TOML");
+        let default = parsed
+            .get("profile")
+            .and_then(|profile| profile.get("default"))
+            .expect("profile.default");
+        assert_eq!(
+            parsed
+                .get("test-groups")
+                .and_then(|groups| groups.get("serial-browser"))
+                .and_then(|group| group.get("max-threads"))
+                .and_then(toml::Value::as_integer),
+            Some(1),
+            "the repository's serial groups survive the generated config: {body}"
+        );
+        assert_eq!(
+            default
+                .get("overrides")
+                .and_then(toml::Value::as_array)
+                .and_then(|entries| entries.first())
+                .and_then(|entry| entry.get("test-group"))
+                .and_then(toml::Value::as_str),
+            Some("serial-browser"),
+            "the repository's overrides survive: {body}"
+        );
+        assert_eq!(
+            default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer),
+            Some(4),
+            "a higher repository test-threads value is capped: {body}"
+        );
+        assert_eq!(
+            default
+                .get("junit")
+                .and_then(|junit| junit.get("path"))
+                .and_then(toml::Value::as_str),
+            Some("/tmp/nextest.xml")
+        );
+
+        // A repository that already asked for fewer threads keeps its value.
+        let quiet =
+            nextest_config_body(Some("[profile.default]\ntest-threads = 1\n"), path, Some(4));
+        let parsed: toml::Value = toml::from_str(&quiet).expect("valid TOML");
+        assert_eq!(
+            parsed
+                .get("profile")
+                .and_then(|profile| profile.get("default"))
+                .and_then(|default| default.get("test-threads"))
+                .and_then(toml::Value::as_integer),
+            Some(1)
+        );
+
+        // No repository config: the base config is still valid and carries the cap and JUnit path.
+        let bare = nextest_config_body(None, path, Some(4));
+        let parsed: toml::Value = toml::from_str(&bare).expect("valid TOML");
+        let default = parsed
+            .get("profile")
+            .and_then(|profile| profile.get("default"))
+            .expect("profile.default");
+        assert_eq!(
+            default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer),
+            Some(4)
+        );
+        assert_eq!(
+            default
+                .get("junit")
+                .and_then(|junit| junit.get("path"))
+                .and_then(toml::Value::as_str),
+            Some("/tmp/nextest.xml")
+        );
+    }
+
+    #[test]
     fn a_job_with_zero_checks_and_zero_executed_tests_is_never_a_pass() {
         let empty = finish(RunnerResult::new(Status::Succeeded, ""));
         assert_eq!(empty.status, Status::Unsupported, "{empty:?}");
@@ -4423,6 +4851,8 @@ mod tests {
             "sccache: error: Server sent an error: connection refused\n",
             "sccache: error: failed to connect to the sccache server\n",
             "sccache: Compile terminated by signal 9\n",
+            "sccache: Compiler killed by signal 9\n",
+            "sccache: encountered an I/O error\n",
             "error: failed to download from `https://index.crates.io/...`\n",
             "error: failed to update the registry\n",
             "error: No space left on device (os error 28)\n",
@@ -4435,6 +4865,18 @@ mod tests {
         assert!(
             is_sccache_failure("sccache: error: Server sent an error\n"),
             "the sccache wrapper failure is retryable without the wrapper"
+        );
+        assert!(
+            is_sccache_failure("sccache: Compiler killed by signal 9\n"),
+            "a killed compiler through sccache is a wrapper failure"
+        );
+        assert!(
+            is_sccache_failure("sccache: encountered an I/O error\n"),
+            "an sccache encountered line is a wrapper failure"
+        );
+        assert!(
+            is_error_line("sccache: Compile terminated by signal 9"),
+            "an sccache line starts first-error capture before the compiler's own error"
         );
         assert!(
             !is_sccache_failure("error: failed to download from `https://index.crates.io/`\n"),
@@ -4640,6 +5082,7 @@ mod tests {
             name: name.to_owned(),
             status,
             exit_code: None,
+            signal: None,
             duration_ms: 0,
             output_tail: None,
             findings: None,

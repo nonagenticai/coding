@@ -241,6 +241,91 @@ pub fn workspace_tree_sha(tree: &Tree) -> Result<String, AppError> {
     Ok(git_tree_entries(tree)?.0)
 }
 
+/// The canonical git tree SHA-1 of a flat metadata listing `(path, git mode, blob SHA-1)`.
+///
+/// Use this when file contents are not loaded: it builds the same nested tree objects as
+/// [`workspace_tree_sha`], taking each entry's git blob SHA-1 as given.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when a blob SHA is not 40 hex characters, or `workspace_invalid` when
+/// the tree repeats a path component.
+pub fn tree_sha_from_entries(entries: &[GitTreeFile]) -> Result<String, AppError> {
+    let mut root: BTreeMap<String, MetaNode> = BTreeMap::new();
+    for (path, mode, sha) in entries {
+        let parts: Vec<&str> = path.split('/').collect();
+        insert_meta_node(&mut root, &parts, mode, sha)?;
+    }
+    emit_meta_tree(&root)
+}
+
+enum MetaNode {
+    File(&'static str, String),
+    Dir(BTreeMap<String, MetaNode>),
+}
+
+fn insert_meta_node(
+    map: &mut BTreeMap<String, MetaNode>,
+    parts: &[&str],
+    mode: &'static str,
+    sha: &str,
+) -> Result<(), AppError> {
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "workspace path has no tree component".to_owned(),
+        ));
+    };
+    if rest.is_empty() {
+        if map.contains_key(*first) {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_invalid",
+                format!("workspace tree repeats path component {first:?}"),
+            ));
+        }
+        map.insert((*first).to_owned(), MetaNode::File(mode, sha.to_owned()));
+        return Ok(());
+    }
+    let node = map
+        .entry((*first).to_owned())
+        .or_insert_with(|| MetaNode::Dir(BTreeMap::new()));
+    match node {
+        MetaNode::Dir(children) => insert_meta_node(children, rest, mode, sha),
+        MetaNode::File(..) => Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("workspace tree has a file and a directory at {first:?}"),
+        )),
+    }
+}
+
+fn emit_meta_tree(node: &BTreeMap<String, MetaNode>) -> Result<String, AppError> {
+    let mut entries: Vec<(String, &str, String, String)> = Vec::with_capacity(node.len());
+    for (name, value) in node {
+        match value {
+            MetaNode::Dir(children) => {
+                let sha = emit_meta_tree(children)?;
+                entries.push((format!("{name}/"), "40000", name.clone(), sha));
+            }
+            MetaNode::File(mode, sha) => {
+                entries.push((name.clone(), *mode, name.clone(), sha.clone()));
+            }
+        }
+    }
+    entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    let mut body: Vec<u8> = Vec::new();
+    for (_, mode, name, sha) in entries {
+        body.extend_from_slice(mode.as_bytes());
+        body.push(b' ');
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&decode_sha(&sha)?);
+    }
+    Ok(object_sha_hex("tree", &body))
+}
+
 /// Build the bounded bare mirror from real fetched git objects.
 ///
 /// # Errors
@@ -796,6 +881,47 @@ mod tests {
         assert_eq!(
             hex(&blob_sha(b"hello\n")),
             "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    #[test]
+    fn tree_sha_from_entries_matches_the_byte_tree() {
+        let mut tree = Tree::new();
+        tree.insert(
+            "README.md".to_owned(),
+            TreeFile::regular(b"# demo\n".to_vec(), false),
+        );
+        tree.insert(
+            "bin/run".to_owned(),
+            TreeFile::regular(b"#!/bin/sh\n".to_vec(), true),
+        );
+        tree.insert("link".to_owned(), TreeFile::link("README.md"));
+        tree.insert(
+            "src/main.py".to_owned(),
+            TreeFile::regular(b"print(1)\n".to_vec(), false),
+        );
+        let (expected, _) = git_tree_entries(&tree).expect("byte tree entries");
+        let entries: Vec<GitTreeFile> = tree
+            .iter()
+            .map(|(path, file)| {
+                let mode = if file.symlink {
+                    "120000"
+                } else if file.executable {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                (path.clone(), mode, hex(&blob_sha(&file.data)))
+            })
+            .collect();
+        assert_eq!(
+            tree_sha_from_entries(&entries).expect("metadata tree sha"),
+            expected
+        );
+        assert_eq!(expected, workspace_tree_sha(&tree).expect("tree sha"));
+        assert_eq!(
+            tree_sha_from_entries(&[]).expect("empty tree"),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
         );
     }
 

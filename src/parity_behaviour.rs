@@ -757,6 +757,7 @@ pub async fn execute(
             CheckStatus::Failed
         },
         exit_code: Some(i32::from(!equal)),
+        signal: None,
         duration_ms: 0,
         output_tail: (!equal).then_some(summary_lines),
         findings: None,
@@ -842,6 +843,7 @@ fn finish_setup(
         name: "behaviour replay".to_owned(),
         status: CheckStatus::Failed,
         exit_code: Some(1),
+        signal: None,
         duration_ms: 0,
         output_tail: Some(report.errors.join("\n")),
         findings: None,
@@ -1117,8 +1119,11 @@ async fn run_side(
                     "the job was cancelled during the behaviour migration".to_owned(),
                 ));
             }
-            Stop::Exited(Some(0)) => {}
-            Stop::Exited(code) => {
+            Stop::Exited {
+                code: Some(0),
+                signal: None,
+            } => {}
+            Stop::Exited { code, .. } => {
                 return Err(SideRunError::Setup(format!(
                     "migration failed (exit {code:?}): {}",
                     tail(&outcome.stderr, 1024)
@@ -1446,7 +1451,7 @@ async fn run_cli_cases(
                     "the job was cancelled during a behaviour case".to_owned(),
                 ));
             }
-            Stop::Exited(code) => {
+            Stop::Exited { code, .. } => {
                 if record_side {
                     let Some(recording_path) = effective_recording_path(case, true) else {
                         outcomes.push(error_outcome("no recording path for record mode"));

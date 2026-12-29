@@ -475,6 +475,7 @@ pub async fn execute(
         name: "schema snapshots".to_owned(),
         status: CheckStatus::Passed,
         exit_code: Some(0),
+        signal: None,
         duration_ms: elapsed,
         output_tail: None,
         findings: None,
@@ -489,6 +490,7 @@ pub async fn execute(
             CheckStatus::Failed
         },
         exit_code: Some(i32::from(!comparison.equal)),
+        signal: None,
         duration_ms: elapsed,
         output_tail: (!comparison.equal).then(|| comparison.summary_lines()),
         findings: None,
@@ -533,6 +535,7 @@ fn finish_uncomputed(
         name: "schema diff".to_owned(),
         status: CheckStatus::Failed,
         exit_code: Some(1),
+        signal: None,
         duration_ms: 0,
         output_tail: Some(errors.join("\n")),
         findings: None,
@@ -764,8 +767,11 @@ async fn run_migration(
             Status::Cancelled,
             "the job was cancelled during parity_schema".to_owned(),
         )),
-        Stop::Exited(Some(0)) => Ok(()),
-        Stop::Exited(code) => Err(SideSnapshot::Unavailable(format!(
+        Stop::Exited {
+            code: Some(0),
+            signal: None,
+        } => Ok(()),
+        Stop::Exited { code, .. } => Err(SideSnapshot::Unavailable(format!(
             "source {:?}: the migration step failed (exit {code:?}): {}",
             side.name,
             tail(&outcome.stderr, 1024)
