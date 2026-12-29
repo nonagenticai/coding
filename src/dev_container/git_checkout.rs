@@ -254,7 +254,7 @@ pub fn tree_sha_from_entries(entries: &[GitTreeFile]) -> Result<String, AppError
     let mut root: BTreeMap<String, MetaNode> = BTreeMap::new();
     for (path, mode, sha) in entries {
         let parts: Vec<&str> = path.split('/').collect();
-        insert_meta_node(&mut root, &parts, *mode, sha)?;
+        insert_meta_node(&mut root, &parts, mode, sha)?;
     }
     emit_meta_tree(&root)
 }

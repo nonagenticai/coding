@@ -96,7 +96,7 @@ fn compute_tree_delta<'a>(
         if !unchanged {
             delta.push(TreeDelta::Write {
                 path,
-                mode: *mode,
+                mode,
                 blob_sha: blob_sha.as_str(),
             });
         }
@@ -133,7 +133,7 @@ fn base_entries_from_files(files: &[GitTreeFile]) -> BTreeMap<String, BaseTreeEn
 }
 
 /// Ancestor directory paths of `path`, excluding `path` itself.
-fn path_ancestors<'a>(path: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(index, _)| &path[..index])
 }
 
@@ -1363,7 +1363,7 @@ mod tests {
             file("bin/run", "100755", "bbb"),
         ];
         let delta = compute_tree_delta(&files, &base);
-        assert!(delta.is_empty());
+        assert_eq!(delta.len(), 0);
         assert!(!delta_has_dir_conflict(&delta));
     }
 

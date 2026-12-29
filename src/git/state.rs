@@ -1424,7 +1424,7 @@ async fn backfill_git_blob_shas(
             .execute(pool)
             .await?;
         }
-    };
+    }
     Ok(())
 }
 
