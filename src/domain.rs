@@ -2727,6 +2727,8 @@ fn validate_github(spec: &GithubSpec) -> Result<(), InputError> {
 /// Where a `github_op` delivery writes. Bounds are enforced before a row exists, because the
 /// worker performs this with the App's write token: a caller must not be able to choose an
 /// arbitrary host, ref or unbounded text.
+// reason: OutputSpec mirrors the flat github_op output flags; `allow_moved_base` is the fourth independent opt-in
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutputSpec {
@@ -2773,7 +2775,7 @@ pub struct OutputSpec {
     pub mark_ready: bool,
     /// Deliver even when the repo's base branch moved past the workspace base, provided the
     /// delivered paths do not intersect the paths changed upstream since the workspace base;
-    /// default false (refuse workspace_base_stale).
+    /// default false (refuse `workspace_base_stale`).
     #[serde(default)]
     pub allow_moved_base: bool,
 }
