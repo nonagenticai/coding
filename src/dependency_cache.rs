@@ -58,7 +58,7 @@ const MAX_URL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// The lifetime of the URLs the sweep signs for itself.
 const SWEEP_URL_SECONDS: u64 = 300;
 /// How often the sweep runs.
-pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub const SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 /// A bucket listing is at most 1000 keys a page; this bounds a sweep against an endless one.
 const MAX_LIST_PAGES: usize = 100;
 /// Room the offer needs inside the Pod's bounded spec.

@@ -2265,6 +2265,7 @@ pub async fn run_with_sandbox(
     run_inner(pool, worker_id, shutdown, settings, executor, Some(sandbox)).await
 }
 
+#[allow(clippy::too_many_lines)] // reason: one linear start, claim-loop and stop sequence.
 async fn run_inner(
     pool: PgPool,
     worker_id: impl Into<String>,

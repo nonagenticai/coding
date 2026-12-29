@@ -19,7 +19,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
-use crate::runner::dependency_cache::{DependencyCache, Layout, Opened, looks_damaged};
+use crate::runner::dependency_cache::{DependencyCache, Interrupted, Layout, looks_damaged};
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
 use crate::runner::postgres;
@@ -1235,8 +1235,8 @@ pub async fn run_in_with(
                 cargo_home: PathBuf::from(cargo_home),
             };
             match DependencyCache::open(offer, &plan_dir, layout, deadline, cancel).await {
-                Opened::Ready(cache) => dependency_cache = cache,
-                Opened::Cancelled => {
+                Ok(cache) => dependency_cache = cache,
+                Err(Interrupted) => {
                     result.status = Status::Cancelled;
                     "the job was cancelled while restoring its dependencies"
                         .clone_into(&mut result.summary);

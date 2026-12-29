@@ -568,13 +568,9 @@ pub(crate) struct DependencyCache {
     restored: Option<Restored>,
 }
 
-/// How the attempt to restore ended.
-pub(crate) enum Opened {
-    /// The job goes on, with or without restored files.
-    Ready(Option<DependencyCache>),
-    /// SIGTERM arrived meanwhile.
-    Cancelled,
-}
+/// SIGTERM arrived during the restore; the job is over.
+#[derive(Debug)]
+pub(crate) struct Interrupted;
 
 /// Why bounded work gave no answer.
 enum Halt {
@@ -590,10 +586,10 @@ impl DependencyCache {
         layout: Layout,
         deadline: TokioInstant,
         cancel: &mut Cancellation,
-    ) -> Opened {
+    ) -> Result<Option<Self>, Interrupted> {
         let Some(identity) = identity(plan_dir, &layout).await else {
             println!("== dependency cache: off (the toolchain did not answer)");
-            return Opened::Ready(None);
+            return Ok(None);
         };
         let mut cache = Self {
             offer: offer.clone(),
@@ -620,9 +616,9 @@ impl DependencyCache {
             Err(Halt::Failed(reason)) => {
                 println!("== dependency cache: not restored ({reason}) ms={millis}");
             }
-            Err(Halt::Cancelled) => return Opened::Cancelled,
+            Err(Halt::Cancelled) => return Err(Interrupted),
         }
-        Opened::Ready(Some(cache))
+        Ok(Some(cache))
     }
 
     /// Whether this job builds on restored files.
@@ -641,9 +637,7 @@ impl DependencyCache {
     }
 
     fn keep(&self) -> BTreeSet<String> {
-        std::fs::read_to_string(&self.lock)
-            .map(|lock| registry_packages(&lock))
-            .unwrap_or_default()
+        std::fs::read_to_string(&self.lock).map_or_default(|lock| registry_packages(&lock))
     }
 
     fn archive_path(&self) -> PathBuf {
@@ -1014,10 +1008,10 @@ mod tests {
             let source = self.root.join("src");
             let opened =
                 DependencyCache::open(&self.offer, &source, layout, deadline, &mut self.cancel);
-            match opened.await {
-                Opened::Ready(Some(cache)) => cache,
-                _ => panic!("the cache must open"),
-            }
+            opened
+                .await
+                .expect("not interrupted")
+                .expect("the toolchain answers")
         }
 
         async fn save(&mut self, cache: DependencyCache) {
