@@ -1575,6 +1575,16 @@ mod read_executor {
             p if p == format!("/repos/{REPO}/contents/forbidden.txt") => {
                 StatusCode::FORBIDDEN.into_response()
             }
+            p if p == format!("/repos/{REPO}/contents/throttled.txt") => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message": "You have exceeded a secondary rate limit."})),
+            )
+                .into_response(),
+            p if p == format!("/repos/{REPO}/commits/unknown") => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message": "No commit found for SHA: unknown"})),
+            )
+                .into_response(),
             _ => (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response(),
         }
     }
@@ -1831,5 +1841,27 @@ mod read_executor {
         .await
         .expect_err("a 403 is a typed refusal");
         assert_eq!(error.code, "github_permission_denied", "{}", error.message);
+        assert!(!error.retryable, "{}", error.message);
+
+        // A 403 that is a rate limit says nothing about access: retry later.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "throttled.txt"}),
+        )
+        .await
+        .expect_err("a rate limit fails the read");
+        assert_eq!(error.code, "github_api_error", "{}", error.message);
+        assert!(error.retryable, "{}", error.message);
+
+        // GitHub answers 422, not 404, for a ref it does not know.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoTree,
+            &json!({"repo": REPO, "ref": "unknown"}),
+        )
+        .await
+        .expect_err("an unknown ref is a typed refusal");
+        assert_eq!(error.code, "read_not_found", "{}", error.message);
     }
 }

@@ -183,31 +183,16 @@ pub async fn fetch_history(
     )
     .await
     .map_err(|_| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "could not fetch base history for {repo}: no response within {}s",
-                GITHUB_REQUEST_TIMEOUT.as_secs()
-            ),
-        )
+        git_unavailable(format!(
+            "could not fetch base history for {repo}: no response within {}s",
+            GITHUB_REQUEST_TIMEOUT.as_secs()
+        ))
     })?
-    .map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("could not fetch base history for {repo}: {err}"),
-        )
-    })?;
+    .map_err(|err| git_unavailable(format!("could not fetch base history for {repo}: {err}")))?;
     if !response.status().is_success() {
-        return Err(git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub answered {} for the history pack of {repo}",
-                response.status()
-            ),
-        ));
+        return Err(Refusal::read(response)
+            .await
+            .into_error(&format!("the history pack of {repo}")));
     }
     let mut raw: Vec<u8> = Vec::new();
     let mut response = response;
@@ -687,6 +672,126 @@ fn git_error(code: &'static str, status: StatusCode, message: impl Into<String>)
     AppError::coded(status, code, message)
 }
 
+/// A transport failure or an unusable answer from GitHub: nothing is known about the repository
+/// or ref, so the caller may repeat the request.
+fn git_unavailable(message: impl Into<String>) -> AppError {
+    AppError::coded_retryable(
+        StatusCode::BAD_GATEWAY,
+        "workspace_git_unavailable",
+        message,
+    )
+}
+
+/// Most of an error body read to classify a refusal. The body itself never reaches a caller.
+const MAX_REFUSAL_BODY_BYTES: usize = 16 * 1024;
+/// How long reading that body may take; past it the refusal is classified by status and headers.
+const REFUSAL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A non-success answer from GitHub, reduced to what decides its meaning.
+struct Refusal {
+    status: HttpStatus,
+    /// `Retry-After` in seconds, when GitHub sent one.
+    retry_after: Option<u64>,
+    /// GitHub is throttling: a 429, or a 403 its headers or message name as a rate limit.
+    rate_limited: bool,
+    body: Value,
+}
+
+impl Refusal {
+    async fn read(mut response: reqwest::Response) -> Self {
+        let status = response.status();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.trim().to_owned())
+        };
+        let retry_after = header("retry-after");
+        let exhausted = header("x-ratelimit-remaining").as_deref() == Some("0");
+        let mut raw: Vec<u8> = Vec::new();
+        // A body that cannot be read leaves the status and headers to decide.
+        let _ = tokio::time::timeout(REFUSAL_BODY_TIMEOUT, async {
+            while raw.len() < MAX_REFUSAL_BODY_BYTES {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                let take = chunk.len().min(MAX_REFUSAL_BODY_BYTES - raw.len());
+                raw.extend_from_slice(&chunk[..take]);
+            }
+        })
+        .await;
+        let body = serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+        let rate_limited = status == HttpStatus::TOO_MANY_REQUESTS
+            || (status == HttpStatus::FORBIDDEN
+                && (exhausted
+                    || retry_after.is_some()
+                    || crate::github_gateway::indicates_rate_limit(&body)));
+        Self {
+            status,
+            retry_after: retry_after.and_then(|value| value.parse().ok()),
+            rate_limited,
+            body,
+        }
+    }
+
+    /// Whether a commit lookup's answer says the repository or ref does not exist. GitHub answers
+    /// 404 for an unknown repository and 422 `No commit found for SHA: <ref>` for an unknown ref;
+    /// it also uses 422 for a request it refused as spam, which says nothing about the ref.
+    fn names_a_missing_ref(&self) -> bool {
+        self.status == HttpStatus::NOT_FOUND
+            || (self.status == HttpStatus::UNPROCESSABLE_ENTITY && no_commit_found(&self.body))
+    }
+
+    /// The typed error for this refusal. `what` names the thing asked for; GitHub's own text is
+    /// never quoted.
+    fn into_error(self, what: &str) -> AppError {
+        let status = self.status;
+        let error = if self.rate_limited {
+            // The same split as the GitHub gateway: a 429 stays a 429, a throttling 403 is a 503.
+            let answer = if status == HttpStatus::TOO_MANY_REQUESTS {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            AppError::coded_retryable(
+                answer,
+                "workspace_git_unavailable",
+                format!("GitHub rate limited the request for {what} (GitHub answered {status})"),
+            )
+        } else if status.is_server_error() {
+            git_unavailable(format!("GitHub answered {status} for {what}"))
+        } else if matches!(status, HttpStatus::UNAUTHORIZED | HttpStatus::FORBIDDEN) {
+            return git_error(
+                "github_permission_denied",
+                StatusCode::FORBIDDEN,
+                format!(
+                    "GitHub refused access to {what} (GitHub answered {status}); the GitHub App \
+                     installation needs Contents: read on the repository"
+                ),
+            );
+        } else {
+            return git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("GitHub answered {status} for {what}"),
+            );
+        };
+        match self.retry_after {
+            Some(seconds) => error.with_retry_after(seconds),
+            None => error,
+        }
+    }
+}
+
+/// Whether a GitHub 422 body is its "unknown ref" answer to a commit lookup.
+pub(crate) fn no_commit_found(body: &Value) -> bool {
+    body["message"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("No commit found"))
+}
+
 /// Build the GitHub client for a request whose response body is streamed (the repository
 /// tarball, the history pack). It keeps only the connect timeout: a total request timeout would
 /// cover the body and abort a download that is merely paced by a slow consumer.
@@ -695,13 +800,7 @@ fn streaming_client() -> Result<reqwest::Client, AppError> {
         .connect_timeout(Duration::from_secs(10))
         .redirect(redirect::Policy::none())
         .build()
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not build the GitHub client: {err}"),
-            )
-        })
+        .map_err(|err| git_unavailable(format!("could not build the GitHub client: {err}")))
 }
 
 /// Await a GitHub request under the total API deadline (headers or a small JSON body), mapping
@@ -713,14 +812,10 @@ async fn api_deadline<T>(
     tokio::time::timeout(GITHUB_REQUEST_TIMEOUT, future)
         .await
         .map_err(|_| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "{what} did not complete within {}s",
-                    GITHUB_REQUEST_TIMEOUT.as_secs()
-                ),
-            )
+            git_unavailable(format!(
+                "{what} did not complete within {}s",
+                GITHUB_REQUEST_TIMEOUT.as_secs()
+            ))
         })?
 }
 
@@ -739,19 +834,12 @@ where
     tokio::time::timeout(idle_timeout, future)
         .await
         .map_err(|_| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("{what} stalled: no data for {}s", idle_timeout.as_secs()),
-            )
+            git_unavailable(format!(
+                "{what} stalled: no data for {}s",
+                idle_timeout.as_secs()
+            ))
         })?
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("{what} failed: {err}"),
-            )
-        })
+        .map_err(|err| git_unavailable(format!("{what} failed: {err}")))
 }
 
 /// Fetch a repository at a ref and return its commit, tree and skipped-entry report.
@@ -759,8 +847,10 @@ where
 /// # Errors
 ///
 /// `source_repo_not_allowed` (400), `workspace_git_not_configured` (503),
-/// `workspace_git_not_found` (404), `workspace_git_unavailable` (502), and
-/// `workspace_invalid`/`workspace_too_large` for a tree that breaks a rule.
+/// `workspace_git_not_found` (404, only when GitHub says the repository or ref does not exist),
+/// `github_permission_denied` (403), `workspace_git_unavailable` (502, or 429/503 when GitHub rate
+/// limits; retryable for a rate limit, a 5xx or a transport failure, with GitHub's `Retry-After`
+/// passed on), and `workspace_invalid`/`workspace_too_large` for a tree that breaks a rule.
 pub async fn fetch_tree(
     github_app: Option<&GitHubApp>,
     allowlist: &[String],
@@ -1032,13 +1122,7 @@ pub async fn fetch_tree_with_paths(
         .timeout(Duration::from_secs(120))
         .redirect(redirect::Policy::none())
         .build()
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not build the GitHub client: {err}"),
-            )
-        })?;
+        .map_err(|err| git_unavailable(format!("could not build the GitHub client: {err}")))?;
     let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
     let url = format!("{api}/repos/{repo}/git/trees/{commit}?recursive=1");
     let response = client
@@ -1049,28 +1133,19 @@ pub async fn fetch_tree_with_paths(
         .send()
         .await
         .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not list the tree for {repo}@{commit}: {err}"),
-            )
+            git_unavailable(format!(
+                "could not list the tree for {repo}@{commit}: {err}"
+            ))
         })?;
     if !response.status().is_success() {
-        return Err(git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub answered {} for the tree of {repo}@{commit}",
-                response.status()
-            ),
-        ));
+        return Err(Refusal::read(response)
+            .await
+            .into_error(&format!("the tree of {repo}@{commit}")));
     }
     let body: Value = response.json().await.map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub returned an unreadable tree for {repo}@{commit}: {err}"),
-        )
+        git_unavailable(format!(
+            "GitHub returned an unreadable tree for {repo}@{commit}: {err}"
+        ))
     })?;
     let mut truncated = body["truncated"].as_bool().unwrap_or(false);
     let mut entries: Vec<ListedBlob> = Vec::new();
@@ -1203,29 +1278,16 @@ async fn fetch_blob(
         .header("User-Agent", "coding")
         .send()
         .await
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not read blob {sha} of {repo}: {err}"),
-            )
-        })?;
+        .map_err(|err| git_unavailable(format!("could not read blob {sha} of {repo}: {err}")))?;
     if !response.status().is_success() {
-        return Err(git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub answered {} for blob {sha} of {repo}",
-                response.status()
-            ),
-        ));
+        return Err(Refusal::read(response)
+            .await
+            .into_error(&format!("blob {sha} of {repo}")));
     }
     let body: Value = response.json().await.map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub returned an unreadable blob {sha} of {repo}: {err}"),
-        )
+        git_unavailable(format!(
+            "GitHub returned an unreadable blob {sha} of {repo}: {err}"
+        ))
     })?;
     let encoded = body["content"].as_str().ok_or_else(|| {
         git_error(
@@ -1277,29 +1339,25 @@ async fn resolve_commit(
         .header("User-Agent", "coding")
         .send()
         .await
-        .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not resolve {repo}@{git_ref}: {err}"),
-            )
-        })?;
+        .map_err(|err| git_unavailable(format!("could not resolve {repo}@{git_ref}: {err}")))?;
     if !response.status().is_success() {
-        return Err(git_error(
-            "workspace_git_not_found",
-            StatusCode::NOT_FOUND,
-            format!(
-                "repository or ref not found: {repo}@{git_ref} (GitHub answered {})",
-                response.status()
-            ),
-        ));
+        let refusal = Refusal::read(response).await;
+        if refusal.names_a_missing_ref() {
+            return Err(git_error(
+                "workspace_git_not_found",
+                StatusCode::NOT_FOUND,
+                format!(
+                    "repository or ref not found: {repo}@{git_ref} (GitHub answered {})",
+                    refusal.status
+                ),
+            ));
+        }
+        return Err(refusal.into_error(&format!("the commit of {repo}@{git_ref}")));
     }
     let body: Value = response.json().await.map_err(|err| {
-        git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub returned an unreadable commit document: {err}"),
-        )
+        git_unavailable(format!(
+            "GitHub returned an unreadable commit document: {err}"
+        ))
     })?;
     body["sha"]
         .as_str()
@@ -1352,11 +1410,9 @@ async fn open_tarball(
         .send()
         .await
         .map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not download the tarball for {repo}@{commit}: {err}"),
-            )
+            git_unavailable(format!(
+                "could not download the tarball for {repo}@{commit}: {err}"
+            ))
         })?;
     let response = if response.status() == HttpStatus::FOUND
         || response.status() == HttpStatus::MOVED_PERMANENTLY
@@ -1379,7 +1435,10 @@ async fn open_tarball(
             return Err(git_error(
                 "workspace_git_unavailable",
                 StatusCode::BAD_GATEWAY,
-                format!("GitHub redirected the tarball to an unexpected host: {location}"),
+                format!(
+                    "GitHub redirected the tarball to an unexpected host: {}",
+                    host_of(&location)
+                ),
             ));
         }
         let request = client
@@ -1387,24 +1446,19 @@ async fn open_tarball(
             .header("User-Agent", "coding")
             .bearer_auth(token);
         request.send().await.map_err(|err| {
-            git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("could not follow the tarball redirect for {repo}: {err}"),
-            )
+            git_unavailable(format!(
+                "could not follow the tarball redirect for {repo}: {}",
+                // The redirect target carries a signed query; keep it out of the message.
+                err.without_url()
+            ))
         })?
     } else {
         response
     };
     if !response.status().is_success() {
-        return Err(git_error(
-            "workspace_git_unavailable",
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub answered {} for the tarball of {repo}@{commit}",
-                response.status()
-            ),
-        ));
+        return Err(Refusal::read(response)
+            .await
+            .into_error(&format!("the tarball of {repo}@{commit}")));
     }
     Ok(response)
 }

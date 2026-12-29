@@ -518,14 +518,24 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
 struct GitStub {
     base: Arc<Mutex<String>>,
     tarball: Arc<Mutex<Vec<u8>>>,
+    /// While set, the commit lookup is rate limited with this `Retry-After`.
+    throttled: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn serve_git_stub(stub: GitStub) -> String {
     async fn token() -> Json<Value> {
         Json(json!({"token": "installation-token"}))
     }
-    async fn commit() -> Json<Value> {
-        Json(json!({"sha": "0123456789abcdef0123456789abcdef01234567"}))
+    async fn commit(State(stub): State<GitStub>) -> Response {
+        if let Some(seconds) = *stub.throttled.lock().unwrap() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", seconds)],
+                Json(json!({"message": "API rate limit exceeded"})),
+            )
+                .into_response();
+        }
+        Json(json!({"sha": "0123456789abcdef0123456789abcdef01234567"})).into_response()
     }
     async fn tarball(State(stub): State<GitStub>) -> Response {
         let base = stub.base.lock().unwrap().clone();
@@ -645,6 +655,50 @@ async fn git_import_snapshots_an_allowlisted_repository() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_json(resp).await["files"][0]["text"], "fn main() {}\n");
+
+    db.finish().await;
+}
+
+/// A rate limited GitHub is not a missing branch: the create answers retryable with GitHub's
+/// `Retry-After`, and the same create succeeds once GitHub answers again.
+#[tokio::test]
+async fn git_import_under_a_github_rate_limit_is_retryable_not_not_found() {
+    let db = TestDb::new().await;
+    let stub = GitStub::default();
+    *stub.tarball.lock().unwrap() = tarball_fixture();
+    *stub.throttled.lock().unwrap() = Some("42");
+    let api = serve_git_stub(stub.clone()).await;
+    let mut state = state_for(&db.pool);
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["fixture/repo"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    state.github_app = Some(Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    })));
+    let create = json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}});
+
+    let resp = post_json(&state, TENANT, "/api/workspaces", create.clone()).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()["retry-after"], "42");
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "workspace_git_unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    assert_eq!(body["error"]["details"]["retry_after_seconds"], 42);
+
+    *stub.throttled.lock().unwrap() = None;
+    let resp = post_json(&state, TENANT, "/api/workspaces", create).await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     db.finish().await;
 }
