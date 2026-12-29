@@ -2625,8 +2625,8 @@ async fn execute_claim(
             // budget instead of ending the job: a dead kata shim or a vanished Pod says nothing
             // about the code. A timeout keeps its terminal `timed_out` status, and a dev-env
             // build keeps its own retry policy (the build row's cap and cooldown), so neither is
-            // requeued here. A source that could not be fetched is retried once: a new Pod gets a
-            // new address and token, and if that fails too, another one will not help.
+            // requeued here. A source that could not be fetched is retried once: the worker publishes
+            // it again for a new Pod, and if that fails too, another try will not help.
             let requeued = may_requeue(&error, claim.kind)
                 && !(error.code == SOURCE_UNAVAILABLE
                     && store::was_retried_for(pool, &claim.id, SOURCE_UNAVAILABLE).await?)

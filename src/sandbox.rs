@@ -1371,9 +1371,10 @@ impl Sandbox {
     ///
     /// `SandboxError::SourcesNotEnabled` or `SandboxError::ProfileNotEnabled` when the spec
     /// asks for a capability this worker was not configured with, the manifest and spec-size
-    /// errors [`Self::pod_manifest`] raises, `SandboxError::ForeignPod` or `SandboxError::ForeignPodName` when a `409` names a Pod
-    /// that is not this job's, and `SandboxError::Transport` or `SandboxError::Api` when the
-    /// create request fails.
+    /// errors [`Self::pod_manifest`] raises, `SandboxError::ForeignPod` or
+    /// `SandboxError::ForeignPodName` when a `409` names a Pod that is not this job's, and
+    /// `SandboxError::Transport` or `SandboxError::Api` when the create request fails or an
+    /// earlier Pod of this job does not disappear.
     #[allow(clippy::too_many_lines)] // reason: one linear pre-Pod gate over every capability flag.
     pub async fn create_run(
         &self,
