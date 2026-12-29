@@ -2771,6 +2771,11 @@ pub struct OutputSpec {
     /// After creating or updating the PR, mark a draft PR ready for review.
     #[serde(default, skip_serializing_if = "is_false")]
     pub mark_ready: bool,
+    /// Deliver even when the repo's base branch moved past the workspace base, provided the
+    /// delivered paths do not intersect the paths changed upstream since the workspace base;
+    /// default false (refuse workspace_base_stale).
+    #[serde(default)]
+    pub allow_moved_base: bool,
 }
 
 fn default_base() -> String {

@@ -130,6 +130,8 @@ struct StubInner {
     blob_bodies: Vec<Value>,
     /// The base tree listing returned for a workspace delivery's full-tree sync.
     base_tree_listing: Vec<Value>,
+    /// The moved base tip's tree listing returned when the base ref sha moved.
+    moved_tree_listing: Vec<Value>,
     /// Every commit POST body and pull POST body.
     commit_bodies: Vec<Value>,
     pull_bodies: Vec<Value>,
@@ -191,16 +193,27 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     }
     if method == Method::GET && path.starts_with(&format!("{base}/git/commits/")) {
         let sha = path.rsplit('/').next().unwrap_or("base-sha");
-        return Json(json!({"sha": sha, "tree": {"sha": "base-tree-sha"}})).into_response();
+        let tree = if sha == "base-sha" {
+            "base-tree-sha".to_owned()
+        } else {
+            format!("{sha}-tree")
+        };
+        return Json(json!({"sha": sha, "tree": {"sha": tree}})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/blobs") {
         return blob(&stub, request).await;
     }
-    if method == Method::GET && path == format!("{base}/git/trees/base-tree-sha") {
+    if method == Method::GET && path.starts_with(&format!("{base}/git/trees/")) {
         let inner = stub.inner.lock().expect("stub lock");
+        let tree_sha = path.rsplit('/').next().unwrap_or("base-tree-sha");
+        let tree = if tree_sha == "base-tree-sha" {
+            &inner.base_tree_listing
+        } else {
+            &inner.moved_tree_listing
+        };
         return Json(json!({
-            "sha": "base-tree-sha",
-            "tree": inner.base_tree_listing,
+            "sha": tree_sha,
+            "tree": tree,
             "truncated": false,
         }))
         .into_response();
@@ -1506,6 +1519,330 @@ async fn mark_ready_already_ready_noop() {
         let inner = stub.inner.lock().expect("stub lock");
         assert_eq!(inner.graphql_calls, 0, "mark_ready must not be called");
         assert_eq!(inner.pull_posts, 0, "the existing PR was reused");
+    }
+    db.finish().await;
+}
+
+/// L1.6a: opt-in delivery across a moved base succeeds when the delivered paths are disjoint
+/// from what changed upstream; the commit parents the new tip and preserves upstream files.
+#[tokio::test]
+async fn moved_base_allowed_when_paths_are_disjoint() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.base_ref_sha = Some("moved-sha".to_owned());
+        inner.base_tree_listing = vec![
+            json!({"path": "a.txt", "sha": coding::deliver::git_blob_sha1(b"a\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "up.txt", "sha": coding::deliver::git_blob_sha1(b"up-v1\n"), "mode": "100644", "type": "blob"}),
+        ];
+        inner.moved_tree_listing = vec![
+            json!({"path": "a.txt", "sha": coding::deliver::git_blob_sha1(b"a\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "up.txt", "sha": coding::deliver::git_blob_sha1(b"up-v2\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "extra.txt", "sha": coding::deliver::git_blob_sha1(b"extra\n"), "mode": "100644", "type": "blob"}),
+        ];
+    }
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let tree: WorkspaceTree = [(
+        "a.txt".to_owned(),
+        TreeFile {
+            data: b"a\n".to_vec(),
+            executable: false,
+            symlink: false,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &[EditOp::Write {
+            path: "new.txt".to_owned(),
+            text: Some("new\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("add a disjoint file");
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["allow_moved_base"] = json!(true);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("a disjoint moved-base delivery succeeds");
+    assert_eq!(result["pr_number"], 7);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let body = inner.tree_bodies.first().expect("one tree POST");
+        assert_eq!(body["base_tree"], "moved-sha-tree");
+        let paths: Vec<&str> = body["tree"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["new.txt"],
+            "only the changed file is named: {paths:?}"
+        );
+        assert_eq!(inner.commit_bodies[0]["parents"], json!(["moved-sha"]));
+    }
+    let base = workspace_store::base_for(&db.pool, TENANT, &workspace.id, REPO, "")
+        .await
+        .expect("read base")
+        .expect("recorded base");
+    assert_eq!(
+        base.commit, "base-sha",
+        "the recorded workspace base is not moved"
+    );
+    db.finish().await;
+}
+
+/// L1.6b: opt-in delivery across a moved base refuses when a delivered path changed upstream.
+#[tokio::test]
+async fn moved_base_allowed_refuses_overlapping_upstream_change() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.base_ref_sha = Some("moved-sha".to_owned());
+        inner.base_tree_listing = vec![
+            json!({"path": "a.txt", "sha": coding::deliver::git_blob_sha1(b"a\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "b.txt", "sha": coding::deliver::git_blob_sha1(b"b-v1\n"), "mode": "100644", "type": "blob"}),
+        ];
+        inner.moved_tree_listing = vec![
+            json!({"path": "a.txt", "sha": coding::deliver::git_blob_sha1(b"a\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "b.txt", "sha": coding::deliver::git_blob_sha1(b"b-v2\n"), "mode": "100644", "type": "blob"}),
+        ];
+    }
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let tree: WorkspaceTree = [
+        (
+            "a.txt".to_owned(),
+            TreeFile {
+                data: b"a\n".to_vec(),
+                executable: false,
+                symlink: false,
+            },
+        ),
+        (
+            "b.txt".to_owned(),
+            TreeFile {
+                data: b"b-v1\n".to_vec(),
+                executable: false,
+                symlink: false,
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &[EditOp::Write {
+            path: "b.txt".to_owned(),
+            text: Some("workspace b\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("edit the conflicting file");
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["allow_moved_base"] = json!(true);
+    let error = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect_err("an overlapping moved-base delivery must be refused");
+    assert_eq!(error.code, "workspace_base_stale");
+    let details = error.details.as_ref().expect("conflict details");
+    assert_eq!(details["workspace_base"], "base-sha");
+    assert_eq!(details["remote_base"], "moved-sha");
+    assert_eq!(details["conflict_paths"], json!(["b.txt"]));
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.blob_requests, 0, "no blob was uploaded");
+        assert!(inner.tree_bodies.is_empty(), "no tree was written");
+        assert!(inner.commit_bodies.is_empty(), "no commit was written");
+        assert!(!inner.ref_exists, "no branch was created");
+    }
+    db.finish().await;
+}
+
+/// L1.6c: `allow_moved_base: false` keeps refusing a moved base before any write.
+#[tokio::test]
+async fn moved_base_refused_when_allow_moved_base_is_false() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    stub.inner.lock().expect("stub lock").base_ref_sha = Some("moved-sha".to_owned());
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let tree: WorkspaceTree = [(
+        "a.txt".to_owned(),
+        TreeFile {
+            data: b"a\n".to_vec(),
+            executable: false,
+            symlink: false,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["allow_moved_base"] = json!(false);
+    let error = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect_err("a moved base is refused when allow_moved_base is false");
+    assert_eq!(error.code, "workspace_base_stale");
+    let details = error.details.as_ref().expect("stale details");
+    assert_eq!(details["workspace_base"], "base-sha");
+    assert_eq!(details["remote_base"], "moved-sha");
+    assert!(
+        details.get("conflict_paths").is_none(),
+        "a default refusal carries no conflict_paths: {details}"
+    );
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(inner.tree_bodies.is_empty(), "no tree was written");
+        assert!(inner.commit_bodies.is_empty(), "no commit was written");
+        assert!(!inner.ref_exists, "no branch was created");
+    }
+    db.finish().await;
+}
+
+/// L1.6d: opt-in moved-base delivery refuses a prune that deletes a path changed upstream.
+#[tokio::test]
+async fn moved_base_allowed_refuses_prune_over_upstream_change() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.base_ref_sha = Some("moved-sha".to_owned());
+        inner.base_tree_listing = vec![
+            json!({"path": "keep.txt", "sha": coding::deliver::git_blob_sha1(b"keep\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "gone.txt", "sha": coding::deliver::git_blob_sha1(b"gone-v1\n"), "mode": "100644", "type": "blob"}),
+        ];
+        inner.moved_tree_listing = vec![
+            json!({"path": "keep.txt", "sha": coding::deliver::git_blob_sha1(b"keep\n"), "mode": "100644", "type": "blob"}),
+            json!({"path": "gone.txt", "sha": coding::deliver::git_blob_sha1(b"gone-v2\n"), "mode": "100644", "type": "blob"}),
+        ];
+    }
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let tree: WorkspaceTree = [
+        (
+            "keep.txt".to_owned(),
+            TreeFile {
+                data: b"keep\n".to_vec(),
+                executable: false,
+                symlink: false,
+            },
+        ),
+        (
+            "gone.txt".to_owned(),
+            TreeFile {
+                data: b"gone-v1\n".to_vec(),
+                executable: false,
+                symlink: false,
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &[EditOp::Delete {
+            path: "gone.txt".to_owned(),
+        }],
+    )
+    .await
+    .expect("delete the upstream-changed file");
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["allow_moved_base"] = json!(true);
+    let error = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect_err("a prune over an upstream-changed path must be refused");
+    assert_eq!(error.code, "workspace_base_stale");
+    let details = error.details.as_ref().expect("conflict details");
+    assert_eq!(details["workspace_base"], "base-sha");
+    assert_eq!(details["remote_base"], "moved-sha");
+    assert_eq!(details["conflict_paths"], json!(["gone.txt"]));
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.blob_requests, 0, "no blob was uploaded");
+        assert!(inner.tree_bodies.is_empty(), "no tree was written");
+        assert!(inner.commit_bodies.is_empty(), "no commit was written");
+        assert!(!inner.ref_exists, "no branch was created");
     }
     db.finish().await;
 }
