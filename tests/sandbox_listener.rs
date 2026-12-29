@@ -51,7 +51,7 @@ async fn body(response: Response) -> Vec<u8> {
 async fn every_other_api_route_is_unknown_with_and_without_a_tenant() {
     let router = sandbox_listener::router(detached_pool());
     let spec = serde_json::to_value(coding::openapi()).expect("openapi");
-    let mut routes: Vec<(Method, String)> = vec![
+    let mut unknown: Vec<(Method, String)> = vec![
         (Method::POST, "/mcp".to_owned()),
         (Method::GET, "/api/openapi.json".to_owned()),
         (Method::GET, "/docs/openapi.json".to_owned()),
@@ -73,14 +73,14 @@ async fn every_other_api_route_is_unknown_with_and_without_a_tenant() {
                 ]
                 .contains(&method)
             {
-                routes.push((method, path.replace("{id}", SOME_ID)));
+                unknown.push((method, path.replace("{id}", SOME_ID)));
             }
         }
     }
     assert_eq!(served, 4, "the API documents every route of this listener");
-    assert!(routes.len() > 100, "only {} routes checked", routes.len());
+    assert!(unknown.len() > 100, "only {} routes checked", unknown.len());
 
-    for (method, path) in routes {
+    for (method, path) in unknown {
         for tenant in [None, Some("conveyor")] {
             let mut request = Request::builder()
                 .method(method.clone())
