@@ -1067,6 +1067,63 @@ async fn disconnected_keyed_request_finishes_and_replays() {
     db.finish().await;
 }
 
+/// Disconnect in the instant the claim is committed: the handler is polled by hand and dropped
+/// at the first sight of the claim row, before it can react to its own commit. The work must
+/// still run and settle the claim; otherwise the edit is lost and the key answers
+/// `idempotency_in_flight` until the claim goes stale.
+#[tokio::test]
+async fn disconnect_as_soon_as_the_claim_commits_still_settles_it() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let mut request = Box::pin(app(state.clone()).oneshot(keyed_request(
+        "/api/workspaces/apply",
+        "disconnect-claim",
+        &json!({"id": id, "ops": [{"op": "write", "path": "a.txt", "text": "a\n"}]}),
+    )));
+    let mut claimed = false;
+    for _ in 0..1000 {
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx).is_ready()))
+                .await;
+        // The row is looked for after every single poll, so the request never runs on past it.
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-claim")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count claims");
+        if count == 1 {
+            claimed = true;
+            break;
+        }
+        assert!(!polled, "the request ended without a claim");
+    }
+    assert!(claimed, "the request never claimed its key");
+    drop(request);
+
+    let mut stored = false;
+    for _ in 0..200 {
+        let (body,): (Option<Value>,) = sqlx::query_as(
+            "SELECT body FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-claim")
+        .fetch_one(&db.pool)
+        .await
+        .expect("read claim");
+        if body.is_some() {
+            stored = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(stored, "a claim whose client left is still settled");
+    db.finish().await;
+}
+
 /// Disconnect after the work committed but before the answer was stored under the key: the
 /// detached task still stores the answer, so the retry replays it and the work exists once.
 #[tokio::test]

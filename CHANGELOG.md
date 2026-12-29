@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A keyed workspace request whose client disconnects in the instant its `Idempotency-Key` claim is
+  committed still runs. The work was lost and the key stayed in flight until the claim went stale.
 - Workspace search no longer matches on the async runtime, where one expensive regular expression
   could stall the API: it matches on blocking threads, two batches at a time, and checks its time
   budget within a file. The filter step in Postgres runs under a 5 s statement timeout. A search
