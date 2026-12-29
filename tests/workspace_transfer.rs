@@ -371,6 +371,87 @@ async fn a_relayed_archive_reaches_the_runner_without_a_sources_row() {
     db.finish().await;
 }
 
+/// Publish `data` for [`JOB`] through a new relay, as a worker that just started does.
+async fn relayed(db: &TestDb, api: &str, data: &[u8]) -> (Transfer, serde_json::Value) {
+    let relay = Relay::start(api, 1024).await.expect("relay");
+    let transfer = Transfer::new(None, Some(Arc::new(relay)));
+    let published = transfer
+        .publish(&db.pool, Some(api), archive(&sha256_hex(data), data))
+        .await
+        .expect("publish");
+    let Published::Relayed(source) = published else {
+        panic!("the archive was stored, not relayed");
+    };
+    (transfer, source)
+}
+
+async fn fetch(source: &serde_json::Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(source["url"].as_str().expect("url"))
+        .header("x-source-token", source["token"].as_str().expect("token"))
+        .send()
+        .await
+        .expect("fetch")
+}
+
+#[tokio::test]
+async fn a_restarted_worker_serves_the_same_archive_under_the_same_address() {
+    let db = TestDb::new().await;
+    let api = serve_api(&db.pool).await;
+    let data = vec![7_u8; 1000];
+    let (first, source) = relayed(&db, &api, &data).await;
+    drop(first.hold(JOB));
+    drop(first);
+    // Nothing listens at the address of a worker that is gone.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").to_string()
+    };
+    sqlx::query("UPDATE source_relays SET worker_addr = $1")
+        .bind(&closed)
+        .execute(&db.pool)
+        .await
+        .expect("update");
+    let refused = fetch(&source).await;
+    assert_eq!(refused.status(), 503);
+    let text = refused.text().await.expect("body");
+    assert!(text.contains("not available"), "{text}");
+    for detail in ["127.0.0.1", "relay", closed.as_str()] {
+        assert!(!text.contains(detail), "{detail} in {text}");
+    }
+
+    let (_second, again) = relayed(&db, &api, &data).await;
+    assert_eq!(again, source);
+    let response = fetch(&source).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.expect("body"), data);
+
+    // An edited tree is another archive: the old address must not serve it.
+    let (_third, edited) = relayed(&db, &api, b"edited").await;
+    assert_ne!(edited["id"], source["id"]);
+    assert_eq!(fetch(&source).await.bytes().await.expect("body"), data);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn an_expired_relay_token_is_refused_and_never_revived() {
+    let db = TestDb::new().await;
+    let api = serve_api(&db.pool).await;
+    let data = vec![7_u8; 1000];
+    let (_first, source) = relayed(&db, &api, &data).await;
+    sqlx::query("UPDATE source_relays SET expires_at = now() - interval '1 second'")
+        .execute(&db.pool)
+        .await
+        .expect("expire");
+    assert_eq!(fetch(&source).await.status(), 404);
+
+    let (_second, renewed) = relayed(&db, &api, &data).await;
+    assert_ne!(renewed["token"], source["token"]);
+    assert_eq!(fetch(&renewed).await.status(), 200);
+    assert_eq!(fetch(&source).await.status(), 404);
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn an_archive_the_api_cannot_relay_is_stored_and_an_identical_one_copied() {
     let db = TestDb::new().await;
