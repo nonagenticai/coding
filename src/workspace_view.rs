@@ -16,7 +16,7 @@
 //! here reads for one `(tenant, workspace)`; the cache key carries the tenant as well, so even an
 //! identical hash is never served from another tenant's entry.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::http::StatusCode;
@@ -40,6 +40,12 @@ const DEFAULT_CACHE_MB: usize = 256;
 const FETCH_FILES: usize = 512;
 /// Bytes one content query aims for (a single larger file is fetched alone).
 const FETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Most content bytes one view may carry, counted per path. The bounded selections stay below
+/// it; it stops a plan that is not bounded by itself (every Python file, every manifest).
+const MAX_VIEW_BYTES: u64 = 96 * 1024 * 1024;
+/// Most content bytes one view may read, including files read only to find they are not text.
+const MAX_VIEW_READ_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One file's bytes, shared between the cache and its readers.
 pub type Content = Arc<Vec<u8>>;
@@ -412,7 +418,8 @@ pub type NotText = BTreeSet<String>;
 ///
 /// # Errors
 ///
-/// As [`load_manifest`], plus `workspace_blob_missing` (409) when a planned file has no blob.
+/// As [`load_manifest`], plus `workspace_blob_missing` (409) when a planned file has no blob and
+/// `workspace_selection_too_large` (413) when the plan is over a byte cap.
 pub async fn load_view<P>(
     pool: &PgPool,
     tenant: &str,
@@ -423,45 +430,123 @@ where
     P: Fn(&[FileMeta], &NotText) -> BTreeSet<String> + Send + Sync,
 {
     let manifest = load_manifest(pool, tenant, id).await?;
-    let mut contents: HashMap<String, Content> = HashMap::new();
-    let mut not_text = NotText::new();
-    let mut not_text_shas: BTreeSet<String> = BTreeSet::new();
+    let mut held = HeldContents::default();
+    let mut planned = plan(&manifest.files, &held.not_text);
     loop {
-        let planned = plan(&manifest.files, &not_text);
-        let wanted: Vec<&FileMeta> = manifest
-            .files
-            .iter()
-            .filter(|file| planned.contains(&file.path) && !contents.contains_key(&file.sha256))
-            .collect();
-        let settled = wanted.is_empty();
-        let loaded = load_contents(pool, tenant, wanted.iter().copied()).await?;
-        for file in wanted {
-            let content = loaded
-                .get(&file.sha256)
-                .ok_or_else(|| workspace_store::blob_missing(id, Some(&file.sha256), &file.path))?;
-            if content.contains(&0) || std::str::from_utf8(content).is_err() {
-                not_text_shas.insert(file.sha256.clone());
-            }
-        }
-        contents.extend(loaded);
-        let known = not_text.len();
-        not_text.extend(
-            manifest
-                .files
-                .iter()
-                .filter(|file| not_text_shas.contains(&file.sha256))
-                .map(|file| file.path.clone()),
-        );
-        if settled && not_text.len() == known {
+        let batch = held.next_batch(id, &manifest.files, &planned)?;
+        if batch.is_empty() {
             break;
         }
+        let loaded = load_contents(pool, tenant, batch.iter().copied()).await?;
+        if held.store(id, &manifest.files, &batch, loaded)? {
+            planned = plan(&manifest.files, &held.not_text);
+        }
     }
-    let tree = partial_tree(&manifest.files, &contents);
+    let tree = partial_tree(&manifest.files, &planned, &held.contents);
     Ok(WorkspaceView {
         revision: manifest.revision,
         files: manifest.files,
         tree,
     })
+}
+
+/// The contents a view holds while it loads. Only contents the current plan names are kept: of
+/// a file the plan dropped as not text, just its path in `not_text` remains.
+#[derive(Default)]
+struct HeldContents {
+    contents: HashMap<String, Content>,
+    not_text: NotText,
+    read_bytes: u64,
+}
+
+impl HeldContents {
+    /// Drop what `planned` no longer names and return the next bounded batch to load, empty when
+    /// the plan is complete.
+    fn next_batch<'f>(
+        &mut self,
+        id: &str,
+        files: &'f [FileMeta],
+        planned: &BTreeSet<String>,
+    ) -> Result<Vec<&'f FileMeta>, AppError> {
+        let named: Vec<&FileMeta> = files
+            .iter()
+            .filter(|file| planned.contains(&file.path))
+            .collect();
+        let total = named
+            .iter()
+            .fold(0_u64, |sum, file| sum.saturating_add(file_size(file)));
+        if total > MAX_VIEW_BYTES {
+            return Err(too_large(id, "needs", total, MAX_VIEW_BYTES));
+        }
+        let shas: HashSet<&str> = named.iter().map(|file| file.sha256.as_str()).collect();
+        self.contents.retain(|sha, _| shas.contains(sha.as_str()));
+        let mut batch: Vec<&FileMeta> = Vec::new();
+        let mut bytes: u64 = 0;
+        for file in named {
+            if self.contents.contains_key(&file.sha256) {
+                continue;
+            }
+            bytes = bytes.saturating_add(file_size(file));
+            if !batch.is_empty() && (batch.len() >= FETCH_FILES || bytes > FETCH_BYTES) {
+                break;
+            }
+            batch.push(file);
+        }
+        if !batch.is_empty() && self.read_bytes > MAX_VIEW_READ_BYTES {
+            return Err(too_large(
+                id,
+                "had to read",
+                self.read_bytes,
+                MAX_VIEW_READ_BYTES,
+            ));
+        }
+        Ok(batch)
+    }
+
+    /// Keep a loaded batch. True when it held files that are not text, so the plan may change.
+    fn store(
+        &mut self,
+        id: &str,
+        files: &[FileMeta],
+        batch: &[&FileMeta],
+        loaded: HashMap<String, Content>,
+    ) -> Result<bool, AppError> {
+        let mut rejected: HashSet<&str> = HashSet::new();
+        for file in batch {
+            let content = loaded
+                .get(&file.sha256)
+                .ok_or_else(|| workspace_store::blob_missing(id, Some(&file.sha256), &file.path))?;
+            if content.contains(&0) || std::str::from_utf8(content).is_err() {
+                rejected.insert(&file.sha256);
+            }
+        }
+        for content in loaded.values() {
+            self.read_bytes = self
+                .read_bytes
+                .saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
+        }
+        if !rejected.is_empty() {
+            self.not_text.extend(
+                files
+                    .iter()
+                    .filter(|file| rejected.contains(file.sha256.as_str()))
+                    .map(|file| file.path.clone()),
+            );
+        }
+        self.contents.extend(loaded);
+        Ok(!rejected.is_empty())
+    }
+}
+
+fn too_large(id: &str, verb: &str, bytes: u64, cap: u64) -> AppError {
+    AppError::coded(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "workspace_selection_too_large",
+        format!(
+            "workspace {id}: this request {verb} {bytes} bytes of file contents, over the \
+             {cap}-byte cap; narrow it to fewer files"
+        ),
+    )
 }
 
 /// Load exactly what [`Scope::select`] would pick from the full tree, plus every path `also`
@@ -498,12 +583,19 @@ pub fn paths_where(files: &[FileMeta], accept: impl Fn(&str) -> bool) -> BTreeSe
         .collect()
 }
 
-fn partial_tree(files: &[FileMeta], contents: &HashMap<String, Content>) -> Tree {
+/// Every listed path; only the planned ones carry contents. An unplanned path that happens to
+/// share a loaded hash does not get a copy: thousands of paths may share one large blob.
+fn partial_tree(
+    files: &[FileMeta],
+    planned: &BTreeSet<String>,
+    contents: &HashMap<String, Content>,
+) -> Tree {
     files
         .iter()
         .map(|file| {
             let data = contents
                 .get(&file.sha256)
+                .filter(|_| planned.contains(&file.path))
                 .map_or_else(|| UNLOADED.to_vec(), |content| content.as_ref().clone());
             (
                 file.path.clone(),
@@ -539,35 +631,41 @@ mod tests {
             .collect()
     }
 
-    /// What `load_view` does, over an in-memory "database".
-    fn view_of(full: &Tree, scope: &Scope) -> (Tree, usize) {
+    /// What `load_view` does, over an in-memory "database". Returns the tree, how many files
+    /// it carries, and the most bytes held at once.
+    fn view_of(full: &Tree, scope: &Scope) -> (Tree, usize, usize) {
         let files = metas(full);
-        let mut not_text = NotText::new();
-        let mut contents: HashMap<String, Content> = HashMap::new();
+        let stored: HashMap<String, Content> = files
+            .iter()
+            .map(|file| {
+                let data = full[&file.path].data.clone();
+                (file.sha256.clone(), Arc::new(data))
+            })
+            .collect();
+        let mut held = HeldContents::default();
+        let mut peak = 0;
+        let mut planned = scope.plan_reads(&files, &held.not_text).expect("plan");
         loop {
-            let planned = scope.plan_reads(&files, &not_text).expect("plan");
-            let mut grew = false;
-            for file in files.iter().filter(|file| planned.contains(&file.path)) {
-                let data = &full[&file.path].data;
-                if contents
-                    .insert(file.sha256.clone(), Arc::new(data.clone()))
-                    .is_none()
-                {
-                    grew = true;
-                    if data.contains(&0) {
-                        not_text.insert(file.path.clone());
-                    }
-                }
-            }
-            if !grew {
+            let batch = held.next_batch("ws", &files, &planned).expect("batch");
+            if batch.is_empty() {
                 break;
             }
+            let loaded = batch
+                .iter()
+                .map(|file| (file.sha256.clone(), Arc::clone(&stored[&file.sha256])))
+                .collect();
+            let replan = held.store("ws", &files, &batch, loaded).expect("store");
+            peak = peak.max(held.contents.values().map(|content| content.len()).sum());
+            if replan {
+                planned = scope.plan_reads(&files, &held.not_text).expect("plan");
+            }
         }
-        (partial_tree(&files, &contents), contents.len())
+        let tree = partial_tree(&files, &planned, &held.contents);
+        (tree, held.contents.len(), peak)
     }
 
     fn assert_same_selection(full: &Tree, scope: &Scope) -> usize {
-        let (partial, loaded) = view_of(full, scope);
+        let (partial, loaded, _) = view_of(full, scope);
         let expected = scope.select_reported(full).expect("full");
         let actual = scope.select_reported(&partial).expect("partial");
         assert_eq!(
@@ -599,7 +697,7 @@ mod tests {
             ..Scope::default()
         };
         assert_eq!(assert_same_selection(&tree, &python), 1);
-        let (partial, _) = view_of(&tree, &python);
+        let (partial, _, _) = view_of(&tree, &python);
         assert_eq!(partial["a.rs"].data, UNLOADED);
     }
 
@@ -633,6 +731,91 @@ mod tests {
         }
         // 4 files fill the cap; one more proves the truncation; the other 3 are never read.
         assert_eq!(assert_same_selection(&tree, &Scope::default()), 5);
+    }
+
+    /// 100 files of 1 MiB that only their contents reveal as not text, then one text file.
+    #[test]
+    fn rejected_files_are_not_held() {
+        let mut tree = Tree::new();
+        for index in 0..100_u8 {
+            let mut data = vec![b'x'; 1024 * 1024];
+            data[9_000] = index;
+            data[9_001] = 0;
+            tree.insert(
+                format!("late{index:03}.txt"),
+                TreeFile::regular(data, false),
+            );
+        }
+        tree.insert(
+            "z.txt".to_owned(),
+            TreeFile::regular(b"text\n".to_vec(), false),
+        );
+        let (partial, carried, peak) = view_of(&tree, &Scope::default());
+        assert_eq!(carried, 1);
+        assert_eq!(partial["z.txt"].data, b"text\n");
+        assert_eq!(partial["late000.txt"].data, UNLOADED);
+        assert!(peak <= 9 * 1024 * 1024, "held {peak} bytes at once");
+    }
+
+    fn listed(path: &str, sha: &str, size: u64) -> FileMeta {
+        FileMeta {
+            path: path.to_owned(),
+            sha256: sha.to_owned(),
+            size: i64::try_from(size).expect("size"),
+            mode: 420,
+            binary: false,
+        }
+    }
+
+    #[test]
+    fn a_plan_over_the_byte_cap_is_refused_before_anything_is_read() {
+        let half = MAX_VIEW_BYTES / 2;
+        // Two paths of one blob count twice: the tree holds a copy for each.
+        let files = [
+            listed("a.py", "same", half),
+            listed("b.py", "same", half),
+            listed("c.py", "other", 1),
+        ];
+        let mut held = HeldContents::default();
+        let two = BTreeSet::from(["a.py".to_owned(), "b.py".to_owned()]);
+        assert!(held.next_batch("ws", &files, &two).is_ok());
+        let all = paths_where(&files, |_| true);
+        let refused = held
+            .next_batch("ws", &files, &all)
+            .expect_err("over the cap");
+        assert!(matches!(
+            refused,
+            AppError::Coded {
+                code: "workspace_selection_too_large",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reading_too_much_to_find_text_is_refused() {
+        let files = [listed("a.txt", "a", 1)];
+        let mut held = HeldContents {
+            read_bytes: MAX_VIEW_READ_BYTES + 1,
+            ..HeldContents::default()
+        };
+        let planned = paths_where(&files, |_| true);
+        assert!(held.next_batch("ws", &files, &planned).is_err());
+        // A finished view is not refused for what it took to get there.
+        assert!(
+            held.next_batch("ws", &files, &BTreeSet::new())
+                .expect("nothing left")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_path_outside_the_plan_gets_no_copy_of_a_shared_blob() {
+        let files = [listed("a", "same", 4), listed("b", "same", 4)];
+        let contents = HashMap::from([("same".to_owned(), Arc::new(b"data".to_vec()))]);
+        let tree = partial_tree(&files, &BTreeSet::from(["a".to_owned()]), &contents);
+        assert_eq!(tree["a"].data, b"data");
+        assert_eq!(tree["b"].data, UNLOADED);
     }
 
     #[test]
