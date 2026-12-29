@@ -91,7 +91,8 @@ never exposed to browser code.
    A Pod that reached `Failed` is read before the delete: the worker logs a warning and
    persists `error.details.pod_status` (terminated container reason/exitCode/startedAt/finishedAt,
    conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
-   is the retryable `runner_infrastructure` (requeued within `max_attempts`), anything else is
+   is the retryable `runner_infrastructure` (requeued within `max_attempts`, after a delay that
+   grows with each attempt: 5 s, 20 s, at most 60 s, kept in `jobs.not_before`), anything else is
    the terminal `runner_failed`. A failed job's retained log (up to 4 MiB) is stored as the
    `runner_log` artifact (`coding.log/1`) so it stays fetchable through `POST /api/jobs/artifacts`;
    a failed check's `output_tail` carries the first error lines and the tail with an explicit

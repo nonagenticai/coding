@@ -475,10 +475,12 @@ pub async fn claim_job(
             lease_owner = $1 || '/' || gen_random_uuid()::text,
             lease_expires_at = now() + make_interval(secs => $2),
             started_at = COALESCE(started_at, now()),
+            not_before = NULL,
             attempts = attempts + 1
         WHERE id = (
             SELECT id FROM jobs
             WHERE status = 'queued' AND cancel_requested = false
+              AND (not_before IS NULL OR not_before <= now())
             ORDER BY queued_at
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -655,12 +657,22 @@ pub async fn fail_job(
     Ok(failed)
 }
 
+/// How long a job waits after its first failed attempt.
+const RETRY_DELAY_SECONDS: f64 = 5.0;
+/// The longest a job waits between two attempts.
+const MAX_RETRY_DELAY_SECONDS: f64 = 60.0;
+
 /// Put a claimed job back in the queue after a retryable failure, if its attempt budget has room.
 ///
 /// Returns `false` when the budget is spent (`attempts >= max_attempts`), when the job was asked
 /// to cancel, or when this claim no longer owns the row — the caller then records the terminal
 /// failure (or the lease-lost path). The error is kept on the queued row so a reader sees why the
 /// job is being retried; a later `complete_job` clears it.
+///
+/// The job waits before it can be claimed again, so a short outage does not spend every attempt:
+/// [`RETRY_DELAY_SECONDS`] after the first attempt and four times longer after each next one, or
+/// the error's `details.retry_after_seconds` when that is longer, up to
+/// [`MAX_RETRY_DELAY_SECONDS`]. The `retrying` event says how long.
 ///
 /// # Errors
 ///
@@ -674,22 +686,32 @@ pub async fn requeue_job(
 ) -> Result<bool, AppError> {
     let payload = serde_json::to_value(error)
         .map_err(|e| AppError::Unavailable(format!("cannot serialize job error: {e}")))?;
+    let retry_after = error
+        .details
+        .as_ref()
+        .and_then(|details| details["retry_after_seconds"].as_f64())
+        .unwrap_or(0.0);
     let mut tx = pool.begin().await?;
-    let outcome = sqlx::query(
+    let delay: Option<i64> = sqlx::query_scalar(
         r"
         UPDATE jobs
-        SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3
+        SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3,
+            not_before = now() + make_interval(secs => LEAST(
+                GREATEST($4 * power(4.0::float8, LEAST(attempts - 1, 10)), $5), $6))
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
           AND attempts < max_attempts AND cancel_requested = false
+        RETURNING extract(epoch FROM not_before - now())::bigint
         ",
     )
     .bind(id)
     .bind(owner.as_str())
     .bind(&payload)
-    .execute(&mut *tx)
+    .bind(RETRY_DELAY_SECONDS)
+    .bind(retry_after)
+    .bind(MAX_RETRY_DELAY_SECONDS)
+    .fetch_optional(&mut *tx)
     .await?;
-    let requeued = outcome.rows_affected() == 1;
-    if requeued {
+    if let Some(delay) = delay {
         append_event_on(
             &mut tx,
             id,
@@ -698,12 +720,13 @@ pub async fn requeue_job(
                 "code": error.code,
                 "message": error.message,
                 "retryable": true,
+                "retry_in_seconds": delay,
             }),
         )
         .await?;
     }
     tx.commit().await?;
-    Ok(requeued)
+    Ok(delay.is_some())
 }
 
 /// Has this claim been asked to cancel? Losing the lease reads as `false`: the completion call
