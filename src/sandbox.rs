@@ -32,6 +32,9 @@ use crate::domain::{JobKind, Profile};
 
 /// `CODING_RUNS_NAMESPACE`: the namespace runner Pods are created in. Required.
 pub const NAMESPACE_ENV: &str = "CODING_RUNS_NAMESPACE";
+/// How long a deleted Pod may take to disappear. Its own grace period is 10 s.
+const POD_GONE_TIMEOUT: Duration = Duration::from_secs(60);
+const POD_GONE_POLL: Duration = Duration::from_millis(500);
 /// `CODING_DEV_NAMESPACE`: the namespace dev-container Pods and `dev_env_build` builder Pods are
 /// created in. Optional; unset falls back to [`NAMESPACE_ENV`]. The deployment sets it to a
 /// dedicated kata namespace whose `PodSecurity` profile allows the `SETUID`/`SETGID`
@@ -1368,10 +1371,10 @@ impl Sandbox {
     ///
     /// `SandboxError::SourcesNotEnabled` or `SandboxError::ProfileNotEnabled` when the spec
     /// asks for a capability this worker was not configured with, the manifest and spec-size
-    /// errors [`Self::pod_manifest`] raises, `SandboxError::NotFound`,
-    /// `SandboxError::ForeignPod` or `SandboxError::ForeignPodName` when a `409` names a Pod
-    /// that is not this job's, and `SandboxError::Transport` or `SandboxError::Api` when the
-    /// create request fails.
+    /// errors [`Self::pod_manifest`] raises, `SandboxError::ForeignPod` or
+    /// `SandboxError::ForeignPodName` when a `409` names a Pod that is not this job's, and
+    /// `SandboxError::Transport` or `SandboxError::Api` when the create request fails or an
+    /// earlier Pod of this job does not disappear.
     #[allow(clippy::too_many_lines)] // reason: one linear pre-Pod gate over every capability flag.
     pub async fn create_run(
         &self,
@@ -1508,19 +1511,31 @@ impl Sandbox {
         let name = Self::pod_name(job_id);
         let namespace = self.namespace_for(kind);
         let path = format!("/api/v1/namespaces/{namespace}/pods");
-        let response = self
-            .client
-            .post(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .json(&manifest)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
+        let deadline = tokio::time::Instant::now() + POD_GONE_TIMEOUT;
+        let response = loop {
+            let response = self
+                .client
+                .post(self.url(&path))
+                .bearer_auth(&self.config.token)
+                .json(&manifest)
+                .send()
+                .await
+                .map_err(|err| SandboxError::Transport(err.to_string()))?;
+            if response.status() != StatusCode::CONFLICT {
+                break response;
+            }
+            if self.can_reattach_in(namespace, job_id, &name).await? {
+                return Ok(name);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SandboxError::Api {
+                    status: StatusCode::CONFLICT.as_u16(),
+                    body: "the previous pod of this job is still terminating".to_owned(),
+                });
+            }
+            tokio::time::sleep(POD_GONE_POLL).await;
+        };
         let status = response.status();
-
-        if status == StatusCode::CONFLICT {
-            return self.reattach_in(namespace, job_id, &name).await;
-        }
         if !status.is_success() {
             return Err(SandboxError::Api {
                 status: status.as_u16(),
@@ -1708,6 +1723,24 @@ impl Sandbox {
         })
     }
 
+    /// Delete a Pod and wait until its name is free, so a new Pod of the same job cannot collide
+    /// with, or attach to, the old one. Returns whether it is gone within [`POD_GONE_TIMEOUT`].
+    pub async fn delete_until_gone(&self, namespace: &str, name: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + POD_GONE_TIMEOUT;
+        loop {
+            if let Err(error) = self.delete_in(namespace, name).await {
+                tracing::warn!(pod = %name, error = %error, "sandbox: pod delete failed");
+            }
+            if matches!(self.state_in(namespace, name).await, Ok(PodState::Gone)) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POD_GONE_POLL).await;
+        }
+    }
+
     /// Delete runner Pods whose own deadline has passed (`coding.io/reap-at`). A Pod without
     /// that annotation — one created by a version before per-job deadlines — falls back to the
     /// `older_than` age policy. Returns how many Pods were deleted.
@@ -1793,13 +1826,19 @@ impl Sandbox {
         format!("{}{}", self.config.api_url.trim_end_matches('/'), path)
     }
 
-    async fn reattach_in(
+    /// Whether the Pod that already has this job's name is this job's and stays. `false` is a Pod
+    /// that is being deleted or is gone by now: the name is free soon.
+    async fn can_reattach_in(
         &self,
         namespace: &str,
         job_id: &str,
         name: &str,
-    ) -> Result<String, SandboxError> {
-        let pod = self.get_pod_in(namespace, name).await?;
+    ) -> Result<bool, SandboxError> {
+        let pod = match self.get_pod_in(namespace, name).await {
+            Ok(pod) => pod,
+            Err(SandboxError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         let found = pod["metadata"]["labels"]["coding.io/job"]
             .as_str()
             .map(str::to_owned);
@@ -1810,7 +1849,7 @@ impl Sandbox {
                 found,
             });
         }
-        Ok(name.to_owned())
+        Ok(pod["metadata"]["deletionTimestamp"].is_null())
     }
 
     async fn get_pod_in(&self, namespace: &str, name: &str) -> Result<Value, SandboxError> {

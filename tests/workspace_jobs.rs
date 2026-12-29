@@ -23,6 +23,7 @@ use coding::blob_cache::BlobCache;
 use coding::domain::JobKind;
 use coding::error::AppError;
 use coding::source_archive::{self, PackFile};
+use coding::source_relay::Relay;
 use coding::store;
 use coding::worker::{self, WorkerSettings};
 use coding::workspace::{EditOp, Tree, TreeFile};
@@ -561,6 +562,227 @@ async fn a_job_served_from_the_blob_cache_packs_the_edited_tree() {
     let _ = stop.send(());
     handle.await.expect("worker").expect("loop");
     let _ = std::fs::remove_dir_all(cache_dir);
+    db.finish().await;
+}
+
+/// The real API on a loopback port, and a workspace of about 8 MiB that does not compress, so its
+/// archive is still on its way while a test acts.
+async fn served_workspace(db: &TestDb) -> (String, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = coding::app(app_state(&db.pool));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut state = 1_u64;
+    let files: Tree = (0..4)
+        .map(|index| {
+            let mut data = Vec::with_capacity(2 << 20);
+            while data.len() < 2 << 20 {
+                // xorshift64
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                data.extend_from_slice(&state.to_le_bytes());
+            }
+            (format!("data-{index}.bin"), TreeFile::regular(data, false))
+        })
+        .collect();
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &files)
+        .await
+        .expect("create workspace");
+    (api, workspace.id)
+}
+
+/// A worker with its own relay, as after a restart.
+async fn relay_worker(
+    db: &TestDb,
+    stub: &support::Stub,
+    api: &str,
+) -> (WorkerHandle, oneshot::Sender<()>, Arc<Relay>) {
+    let relay = Arc::new(Relay::start(api, 64 << 20).await.expect("relay"));
+    let executor = worker::sandbox_executor_with(
+        sandbox_for(stub).await,
+        db.pool.clone(),
+        Some(api.to_owned()),
+        None,
+        Transfer::new(None, Some(Arc::clone(&relay))),
+    );
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    (handle, stop, relay)
+}
+
+async fn wait_for_pod(stub: &support::Stub) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stub.inner.lock().expect("stub lock").created.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no Pod was created");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first_pod_spec(stub)["input"]["source"].clone()
+}
+
+/// Fetch the archive the way the runner of the Pod does.
+async fn fetch(source: &Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(source["url"].as_str().expect("url"))
+        .header("x-source-token", source["token"].as_str().expect("token"))
+        .send()
+        .await
+        .expect("fetch")
+}
+
+fn pod_in(phase: &str, job_id: &str) -> Value {
+    json!({
+        "metadata": { "name": "coding-run-test", "labels": { "coding.io/job": job_id } },
+        "status": { "phase": phase }
+    })
+}
+
+#[tokio::test]
+async fn a_pod_that_is_still_starting_survives_a_worker_restart() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Pending", &id)),
+        ..Default::default()
+    });
+
+    let (first, _stop, relay) = relay_worker(&db, &stub, &api).await;
+    let source = wait_for_pod(&stub).await;
+    // The worker dies: its job is not finished and its memory is gone.
+    first.abort();
+    let _ = first.await;
+    drop(relay);
+    assert_eq!(fetch(&source).await.status(), 503);
+    sqlx::query("UPDATE jobs SET lease_expires_at = now() - interval '1 second'")
+        .execute(&db.pool)
+        .await
+        .expect("expire the lease");
+    assert_eq!(
+        store::reap_expired(&db.pool).await.expect("reap"),
+        (1, 0),
+        "the job goes back to the queue"
+    );
+
+    let (second, stop, _relay) = relay_worker(&db, &stub, &api).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let archive = loop {
+        let response = fetch(&source).await;
+        if response.status() == 200 {
+            break response.bytes().await.expect("body");
+        }
+        assert_eq!(response.status(), 503);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the new worker never served the archive of the old Pod"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(source_archive::sha256_hex(&archive), source["sha256"]);
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.log =
+            "{\"coding_result\": {\"status\": \"succeeded\", \"summary\": \"ok\"}}\n".to_owned();
+        inner.pod = Some(pod_in("Succeeded", &id));
+    }
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").created.len(),
+        1,
+        "the first Pod did the job"
+    );
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_source_that_cannot_be_fetched_is_retried_once_with_a_new_pod() {
+    let db = TestDb::new().await;
+    let id = enqueue(
+        &db.pool,
+        JobKind::Check,
+        json!({"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}}),
+    )
+    .await;
+    // The deleted Pod answers two more reads. A create before it is gone is a 409, and attaching
+    // to it would read its old result instead of creating the second Pod.
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Succeeded", &id)),
+        gone_after_reads: Some(2),
+        log: "{\"coding_result\": {\"status\": \"failed\", \"summary\": \"no source\", \
+              \"error\": \"no source\", \"error_code\": \"source_unavailable\"}}\n"
+            .to_owned(),
+        ..Default::default()
+    });
+    let executor = worker::sandbox_executor(sandbox_for(&stub).await, db.pool.clone(), None, None);
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+
+    assert_eq!(status, "failed");
+    assert!(result.is_none(), "no verdict about the code: {result:?}");
+    let (attempts, error): (i32, Value) =
+        sqlx::query_as("SELECT attempts, error FROM jobs WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("read job");
+    // Three attempts are allowed, but this error is retried only once.
+    assert_eq!(attempts, 2);
+    assert_eq!(error["code"], "source_unavailable");
+    assert_eq!(error["message"], "no source");
+    assert_eq!(stub.inner.lock().expect("stub lock").created.len(), 2);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_transfer_ends_the_job_and_frees_the_archive() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        ..Default::default()
+    });
+    let (handle, stop, relay) = relay_worker(&db, &stub, &api).await;
+    let source = wait_for_pod(&stub).await;
+    assert!(relay.held_bytes() > 0);
+
+    let mut transfer = fetch(&source).await;
+    assert_eq!(transfer.status(), 200);
+    let first = transfer.chunk().await.expect("read").expect("a first part");
+    store::cancel_job(&db.pool, TENANT, &id)
+        .await
+        .expect("cancel");
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    assert_eq!(status, "cancelled");
+    assert!(result.is_none());
+    assert_eq!(relay.held_bytes(), 0);
+    assert_eq!(stub.inner.lock().expect("stub lock").deletes.len(), 1);
+
+    // What was already on its way is whole, never a cut archive that looks complete.
+    let mut archive = first.to_vec();
+    while let Some(chunk) = transfer.chunk().await.expect("read") {
+        archive.extend_from_slice(&chunk);
+    }
+    assert_eq!(source_archive::sha256_hex(&archive), source["sha256"]);
+    // A new fetch gets nothing.
+    assert_eq!(fetch(&source).await.status(), 503);
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
     db.finish().await;
 }
 
