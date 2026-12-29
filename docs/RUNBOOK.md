@@ -77,6 +77,11 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
+| `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache (see "Dependency cache") |
+| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to the key prefix |
+| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `coding/deps/` and `us-east-1` |
+| `CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYTES` | worker | largest compressed archive (default 1.5 GiB) |
+| `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
@@ -412,6 +417,27 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
 - **Cold vs warm** is measured on the same commit: the first run after a prefix is empty is cold,
   the next two are warm, and the median of the warm runs is the number that matters to a
   pre-commit gate.
+
+## Dependency cache
+
+sccache answers compiler calls, but with 0 misses cargo still updates the index, downloads every
+crate and starts one wrapper call per unit. The dependency cache stores the built registry crates
+of a workspace, so cargo finds them fresh and does none of that.
+
+- **Scope.** One object per tenant, workspace (or git URL) and kind, for `build`, `test`, `check`
+  and `lint` jobs with one Rust source. An upload without a workspace is not cached.
+- **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
+  bucket credential. ⛔ The prefix must not be writable with the sccache credentials: those are
+  inside every Pod, so a tenant's code could replace another tenant's archive.
+- **Never a verdict.** Workspace crates are never stored. Another toolchain or image, a damaged
+  archive, a missing bucket or a time limit means a build without the cache; a step that fails on
+  dependency files runs again without them.
+- **Switching it on.** Roll the runner image first: an older `coding-runner` refuses a spec with
+  the `dependency_cache` field. Then set the variables on the worker. The worker needs egress to
+  the endpoint for the clean-up; the run Pods need it for the archives.
+- **Verify.** The Pod log prints `== dependency cache: restored units=… ms=…`, `not restored (…)`,
+  `saved …`, `unchanged` or `not saved (…)`. Compare the clippy step of the second and third run
+  of one workspace, not the job's exit code.
 
 ## Local gate (before a push)
 

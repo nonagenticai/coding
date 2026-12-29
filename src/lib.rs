@@ -15,6 +15,7 @@ pub mod config;
 pub mod contracts;
 pub mod db;
 pub mod deliver;
+pub mod dependency_cache;
 pub mod dev_container;
 pub mod dev_env;
 pub mod dev_env_build;

@@ -1530,6 +1530,12 @@ async fn execute_sandbox_with_context(
         });
     }
 
+    if let Some(cache) = crate::dependency_cache::configured()
+        && let Some(offer) = cache.offer(&claim, spec.to_string().len())
+    {
+        spec["dependency_cache"] = offer;
+    }
+
     let pod = sandbox
         .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
         .await
@@ -2304,6 +2310,7 @@ async fn run_inner(
             settings.reap_interval,
         ))
     });
+    let dependency_cache_sweeper = tokio::spawn(crate::dependency_cache::sweep_loop());
     let pod_reaper = sandbox.map(|sandbox| {
         tokio::spawn(pod_reap_loop(
             sandbox,
@@ -2374,6 +2381,7 @@ async fn run_inner(
     if let Some(pod_reaper) = pod_reaper {
         pod_reaper.abort();
     }
+    dependency_cache_sweeper.abort();
     tracing::info!(
         worker_id = %worker_id,
         concurrency = settings.concurrency,
