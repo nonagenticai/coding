@@ -23,11 +23,14 @@ use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::routes::sessions::engine::kube::SessionKube;
-use crate::sandbox::{PodState, Sandbox, SandboxError};
+use crate::sandbox::{
+    LOG_BYTE_CAP, PodFailure, PodState, Sandbox, SandboxError, log_was_truncated,
+};
 use crate::source_archive::{self, PackFile};
 use crate::store::{self, JobClaim, LeaseOwner};
 use crate::workspace::{self, Tree};
 use crate::workspace_store;
+use crate::workspace_transfer::{PackedArchive, Published, Transfer};
 
 /// What an executor resolves to. Boxed so the loop can be driven with a substitute in tests and
 /// so each `JobKind` can dispatch to its own implementation from M1 on.
@@ -131,6 +134,28 @@ const RUNNER_DEADLINE_MARGIN_SECONDS: i64 = 15;
 /// How many trailing log lines the executor asks the API for. The byte cap is enforced by
 /// [`Sandbox::logs`] regardless.
 const LOG_TAIL_LINES: u32 = 2000;
+/// The most a failed job's log is retained as a `runner_log` artifact (raw bytes before JSON
+/// escaping and gzip). Bounded so the JSON payload stays inside the artifact transport caps.
+const MAX_RETAINED_LOG_BYTES: usize = 4 * 1024 * 1024;
+/// Artifact kind and format of the retained Pod log (`POST /api/jobs/artifacts`).
+const RUNNER_LOG_KIND: &str = "runner_log";
+const RUNNER_LOG_FORMAT: &str = "coding.log/1";
+/// How long the worker waits for the cancel-flag read before it polls the Pod anyway. A stalled
+/// database must not stop pod-state polling; the lease heartbeat already owns the "database is
+/// gone" decision.
+const CANCEL_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Exit codes that mean the sandbox/VM was killed or could not run the container: the kata shim
+/// died (255), the container was `SIGKILLed` (137, OOM or runtime) or `SIGTERMed` (143).
+const INFRASTRUCTURE_EXIT_CODES: [i32; 3] = [255, 137, 143];
+/// Markers the kata shim leaves when its agent is gone (pod status/message).
+const KATA_STATUS_MARKERS: [&str; 4] = [
+    "dead agent",
+    "failed to ping agent",
+    "deadlineexceeded",
+    "agent is dead",
+];
+/// The same markers in the Pod log (narrower: `deadlineexceeded` can appear in a test's output).
+const KATA_LOG_MARKERS: [&str; 3] = ["dead agent", "failed to ping agent", "agent is dead"];
 /// Where this service's own API answers from inside the cluster. Only an `Upload` source needs
 /// it, and only that kind fails without it — a worker that refuses to start because a later
 /// feature is unconfigured would take the git and inline jobs down with it.
@@ -150,18 +175,30 @@ const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// The pool rides along for one reason: a cancel must delete the running Pod while the job
 /// runs, not after it finishes. The identity for that check is the claim's own fencing token,
 /// never the process `worker_id`: a stale slot must not read the cancel flag of a re-lease.
-#[allow(clippy::too_many_lines)] // reason: one linear tenant-resolve and kind-dispatch table.
 pub fn sandbox_executor(
     sandbox: Sandbox,
     pool: PgPool,
     api_url: Option<String>,
     github_app: Option<Arc<GitHubApp>>,
 ) -> Box<JobExecutor> {
+    sandbox_executor_with(sandbox, pool, api_url, github_app, Transfer::default())
+}
+
+/// [`sandbox_executor`] with the worker's blob cache and source relay.
+#[allow(clippy::too_many_lines)] // reason: one linear tenant-resolve and kind-dispatch table.
+pub fn sandbox_executor_with(
+    sandbox: Sandbox,
+    pool: PgPool,
+    api_url: Option<String>,
+    github_app: Option<Arc<GitHubApp>>,
+    transfer: Transfer,
+) -> Box<JobExecutor> {
     Box::new(move |claim: JobClaim| -> ExecutorFuture {
         let sandbox = sandbox.clone();
         let pool = pool.clone();
         let api_url = api_url.clone();
         let github_app = github_app.clone();
+        let transfer = transfer.clone();
         Box::pin(async move {
             // Resolve the claim's tenant GitHub context once from its rows only. A tenant with
             // no rows or no active installation fails closed before any GitHub call.
@@ -254,6 +291,7 @@ pub fn sandbox_executor(
                         api_url.as_deref(),
                         app,
                         &resolved.allowlists.source_repos,
+                        &transfer,
                         claim,
                     )
                     .await
@@ -325,23 +363,32 @@ async fn prepare_input(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: &JobClaim,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
     let mut workspaces: Vec<Value> = Vec::new();
 
     if claim.kind == JobKind::Evaluate {
-        return prepare_evaluate(pool, api_url, claim, input).await;
+        return prepare_evaluate(pool, api_url, transfer, claim, input).await;
     }
     if claim.kind == JobKind::Analyze {
-        prepare_analyze_base_snapshot(pool, api_url, claim, &mut input).await?;
+        prepare_analyze_base_snapshot(pool, api_url, transfer, claim, &mut input).await?;
     }
 
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        if let Some(usage) =
-            prepare_source(pool, api_url, github_app, source_repos, claim, &mut source).await?
+        if let Some(usage) = prepare_source(
+            pool,
+            api_url,
+            github_app,
+            source_repos,
+            transfer,
+            claim,
+            &mut source,
+        )
+        .await?
         {
             workspaces.push(usage);
         }
@@ -355,9 +402,16 @@ async fn prepare_input(
             let mut entry = entry;
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
-                if let Some(usage) =
-                    prepare_source(pool, api_url, github_app, source_repos, claim, &mut source)
-                        .await?
+                if let Some(usage) = prepare_source(
+                    pool,
+                    api_url,
+                    github_app,
+                    source_repos,
+                    transfer,
+                    claim,
+                    &mut source,
+                )
+                .await?
                 {
                     workspaces.push(usage);
                 }
@@ -456,6 +510,7 @@ async fn check_evaluate_writable(
 async fn prepare_evaluate(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     mut input: Value,
 ) -> Result<Prepared, JobError> {
@@ -477,11 +532,12 @@ async fn prepare_evaluate(
                     .to_owned(),
             ));
         };
-        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
+        let (current, original) = transfer
+            .load_tree(pool, &claim.tenant_id, &id)
             .await
             .map_err(app_to_job)?;
-        check_revision_pin(&id, meta.revision, revision)?;
-        check_revision_pin(&id, meta.revision, spec.expected_revision)?;
+        check_revision_pin(&id, current, revision)?;
+        check_revision_pin(&id, current, spec.expected_revision)?;
         check_evaluate_writable(pool, &claim.tenant_id, &id, &spec.changes).await?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
@@ -495,7 +551,7 @@ async fn prepare_evaluate(
         };
         let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
         let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
-        let source = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+        let source = workspace_upload_source(pool, api_url, transfer, claim, &id, &tree).await?;
         if let Some(object) = input.as_object_mut() {
             object.remove("evaluate");
             if profile.is_rust() {
@@ -510,7 +566,7 @@ async fn prepare_evaluate(
         }
         return Ok(Prepared {
             input,
-            workspaces: vec![json!({"id": id, "revision": meta.revision})],
+            workspaces: vec![json!({"id": id, "revision": current})],
             evaluate: Some(json!({"diff": diff, "changes": outcomes})),
             kind: Some(eval_kind),
         });
@@ -577,13 +633,14 @@ async fn prepare_evaluate(
     let mut usages: Vec<Value> = Vec::new();
     let mut evaluation: Option<Value> = None;
     for id in &ids {
-        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
+        let (current, original) = transfer
+            .load_tree(pool, &claim.tenant_id, id)
             .await
             .map_err(app_to_job)?;
         let pinned = pins.get(id).copied().flatten();
-        check_revision_pin(id, meta.revision, pinned)?;
+        check_revision_pin(id, current, pinned)?;
         let tree = if *id == target_id {
-            check_revision_pin(id, meta.revision, spec.expected_revision)?;
+            check_revision_pin(id, current, spec.expected_revision)?;
             check_evaluate_writable(pool, &claim.tenant_id, id, &spec.changes).await?;
             let (tree, outcomes) = if spec.changes.is_empty() {
                 (original.clone(), Vec::new())
@@ -601,9 +658,9 @@ async fn prepare_evaluate(
         } else {
             original
         };
-        let upload = workspace_upload_source(pool, api_url, claim, id, &tree).await?;
+        let upload = workspace_upload_source(pool, api_url, transfer, claim, id, &tree).await?;
         uploads.insert(id.clone(), upload);
-        usages.push(json!({"id": id, "revision": meta.revision}));
+        usages.push(json!({"id": id, "revision": current}));
     }
     if let Some(object) = input.as_object_mut() {
         object.remove("evaluate");
@@ -681,6 +738,7 @@ fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
 async fn prepare_analyze_base_snapshot(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     input: &mut Value,
 ) -> Result<(), JobError> {
@@ -719,8 +777,15 @@ async fn prepare_analyze_base_snapshot(
     if tree.is_empty() {
         return Ok(());
     }
-    let upload =
-        workspace_upload_source(pool, api_url, claim, &format!("{id}@{revision}"), &tree).await?;
+    let upload = workspace_upload_source(
+        pool,
+        api_url,
+        transfer,
+        claim,
+        &format!("{id}@{revision}"),
+        &tree,
+    )
+    .await?;
     if let Some(analyze) = input.get_mut("analyze").and_then(Value::as_object_mut) {
         analyze.insert("base_snapshot".to_owned(), upload);
     }
@@ -736,6 +801,7 @@ async fn prepare_source(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: &JobClaim,
     source: &mut Value,
 ) -> Result<Option<Value>, JobError> {
@@ -752,7 +818,8 @@ async fn prepare_source(
                 .to_owned();
             let revision = parse_revision_pin(source)?;
             let (uploaded, current_revision) =
-                prepare_workspace_source_streaming(pool, api_url, claim, &id, revision).await?;
+                prepare_workspace_source_streaming(pool, api_url, transfer, claim, &id, revision)
+                    .await?;
             *source = uploaded;
             Ok(Some(json!({"id": id, "revision": current_revision})))
         }
@@ -790,9 +857,15 @@ async fn prepare_source(
                     crate::workspace_git::fetch_tree(Some(app), source_repos, &repo, git_ref)
                         .await
                         .map_err(app_to_job)?;
-                let uploaded =
-                    workspace_upload_source(pool, api_url, claim, "git source", &fetched.tree)
-                        .await?;
+                let uploaded = workspace_upload_source(
+                    pool,
+                    api_url,
+                    transfer,
+                    claim,
+                    "git source",
+                    &fetched.tree,
+                )
+                .await?;
                 *source = uploaded;
             }
             Ok(None)
@@ -805,6 +878,7 @@ async fn prepare_source(
 async fn workspace_upload_source(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     workspace_id: &str,
     tree: &Tree,
@@ -829,14 +903,41 @@ async fn workspace_upload_source(
         ))
     })?;
     let sha256 = source_archive::sha256_hex(&blob);
-    let bytes = i64::try_from(blob.len()).unwrap_or(i64::MAX);
-    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
-    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &blob)
+    publish_archive(pool, api_url, transfer, claim, &sha256, files.len(), blob).await
+}
+
+/// Make a packed archive fetchable by this job's runner and return the prepared upload source.
+async fn publish_archive(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    transfer: &Transfer,
+    claim: &JobClaim,
+    sha256: &str,
+    files: usize,
+    archive: Vec<u8>,
+) -> Result<Value, JobError> {
+    let published = transfer
+        .publish(
+            pool,
+            api_url,
+            PackedArchive {
+                tenant: &claim.tenant_id,
+                job_id: &claim.id,
+                sha256,
+                files,
+                data: archive,
+            },
+        )
         .await
         .map_err(app_to_job)?;
-    let mut source = json!({"kind": "upload", "id": source_id});
-    prepare_upload_source(pool, api_url, claim, &mut source).await?;
-    Ok(source)
+    match published {
+        Published::Relayed(source) => Ok(source),
+        Published::Stored(id) => {
+            let mut source = json!({"kind": "upload", "id": id});
+            prepare_upload_source(pool, api_url, claim, &mut source).await?;
+            Ok(source)
+        }
+    }
 }
 
 /// Blobs held in memory for one batch while streaming a workspace snapshot into an archive.
@@ -1000,15 +1101,16 @@ fn stream_entries(
 
 /// Resolve a workspace source by streaming its snapshot straight into an uploaded archive.
 ///
-/// Unlike [`workspace_upload_source`], this never materialises the whole tree: the snapshot's
-/// blobs are read in bounded batches inside the snapshot transaction, tarred and gzipped on a
-/// blocking thread into a spool file, hashed while writing, and only the compressed archive is
-/// read back for the `sources` insert. Peak memory is one batch plus the compressed archive,
-/// instead of the uncompressed tree, a cloned `Vec<PackFile>` and the archive.
+/// Unlike [`workspace_upload_source`], this never materialises the whole tree: the pinned
+/// revision's blobs are read in bounded batches (from the worker's cache where possible), tarred
+/// and gzipped on a blocking thread into a spool file, hashed while writing, and only the
+/// compressed archive is read back to hand it to the runner. Peak memory is one batch plus the
+/// compressed archive, instead of the uncompressed tree, a cloned `Vec<PackFile>` and the archive.
 #[allow(clippy::too_many_lines)] // reason: one linear open, stream, spool and store flow.
 async fn prepare_workspace_source_streaming(
     pool: &PgPool,
     api_url: Option<&str>,
+    transfer: &Transfer,
     claim: &JobClaim,
     workspace_id: &str,
     revision_pin: Option<i64>,
@@ -1018,10 +1120,11 @@ async fn prepare_workspace_source_streaming(
             "workspace {workspace_id} cannot be packed: the source pack gate is closed"
         )));
     };
-    let mut snapshot = workspace_store::SnapshotStream::open(pool, &claim.tenant_id, workspace_id)
+    let mut snapshot = transfer
+        .open(pool, &claim.tenant_id, workspace_id)
         .await
         .map_err(app_to_job)?;
-    let current_revision = snapshot.meta.revision;
+    let current_revision = snapshot.revision;
     check_revision_pin(workspace_id, current_revision, revision_pin)?;
     if snapshot.files.is_empty() {
         return Err(invalid_spec(format!(
@@ -1149,13 +1252,16 @@ async fn prepare_workspace_source_streaming(
             }
         )));
     }
-    let bytes = i64::try_from(archive.len()).unwrap_or(i64::MAX);
-    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
-    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &archive)
-        .await
-        .map_err(app_to_job)?;
-    let mut source = json!({"kind": "upload", "id": source_id});
-    prepare_upload_source(pool, api_url, claim, &mut source).await?;
+    let source = publish_archive(
+        pool,
+        api_url,
+        transfer,
+        claim,
+        &sha256,
+        files.len(),
+        archive,
+    )
+    .await?;
     Ok((source, current_revision))
 }
 
@@ -1245,17 +1351,19 @@ pub(crate) fn invalid_spec(message: String) -> JobError {
 /// Run one job in the sandbox: create the Pod, poll it, read its log once, always delete it.
 ///
 /// Outcomes (the Pod is deleted on every path, including timeout):
-/// - `Succeeded` -> the runner's last `{"coding_result": ...}` NDJSON line, or an exit code and
-///   the bounded log tail.
-/// - `Failed` -> `runner_failed`, non-retryable, with the bounded log as details.
+/// - `Succeeded` -> the runner's last `{"coding_result": ...}` NDJSON line, with the log-read
+///   metadata and, for a failed verdict, the retained full log as a `runner_log` artifact.
+/// - `Failed` -> the Pod's last status and log tail are logged and persisted in `details`;
+///   exit 255/137/143 (or a kata dead-agent status) is `runner_infrastructure`, retryable,
+///   and everything else is the terminal `runner_failed`.
 /// - deadline exceeded -> `timeout`, retryable.
 ///
 /// # Errors
 ///
 /// `JobError` with `source_unavailable`, `github_app_error` or `invalid_job_spec` when the
 /// input cannot be prepared, with a `sandbox_*` code when the Pod cannot be created, and with
-/// `runner_failed`, `pod_gone`, `timeout` or `cancelled` from the pod poll. A failed Pod
-/// delete is logged, not returned.
+/// `runner_failed`, `runner_infrastructure`, `pod_gone`, `timeout` or `cancelled` from the pod
+/// poll. A failed Pod delete is logged, not returned.
 #[allow(clippy::too_many_lines)] // reason: resolve, execute and audit one sandbox job.
 pub async fn execute_sandbox(
     sandbox: &Sandbox,
@@ -1265,7 +1373,16 @@ pub async fn execute_sandbox(
     claim: JobClaim,
 ) -> Result<Value, JobError> {
     if !claim_needs_github(&claim) {
-        return execute_sandbox_with_context(sandbox, pool, api_url, github_app, &[], claim).await;
+        return execute_sandbox_with_context(
+            sandbox,
+            pool,
+            api_url,
+            github_app,
+            &[],
+            &Transfer::default(),
+            claim,
+        )
+        .await;
     }
     let tenant = claim.tenant_id.clone();
     let op = claim.kind.as_str();
@@ -1301,6 +1418,7 @@ pub async fn execute_sandbox(
             api_url,
             resolved.app(),
             &resolved.allowlists.source_repos,
+            &Transfer::default(),
             claim,
         )
         .await
@@ -1318,9 +1436,12 @@ async fn execute_sandbox_with_context(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    transfer: &Transfer,
     claim: JobClaim,
 ) -> Result<Value, JobError> {
-    let prepared = prepare_input(pool, api_url, github_app, source_repos, &claim).await?;
+    // Relayed archives stay in memory until this job is done with its Pod.
+    let _held = transfer.hold(&claim.id);
+    let prepared = prepare_input(pool, api_url, github_app, source_repos, transfer, &claim).await?;
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
@@ -1548,9 +1669,15 @@ async fn poll_pod(
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
-        // terminal state from the row.
-        match store::cancel_requested(pool, &claim.lease_owner, &claim.id).await {
-            Ok(true) => {
+        // terminal state from the row. The read is bounded: a stalled database must not stop the
+        // pod-state poll (the heartbeat task owns the lease decision on a database outage).
+        let cancel = tokio::time::timeout(
+            CANCEL_CHECK_TIMEOUT,
+            store::cancel_requested(pool, &claim.lease_owner, &claim.id),
+        )
+        .await;
+        match cancel {
+            Ok(Ok(true)) => {
                 tracing::info!(
                     job_id = %claim.id,
                     pod = %pod,
@@ -1563,9 +1690,15 @@ async fn poll_pod(
                     retryable: false,
                 });
             }
-            Ok(false) => {}
-            Err(error) => {
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
                 tracing::warn!(job_id = %claim.id, error = %error, "sandbox: cancel check failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    "sandbox: cancel check timed out; polling the pod"
+                );
             }
         }
         match sandbox.state_in(namespace, pod).await {
@@ -1592,7 +1725,10 @@ async fn poll_pod(
                     "sandbox: runner pod succeeded"
                 );
                 return match result_from_log(&log, exit_code) {
-                    Ok(result) => Ok(result),
+                    Ok(result) => Ok(attach_log_evidence(
+                        sandbox, pool, claim, namespace, pod, &log, result,
+                    )
+                    .await),
                     Err(reason) => Err(JobError {
                         code: "runner_failed".to_owned(),
                         message: reason,
@@ -1605,13 +1741,60 @@ async fn poll_pod(
                     }),
                 };
             }
-            Ok(PodState::Failed { reason }) => {
-                let log = read_log(sandbox, namespace, pod).await.unwrap_or_default();
+            Ok(PodState::Failed { failure }) => {
+                let failure = *failure;
+                // The Pod still exists here: the caller deletes it after this returns. Read the
+                // whole retained log, classify the failure, log a warning and persist the last
+                // status with the log tail so an infrastructure failure is never mistaken for a
+                // verdict about the code.
+                let log = match read_log_full(sandbox, namespace, pod).await {
+                    Ok(log) => log,
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id = %claim.id,
+                            pod = %pod,
+                            error = %error,
+                            "sandbox: could not read the failed pod log"
+                        );
+                        String::new()
+                    }
+                };
+                let log_truncated = log_was_truncated(&log);
+                let infrastructure = is_infrastructure_pod_failure(&failure, &log);
+                let log_artifact = retain_log_artifact(pool, claim, &log, log_truncated).await;
+                let mut details = json!({
+                    "log_tail": tail_excerpt(&log, LOG_BYTE_CAP),
+                    "log_truncated": log_truncated,
+                    "pod_status": &failure,
+                });
+                if let Some(manifest) = log_artifact {
+                    details["log_artifact"] = manifest;
+                }
+                tracing::warn!(
+                    job_id = %claim.id,
+                    pod = %pod,
+                    reason = %failure.reason,
+                    exit_code = ?failure.exit_code,
+                    terminated_reason = ?failure.terminated_reason,
+                    status_reason = ?failure.status_reason,
+                    message = ?failure.message,
+                    node_name = ?failure.node_name,
+                    pod_uid = ?failure.pod_uid,
+                    conditions = ?failure.conditions,
+                    log_truncated,
+                    infrastructure,
+                    "sandbox: runner pod failed"
+                );
                 return Err(JobError {
-                    code: "runner_failed".to_owned(),
-                    message: reason,
-                    details: Some(Value::String(log)),
-                    retryable: false,
+                    code: if infrastructure {
+                        "runner_infrastructure"
+                    } else {
+                        "runner_failed"
+                    }
+                    .to_owned(),
+                    message: failure.reason,
+                    details: Some(details),
+                    retryable: infrastructure,
                 });
             }
             Ok(PodState::Gone) => {
@@ -1682,6 +1865,225 @@ async fn read_log(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<Strin
         .logs_in(namespace, pod, LOG_TAIL_LINES)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Read the whole Pod log (no line limit), bounded at [`MAX_RETAINED_LOG_BYTES`]. The END is
+/// kept and a cut read starts with the truncation marker.
+async fn read_log_full(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
+    sandbox
+        .logs_all_capped_in(namespace, pod, MAX_RETAINED_LOG_BYTES)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The last `max` bytes of `text` on a UTF-8 character boundary.
+fn tail_excerpt(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// Whether a failed Pod's status is an infrastructure failure rather than a verdict about the
+/// code: the kata shim died (exit 255), the container was killed by signal (137/143), or the
+/// status/log carries the kata dead-agent message.
+fn is_infrastructure_pod_failure(failure: &PodFailure, log: &str) -> bool {
+    if let Some(code) = failure.exit_code
+        && INFRASTRUCTURE_EXIT_CODES.contains(&code)
+    {
+        return true;
+    }
+    let status_texts: [Option<&str>; 5] = [
+        Some(failure.reason.as_str()),
+        failure.status_reason.as_deref(),
+        failure.message.as_deref(),
+        failure.terminated_reason.as_deref(),
+        failure.terminated_message.as_deref(),
+    ];
+    for text in status_texts.into_iter().flatten() {
+        let lower = text.to_ascii_lowercase();
+        if KATA_STATUS_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            return true;
+        }
+    }
+    let lower_log = log.to_ascii_lowercase();
+    KATA_LOG_MARKERS
+        .iter()
+        .any(|marker| lower_log.contains(marker))
+}
+
+/// Record the log-read metadata on a runner result and, when the job failed, persist the whole
+/// retained log as a `runner_log` artifact so the first error and the tail are both fetchable.
+async fn attach_log_evidence(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    claim: &JobClaim,
+    namespace: &str,
+    pod: &str,
+    tail_log: &str,
+    mut result: Value,
+) -> Value {
+    let tail_truncated = log_was_truncated(tail_log);
+    let failed = result.get("status").and_then(Value::as_str) == Some("failed");
+    let (log_truncated, artifact) = if failed {
+        match read_log_full(sandbox, namespace, pod).await {
+            Ok(full) => {
+                let truncated = log_was_truncated(&full);
+                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+                (truncated, artifact)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    pod = %pod,
+                    error = %error,
+                    "sandbox: could not read the full pod log; retaining the tail"
+                );
+                let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
+                (tail_truncated, artifact)
+            }
+        }
+    } else {
+        (tail_truncated, None)
+    };
+    if let Value::Object(object) = &mut result {
+        let has_log = object.get("log").is_some_and(Value::is_object);
+        if has_log || log_truncated || artifact.is_some() {
+            let log = object
+                .entry("log".to_owned())
+                .or_insert_with(|| json!({ "truncated": false }));
+            if let Value::Object(entry) = log {
+                entry.insert("truncated".to_owned(), Value::Bool(log_truncated));
+                if let Some(manifest) = artifact {
+                    entry.insert("artifact".to_owned(), manifest);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Persist `log` as the job's `runner_log` artifact and return its manifest. Best effort: a
+/// storage failure is logged, never turned into a job failure.
+async fn retain_log_artifact(
+    pool: &PgPool,
+    claim: &JobClaim,
+    log: &str,
+    truncated: bool,
+) -> Option<Value> {
+    if log.trim().is_empty() {
+        return None;
+    }
+    let payload = json!({
+        "format": RUNNER_LOG_FORMAT,
+        "truncated": truncated,
+        "log": log,
+    });
+    let bytes = serde_json::to_vec(&payload).ok()?;
+    if bytes.len() > crate::domain::MAX_JOB_ARTIFACT_UNCOMPRESSED_BYTES {
+        tracing::warn!(
+            job_id = %claim.id,
+            bytes = bytes.len(),
+            "runner log artifact is over the uncompressed cap; not stored"
+        );
+        return None;
+    }
+    let compressed = gzip_bytes(&bytes)?;
+    if compressed.len() > crate::domain::MAX_JOB_ARTIFACT_COMPRESSED_BYTES {
+        tracing::warn!(
+            job_id = %claim.id,
+            bytes = compressed.len(),
+            "runner log artifact is over the compressed cap; not stored"
+        );
+        return None;
+    }
+    let sha256 = sha256_hex(&bytes);
+    let artifact = store::NewJobArtifact {
+        kind: RUNNER_LOG_KIND.to_owned(),
+        source_key: String::new(),
+        format: RUNNER_LOG_FORMAT.to_owned(),
+        encoding: "gzip+json".to_owned(),
+        sha256: sha256.clone(),
+        bytes: i64::try_from(bytes.len()).ok()?,
+        compressed_bytes: i64::try_from(compressed.len()).ok()?,
+        data: base64_standard(&compressed),
+    };
+    let stored = tokio::time::timeout(
+        Duration::from_secs(2),
+        store::upsert_job_artifact(pool, &claim.id, &claim.tenant_id, &artifact),
+    )
+    .await;
+    match stored {
+        Ok(Ok(())) => Some(json!({
+            "kind": RUNNER_LOG_KIND,
+            "format": RUNNER_LOG_FORMAT,
+            "encoding": "gzip+json",
+            "sha256": sha256,
+            "bytes": bytes.len(),
+            "truncated": truncated,
+        })),
+        Ok(Err(error)) => {
+            tracing::warn!(job_id = %claim.id, error = %error, "could not store the runner log artifact");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(job_id = %claim.id, "storing the runner log artifact timed out");
+            None
+        }
+    }
+}
+
+/// gzip at level 6 (the artifact transport encoding).
+fn gzip_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
+}
+
+/// Lower-case SHA-256 hex of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Standard base64 with padding (the artifact transport encoding).
+fn base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).map_or(0, |b| u32::from(*b));
+        let b2 = chunk.get(2).map_or(0, |b| u32::from(*b));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// The job result: the runner's `{"coding_result": …}` line, wherever it sits in the log.
@@ -1807,6 +2209,7 @@ pub async fn run(
             "worker: no API url; jobs with an uploaded source will fail closed"
         );
     }
+    let transfer = Transfer::from_env(api_url.as_deref()).await;
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
         ..WorkerSettings::default()
@@ -1816,7 +2219,7 @@ pub async fn run(
         worker_id,
         shutdown,
         settings,
-        sandbox_executor(sandbox.clone(), pool, api_url, github_app),
+        sandbox_executor_with(sandbox.clone(), pool, api_url, github_app, transfer),
         sandbox,
     )
     .await
@@ -2081,6 +2484,7 @@ where
 
 /// Run one claimed job to an outcome. Every write is owner-scoped in the store, so a slot that
 /// lost its lease cannot overwrite whoever owns the job now.
+#[allow(clippy::too_many_lines)] // reason: one linear claim, lease, cancel and outcome flow.
 async fn execute_claim(
     pool: &PgPool,
     worker_id: &str,
@@ -2195,7 +2599,26 @@ async fn execute_claim(
             }
         }
         Err(error) => {
-            if !store::fail_job(pool, &owner, &claim.id, &error).await? {
+            // A retryable infrastructure failure is retried within the job's `max_attempts`
+            // budget instead of ending the job: a dead kata shim or a vanished Pod says nothing
+            // about the code. A timeout keeps its terminal `timed_out` status, and a dev-env
+            // build keeps its own retry policy (the build row's cap and cooldown), so neither is
+            // requeued here.
+            let requeued =
+                if error.retryable && error.code != "timeout" && claim.kind != JobKind::DevEnvBuild
+                {
+                    store::requeue_job(pool, &owner, &claim.id, &error).await?
+                } else {
+                    false
+                };
+            if requeued {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    code = %error.code,
+                    message = %error.message,
+                    "job requeued after a retryable failure"
+                );
+            } else if !store::fail_job(pool, &owner, &claim.id, &error).await? {
                 tracing::warn!(job_id = %claim.id, "lease lost before failure; the reaper will retry");
             }
         }
@@ -2430,6 +2853,56 @@ mod tests {
         assert_eq!(concurrency_from(Some("99")), 8);
     }
 
+    fn failed_pod(exit_code: Option<i32>, reason: &str, message: Option<&str>) -> PodFailure {
+        PodFailure {
+            reason: reason.to_owned(),
+            status_reason: None,
+            message: message.map(str::to_owned),
+            terminated_reason: Some("Error".to_owned()),
+            terminated_message: None,
+            exit_code,
+            started_at: None,
+            finished_at: None,
+            container: None,
+            conditions: Vec::new(),
+            node_name: None,
+            pod_uid: None,
+        }
+    }
+
+    #[test]
+    fn exit_255_137_143_and_dead_agent_are_retryable_infrastructure() {
+        for (failure, log) in [
+            (failed_pod(Some(255), "Error (exit 255)", None), ""),
+            (failed_pod(Some(137), "OOMKilled (exit 137)", None), ""),
+            (failed_pod(Some(143), "Error (exit 143)", None), ""),
+            (
+                failed_pod(Some(1), "Error (exit 1)", None),
+                "sccache: failed to ping agent: DeadlineExceeded; Dead agent\n",
+            ),
+        ] {
+            assert!(
+                is_infrastructure_pod_failure(&failure, log),
+                "{failure:?} with log {log:?} must be infrastructure"
+            );
+        }
+        // A runner crash (a panic exit code) or a bare failed Pod is a terminal runner failure,
+        // not infrastructure.
+        let crashed = failed_pod(Some(101), "Error (exit 101)", None);
+        assert!(!is_infrastructure_pod_failure(
+            &crashed,
+            "thread 'main' panicked\n"
+        ));
+        let bare = failed_pod(None, "failed", None);
+        assert!(!is_infrastructure_pod_failure(&bare, ""));
+        let dead_agent_status = failed_pod(
+            Some(1),
+            "Error (exit 1)",
+            Some("failed to ping agent: DeadlineExceeded: Dead agent"),
+        );
+        assert!(is_infrastructure_pod_failure(&dead_agent_status, ""));
+    }
+
     #[tokio::test]
     async fn a_non_github_git_source_is_left_unchanged_without_a_token() {
         let app = GitHubApp::with_signer("2333879", "12345678", "http://127.0.0.1:1", |_| {
@@ -2448,10 +2921,17 @@ mod tests {
             "http://github.com/o/r.git",
         ] {
             let claim = claim_with(&json!({"kind": "git", "url": url}));
-            let input = prepare_input(&pool, None, Some(&app), &["o/*".to_owned()], &claim)
-                .await
-                .expect("passes through")
-                .input;
+            let input = prepare_input(
+                &pool,
+                None,
+                Some(&app),
+                &["o/*".to_owned()],
+                &Transfer::default(),
+                &claim,
+            )
+            .await
+            .expect("passes through")
+            .input;
             assert_eq!(input["source"]["kind"], "git");
             assert_eq!(input["source"]["url"], url);
             assert!(
@@ -2470,7 +2950,16 @@ mod tests {
         let claim = claim_with(&json!({"kind": "git", "url": "https://github.com/o/r.git"}));
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let Err(error) = prepare_input(&pool, None, None, &["o/*".to_owned()], &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            None,
+            &["o/*".to_owned()],
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("a github source without a tenant App is refused");
         };
         assert_eq!(error.code, "github_app_not_installed", "{error:?}");
@@ -2491,7 +2980,16 @@ mod tests {
         };
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let Err(error) = prepare_input(&pool, None, None, &["o/*".to_owned()], &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            None,
+            &["o/*".to_owned()],
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("an unallowlisted named source is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed", "{error:?}");
@@ -2507,7 +3005,16 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["allowed/*".to_owned()];
-        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+        let Err(error) = prepare_input(
+            &pool,
+            None,
+            Some(&app),
+            &allowed,
+            &Transfer::default(),
+            &claim,
+        )
+        .await
+        else {
             panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");

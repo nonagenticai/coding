@@ -208,8 +208,13 @@ pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceacc
 pub const MAX_SPEC_BYTES: usize = 64 * 1024;
 /// The hard cap on a log read. A larger log is truncated with a marker.
 pub const LOG_BYTE_CAP: usize = 256 * 1024;
-/// Appended to a log that hit [`LOG_BYTE_CAP`].
-pub const LOG_TRUNCATION_MARKER: &str = "\n...[log truncated at 262144 bytes]\n";
+/// Prepended to a log read that hit its byte cap (the kept tail follows the marker).
+pub const LOG_TRUNCATION_MARKER: &str = "\n...[log truncated at the byte cap]\n";
+/// Whether a log read came back cut at its byte cap: the marker is prepended to the kept tail.
+#[must_use]
+pub fn log_was_truncated(log: &str) -> bool {
+    log.starts_with(LOG_TRUNCATION_MARKER)
+}
 /// The scratch `emptyDir` cap. A read-only root filesystem needs somewhere writable.
 /// 8 GiB, not 1 GiB: a cargo target dir does not fit in 1 GiB.
 pub const SCRATCH_SIZE_LIMIT: &str = "8Gi";
@@ -945,6 +950,66 @@ fn pull_secrets_json(pull_secret: Option<&str>) -> Value {
     }
 }
 
+/// One Pod condition as the Kubernetes API reported it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PodCondition {
+    /// `PodScheduled`, `Ready`, `ContainersReady`, `Initialized`, ...
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// `True`, `False` or `Unknown`.
+    pub status: String,
+    /// Machine reason, when the API gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Human message, when the API gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The last status of a Pod that reached `Failed`, captured before the Pod is deleted.
+///
+/// The kata shim can kill a Pod without the runner ever writing a result line; this is the
+/// evidence a reader needs to tell an infrastructure failure (a dead VM/shim, exit 255/137/143)
+/// from a runner crash, so it is logged and persisted in the job's error details.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PodFailure {
+    /// Human summary: the Pod's own reason, or `"<reason> (exit <code>)"` from the container.
+    pub reason: String,
+    /// `status.reason` (Pod level), e.g. `Error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    /// `status.message` (Pod level); on kata this carries the shim message (`Dead agent`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// `containerStatuses[].state.terminated.reason`, e.g. `Error`, `OOMKilled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminated_reason: Option<String>,
+    /// `containerStatuses[].state.terminated.message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminated_message: Option<String>,
+    /// `containerStatuses[].state.terminated.exitCode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// `containerStatuses[].state.terminated.startedAt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// `containerStatuses[].state.terminated.finishedAt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// The terminated container's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Every Pod condition (`type`, `status`, `reason`, `message`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<PodCondition>,
+    /// `spec.nodeName`: which node (and so which kata shim) ran the Pod.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    /// `metadata.uid`: the exact Pod object, which outlives the name in API events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+}
+
 /// The observed state of a runner Pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PodState {
@@ -956,8 +1021,8 @@ pub enum PodState {
     /// reported one; a Pod that is `Succeeded` but never published `containerStatuses` carries
     /// `None`, never a fabricated `0`.
     Succeeded { exit_code: Option<i32> },
-    /// The Pod failed; `reason` comes from the Pod or its terminated container.
-    Failed { reason: String },
+    /// The Pod failed; `failure` carries the last status the API published for it.
+    Failed { failure: Box<PodFailure> },
     /// The Pod cannot make progress: a container waiting on an image or config reason that does
     /// not resolve, or a Pod the scheduler refuses. Distinct from `Failed` because nothing about
     /// the job's code ran, so the job's error is retryable infrastructure.
@@ -1502,7 +1567,7 @@ impl Sandbox {
                 exit_code: success_exit_code(status),
             },
             Some(STATE_FAILED) => PodState::Failed {
-                reason: failure_reason(status),
+                failure: Box::new(pod_failure(&pod)),
             },
             Some(STATE_RUNNING) => PodState::Running,
             _ => match waiting_reason(status) {
@@ -1535,7 +1600,39 @@ impl Sandbox {
         name: &str,
         tail_lines: u32,
     ) -> Result<String, SandboxError> {
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log?tailLines={tail_lines}");
+        self.logs_capped_in(namespace, name, Some(tail_lines), LOG_BYTE_CAP)
+            .await
+    }
+
+    /// Read a Pod's whole log (no `tailLines` limit), bounded by `byte_cap` bytes: the END of the
+    /// stream is kept, and a truncated read starts with [`LOG_TRUNCATION_MARKER`]. Used to retain
+    /// the full log of a failed Pod as an artifact before the Pod is deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::logs`].
+    pub async fn logs_all_capped_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        byte_cap: usize,
+    ) -> Result<String, SandboxError> {
+        self.logs_capped_in(namespace, name, None, byte_cap).await
+    }
+
+    async fn logs_capped_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        tail_lines: Option<u32>,
+        byte_cap: usize,
+    ) -> Result<String, SandboxError> {
+        let path = match tail_lines {
+            Some(lines) => {
+                format!("/api/v1/namespaces/{namespace}/pods/{name}/log?tailLines={lines}")
+            }
+            None => format!("/api/v1/namespaces/{namespace}/pods/{name}/log"),
+        };
         let mut response = self
             .client
             .get(self.url(&path))
@@ -1554,7 +1651,7 @@ impl Sandbox {
             });
         }
 
-        let keep = LOG_BYTE_CAP.saturating_sub(LOG_TRUNCATION_MARKER.len());
+        let keep = byte_cap.saturating_sub(LOG_TRUNCATION_MARKER.len());
         // Keep the END of the stream: a runner writes its one result line LAST, and a log read
         // that keeps the head silently drops the verdict (measured: any job whose cargo output
         // passes 256 KiB would answer `succeeded` with no result at all).
@@ -1574,7 +1671,7 @@ impl Sandbox {
             }
         }
         let body: Vec<u8> = body.into();
-        Ok(bounded_log(&body, truncated))
+        Ok(bounded_log_cap(&body, truncated, byte_cap))
     }
 
     /// Delete a Pod. Best effort: a `404` means the reaper or the TTL already got it.
@@ -2175,15 +2272,83 @@ fn failure_reason(status: &Value) -> String {
     "failed".to_owned()
 }
 
-/// Decode the streamed body and guarantee the result never exceeds [`LOG_BYTE_CAP`]. Lossy
-/// UTF-8 decoding can expand invalid bytes, so the cap is enforced again after decoding — and the
+/// Capture the last status of a failed Pod: its reason, the terminated container's reason, exit
+/// code and times, every condition, the node and the Pod UID.
+fn pod_failure(pod: &Value) -> PodFailure {
+    let status = &pod["status"];
+    let mut terminated_reason = None;
+    let mut terminated_message = None;
+    let mut exit_code = None;
+    let mut started_at = None;
+    let mut finished_at = None;
+    let mut container = None;
+    if let Some(containers) = status["containerStatuses"].as_array() {
+        for entry in containers {
+            let terminated = &entry["state"]["terminated"];
+            if terminated.is_null() {
+                continue;
+            }
+            container = non_empty_str(&entry["name"]);
+            terminated_reason = non_empty_str(&terminated["reason"]);
+            terminated_message = non_empty_str(&terminated["message"]);
+            exit_code = terminated["exitCode"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok());
+            started_at = non_empty_str(&terminated["startedAt"]);
+            finished_at = non_empty_str(&terminated["finishedAt"]);
+            break;
+        }
+    }
+    let conditions =
+        status["conditions"]
+            .as_array()
+            .map_or_else(Vec::<PodCondition>::new, |entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let kind = non_empty_str(&entry["type"])?;
+                        let status = non_empty_str(&entry["status"])?;
+                        Some(PodCondition {
+                            kind,
+                            status,
+                            reason: non_empty_str(&entry["reason"]),
+                            message: non_empty_str(&entry["message"]),
+                        })
+                    })
+                    .collect()
+            });
+    PodFailure {
+        reason: failure_reason(status),
+        status_reason: non_empty_str(&status["reason"]),
+        message: non_empty_str(&status["message"]),
+        terminated_reason,
+        terminated_message,
+        exit_code,
+        started_at,
+        finished_at,
+        container,
+        conditions,
+        node_name: non_empty_str(&pod["spec"]["nodeName"]),
+        pod_uid: non_empty_str(&pod["metadata"]["uid"]),
+    }
+}
+
+fn non_empty_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Decode the streamed body and guarantee the result never exceeds `byte_cap`. Lossy UTF-8
+/// decoding can expand invalid bytes, so the cap is enforced again after decoding — and the
 /// **tail** is what survives, because the runner's verdict is the last line it writes.
-fn bounded_log(body: &[u8], truncated: bool) -> String {
+fn bounded_log_cap(body: &[u8], truncated: bool, byte_cap: usize) -> String {
     let text = String::from_utf8_lossy(body).into_owned();
-    if !truncated && text.len() <= LOG_BYTE_CAP {
+    if !truncated && text.len() <= byte_cap {
         return text;
     }
-    let keep = LOG_BYTE_CAP.saturating_sub(LOG_TRUNCATION_MARKER.len());
+    let keep = byte_cap.saturating_sub(LOG_TRUNCATION_MARKER.len());
     let mut start = text.len().saturating_sub(keep);
     while start < text.len() && !text.is_char_boundary(start) {
         start += 1;
@@ -2317,7 +2482,7 @@ mod tests {
     #[test]
     fn a_short_log_is_returned_unchanged() {
         let text = "line one\n{\"coding_result\":{\"status\":\"succeeded\"}}\n";
-        assert_eq!(bounded_log(text.as_bytes(), false), text);
+        assert_eq!(bounded_log_cap(text.as_bytes(), false, LOG_BYTE_CAP), text);
     }
 
     /// The runner writes its verdict LAST. A log read that keeps the head drops it, and the job
@@ -2329,7 +2494,7 @@ mod tests {
             text.push_str("cargo chatter that a human will never read\n");
         }
         text.push_str("{\"coding_result\":{\"status\":\"failed\"}}\n");
-        let bounded = bounded_log(text.as_bytes(), false);
+        let bounded = bounded_log_cap(text.as_bytes(), false, LOG_BYTE_CAP);
         assert!(bounded.len() <= LOG_BYTE_CAP, "cap {}", bounded.len());
         assert!(bounded.starts_with(LOG_TRUNCATION_MARKER));
         assert!(
@@ -2341,7 +2506,7 @@ mod tests {
 
     #[test]
     fn the_truncation_marker_stays_within_the_cap() {
-        let bounded = bounded_log(&vec![b'x'; LOG_BYTE_CAP * 2], true);
+        let bounded = bounded_log_cap(&vec![b'x'; LOG_BYTE_CAP * 2], true, LOG_BYTE_CAP);
         assert!(bounded.len() <= LOG_BYTE_CAP);
     }
 

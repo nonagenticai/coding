@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::workspace::Tree;
+use crate::workspace_store::FileMeta;
 
 use super::manifest::{self, normalized_name, path_skipped};
 
@@ -620,6 +621,36 @@ fn add_evidence(
     }
 }
 
+/// Whether import/include evidence is read from `path`: `Some(true)` for a Python source,
+/// `Some(false)` for a C/C++ one.
+fn evidence_source(path: &str) -> Option<bool> {
+    if path_skipped(path) || path.contains("/target/") {
+        return None;
+    }
+    match path.rsplit('.').next().unwrap_or_default() {
+        "py" => Some(true),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(false),
+        _ => None,
+    }
+}
+
+/// The paths whose contents [`detect`] reads, decided from metadata: manifests, and the source
+/// files up to its file cap that are within its per-file byte cap.
+#[must_use]
+pub fn detection_reads(files: &[FileMeta]) -> BTreeSet<String> {
+    let sources = files
+        .iter()
+        .filter(|file| evidence_source(&file.path).is_some())
+        .take(MAX_SOURCE_FILES_SCANNED)
+        .filter(|file| usize::try_from(file.size).is_ok_and(|size| size <= MAX_SOURCE_FILE_BYTES));
+    files
+        .iter()
+        .filter(|file| manifest::may_read_manifest(&file.path))
+        .chain(sources)
+        .map(|file| file.path.clone())
+        .collect()
+}
+
 /// Detect system dependencies from a workspace tree with bounded evidence scanning.
 #[allow(clippy::too_many_lines)] // reason: ordered multi-source evidence collection reads clearer as one pipeline
 #[must_use]
@@ -680,21 +711,12 @@ pub fn detect(tree: &Tree) -> DetectionResult {
     source_files.sort();
     let mut scanned_sources = 0usize;
     for path in source_files {
-        if path_skipped(path) || path.contains("/target/") {
+        let Some(is_python) = evidence_source(path) else {
             continue;
-        }
+        };
         let Some(file) = tree.get(path.as_str()) else {
             continue;
         };
-        let extension = path.rsplit('.').next().unwrap_or_default();
-        let is_python = extension == "py";
-        let is_c = matches!(
-            extension,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx"
-        );
-        if !is_python && !is_c {
-            continue;
-        }
         if scanned_sources >= MAX_SOURCE_FILES_SCANNED {
             result.truncated = true;
             result.reasons.push(format!(

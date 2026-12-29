@@ -196,7 +196,9 @@
 				<p class="muted search-meta">
 					{searchResult.hits.length} hit{searchResult.hits.length === 1 ? '' : 's'} · {searchResult.files_searched}
 					files · {formatBytes(searchResult.bytes_searched)} searched{#if searchResult.truncated}{' '}
-						· truncated at the service cap{/if}
+						· incomplete{searchResult.files_remaining
+							? `: ${searchResult.files_remaining} files not finished`
+							: ''}, narrow the search{/if}
 				</p>
 				{#if searchResult.hits.length === 0}
 					<p class="empty">No matches.</p>

@@ -1586,6 +1586,7 @@ pub(crate) async fn run_tool(
         dir,
         target_dir,
         env,
+        no_cache: false,
     };
     match run_child(Mode::Report, program, args, &ctx, deadline, cancel).await {
         Err(error) => ToolRun::CouldNotStart(error.to_string()),

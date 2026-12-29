@@ -24,12 +24,17 @@ use crate::error::AppError;
 use crate::tenant::{TenantHeader, TenantId};
 
 /// Artifact kinds accepted by this transport.
+///
+/// `runner_log` is the retained Pod log of a failed job (`coding.log/1`): `{"format":
+/// "coding.log/1","truncated":bool,"log":"..."}`. It is written by the worker through the store
+/// before the Pod is deleted and fetched through the same tenant-scoped route.
 const KNOWN_ARTIFACT_KINDS: &[&str] = &[
     "duplication_report",
     "clean_code_findings_design",
     "clean_code_findings_documentation",
     "clean_code_findings_data_architecture",
     "clean_code_findings_tests",
+    "runner_log",
 ];
 /// Formats accepted by this transport.
 const KNOWN_ARTIFACT_FORMATS: &[&str] = &[
@@ -39,6 +44,7 @@ const KNOWN_ARTIFACT_FORMATS: &[&str] = &[
     "coding.duplication/5",
     "coding.duplication/6",
     "coding.clean_code/1",
+    "coding.log/1",
 ];
 /// The only encoding accepted by this transport.
 const ARTIFACT_ENCODING: &str = "gzip+json";

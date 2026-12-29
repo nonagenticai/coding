@@ -5,6 +5,7 @@
 
 pub mod action_catalog;
 pub mod allowlist;
+pub mod blob_cache;
 pub mod ci_bridge;
 pub mod ci_wait;
 pub mod client;
@@ -38,6 +39,7 @@ pub mod routes;
 pub mod runner;
 pub mod sandbox;
 pub mod source_archive;
+pub mod source_relay;
 pub mod store;
 pub mod symbols;
 pub mod telemetry;
@@ -46,7 +48,10 @@ pub mod tenant_github;
 pub mod worker;
 pub mod workspace;
 pub mod workspace_git;
+pub mod workspace_search;
 pub mod workspace_store;
+pub mod workspace_transfer;
+pub mod workspace_view;
 
 use axum::Router;
 use axum::routing::get;

@@ -88,6 +88,16 @@ never exposed to browser code.
    NDJSON line: `{"coding_result": …}`. It carries no cluster credential and no docker.
 4. The worker reads the result line (bounded at 192 KiB), records the verdict, deletes the Pod.
    A Pod that succeeded without a result line is `runner_failed` — never an invented pass.
+   A Pod that reached `Failed` is read before the delete: the worker logs a warning and
+   persists `error.details.pod_status` (terminated container reason/exitCode/startedAt/finishedAt,
+   conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
+   is the retryable `runner_infrastructure` (requeued within `max_attempts`), anything else is
+   the terminal `runner_failed`. A failed job's retained log (up to 4 MiB) is stored as the
+   `runner_log` artifact (`coding.log/1`) so it stays fetchable through `POST /api/jobs/artifacts`;
+   a failed check's `output_tail` carries the first error lines and the tail with an explicit
+   truncation marker when the step wrote more than 32 KiB. A compilation-cache (sccache or cargo
+   cache) failure re-runs the step once without the cache and otherwise ends the job as an
+   infrastructure error, never a failed check.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
 and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,
@@ -974,8 +984,13 @@ engine cannot template a path and sends no body on a GET.
 ### Jobs on a workspace
 
 A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace at **claim time**:
-the worker loads a consistent snapshot (row lock `FOR SHARE`), packs it as a gzip tar, stores it
-as an ordinary source upload, and fills the fetch URL/token/hash exactly like a client upload.
+the worker pins the current revision, packs it as a gzip tar, and fills the fetch URL/token/hash
+exactly like a client upload. The pin (`src/workspace_transfer.rs`) is a row lock on the immutable
+revision manifest: a workspace delete waits for it, edits and the blob GC do not. Blob contents come
+from a size-bounded disk cache on the worker (`src/blob_cache.rs`, per tenant, hash verified on every
+read), and only missing ones from Postgres. The archive stays in the worker's memory and the runner's
+`GET /api/sources/{id}/blob` is streamed through the API from that worker (`src/source_relay.rs`);
+when the worker's own check through the API fails, the archive is stored in `sources` as before.
 The runner image and its capability flags are unchanged; the job result gains
 `workspaces: [{id, revision}]` so a caller can detect a concurrent edit. A workspace source may
 carry an optional `revision` pin (`{"kind": "workspace", "id": …, "revision": N}`), on the single

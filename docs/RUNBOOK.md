@@ -35,12 +35,16 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 |---|---|---|
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
+| `CODING_API_CONTENT_CACHE_MB` | api | memory budget in MiB for workspace file contents the API reuses between calls, per process, keyed by tenant and sha256; default 256, `0` disables it. Keep it well under the container memory limit |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
 | `CODING_GITHUB_BOOTSTRAP_TENANTS` | api, worker | comma/space-separated tenant ids whose GitHub App/user-token credential and allowlists the startup bootstrap materialises once from the environment (`CODING_GITHUB_*` and `CODING_SOURCE_REPOS`/`CODING_OUTPUT_REPOS`/`CODING_GITHUB_ADMIN_REPOS`/`CODING_CREATE_ORGS`) as `legacy:` rows; unset or empty bootstraps `default` only. List every tenant the deployment serves: the licence edge injects the licence tenant's id as `X-Tenant-Id`, and `CODING_DEFAULT_TENANT` serves headerless in-cluster callers. Existing rows (API-saved or already bootstrapped) are never overwritten; any tenant with no rows still fails closed `github_app_not_installed` |
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
+| `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
+| `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |
+| `CODING_WORKER_RELAY_BYTES` | worker | memory for packed archives the worker serves through the API instead of storing them in Postgres, default 536870912 (512 MiB); `0` turns the relay off |
 | `CODING_RUNS_NAMESPACE` | api, worker | where job and interactive-session Pods are created (`coding-runs`, Restricted PSS); the API needs it (with `CODING_RUNNER_IMAGE`, `CODING_KATA_RUNTIME_CLASS` and `CODING_RUNS_PULL_SECRET`) for the session and dev-env routes |
 | `CODING_DEV_NAMESPACE` | api, worker | namespace for workspace dev-container Pods and `dev_env_build` builder Pods (unset falls back to `CODING_RUNS_NAMESPACE`; the deployment sets `coding-dev`). Its PodSecurity profile must allow the `SETUID`/`SETGID` capabilities and `allowPrivilegeEscalation` for the setuid `newuidmap` helper, because a Restricted pod has an empty capability bounding set and cannot create a multi-ID user namespace for rootless Docker/BuildKit; the kata VM remains the isolation boundary, Pods stay non-root with a read-only root, and untrusted job Pods stay Restricted in `coding-runs` |
 | `CODING_RUNNER_IMAGE` | api, worker | the pinned runner digest; on the API it is also the built-in dev-env profile image when `CODING_DEV_ENV_IMAGE` is unset |
@@ -137,9 +141,12 @@ external `$ref`, a malformed node), not infrastructure.
 | 400 / 422 `invalid_job_input` | the closed contract refused the body; read the message |
 | `sandbox_not_configured` | the job needs a runner capability whose flag is off |
 | `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
-| exit 3 | a throwaway PostgreSQL/Redis died or never started — infrastructure, not the code |
-| `runner_failed` | the Pod ended without a result line |
+| exit 3 | a throwaway PostgreSQL/Redis died or never started, or the compilation cache (sccache/cargo cache) failed — infrastructure, not the code |
+| `runner_infrastructure` | the Pod failed with exit 255 (kata shim `Dead agent`), 137 (SIGKILL) or 143 (SIGTERM); retryable, requeued within `max_attempts`; `error.details.pod_status` holds the terminated container's reason/exitCode/startedAt/finishedAt, conditions, node name and pod UID, with `log_tail` |
+| `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
+| check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
+| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of a failed job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |

@@ -650,6 +650,14 @@ fn classify_path(path: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// Whether [`scan_workspace`] may read the file at `path`.
+#[must_use]
+pub fn may_read_manifest(path: &str) -> bool {
+    !path_skipped(path)
+        && path.matches('/').count() <= MAX_MANIFEST_DEPTH
+        && classify_path(path).is_some()
+}
+
 fn unsupported_marker(path: &str) -> Option<&'static str> {
     let file = path.rsplit('/').next().unwrap_or(path);
     match file {

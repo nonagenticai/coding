@@ -655,6 +655,57 @@ pub async fn fail_job(
     Ok(failed)
 }
 
+/// Put a claimed job back in the queue after a retryable failure, if its attempt budget has room.
+///
+/// Returns `false` when the budget is spent (`attempts >= max_attempts`), when the job was asked
+/// to cancel, or when this claim no longer owns the row — the caller then records the terminal
+/// failure (or the lease-lost path). The error is kept on the queued row so a reader sees why the
+/// job is being retried; a later `complete_job` clears it.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when the error payload cannot be serialized, and
+/// `AppError::Database` when the update fails.
+pub async fn requeue_job(
+    pool: &PgPool,
+    owner: &LeaseOwner,
+    id: &str,
+    error: &JobError,
+) -> Result<bool, AppError> {
+    let payload = serde_json::to_value(error)
+        .map_err(|e| AppError::Unavailable(format!("cannot serialize job error: {e}")))?;
+    let mut tx = pool.begin().await?;
+    let outcome = sqlx::query(
+        r"
+        UPDATE jobs
+        SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3
+        WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
+          AND attempts < max_attempts AND cancel_requested = false
+        ",
+    )
+    .bind(id)
+    .bind(owner.as_str())
+    .bind(&payload)
+    .execute(&mut *tx)
+    .await?;
+    let requeued = outcome.rows_affected() == 1;
+    if requeued {
+        append_event_on(
+            &mut tx,
+            id,
+            "retrying",
+            &json!({
+                "code": error.code,
+                "message": error.message,
+                "retryable": true,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(requeued)
+}
+
 /// Has this claim been asked to cancel? Losing the lease reads as `false`: the completion call
 /// is rejected anyway, so the answer cannot decide an outcome by itself.
 ///

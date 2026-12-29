@@ -26,7 +26,8 @@ use crate::routes::packages::{
 };
 use crate::store;
 use crate::workspace::{self, EditOp, Tree};
-use crate::workspace_store;
+use crate::workspace_store::{self, FileMeta};
+use crate::workspace_view;
 
 use super::manifest::{
     self, Ecosystem, PackageManager, ScannedFile, WorkspaceScan, normalized_name,
@@ -50,19 +51,53 @@ fn revision_conflict(id: &str, current: i64, expected: i64) -> AppError {
     .with_details(json!({"current_revision": current}))
 }
 
+/// Load the workspace with the contents `reads` names; every other file is listed but unread.
+async fn load_reads(
+    state: &AppState,
+    tenant: &str,
+    workspace_id: &str,
+    revision: Option<i64>,
+    reads: fn(&[FileMeta]) -> BTreeSet<String>,
+) -> Result<(i64, Tree), AppError> {
+    let view =
+        workspace_view::load_view(&state.pool, tenant, workspace_id, |files, _| reads(files))
+            .await?;
+    if let Some(pinned) = revision
+        && pinned != view.revision
+    {
+        return Err(revision_conflict(workspace_id, view.revision, pinned));
+    }
+    Ok((view.revision, view.tree))
+}
+
+/// Load the workspace with its dependency manifests and lockfiles.
 async fn load_workspace(
     state: &AppState,
     tenant: &str,
     workspace_id: &str,
     revision: Option<i64>,
 ) -> Result<(i64, Tree), AppError> {
-    let (meta, tree) = workspace_store::load_snapshot(&state.pool, tenant, workspace_id).await?;
-    if let Some(pinned) = revision
-        && pinned != meta.revision
-    {
-        return Err(revision_conflict(workspace_id, meta.revision, pinned));
-    }
-    Ok((meta.revision, tree))
+    load_reads(state, tenant, workspace_id, revision, |files| {
+        workspace_view::paths_where(files, manifest::may_read_manifest)
+    })
+    .await
+}
+
+/// Load the workspace with everything system-dependency detection reads.
+async fn load_detection_sources(
+    state: &AppState,
+    tenant: &str,
+    workspace_id: &str,
+    revision: Option<i64>,
+) -> Result<(i64, Tree), AppError> {
+    load_reads(
+        state,
+        tenant,
+        workspace_id,
+        revision,
+        system_deps::detection_reads,
+    )
+    .await
 }
 
 fn validate_job_timeout(timeout: Option<u32>) -> Result<u32, AppError> {
@@ -1280,7 +1315,8 @@ pub async fn system_detect(
     tenant: &str,
     req: &PackageStatusRequest,
 ) -> Result<SystemDetectResponse, AppError> {
-    let (revision, tree) = load_workspace(state, tenant, &req.workspace_id, req.revision).await?;
+    let (revision, tree) =
+        load_detection_sources(state, tenant, &req.workspace_id, req.revision).await?;
     let result = system_deps::detect(&tree);
     let mut reasons = result.reasons;
     let detect_state = if result.detections.is_empty() {
@@ -1353,7 +1389,8 @@ async fn resolve_generation(
             "supply workspace_id or an explicit dependencies list".to_owned(),
         ));
     };
-    let (_revision, tree) = load_workspace(state, tenant, workspace_id, req.revision).await?;
+    let (_revision, tree) =
+        load_detection_sources(state, tenant, workspace_id, req.revision).await?;
     let result = system_deps::detect(&tree);
     let mut reasons = result.reasons;
     let packages = result.apt_packages;
@@ -1471,64 +1508,64 @@ pub async fn system_script(
     };
 
     let mut reasons = Vec::new();
-    let (packages, detections, scanned_files, generation_state) = if let Some(explicit) =
-        &req.packages
-    {
-        let packages =
-            system_deps::validate_packages_for_manager(manager, explicit).map_err(|reason| {
-                AppError::coded(StatusCode::BAD_REQUEST, "invalid_packages", reason)
-            })?;
-        reasons
-            .push("caller-supplied package list; workspace detection was not performed".to_owned());
-        (packages, Vec::new(), 0, "generated".to_owned())
-    } else {
-        let Some(workspace_id) = &req.workspace_id else {
-            return Err(AppError::coded(
-                StatusCode::BAD_REQUEST,
-                "workspace_required",
-                "supply workspace_id or an explicit packages list".to_owned(),
-            ));
-        };
-        let (_revision, tree) = load_workspace(state, tenant, workspace_id, req.revision).await?;
-        let result = system_deps::detect(&tree);
-        let packages = system_deps::packages_for_manager(&result, manager);
-        reasons.extend(result.reasons);
-        let generation_state = if system_deps::manager_mapping_key(manager).is_none() {
-            reasons.push(format!(
-                "the known system-dependency mapping table has no {manager} package names; \
+    let (packages, detections, scanned_files, generation_state) =
+        if let Some(explicit) = &req.packages {
+            let packages = system_deps::validate_packages_for_manager(manager, explicit).map_err(
+                |reason| AppError::coded(StatusCode::BAD_REQUEST, "invalid_packages", reason),
+            )?;
+            reasons.push(
+                "caller-supplied package list; workspace detection was not performed".to_owned(),
+            );
+            (packages, Vec::new(), 0, "generated".to_owned())
+        } else {
+            let Some(workspace_id) = &req.workspace_id else {
+                return Err(AppError::coded(
+                    StatusCode::BAD_REQUEST,
+                    "workspace_required",
+                    "supply workspace_id or an explicit packages list".to_owned(),
+                ));
+            };
+            let (_revision, tree) =
+                load_detection_sources(state, tenant, workspace_id, req.revision).await?;
+            let result = system_deps::detect(&tree);
+            let packages = system_deps::packages_for_manager(&result, manager);
+            reasons.extend(result.reasons);
+            let generation_state = if system_deps::manager_mapping_key(manager).is_none() {
+                reasons.push(format!(
+                    "the known system-dependency mapping table has no {manager} package names; \
                      supply explicit packages with manager {manager} or use apt-get, apk, brew, \
                      yum or dnf"
-            ));
-            "unavailable"
-        } else if packages.is_empty() {
-            if result.scanned_files == 0 {
-                reasons.push(
-                    "no recognizable manifest, import, include or marker files were scanned; \
-                         no script was generated"
-                        .to_owned(),
-                );
+                ));
                 "unavailable"
-            } else {
-                reasons.push(
-                    "no known system-dependency mapping matched the scanned evidence; no \
+            } else if packages.is_empty() {
+                if result.scanned_files == 0 {
+                    reasons.push(
+                        "no recognizable manifest, import, include or marker files were scanned; \
+                         no script was generated"
+                            .to_owned(),
+                    );
+                    "unavailable"
+                } else {
+                    reasons.push(
+                        "no known system-dependency mapping matched the scanned evidence; no \
                          script was generated and this is not proof the image lacks system \
                          libraries"
-                        .to_owned(),
-                );
-                "no_known_matches"
-            }
-        } else if result.truncated || !reasons.is_empty() {
-            "degraded"
-        } else {
-            "generated"
+                            .to_owned(),
+                    );
+                    "no_known_matches"
+                }
+            } else if result.truncated || !reasons.is_empty() {
+                "degraded"
+            } else {
+                "generated"
+            };
+            (
+                packages,
+                result.detections,
+                result.scanned_files,
+                generation_state.to_owned(),
+            )
         };
-        (
-            packages,
-            result.detections,
-            result.scanned_files,
-            generation_state.to_owned(),
-        )
-    };
 
     let script_content = system_deps::install_script(manager, &packages)
         .map_err(|reason| AppError::coded(StatusCode::BAD_REQUEST, "invalid_packages", reason))?;

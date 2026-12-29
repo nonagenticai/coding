@@ -1525,9 +1525,22 @@ impl CompiledSearch {
     /// Scan one text file and collect hits until `remaining` hits exist.
     #[must_use]
     pub fn search_text(&self, path: &str, text: &str, remaining: usize) -> Vec<SearchHit> {
+        self.search_text_after(path, text, 0, remaining)
+    }
+
+    /// Like [`CompiledSearch::search_text`], skipping the first `after_line` lines.
+    #[must_use]
+    pub fn search_text_after(
+        &self,
+        path: &str,
+        text: &str,
+        after_line: u64,
+        remaining: usize,
+    ) -> Vec<SearchHit> {
         let lines: Vec<&str> = text.split('\n').collect();
+        let skip = usize::try_from(after_line).unwrap_or(usize::MAX);
         let mut hits = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
+        for (index, line) in lines.iter().enumerate().skip(skip) {
             if hits.len() >= remaining {
                 break;
             }
