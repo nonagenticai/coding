@@ -2054,7 +2054,7 @@ impl Api<'_> {
 
 /// Whether a GitHub error body names a primary/secondary rate limit or abuse detection, even
 /// when the response does not carry `x-ratelimit-remaining: 0` (GitHub's secondary limit).
-fn indicates_rate_limit(body: &Value) -> bool {
+pub(crate) fn indicates_rate_limit(body: &Value) -> bool {
     let mut texts: Vec<&str> = Vec::new();
     if let Some(message) = body.get("message").and_then(Value::as_str) {
         texts.push(message);

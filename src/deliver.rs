@@ -184,12 +184,7 @@ pub async fn execute_with_allowlist(
         let (token, api) = app
             .token_and_api_for(&output.repo)
             .await
-            .map_err(|err| JobError {
-                code: "github_app_error".to_owned(),
-                message: err,
-                details: None,
-                retryable: false,
-            })?;
+            .map_err(JobError::from)?;
         let context = DeliveryContext {
             pool,
             claim: &claim,
@@ -1493,7 +1488,10 @@ pub(crate) fn github_failed(status: StatusCode, body: &Value, path: &str) -> Job
             body.to_string().chars().take(300).collect::<String>()
         ),
         details: None,
-        retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+        retryable: status.is_server_error()
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && crate::github_gateway::indicates_rate_limit(body)),
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -463,5 +463,245 @@ async fn contents_are_never_shared_between_tenants() {
             "{refused}"
         );
     }
+    db.finish().await;
+}
+
+async fn apply(state: &AppState, id: &str, ops: Value) {
+    ok_json(
+        state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": ops}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_search_covers_more_than_4336_files() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state, TENANT).await;
+    sqlx::query(
+        "WITH content AS MATERIALIZED ( \
+             SELECT n, convert_to('file ' || n || E'\\n', 'UTF8') AS bytes \
+             FROM generate_series(10001, 15000) AS n \
+         ), stored AS ( \
+             INSERT INTO workspace_blobs (tenant_id, sha256, bytes) \
+             SELECT $1, encode(sha256(bytes), 'hex'), bytes FROM content \
+         ) \
+         INSERT INTO workspace_files (tenant_id, workspace_id, path, sha256, size, mode, is_binary) \
+         SELECT $1, $2::uuid, 'many/' || n || '.txt', encode(sha256(bytes), 'hex'), \
+                octet_length(bytes), 420, false FROM content",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .expect("insert many files");
+    for request in [
+        json!({"id": id, "pattern": "file 15000"}),
+        // Nothing to filter on, so every file is fetched and matched.
+        json!({"id": id, "pattern": r"\b[1][5][0]{3}\b", "regex": true}),
+    ] {
+        let found = ok_json(&state, TENANT, "/api/workspaces/search", request).await;
+        assert_eq!(found["complete"], true, "{found}");
+        assert_eq!(found["files_searched"], 5000);
+        assert_eq!(found["hits"].as_array().expect("hits").len(), 1, "{found}");
+        assert_eq!(found["hits"][0]["path"], "many/15000.txt");
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_cursor_stays_on_its_revision_when_the_workspace_is_edited() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state, TENANT).await;
+    let write = |path: &str, text: &str| json!({"op": "write", "path": path, "text": text});
+    apply(
+        &state,
+        &id,
+        json!([write("a.txt", "hit 1\nhit 2\n"), write("b.txt", "hit 3\n")]),
+    )
+    .await;
+    let search = |cursor: Option<Value>, max_results: u32| {
+        let mut request = json!({"id": id, "pattern": "hit", "max_results": max_results});
+        if let Some(cursor) = cursor {
+            request["cursor"] = cursor;
+        }
+        request
+    };
+    let first = ok_json(&state, TENANT, "/api/workspaces/search", search(None, 1)).await;
+    assert_eq!(first["complete"], false, "{first}");
+
+    apply(
+        &state,
+        &id,
+        json!([
+            write("a.txt", "new\n"),
+            write("b.txt", "new\n"),
+            write("aa.txt", "hit new\n")
+        ]),
+    )
+    .await;
+
+    let cursor = first["next_cursor"].clone();
+    let second = ok_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        search(Some(cursor), 10),
+    )
+    .await;
+    assert_eq!(second["revision"], first["revision"]);
+    assert_eq!(second["complete"], true, "{second}");
+    let texts: Vec<&str> = second["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| hit["text"].as_str().expect("text"))
+        .collect();
+    assert_eq!(texts, ["hit 2", "hit 3"]);
+
+    let fresh = ok_json(&state, TENANT, "/api/workspaces/search", search(None, 10)).await;
+    assert_ne!(fresh["revision"], first["revision"]);
+    assert_eq!(fresh["hits"].as_array().expect("hits").len(), 1, "{fresh}");
+    assert_eq!(fresh["hits"][0]["path"], "aa.txt");
+    db.finish().await;
+}
+
+/// The runtime has one thread here: matching on it would hold up every other request.
+#[tokio::test(flavor = "current_thread")]
+async fn an_expensive_pattern_does_not_block_another_request() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state, TENANT).await;
+    // Pseudo-random bits keep about 500 candidate matches alive at every byte of the pattern.
+    let mut seed = 1_u32;
+    let mut text = String::new();
+    for _ in 0..500 {
+        for _ in 0..2_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            text.push(if seed & 0x1_0000 == 0 { '0' } else { '1' });
+        }
+        text.push('\n');
+    }
+    add_file(&db.pool, TENANT, &id, "bits.txt", &text).await;
+
+    let pool = db.pool.clone();
+    let searched = id.clone();
+    let search = tokio::spawn(async move {
+        let query: SearchQuery =
+            serde_json::from_value(json!({"pattern": "1[01]{1000}[^01]", "regex": true}))
+                .expect("query");
+        let budget = SearchBudget {
+            time: Duration::from_secs(1),
+            ..SearchBudget::default()
+        };
+        workspace_search::search(&pool, TENANT, &searched, &query, None, budget).await
+    });
+    let mut answered = 0;
+    let mut slowest = Duration::ZERO;
+    while !search.is_finished() {
+        let asked = Instant::now();
+        ok_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+        slowest = slowest.max(asked.elapsed());
+        answered += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let page = search.await.expect("join").expect("search");
+    // The clock is read within the file: the one file is neither finished nor given up.
+    assert_eq!(page.incomplete_reason, Some(IncompleteReason::TimeBudget));
+    assert!(!page.complete);
+    assert_eq!(page.files_remaining, 1);
+    assert!(page.next_cursor.is_some());
+    assert!(answered >= 5, "only {answered} requests got through");
+    assert!(
+        slowest < Duration::from_secs(1),
+        "a request waited {slowest:?}"
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_statement_timeout_is_reported_and_the_search_can_continue() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state, TENANT).await;
+    for index in 0..4 {
+        let text = format!("{index}\n{}", "some filler text\n".repeat(200_000));
+        add_file(&db.pool, TENANT, &id, &format!("f{index}.txt"), &text).await;
+    }
+    add_file(&db.pool, TENANT, &id, "z.txt", "Needle\n").await;
+    let query: SearchQuery =
+        serde_json::from_value(json!({"pattern": "needle", "case_sensitive": false}))
+            .expect("query");
+    let budget = SearchBudget {
+        statement_timeout: Duration::from_millis(1),
+        ..SearchBudget::default()
+    };
+    let first = workspace_search::search(&db.pool, TENANT, &id, &query, None, budget)
+        .await
+        .expect("search");
+    assert!(!first.complete);
+    assert_eq!(
+        first.incomplete_reason,
+        Some(IncompleteReason::DatabaseTimeout)
+    );
+    assert_eq!(first.files_searched, 1, "the first file needs no filter");
+    assert_eq!(first.files_remaining, 4);
+
+    let cursor = first.next_cursor.expect("cursor");
+    let second = workspace_search::search(
+        &db.pool,
+        TENANT,
+        &id,
+        &query,
+        Some(&cursor),
+        SearchBudget::default(),
+    )
+    .await
+    .expect("continue");
+    assert!(second.complete);
+    assert_eq!(second.hits.len(), 1);
+    assert_eq!(second.hits[0].path, "z.txt");
+
+    // The limit was local to the search: the connections of the pool are unaffected.
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&db.pool)
+        .await
+        .expect("show");
+    assert_ne!(timeout, "1ms");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_line_too_long_for_a_regex_is_reported() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state, TENANT).await;
+    let text = format!("Needle_1\n{}Needle_2\n", "x".repeat(600 * 1024));
+    add_file(&db.pool, TENANT, &id, "min.js", &text).await;
+    let found = ok_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "Needle_[0-9]", "regex": true}),
+    )
+    .await;
+    assert_eq!(found["hits"].as_array().expect("hits").len(), 1);
+    assert_eq!(found["complete"], false);
+    assert_eq!(found["incomplete_reason"], "line_too_long");
+    assert_eq!(found["lines_skipped"], 1);
+    assert!(found.get("next_cursor").is_none());
+    let literal = ok_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "Needle_"}),
+    )
+    .await;
+    assert_eq!(literal["hits"].as_array().expect("hits").len(), 2);
+    assert_eq!(literal["complete"], true);
     db.finish().await;
 }

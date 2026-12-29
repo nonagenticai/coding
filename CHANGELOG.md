@@ -37,6 +37,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
+  down or refusing access. 404 now means GitHub said the repository or ref does not exist; a rate
+  limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable
+  `workspace_git_unavailable` that passes GitHub's `Retry-After` on (header and
+  `details.retry_after_seconds`); a refused access is `403 github_permission_denied`.
+  An outage at the GitHub App token request is reported the same way, and a branch name with `#`
+  or `%` is encoded in the lookup instead of asking GitHub about another ref.
+- A job that failed with a retryable error waits before its next attempt: 5 s, then 20 s, then up to
+  60 s, or as long as the error's `retry_after_seconds` asks within that minute. It was claimed
+  again at once, so a short outage could spend all three attempts within seconds. The `retrying`
+  event carries `retry_in_seconds`.
 - A worker restart no longer fails a workspace job whose Pod had not fetched its source yet. The
   next worker serves the same archive to that Pod again; if it cannot, the job ends the attempt
   with the retryable `source_unavailable` and is requeued once. Before any requeue the worker now
@@ -44,6 +55,16 @@ All notable changes to this project are documented here. The format follows
 - The answer to a source fetch the relay cannot serve no longer contains the worker's address.
 - The worker's blob cache removes blobs that were not used for three days
   (`CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS`), so deleted source does not stay on its disk.
+- A keyed workspace request whose client disconnects in the instant its `Idempotency-Key` claim is
+  committed still runs. The work was lost and the key stayed in flight until the claim went stale.
+- Workspace search no longer matches on the async runtime, where one expensive regular expression
+  could stall the API: it matches on blocking threads, two batches at a time, and checks its time
+  budget within a file. The filter step in Postgres runs under a 5 s statement timeout. A search
+  that hits a limit reports `database_timeout`, `busy` or `line_too_long` besides `max_results`
+  and `time_budget`. A regular expression may compile to at most 1 MiB (was 10 MiB).
+- Partly loaded workspace trees no longer keep files that turn out not to be text, nor copy a
+  shared blob into paths nobody reads. A request that needs more than 96 MiB of contents, or reads
+  more than 256 MiB to find text, is refused with `413 workspace_selection_too_large`.
 - Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with
   `tree_load_failed` on a workspace whose files include two identical files. Workspace blobs
   are content-addressed, so two files with the same content share one `sha256`; the revision

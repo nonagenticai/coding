@@ -57,12 +57,7 @@ pub async fn execute_with_allowlist(
     let (token, api) = app
         .token_and_api_for(&read.repo)
         .await
-        .map_err(|err| JobError {
-            code: "github_app_error".to_owned(),
-            message: err,
-            details: None,
-            retryable: false,
-        })?;
+        .map_err(JobError::from)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -231,12 +226,15 @@ async fn commit_tree(
 }
 
 /// Interpret an HTTP answer. A 403 is the App's installation lacking Contents: read, and a 404 is
-/// a missing repository, ref or path; both are typed refusals, never a silent empty answer.
+/// a missing repository, ref or path (an unknown ref is a 422 `No commit found`); both are typed
+/// refusals, never a silent empty answer. A 403 that names a rate limit is neither: it is retryable.
 fn expect_ok(response: &Github, path: &str, repo: &str) -> Result<Value, JobError> {
     if response.status.is_success() {
         return Ok(response.body.clone());
     }
-    if response.status == StatusCode::FORBIDDEN {
+    if response.status == StatusCode::FORBIDDEN
+        && !crate::github_gateway::indicates_rate_limit(&response.body)
+    {
         return Err(JobError {
             code: "github_permission_denied".to_owned(),
             message: format!(
@@ -247,10 +245,13 @@ fn expect_ok(response: &Github, path: &str, repo: &str) -> Result<Value, JobErro
             retryable: false,
         });
     }
-    if response.status == StatusCode::NOT_FOUND {
+    if response.status == StatusCode::NOT_FOUND
+        || (response.status == StatusCode::UNPROCESSABLE_ENTITY
+            && crate::github_refusal::no_commit_found(&response.body))
+    {
         return Err(JobError {
             code: "read_not_found".to_owned(),
-            message: format!("GitHub answered 404 for {path}"),
+            message: format!("GitHub answered {} for {path}", response.status.as_u16()),
             details: None,
             retryable: false,
         });
@@ -291,7 +292,7 @@ fn contents_path(repo: &str, file_path: &str, commit: &str) -> String {
 }
 
 /// Percent-encode a `/`-separated path for a URL, leaving each segment's unreserved bytes.
-fn encode_path(path: &str) -> String {
+pub(crate) fn encode_path(path: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {

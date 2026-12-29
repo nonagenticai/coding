@@ -518,14 +518,24 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
 struct GitStub {
     base: Arc<Mutex<String>>,
     tarball: Arc<Mutex<Vec<u8>>>,
+    /// While set, the commit lookup is rate limited with this `Retry-After`.
+    throttled: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn serve_git_stub(stub: GitStub) -> String {
     async fn token() -> Json<Value> {
         Json(json!({"token": "installation-token"}))
     }
-    async fn commit() -> Json<Value> {
-        Json(json!({"sha": "0123456789abcdef0123456789abcdef01234567"}))
+    async fn commit(State(stub): State<GitStub>) -> Response {
+        if let Some(seconds) = *stub.throttled.lock().unwrap() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", seconds)],
+                Json(json!({"message": "API rate limit exceeded"})),
+            )
+                .into_response();
+        }
+        Json(json!({"sha": "0123456789abcdef0123456789abcdef01234567"})).into_response()
     }
     async fn tarball(State(stub): State<GitStub>) -> Response {
         let base = stub.base.lock().unwrap().clone();
@@ -645,6 +655,50 @@ async fn git_import_snapshots_an_allowlisted_repository() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_json(resp).await["files"][0]["text"], "fn main() {}\n");
+
+    db.finish().await;
+}
+
+/// A rate limited GitHub is not a missing branch: the create answers retryable with GitHub's
+/// `Retry-After`, and the same create succeeds once GitHub answers again.
+#[tokio::test]
+async fn git_import_under_a_github_rate_limit_is_retryable_not_not_found() {
+    let db = TestDb::new().await;
+    let stub = GitStub::default();
+    *stub.tarball.lock().unwrap() = tarball_fixture();
+    *stub.throttled.lock().unwrap() = Some("42");
+    let api = serve_git_stub(stub.clone()).await;
+    let mut state = state_for(&db.pool);
+    let root = tenant_seed::seed_tenant(
+        &db.pool,
+        TENANT,
+        "1",
+        "2",
+        &["fixture/repo"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    state.github_app = Some(Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    })));
+    let create = json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}});
+
+    let resp = post_json(&state, TENANT, "/api/workspaces", create.clone()).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()["retry-after"], "42");
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "workspace_git_unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    assert_eq!(body["error"]["details"]["retry_after_seconds"], 42);
+
+    *stub.throttled.lock().unwrap() = None;
+    let resp = post_json(&state, TENANT, "/api/workspaces", create).await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     db.finish().await;
 }
@@ -1064,6 +1118,63 @@ async fn disconnected_keyed_request_finishes_and_replays() {
         revision, 2,
         "the retry must not apply the edit a second time"
     );
+    db.finish().await;
+}
+
+/// Disconnect in the instant the claim is committed: the handler is polled by hand and dropped
+/// at the first sight of the claim row, before it can react to its own commit. The work must
+/// still run and settle the claim; otherwise the edit is lost and the key answers
+/// `idempotency_in_flight` until the claim goes stale.
+#[tokio::test]
+async fn disconnect_as_soon_as_the_claim_commits_still_settles_it() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let mut request = Box::pin(app(state.clone()).oneshot(keyed_request(
+        "/api/workspaces/apply",
+        "disconnect-claim",
+        &json!({"id": id, "ops": [{"op": "write", "path": "a.txt", "text": "a\n"}]}),
+    )));
+    let mut claimed = false;
+    for _ in 0..1000 {
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx).is_ready()))
+                .await;
+        // The row is looked for after every single poll, so the request never runs on past it.
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-claim")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count claims");
+        if count == 1 {
+            claimed = true;
+            break;
+        }
+        assert!(!polled, "the request ended without a claim");
+    }
+    assert!(claimed, "the request never claimed its key");
+    drop(request);
+
+    let mut stored = false;
+    for _ in 0..200 {
+        let (body,): (Option<Value>,) = sqlx::query_as(
+            "SELECT body FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(TENANT)
+        .bind("disconnect-claim")
+        .fetch_one(&db.pool)
+        .await
+        .expect("read claim");
+        if body.is_some() {
+            stored = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(stored, "a claim whose client left is still settled");
     db.finish().await;
 }
 
