@@ -3321,7 +3321,7 @@ async fn serve_crates_index(entries: &[(&str, &str)]) -> &'static str {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/")
                     .trim_start_matches('/');
-                let (status, body) = match routes.iter().find(|(route, _)| route == path) {
+                let (status, body) = match routes.iter().find(|(candidate, _)| candidate == path) {
                     Some((_, body)) => ("200 OK", body.clone()),
                     None => ("404 Not Found", String::new()),
                 };

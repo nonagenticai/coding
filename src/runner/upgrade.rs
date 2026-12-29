@@ -728,19 +728,19 @@ fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<Direc
             if members.contains(name) {
                 continue;
             }
-            let key = dependency
+            let manifest_key = dependency
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or(name);
             keys_by_crate
                 .entry(name.to_owned())
                 .or_default()
-                .insert(key.to_owned());
+                .insert(manifest_key.to_owned());
         }
     }
     let locked = locked_versions(lock)?;
     let mut direct = Vec::with_capacity(keys_by_crate.len());
-    for (name, keys) in keys_by_crate {
+    for (name, dependency_keys) in keys_by_crate {
         let Some(resolved) = locked.get(&name) else {
             return Err(format!("Cargo.lock has no resolved version for `{name}`"));
         };
@@ -752,7 +752,7 @@ fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<Direc
         direct.push(DirectCrate {
             name,
             current: resolved.version.clone(),
-            keys: keys.into_iter().collect(),
+            keys: dependency_keys.into_iter().collect(),
         });
     }
     Ok(direct)
@@ -905,9 +905,11 @@ pub fn rewrite_manifests_for_latest(
         if updates.is_empty() {
             continue;
         }
-        let (updated, _matched, _missing) =
-            crate::packages::manifest::cargo_update_constraints(&relative, &text, &updates)?;
-        if let Some(new_text) = updated
+        let (rewritten, _matched_keys, _missing_keys) =
+            crate::routes::packages::engine::manifest::cargo_update_constraints(
+                &relative, &text, &updates,
+            )?;
+        if let Some(new_text) = rewritten
             && new_text != text
         {
             planned.push((relative, path, new_text));
