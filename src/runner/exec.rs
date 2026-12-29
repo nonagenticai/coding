@@ -3652,15 +3652,17 @@ fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if after > before)
 }
 
-/// Whether a failed step was killed by a signal, or is `cargo clippy` exiting 255.
+/// Whether a failed step was SIGKILLed (the cgroup OOM killer), or is `cargo clippy` exiting 255.
 ///
 /// `rust-clippy` maps a signal-killed inner `cargo check` to `-1 as u8` (255), so the signal
 /// itself never reaches this process. Both mean the compiler died — likely OOM — and the client
-/// maps the result to infrastructure (exit 3), never a verdict on the code.
+/// maps the result to infrastructure (exit 3), never a verdict on the code. Any other signal
+/// (for example a SIGSEGV in the project's own test binary) stays a normal failed check.
 fn is_signal_or_clippy_255_failure(step: &Planned, outcome: Stop) -> bool {
+    const SIGKILL: i32 = 9;
     match outcome {
         Stop::Exited { code, signal } => {
-            signal.is_some() || (step.name == "cargo clippy" && code == Some(255))
+            signal == Some(SIGKILL) || (step.name == "cargo clippy" && code == Some(255))
         }
         Stop::TimedOut | Stop::Cancelled => false,
     }
@@ -4603,6 +4605,18 @@ mod tests {
                 signal: None,
             }
         ));
+        let segfault = Stop::Exited {
+            code: None,
+            signal: Some(11),
+        };
+        assert!(
+            !is_signal_or_clippy_255_failure(&test, segfault),
+            "a SIGSEGV in the project's own test binary is a failed check, not a killed compiler"
+        );
+        assert!(
+            !is_signal_or_clippy_255_failure(&clippy, segfault),
+            "only SIGKILL (the OOM killer) is attributed to memory"
+        );
         assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::TimedOut));
         assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::Cancelled));
     }

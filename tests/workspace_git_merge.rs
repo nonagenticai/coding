@@ -2035,3 +2035,80 @@ async fn push_chain_deltas_against_previous_tree() {
 
     db.finish().await;
 }
+
+/// @verify=CC-U18-07
+#[tokio::test]
+async fn commit_tree_sha_uses_the_stored_git_blob_sha1() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let workspace_id = seed_workspace(&pool, TENANT, &[("a.txt", "hello\n")]).await;
+    let state = state_for(&pool);
+    // A deliberately wrong 40-hex git blob sha on the stored blob. If tree metadata recomputed
+    // the sha from the bytes, the commit would carry the canonical tree; if it honours the
+    // stored value, the commit object carries a tree built from this sha.
+    let stored_blob = "1".repeat(40);
+    let updated = sqlx::query(
+        "UPDATE workspace_blobs SET git_sha1 = $3 \
+         WHERE tenant_id = $1 AND sha256 = ( \
+           SELECT sha256 FROM workspace_files \
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = 'a.txt')",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .bind(&stored_blob)
+    .execute(&pool)
+    .await
+    .expect("set stored git_sha1");
+    assert_eq!(updated.rows_affected(), 1);
+
+    let commit_id = commit_branch(&state, &workspace_id, "main", "proof", 1).await;
+
+    type Row = (String, Option<String>, Option<String>, i64, Value);
+    let (message, author, committer, created_at_epoch, parents): Row = sqlx::query_as(
+        "SELECT message, author, committer, \
+                floor(extract(epoch from created_at))::bigint, parents \
+         FROM workspace_git_commits \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND commit_id = $3",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .bind(&commit_id)
+    .fetch_one(&pool)
+    .await
+    .expect("commit row");
+    let parents: Vec<String> = serde_json::from_value(parents).expect("parents");
+    let stored_tree = git_fake::tree_sha(&[("a.txt".to_owned(), "100644".to_owned(), stored_blob)]);
+    let canonical_tree = git_fake::tree_sha(&[(
+        "a.txt".to_owned(),
+        "100644".to_owned(),
+        git_fake::blob_sha(b"hello\n"),
+    )]);
+    assert_ne!(stored_tree, canonical_tree);
+    let built_from_stored = coding::dev_container::git_checkout::build_commit(
+        &stored_tree,
+        &parents,
+        &message,
+        author.as_deref(),
+        committer.as_deref(),
+        created_at_epoch,
+    )
+    .expect("build commit from stored tree")
+    .sha;
+    let built_from_canonical = coding::dev_container::git_checkout::build_commit(
+        &canonical_tree,
+        &parents,
+        &message,
+        author.as_deref(),
+        committer.as_deref(),
+        created_at_epoch,
+    )
+    .expect("build commit from canonical tree")
+    .sha;
+    assert_eq!(
+        commit_id, built_from_stored,
+        "the commit must use the stored git_sha1, not re-hash the blob"
+    );
+    assert_ne!(commit_id, built_from_canonical);
+
+    db.finish().await;
+}

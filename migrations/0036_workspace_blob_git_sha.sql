@@ -9,6 +9,12 @@
 -- database owner) so schema-isolated test databases share one database-global copy. The helper
 -- function is created in the migration's current schema and refers to the schema the extension
 -- actually lives in.
+--
+-- `lock_timeout` bounds every lock wait this migration takes (the ALTER TABLE and the extension
+-- install) so it fails and rolls back rather than queueing readers and writers behind a long
+-- query; change migrations run at deploy time and can be retried.
+
+SET LOCAL lock_timeout = '10s';
 
 DO $$
 BEGIN

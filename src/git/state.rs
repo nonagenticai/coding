@@ -1456,7 +1456,7 @@ pub(crate) async fn load_tree_meta(
             sqlx::query_as(
                 r"
                 SELECT f.path, f.mode, f.sha256, f.size,
-                       coding_git_blob_sha1(b.bytes) AS git_sha1
+                       COALESCE(b.git_sha1, coding_git_blob_sha1(b.bytes)) AS git_sha1
                 FROM workspace_files f
                 LEFT JOIN workspace_blobs b
                   ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
@@ -1473,7 +1473,7 @@ pub(crate) async fn load_tree_meta(
             sqlx::query_as(
                 r"
                 SELECT f.path, f.mode, f.sha256, f.size,
-                       coding_git_blob_sha1(b.bytes) AS git_sha1
+                       COALESCE(b.git_sha1, coding_git_blob_sha1(b.bytes)) AS git_sha1
                 FROM workspace_revision_files f
                 LEFT JOIN workspace_blobs b
                   ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
