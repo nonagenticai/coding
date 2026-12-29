@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
 
+use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::workspace::{
     DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, is_binary, sha256_hex, validate_path,
@@ -317,6 +318,44 @@ struct TreeRow {
     path: String,
     mode: i32,
     bytes: Option<Vec<u8>>,
+}
+
+/// One file in a workspace tree manifest: stored metadata plus the git blob SHA-1 derived from
+/// the blob's content, without the content itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeMetaRow {
+    pub(crate) path: String,
+    pub(crate) mode: i32,
+    #[allow(dead_code)] // reason: content address for on-demand blob loads in remote push.
+    pub(crate) sha256: String,
+    #[allow(dead_code)] // reason: manifest size carried alongside the metadata listing.
+    pub(crate) size: i64,
+    /// Canonical git blob object id: `sha1("blob <len>\0" || content)`, 40 lowercase hex.
+    pub(crate) git_sha1: String,
+}
+
+impl TreeMetaRow {
+    /// Git tree entry mode for the stored workspace mode: `120000` symlink, `100755`
+    /// executable, otherwise `100644`.
+    #[must_use]
+    pub(crate) fn git_mode(&self) -> &'static str {
+        if self.mode == crate::workspace::SYMLINK_MODE {
+            "120000"
+        } else if self.mode & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct TreeMetaRaw {
+    path: String,
+    mode: i32,
+    sha256: String,
+    size: i64,
+    git_sha1: Option<String>,
 }
 
 pub(crate) fn git_invalid(message: impl Into<String>) -> AppError {
@@ -1328,6 +1367,185 @@ pub(crate) async fn load_tree(
     Ok(tree)
 }
 
+/// Backfill cached git blob SHA-1s for the blobs one workspace tree references, inside Postgres.
+///
+/// Rows written before `workspace_blobs.git_sha1` existed are filled once here, by the database
+/// (pgcrypto's `digest`), so the bytes never travel to the service; rows that already carry the
+/// value are untouched.
+async fn backfill_git_blob_shas(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    source: TreeSource,
+) -> Result<(), AppError> {
+    match source {
+        TreeSource::Working => {
+            sqlx::query(
+                r"
+                WITH missing AS (
+                    SELECT DISTINCT f.sha256
+                    FROM workspace_files f
+                    JOIN workspace_blobs b
+                      ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
+                    WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
+                      AND b.git_sha1 IS NULL
+                )
+                UPDATE workspace_blobs b
+                SET git_sha1 = coding_git_blob_sha1(b.bytes)
+                FROM missing m
+                WHERE b.tenant_id = $1 AND b.sha256 = m.sha256
+                ",
+            )
+            .bind(tenant)
+            .bind(workspace_id)
+            .execute(pool)
+            .await?;
+        }
+        TreeSource::Revision(revision) => {
+            sqlx::query(
+                r"
+                WITH missing AS (
+                    SELECT DISTINCT f.sha256
+                    FROM workspace_revision_files f
+                    JOIN workspace_blobs b
+                      ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
+                    WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
+                      AND f.revision = $3 AND b.git_sha1 IS NULL
+                )
+                UPDATE workspace_blobs b
+                SET git_sha1 = coding_git_blob_sha1(b.bytes)
+                FROM missing m
+                WHERE b.tenant_id = $1 AND b.sha256 = m.sha256
+                ",
+            )
+            .bind(tenant)
+            .bind(workspace_id)
+            .bind(revision)
+            .execute(pool)
+            .await?;
+        }
+    };
+    Ok(())
+}
+
+/// List one workspace tree as metadata only: path, stored mode, sha256, size and the git blob
+/// SHA-1 of the content, sorted by path — no blob payloads are transferred to the service.
+///
+/// The git blob SHA-1 (`sha1("blob <len>\0" || content)`) is cached on
+/// `workspace_blobs.git_sha1`; a missing value is computed once in Postgres and stored before
+/// the listing is read.
+///
+/// # Errors
+///
+/// `revision_not_found` (404) for an unknown revision, `workspace_blob_missing` (409) when a
+/// file references a blob absent from `workspace_blobs`, or `AppError::Database`.
+pub(crate) async fn load_tree_meta(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    source: TreeSource,
+) -> Result<Vec<TreeMetaRow>, AppError> {
+    if let TreeSource::Revision(revision) = source
+        && !revision_exists(pool, tenant, workspace_id, revision).await?
+    {
+        return Err(revision_not_found(workspace_id, revision));
+    }
+    backfill_git_blob_shas(pool, tenant, workspace_id, source).await?;
+    let raw: Vec<TreeMetaRaw> = match source {
+        TreeSource::Working => {
+            sqlx::query_as(
+                r"
+                SELECT f.path, f.mode, f.sha256, f.size,
+                       coding_git_blob_sha1(b.bytes) AS git_sha1
+                FROM workspace_files f
+                LEFT JOIN workspace_blobs b
+                  ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
+                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
+                ORDER BY f.path
+                ",
+            )
+            .bind(tenant)
+            .bind(workspace_id)
+            .fetch_all(pool)
+            .await?
+        }
+        TreeSource::Revision(revision) => {
+            sqlx::query_as(
+                r"
+                SELECT f.path, f.mode, f.sha256, f.size,
+                       coding_git_blob_sha1(b.bytes) AS git_sha1
+                FROM workspace_revision_files f
+                LEFT JOIN workspace_blobs b
+                  ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
+                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+                ORDER BY f.path
+                ",
+            )
+            .bind(tenant)
+            .bind(workspace_id)
+            .bind(revision)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for row in raw {
+        let Some(git_sha1) = row.git_sha1 else {
+            return Err(workspace_store::blob_missing(
+                workspace_id,
+                Some(&row.sha256),
+                &row.path,
+            ));
+        };
+        out.push(TreeMetaRow {
+            path: row.path,
+            mode: row.mode,
+            sha256: row.sha256,
+            size: row.size,
+            git_sha1,
+        });
+    }
+    Ok(out)
+}
+
+/// Canonical git tree SHA-1 and flat `(path, git mode, git blob SHA-1)` entries for a
+/// metadata-listed tree. No blob content is read or hashed.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when a git blob SHA-1 is not 40 hex characters, or
+/// `workspace_invalid` when the tree repeats a path component.
+pub(crate) fn git_tree_entries_from_meta(
+    rows: &[TreeMetaRow],
+) -> Result<(String, Vec<GitTreeFile>), AppError> {
+    let files: Vec<GitTreeFile> = rows
+        .iter()
+        .map(|row| (row.path.clone(), row.git_mode(), row.git_sha1.clone()))
+        .collect();
+    let tree_sha = git_checkout::tree_sha_from_entries(&files)?;
+    Ok((tree_sha, files))
+}
+
+/// Load one content-addressed blob's bytes by its sha256; `None` when the tenant has no such
+/// blob. Push uses this only for the files whose content must be uploaded.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub(crate) async fn load_blob(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    sha256: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let row: Option<(Vec<u8>,)> =
+        sqlx::query_as("SELECT bytes FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(tenant)
+            .bind(sha256)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(bytes,)| bytes))
+}
+
 /// Unix-seconds database clock for a new commit timestamp.
 pub(crate) async fn now_epoch_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1338,15 +1556,16 @@ pub(crate) async fn now_epoch_tx(
     Ok(now)
 }
 
-/// Canonical git tree SHA-1 for one workspace revision.
+/// Canonical git tree SHA-1 for one workspace revision, hashed from metadata only.
 async fn tree_sha_at_revision(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
     revision: i64,
 ) -> Result<String, AppError> {
-    let tree = load_tree(pool, tenant, workspace_id, TreeSource::Revision(revision)).await?;
-    crate::dev_container::git_checkout::workspace_tree_sha(&tree)
+    let meta = load_tree_meta(pool, tenant, workspace_id, TreeSource::Revision(revision)).await?;
+    let (tree_sha, _) = git_tree_entries_from_meta(&meta)?;
+    Ok(tree_sha)
 }
 
 /// Materialise the workspace's current branch commit graph for the dev-container checkout.
