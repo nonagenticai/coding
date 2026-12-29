@@ -44,6 +44,23 @@ pub fn path_skipped(path: &str) -> bool {
         .any(|component| SKIP_DIRS.contains(&component))
 }
 
+/// Whether the workspace tree carries a lockfile named `name` that [`scan_workspace`] would
+/// consider: outside skipped directories and within the manifest depth cap.
+#[must_use]
+pub fn has_lockfile(tree: &Tree, name: &str) -> bool {
+    tree.keys().any(|path| {
+        path.rsplit('/').next() == Some(name)
+            && !path_skipped(path)
+            && path.matches('/').count() <= MAX_MANIFEST_DEPTH
+    })
+}
+
+/// Whether the workspace tree carries a `yarn.lock` outside skipped directories.
+#[must_use]
+pub fn has_yarn_lock(tree: &Tree) -> bool {
+    has_lockfile(tree, "yarn.lock")
+}
+
 /// A dependency ecosystem recognized by package operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]

@@ -272,19 +272,18 @@ fn manifest_dir_for(
     }
 }
 
-fn has_lockfile(scan: &WorkspaceScan, dir: Option<&str>, name: &str) -> bool {
+fn has_lockfile(tree: &Tree, dir: Option<&str>, name: &str) -> bool {
     let path = match dir {
         Some(dir) => format!("{dir}/{name}"),
         None => name.to_owned(),
     };
-    scan.files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path == path)
+    tree.contains_key(&path) && !manifest::path_skipped(&path)
 }
 
 fn install_plan(
     manager: PackageManager,
     scan: &WorkspaceScan,
+    tree: &Tree,
 ) -> Result<(Vec<String>, bool, Option<String>), String> {
     let argv = match manager {
         PackageManager::Cargo => {
@@ -330,7 +329,7 @@ fn install_plan(
         }
         PackageManager::Npm => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "package-lock.json") {
+            let argv = if has_lockfile(tree, dir.as_deref(), "package-lock.json") {
                 vec!["npm".to_owned(), "ci".to_owned()]
             } else {
                 vec!["npm".to_owned(), "install".to_owned()]
@@ -340,7 +339,7 @@ fn install_plan(
         }
         PackageManager::Pnpm => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "pnpm-lock.yaml") {
+            let argv = if has_lockfile(tree, dir.as_deref(), "pnpm-lock.yaml") {
                 vec![
                     "pnpm".to_owned(),
                     "install".to_owned(),
@@ -354,8 +353,8 @@ fn install_plan(
         }
         PackageManager::Bun => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "bun.lock")
-                || has_lockfile(scan, dir.as_deref(), "bun.lockb")
+            let argv = if has_lockfile(tree, dir.as_deref(), "bun.lock")
+                || has_lockfile(tree, dir.as_deref(), "bun.lockb")
             {
                 vec![
                     "bun".to_owned(),
@@ -498,7 +497,10 @@ pub async fn install(
     let timeout = validate_job_timeout(req.timeout_seconds)?;
     let (revision, tree) = load_workspace(state, tenant, &req.workspace_id, req.revision).await?;
     let scan = manifest::scan_workspace(&tree);
-    let detected = detected_managers(&scan);
+    let mut detected = detected_managers(&scan);
+    if detected.is_empty() && manifest::has_yarn_lock(&tree) {
+        detected.insert(PackageManager::Yarn);
+    }
     let manager = if let Some(requested) = req.manager {
         if !detected.contains(&requested) {
             return Ok(PackageInstallResponse {
@@ -558,7 +560,7 @@ pub async fn install(
             }
         }
     };
-    let (argv, mutates, cwd) = match install_plan(manager, &scan) {
+    let (argv, mutates, cwd) = match install_plan(manager, &scan, &tree) {
         Ok(plan) => plan,
         Err(reason) => {
             return Ok(PackageInstallResponse {
@@ -629,31 +631,18 @@ pub async fn upgrade_in_range(
         Some(req.expected_revision),
     )
     .await?;
-    let scan = manifest::scan_workspace(&tree);
-    let has_rust = scan
-        .files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("Cargo.lock"));
-    let has_python = scan
-        .files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("uv.lock"));
-    let has_js = scan.files.iter().any(|file| {
-        file.file_kind == "lockfile"
-            && [
-                "package-lock.json",
-                "npm-shrinkwrap.json",
-                "pnpm-lock.yaml",
-                "bun.lock",
-                "bun.lockb",
-            ]
-            .iter()
-            .any(|name| file.path.ends_with(name))
-    });
-    let has_yarn = scan
-        .files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("yarn.lock"));
+    let has_rust = manifest::has_lockfile(&tree, "Cargo.lock");
+    let has_python = manifest::has_lockfile(&tree, "uv.lock");
+    let has_js = [
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "bun.lockb",
+    ]
+    .into_iter()
+    .any(|name| manifest::has_lockfile(&tree, name));
+    let has_yarn = manifest::has_yarn_lock(&tree);
     let ecosystem = match req.ecosystem {
         Some(Ecosystem::Rust) if has_rust => Ecosystem::Rust,
         Some(Ecosystem::Rust) => {
