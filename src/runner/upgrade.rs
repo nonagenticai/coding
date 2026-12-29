@@ -34,6 +34,7 @@ use tokio::time::Instant;
 use crate::routes::packages::engine::manifest as manifest_helpers;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
+use crate::runner::mutate::{go_env, js_env};
 use crate::runner::result::{Check, CheckStatus, Finding, Findings};
 use crate::runner::security::Tools;
 use crate::runner::{JsManager, detect_js_manager};
@@ -585,7 +586,7 @@ pub async fn js_outdated(
     }
     // npm and pnpm exit 1 when outdated packages exist; that is a completed lookup when the
     // output parses. Any other exit status is a failure.
-    if !matches!(exit, Some(0) | Some(1)) {
+    if !matches!(exit, Some(0 | 1)) {
         return JsOutdated::Failed {
             reason: format!(
                 "`{program} {}` exited {}: {}",
