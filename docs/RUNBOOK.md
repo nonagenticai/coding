@@ -45,6 +45,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |
+| `CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS` | worker | how long a cached blob may go unused before it is removed, default 259200 (3 days); this bounds how long source of a deleted workspace stays on the worker's disk. `0` keeps entries until the size limit evicts them |
 | `CODING_WORKER_RELAY_BYTES` | worker | memory for packed archives the worker serves through the API instead of storing them in Postgres, default 536870912 (512 MiB); `0` turns the relay off |
 | `CODING_RUNS_NAMESPACE` | api, worker | where job and interactive-session Pods are created (`coding-runs`, Restricted PSS); the API needs it (with `CODING_RUNNER_IMAGE`, `CODING_KATA_RUNTIME_CLASS` and `CODING_RUNS_PULL_SECRET`) for the session and dev-env routes |
 | `CODING_DEV_NAMESPACE` | api, worker | namespace for workspace dev-container Pods and `dev_env_build` builder Pods (unset falls back to `CODING_RUNS_NAMESPACE`; the deployment sets `coding-dev`). Its PodSecurity profile must allow the `SETUID`/`SETGID` capabilities and `allowPrivilegeEscalation` for the setuid `newuidmap` helper, because a Restricted pod has an empty capability bounding set and cannot create a multi-ID user namespace for rootless Docker/BuildKit; the kata VM remains the isolation boundary, Pods stay non-root with a read-only root, and untrusted job Pods stay Restricted in `coding-runs` |
@@ -78,6 +79,11 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
+| `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
+| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to this bucket |
+| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `deps/` and `us-east-1` |
+| `CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYTES` | worker | largest compressed archive (default 1.5 GiB) |
+| `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
@@ -144,6 +150,7 @@ external `$ref`, a malformed node), not infrastructure.
 | `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
 | exit 3 | a throwaway PostgreSQL/Redis died or never started, or the compilation cache (sccache/cargo cache) failed — infrastructure, not the code |
 | `runner_infrastructure` | the Pod failed with exit 255 (kata shim `Dead agent`), 137 (SIGKILL) or 143 (SIGTERM); retryable, requeued within `max_attempts`; `error.details.pod_status` holds the terminated container's reason/exitCode/startedAt/finishedAt, conditions, node name and pod UID, with `log_tail` |
+| `source_unavailable` | the runner could not fetch its source archive (for example because the worker that held it restarted); nothing ran. Retryable: requeued once within `max_attempts`, after the old Pod is gone. The worker's address and the cause are in the API's log (`source relay: no archive`), not in the job |
 | `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
 | check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
@@ -413,6 +420,55 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
 - **Cold vs warm** is measured on the same commit: the first run after a prefix is empty is cold,
   the next two are warm, and the median of the warm runs is the number that matters to a
   pre-commit gate.
+
+## Dependency cache
+
+sccache answers compiler calls, but with 0 misses cargo still updates the index, downloads every
+crate and starts one wrapper call per unit. The dependency cache stores the built registry crates
+of a workspace, so cargo finds them fresh and does none of that.
+
+- **Scope.** One object per tenant, workspace (or git URL), ref and kind, for `build`, `test`,
+  `check` and `lint` jobs with one Rust source. Uploads and inline trees are not cached: they name
+  no ref the service can check.
+- **Refs.** A job never restores what another branch left. For a git source the ref is the one the
+  job names; for a workspace it is the current branch plus the repositories and refs its files
+  were fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the
+  jobs trust each other: use a separate workspace for code you do not trust.
+- **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
+  bucket credential.
+- **⛔ A bucket of its own.** The sccache credentials are inside the Pods, and other clients may
+  hold one for the whole sccache bucket, so no prefix there is safe. When
+  `CODING_DEPENDENCY_CACHE_BUCKET` equals `CODING_SCCACHE_BUCKET` the worker logs `dependency
+  cache: disabled by its configuration` and runs without the cache. The worker cannot see bucket
+  policies: check that no other identity reaches the new bucket.
+- **Never a verdict.** Workspace crates are never stored. Another toolchain or image, a damaged
+  archive, a missing bucket or a time limit means a build without the cache; a step that fails on
+  dependency files runs again without them.
+- **Switching it on.** Roll the runner image first: an older `coding-runner` refuses a spec with
+  the `dependency_cache` field. Then set the variables on the worker. The worker needs egress to
+  the endpoint for the clean-up; the run Pods need it for the archives.
+- **Verify.** The Pod log prints `== dependency cache: restored units=… ms=…`, `not restored (…)`,
+  `saved …`, `unchanged` or `not saved (…)`.
+
+### Measure the dependency cache
+
+No speed-up has been measured. After the rollout, before the cache stays on:
+
+1. Take one large workspace, `kind: lint`, the same memory tier and `CODING_RUNNER_CARGO_JOBS`, and
+   nothing else running on the worker. Run it until sccache reports 0 misses.
+2. **Off** (bucket unset): three runs, each after an edit of one line in the same workspace crate.
+3. **Cold** (bucket set, no object yet): one run. Expect `not restored (…)` and `saved …`.
+4. **Warm**: three runs with the same edits as in step 2. Expect `restored …`; a run without that
+   line does not count.
+5. **New branch**: one run after fetching another ref. Expect `not restored (…)`.
+
+Record for every run: the `duration_ms` of the clippy step, the `ms` of restore and save, the
+Pod's start to finish, sccache hits and misses, and the time of the first `Checking <workspace
+crate>` line. Only runs whose clippy step finished count: a step killed for memory has no duration.
+
+Compare medians of the **whole job**, not of the step: restore and save are outside it. Keep the
+cache on when warm is at least 60 s faster than off and cold is at most 60 s slower. Otherwise
+unset the bucket.
 
 ## Local gate (before a push)
 

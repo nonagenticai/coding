@@ -8,10 +8,14 @@
 //! fresh contract (see the plan), and every caller is generated from the `OpenAPI` document.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::domain::{ErrorBody, ErrorDetail};
+
+/// The `details` key [`AppError::with_retry_after`] writes and the response header is read from.
+const RETRY_AFTER_DETAIL: &str = "retry_after_seconds";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -85,6 +89,13 @@ impl AppError {
         }
         self
     }
+
+    /// Pass an upstream's `Retry-After` on: `details.retry_after_seconds` for a caller that only
+    /// sees the envelope (MCP, a job error), and the HTTP `Retry-After` header on the response.
+    #[must_use]
+    pub fn with_retry_after(self, seconds: u64) -> Self {
+        self.with_details(serde_json::json!({ RETRY_AFTER_DETAIL: seconds }))
+    }
 }
 
 impl AppError {
@@ -136,6 +147,10 @@ impl IntoResponse for AppError {
             Self::Coded { details, .. } => details.clone(),
             _ => None,
         };
+        let retry_after = details
+            .as_ref()
+            .and_then(|details| details.get(RETRY_AFTER_DETAIL))
+            .and_then(serde_json::Value::as_u64);
         let body = ErrorBody {
             error: ErrorDetail {
                 code: self.code().to_owned(),
@@ -144,7 +159,13 @@ impl IntoResponse for AppError {
                 retryable: self.retryable(),
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 
@@ -177,6 +198,25 @@ mod tests {
         assert_eq!(value["error"]["code"], "not_found");
         assert_eq!(value["error"]["message"], "job nope");
         assert_eq!(value["error"]["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn retry_after_reaches_the_header_and_the_details() {
+        let response = AppError::coded_retryable(
+            StatusCode::TOO_MANY_REQUESTS,
+            "workspace_git_unavailable",
+            "rate limited",
+        )
+        .with_retry_after(42)
+        .into_response();
+        assert_eq!(response.headers()["retry-after"], "42");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["details"]["retry_after_seconds"], 42);
+        assert_eq!(value["error"]["retryable"], true);
+
+        let plain = AppError::NotFound("job nope".to_owned()).into_response();
+        assert!(!plain.headers().contains_key("retry-after"));
     }
 
     #[test]

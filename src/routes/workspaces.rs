@@ -14,6 +14,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -104,7 +105,7 @@ impl Drop for BeatGuard {
 /// it and stores the response; a replay with the same key and request returns the stored
 /// response and does not run again; the same key with a different request is 409.
 ///
-/// The work and the claim settlement run in a detached task. Dropping the handler future (the
+/// The claim, the work and the settlement of the claim run in a detached task. Dropping the handler future (the
 /// client disconnected) therefore neither cancels a transaction mid-commit nor releases a claim
 /// whose work was committed: the task finishes the work, stores the answer under the key (or
 /// releases the claim when the work failed), and the retry replays the stored answer instead of
@@ -122,10 +123,34 @@ async fn idempotent(
         let body = run.await?;
         return Ok((ok_status, Json(body)).into_response());
     };
-    let hash = request_hash(action, request);
-    match workspace_store::idempotency_begin(&state.pool, tenant.as_str(), &key, action, &hash)
-        .await?
-    {
+    let pool = state.pool.clone();
+    let tenant = tenant.as_str().to_owned();
+    let action = action.to_owned();
+    let hash = request_hash(&action, request);
+    // The claim is taken inside the task as well: were it taken here, a client disconnecting
+    // between its commit and the spawn would lose the work and leave the key in flight.
+    let worker = tokio::spawn(async move {
+        run_claimed(&pool, &tenant, &key, &action, &hash, ok_status, run).await
+    });
+    match worker.await {
+        Ok(result) => result,
+        Err(join_error) => Err(AppError::Unavailable(format!(
+            "the keyed request task failed: {join_error}"
+        ))),
+    }
+}
+
+/// Claim the key, then run the work and settle the claim, or replay the stored answer.
+async fn run_claimed(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    action: &str,
+    hash: &str,
+    ok_status: StatusCode,
+    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>> + Send,
+) -> Result<Response, AppError> {
+    match workspace_store::idempotency_begin(pool, tenant, key, action, hash).await? {
         workspace_store::IdempotencyState::Replay { status, body } => {
             let status = u16::try_from(status)
                 .ok()
@@ -146,11 +171,11 @@ async fn idempotent(
         workspace_store::IdempotencyState::Fresh => {
             // Keep the claim fresh while a long mutation is still running, so a live request is
             // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
-            let beat_pool = state.pool.clone();
-            let beat_tenant = tenant.as_str().to_owned();
-            let beat_key = key.clone();
-            let beat_hash = hash.clone();
-            let beat = tokio::spawn(async move {
+            let beat_pool = pool.clone();
+            let beat_tenant = tenant.to_owned();
+            let beat_key = key.to_owned();
+            let beat_hash = hash.to_owned();
+            let _beat = BeatGuard(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
                 ticker.tick().await;
                 loop {
@@ -163,43 +188,18 @@ async fn idempotent(
                     )
                     .await;
                 }
-            });
-            let pool = state.pool.clone();
-            let task_tenant = tenant.as_str().to_owned();
-            let task_key = key.clone();
-            let task_hash = hash.clone();
-            let status = i32::from(ok_status.as_u16());
-            let worker = tokio::spawn(async move {
-                let _beat = BeatGuard(beat);
-                match run.await {
-                    Ok(body) => workspace_store::idempotency_finish(
-                        &pool,
-                        &task_tenant,
-                        &task_key,
-                        &task_hash,
-                        status,
-                        &body,
-                    )
-                    .await
-                    .map(|()| body),
-                    Err(error) => {
-                        let _ = workspace_store::idempotency_release(
-                            &pool,
-                            &task_tenant,
-                            &task_key,
-                            &task_hash,
-                        )
-                        .await;
-                        Err(error)
-                    }
+            }));
+            match run.await {
+                Ok(body) => {
+                    let status = i32::from(ok_status.as_u16());
+                    workspace_store::idempotency_finish(pool, tenant, key, hash, status, &body)
+                        .await?;
+                    Ok((ok_status, Json(body)).into_response())
                 }
-            });
-            match worker.await {
-                Ok(Ok(body)) => Ok((ok_status, Json(body)).into_response()),
-                Ok(Err(error)) => Err(error),
-                Err(join_error) => Err(AppError::Unavailable(format!(
-                    "the keyed request task failed: {join_error}"
-                ))),
+                Err(error) => {
+                    let _ = workspace_store::idempotency_release(pool, tenant, key, hash).await;
+                    Err(error)
+                }
             }
         }
     }

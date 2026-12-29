@@ -37,6 +37,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
         files_upload: None,
         artifact_upload: None,
         build_upload: None,
+        dependency_cache: None,
     }
 }
 
@@ -722,6 +723,7 @@ async fn a_download_that_does_not_match_its_hash_stops_before_any_check() {
             .contains("hashes to"),
         "{result:?}"
     );
+    assert_eq!(result.error_code, None);
 }
 
 #[tokio::test]
@@ -752,6 +754,8 @@ async fn a_wrong_token_is_a_setup_failure_not_a_crash() {
         result.error.as_deref().unwrap_or_default().contains("404"),
         "{result:?}"
     );
+    // An expired token answers the same: the worker may try again with a new Pod and token.
+    assert_eq!(result.error_code, Some("source_unavailable"));
 }
 
 /// A source that carries only an `OpenAPI` document — the parity fixture shape the two live

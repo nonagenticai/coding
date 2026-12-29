@@ -8,6 +8,10 @@
 //! Whether an API process can reach this worker depends on the deployment, so the worker asks for
 //! the archive through the API ([`Relay::offer`]) before it hands the address to a runner. If that
 //! fails, the caller stores the archive in Postgres as before.
+//!
+//! A worker that restarts loses its archives, but not their rows. The next worker to run the job
+//! packs the same tree again, and [`register`] then points the existing row at that worker: a Pod
+//! of the earlier attempt that is still starting keeps its address and token.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -249,6 +253,8 @@ async fn serve_archive(
     response
 }
 
+/// The id and token for this job's archive: those of the live row an earlier attempt made for the
+/// same content, else of a new row.
 async fn register(
     pool: &PgPool,
     tenant: &str,
@@ -260,6 +266,23 @@ async fn register(
     sqlx::query("DELETE FROM source_relays WHERE expires_at < now()")
         .execute(pool)
         .await?;
+    let existing = sqlx::query_as(
+        r"
+        UPDATE source_relays
+        SET worker_addr = $4, expires_at = now() + interval '30 minutes'
+        WHERE tenant_id = $1 AND job_id = $2::uuid AND sha256 = $3
+        RETURNING id::text, token
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(sha256)
+    .bind(addr.to_string())
+    .fetch_optional(pool)
+    .await?;
+    if let Some(existing) = existing {
+        return Ok(existing);
+    }
     sqlx::query_as(
         r"
         INSERT INTO source_relays
@@ -283,7 +306,8 @@ async fn register(
 /// The API's side: stream the archive from the worker that holds it, or `None` when no live relay
 /// matches the id and token. A `HEAD` request is answered without reading the archive.
 ///
-/// The address comes from a row only a worker writes; no caller can choose it.
+/// The address comes from a row only a worker writes; no caller can choose it. It is logged here
+/// and never part of the answer, which ends up in the job's log.
 ///
 /// # Errors
 ///
@@ -310,11 +334,18 @@ pub async fn forward(
     let Some((worker_addr,)) = row else {
         return Ok(None);
     };
-    let unavailable =
-        |reason: String| AppError::Unavailable(format!("source {id} is unavailable: {reason}"));
+    let unavailable = |reason: String| {
+        tracing::warn!(
+            source_id = id,
+            worker_addr,
+            reason,
+            "source relay: no archive"
+        );
+        AppError::Unavailable(format!("source {id} is not available at the moment"))
+    };
     let addr: SocketAddr = worker_addr
         .parse()
-        .map_err(|_| unavailable("its worker address is malformed".to_owned()))?;
+        .map_err(|_| unavailable("the worker address is malformed".to_owned()))?;
     let client = if let Some(client) = CLIENT.get() {
         client
     } else {
@@ -331,10 +362,10 @@ pub async fn forward(
         .header(TOKEN_HEADER, token)
         .send()
         .await
-        .map_err(|error| unavailable(format!("its worker did not answer: {error}")))?;
+        .map_err(|error| unavailable(error.to_string()))?;
     if !upstream.status().is_success() {
         return Err(unavailable(format!(
-            "its worker answered {}",
+            "the worker answered {}",
             upstream.status()
         )));
     }

@@ -1417,6 +1417,15 @@ pub fn merge_diff(into: &mut DiffSummary, mut piece: DiffSummary) {
 // Search
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Compiled size a regular expression may reach. Matching costs at most this times the line
+/// length, so both are bounded: a larger program may only see shorter lines.
+const MAX_REGEX_BYTES: usize = 1024 * 1024;
+const SMALL_REGEX_BYTES: usize = 256 * 1024;
+/// Longest line a regular expression within `SMALL_REGEX_BYTES` is matched against.
+const MAX_REGEX_LINE_BYTES: usize = 512 * 1024;
+/// Longest line a larger regular expression is matched against.
+const MAX_LARGE_REGEX_LINE_BYTES: usize = 64 * 1024;
+
 /// One search request. `pattern` is a fixed string unless `regex` is true.
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -1452,9 +1461,21 @@ pub struct SearchHit {
 /// A compiled search: the pattern and the path filters.
 pub struct CompiledSearch {
     matcher: Regex,
+    /// Longer lines are reported as skipped, not matched.
+    max_line_bytes: usize,
     paths: PathFilter,
     context_lines: usize,
     max_results: usize,
+}
+
+/// What [`CompiledSearch::scan_lines`] did with one file.
+#[derive(Debug, Default)]
+pub struct LineScan {
+    pub hits: Vec<SearchHit>,
+    /// Lines too long to match the regular expression against within bounds.
+    pub lines_skipped: u64,
+    /// Set when `stop` ended the scan before the last line: the number of finished lines.
+    pub stopped_after: Option<u64>,
 }
 
 impl CompiledSearch {
@@ -1475,19 +1496,33 @@ impl CompiledSearch {
             ));
         }
         let case_insensitive = !query.case_sensitive.unwrap_or(true);
-        let matcher = if query.regex {
-            RegexBuilder::new(&query.pattern)
-                .case_insensitive(case_insensitive)
-                .size_limit(10 * 1024 * 1024)
-                .build()
-                .map_err(|err| {
-                    WorkspaceError::Invalid(format!("invalid regular expression: {err}"))
-                })?
+        let (matcher, max_line_bytes) = if query.regex {
+            let build = |size_limit| {
+                RegexBuilder::new(&query.pattern)
+                    .case_insensitive(case_insensitive)
+                    .size_limit(size_limit)
+                    .build()
+            };
+            match build(SMALL_REGEX_BYTES) {
+                Ok(matcher) => (matcher, MAX_REGEX_LINE_BYTES),
+                Err(regex::Error::CompiledTooBig(_)) => {
+                    let matcher = build(MAX_REGEX_BYTES).map_err(|err| {
+                        WorkspaceError::Invalid(format!("invalid regular expression: {err}"))
+                    })?;
+                    (matcher, MAX_LARGE_REGEX_LINE_BYTES)
+                }
+                Err(err) => {
+                    return Err(WorkspaceError::Invalid(format!(
+                        "invalid regular expression: {err}"
+                    )));
+                }
+            }
         } else {
-            RegexBuilder::new(&regex::escape(&query.pattern))
+            let matcher = RegexBuilder::new(&regex::escape(&query.pattern))
                 .case_insensitive(case_insensitive)
                 .build()
-                .map_err(|err| WorkspaceError::Invalid(format!("invalid search: {err}")))?
+                .map_err(|err| WorkspaceError::Invalid(format!("invalid search: {err}")))?;
+            (matcher, usize::MAX)
         };
         let context_lines = query.context_lines.unwrap_or(0);
         if context_lines > MAX_CONTEXT_LINES {
@@ -1504,6 +1539,7 @@ impl CompiledSearch {
         let paths = PathFilter::new(query.path_prefix.as_deref(), &query.include, &query.exclude)?;
         Ok(Self {
             matcher,
+            max_line_bytes,
             paths,
             context_lines,
             max_results,
@@ -1525,49 +1561,58 @@ impl CompiledSearch {
     /// Scan one text file and collect hits until `remaining` hits exist.
     #[must_use]
     pub fn search_text(&self, path: &str, text: &str, remaining: usize) -> Vec<SearchHit> {
-        self.search_text_after(path, text, 0, remaining)
+        self.scan_lines(path, text, 0, remaining, |_| false).hits
     }
 
-    /// Like [`CompiledSearch::search_text`], skipping the first `after_line` lines.
+    /// Scan one text file from line `after_line + 1` until `remaining` hits exist or `stop`,
+    /// called with the size of each finished line, returns true. At least one line is finished.
     #[must_use]
-    pub fn search_text_after(
+    pub fn scan_lines(
         &self,
         path: &str,
         text: &str,
         after_line: u64,
         remaining: usize,
-    ) -> Vec<SearchHit> {
+        mut stop: impl FnMut(usize) -> bool,
+    ) -> LineScan {
         let lines: Vec<&str> = text.split('\n').collect();
         let skip = usize::try_from(after_line).unwrap_or(usize::MAX);
-        let mut hits = Vec::new();
+        let mut scan = LineScan::default();
         for (index, line) in lines.iter().enumerate().skip(skip) {
-            if hits.len() >= remaining {
+            if scan.hits.len() >= remaining {
                 break;
             }
-            let Some(found) = self.matcher.find(line) else {
-                continue;
-            };
-            let text = truncate_hit_line(line);
-            let mut context = Vec::new();
-            if self.context_lines > 0 {
-                let start = index.saturating_sub(self.context_lines);
-                let end = (index + self.context_lines + 1).min(lines.len());
-                for (ctx_index, ctx_line) in lines.iter().enumerate().take(end).skip(start) {
-                    if ctx_index == index {
-                        continue;
-                    }
+            if line.len() > self.max_line_bytes {
+                scan.lines_skipped += 1;
+            } else if let Some(found) = self.matcher.find(line) {
+                scan.hits.push(self.hit(path, &lines, index, found.start()));
+            }
+            if stop(line.len() + 1) && index + 1 < lines.len() {
+                scan.stopped_after = Some(u64::try_from(index + 1).unwrap_or(u64::MAX));
+                break;
+            }
+        }
+        scan
+    }
+
+    fn hit(&self, path: &str, lines: &[&str], index: usize, start: usize) -> SearchHit {
+        let mut context = Vec::new();
+        if self.context_lines > 0 {
+            let first = index.saturating_sub(self.context_lines);
+            let end = (index + self.context_lines + 1).min(lines.len());
+            for (ctx_index, ctx_line) in lines.iter().enumerate().take(end).skip(first) {
+                if ctx_index != index {
                     context.push(truncate_hit_line(ctx_line));
                 }
             }
-            hits.push(SearchHit {
-                path: path.to_owned(),
-                line: u64::try_from(index + 1).unwrap_or(u64::MAX),
-                column: u64::try_from(found.start() + 1).unwrap_or(u64::MAX),
-                text,
-                context,
-            });
         }
-        hits
+        SearchHit {
+            path: path.to_owned(),
+            line: u64::try_from(index + 1).unwrap_or(u64::MAX),
+            column: u64::try_from(start + 1).unwrap_or(u64::MAX),
+            text: truncate_hit_line(lines[index]),
+            context,
+        }
     }
 }
 
