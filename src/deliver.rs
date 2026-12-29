@@ -317,11 +317,14 @@ async fn deliver_one(
 
     // Workspace deliveries pin the base recorded when the subtree was imported. A moved base is
     // refused before any write: the workspace cannot know what changed upstream, so syncing or
-    // pruning against it could delete another change. An empty/upload workspace has no base;
+    // pruning against it could delete another change. With `allow_moved_base` it is allowed
+    // only when the delivered paths do not intersect what changed upstream since the base;
+    // that check runs after both trees are fetched. An empty/upload workspace has no base;
     // overlay is allowed, prune is not.
     let base_root = output.root.as_deref().unwrap_or("");
     let mut tracked: BTreeSet<String> = BTreeSet::new();
     let mut pinned_base: Option<String> = None;
+    let mut moved_base: Option<String> = None;
     if let Some(workspace_id) = context.workspace_id {
         let stored = workspace_store::base_for(
             context.pool,
@@ -334,19 +337,22 @@ async fn deliver_one(
         .map_err(deliver_app_error)?;
         if let Some(base) = &stored {
             if base.commit != base_sha {
-                return Err(JobError {
-                    code: "workspace_base_stale".to_owned(),
-                    message: format!(
-                        "workspace base for {repo} at root {base_root:?} is commit {}, but {} \
-                         now points at {base_sha}; refusing a delivery against a moved base",
-                        base.commit, output.base
-                    ),
-                    details: Some(json!({
-                        "workspace_base": base.commit,
-                        "remote_base": base_sha,
-                    })),
-                    retryable: false,
-                });
+                if !output.allow_moved_base {
+                    return Err(JobError {
+                        code: "workspace_base_stale".to_owned(),
+                        message: format!(
+                            "workspace base for {repo} at root {base_root:?} is commit {}, but {} \
+                             now points at {base_sha}; refusing a delivery against a moved base",
+                            base.commit, output.base
+                        ),
+                        details: Some(json!({
+                            "workspace_base": base.commit,
+                            "remote_base": base_sha,
+                        })),
+                        retryable: false,
+                    });
+                }
+                moved_base = Some(base.commit.clone());
             }
             pinned_base = Some(base.commit.clone());
         } else if output.prune {
@@ -478,6 +484,117 @@ async fn deliver_one(
                     "type": kind,
                     "sha": Value::Null,
                 }));
+            }
+        }
+        if let Some(recorded_commit) = &moved_base {
+            // The recorded base's tree: a moved base is allowed only when the paths this
+            // delivery writes or deletes do not intersect what changed upstream since the
+            // workspace base. Any overlap is refused before the first write.
+            let recorded_commit_path = format!("/repos/{repo}/git/commits/{recorded_commit}");
+            ensure_time(context.deadline)?;
+            let recorded_commit_response = github(
+                context.client,
+                context.api,
+                context.token,
+                Method::GET,
+                &recorded_commit_path,
+                None,
+            )
+            .await?;
+            if !recorded_commit_response.status.is_success() {
+                return Err(github_failed(
+                    recorded_commit_response.status,
+                    &recorded_commit_response.body,
+                    &recorded_commit_path,
+                ));
+            }
+            let recorded_tree = recorded_commit_response.body["tree"]["sha"]
+                .as_str()
+                .ok_or_else(|| invalid(format!("base commit {recorded_commit} has no tree")))?
+                .to_owned();
+            let recorded_tree_path = format!("/repos/{repo}/git/trees/{recorded_tree}?recursive=1");
+            ensure_time(context.deadline)?;
+            let recorded_tree_response = github(
+                context.client,
+                context.api,
+                context.token,
+                Method::GET,
+                &recorded_tree_path,
+                None,
+            )
+            .await?;
+            if !recorded_tree_response.status.is_success() {
+                return Err(github_failed(
+                    recorded_tree_response.status,
+                    &recorded_tree_response.body,
+                    &recorded_tree_path,
+                ));
+            }
+            if recorded_tree_response.body["truncated"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                return Err(JobError {
+                    code: "output_base_tree_truncated".to_owned(),
+                    message: "GitHub truncated the base tree listing; refusing to guess deletions"
+                        .to_owned(),
+                    details: None,
+                    retryable: false,
+                });
+            }
+            let mut recorded_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+            if let Some(items) = recorded_tree_response.body["tree"].as_array() {
+                for item in items {
+                    if let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) {
+                        let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
+                        let kind = item["type"].as_str().unwrap_or("blob").to_owned();
+                        if kind == "blob" || kind == "commit" {
+                            recorded_entries.insert(path.to_owned(), (sha.to_owned(), mode));
+                        }
+                    }
+                }
+            }
+            let mut moved_paths: BTreeSet<String> = BTreeSet::new();
+            for (path, (sha, mode)) in &recorded_entries {
+                match base_entries.get(path) {
+                    Some((current_sha, current_mode, _))
+                        if current_sha == sha && current_mode == mode => {}
+                    _ => {
+                        moved_paths.insert(path.clone());
+                    }
+                }
+            }
+            for path in base_entries.keys() {
+                if !recorded_entries.contains_key(path) {
+                    moved_paths.insert(path.clone());
+                }
+            }
+            let mut written: BTreeSet<String> = BTreeSet::new();
+            for file in &kept {
+                written.insert(file.relative.clone());
+            }
+            for entry in &deletion_entries {
+                if let Some(path) = entry["path"].as_str() {
+                    written.insert(path.to_owned());
+                }
+            }
+            let conflict_paths: Vec<String> = moved_paths.intersection(&written).cloned().collect();
+            if !conflict_paths.is_empty() {
+                return Err(JobError {
+                    code: "workspace_base_stale".to_owned(),
+                    message: format!(
+                        "workspace base for {repo} at root {base_root:?} is commit \
+                         {recorded_commit}, but {} now points at {base_sha}; the delivery writes \
+                         or deletes paths changed upstream since the workspace base",
+                        output.base
+                    ),
+                    details: Some(json!({
+                        "workspace_base": recorded_commit,
+                        "remote_base": base_sha,
+                        "conflict_paths": conflict_paths,
+                    })),
+                    retryable: false,
+                });
             }
         }
         if kept.is_empty() && deletion_entries.is_empty() {

@@ -1740,7 +1740,7 @@ async fn poll_pod(
                         return Err(JobError {
                             code: "log_unavailable".to_owned(),
                             message: format!(
-                                "the runner pod succeeded but its log could not be read: {error}"
+                                "the runner pod finished but its log could not be read: {error}"
                             ),
                             details: None,
                             retryable: true,
@@ -1750,11 +1750,31 @@ async fn poll_pod(
                 tracing::info!(
                     pod = %pod,
                     exit_code = ?exit_code,
-                    "sandbox: runner pod succeeded"
+                    "sandbox: runner pod finished; reading result line"
                 );
-                return match result_from_log(&log, exit_code) {
-                    // The runner never saw the code, so this is no verdict about it.
-                    Ok(result) if result["error_code"] == SOURCE_UNAVAILABLE => Err(JobError {
+                let result = match result_from_log(&log, exit_code) {
+                    Ok(result) => result,
+                    Err(reason) => {
+                        return Err(JobError {
+                            code: "runner_failed".to_owned(),
+                            message: reason,
+                            details: if log.is_empty() {
+                                None
+                            } else {
+                                Some(Value::String(log))
+                            },
+                            retryable: false,
+                        });
+                    }
+                };
+                tracing::info!(
+                    pod = %pod,
+                    status = ?result["status"],
+                    "sandbox: runner verdict parsed"
+                );
+                // The runner never saw the code, so this is no verdict about it.
+                if result["error_code"] == SOURCE_UNAVAILABLE {
+                    return Err(JobError {
                         code: SOURCE_UNAVAILABLE.to_owned(),
                         message: result["error"]
                             .as_str()
@@ -1762,22 +1782,11 @@ async fn poll_pod(
                             .to_owned(),
                         details: Some(json!({ "log_tail": tail_excerpt(&log, LOG_BYTE_CAP) })),
                         retryable: true,
-                    }),
-                    Ok(result) => Ok(attach_log_evidence(
-                        sandbox, pool, claim, namespace, pod, &log, result,
-                    )
-                    .await),
-                    Err(reason) => Err(JobError {
-                        code: "runner_failed".to_owned(),
-                        message: reason,
-                        details: if log.is_empty() {
-                            None
-                        } else {
-                            Some(Value::String(log))
-                        },
-                        retryable: false,
-                    }),
-                };
+                    });
+                }
+                return Ok(
+                    attach_log_evidence(sandbox, pool, claim, namespace, pod, &log, result).await,
+                );
             }
             Ok(PodState::Failed { failure }) => {
                 let failure = *failure;

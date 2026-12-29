@@ -1588,6 +1588,12 @@ impl Sandbox {
                 break response;
             }
             if self.can_reattach_in(namespace, job_id, &name).await? {
+                tracing::info!(
+                    namespace = %namespace,
+                    pod = %name,
+                    job_id = %job_id,
+                    "sandbox: adopted existing runner pod after 409 AlreadyExists"
+                );
                 return Ok(name);
             }
             if tokio::time::Instant::now() >= deadline {
