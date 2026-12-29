@@ -21,6 +21,7 @@ pub mod contracts;
 pub mod coverage;
 pub mod crate_map;
 pub mod data_architecture;
+pub mod dependency_cache;
 pub mod design;
 pub mod discovery;
 pub mod documentation;

@@ -295,6 +295,13 @@ impl Rest<'_> {
 fn map_http_failure(status: StatusCode, body: &Value, path: &str) -> AppError {
     let snippet: String = body.to_string().chars().take(300).collect();
     match status {
+        StatusCode::FORBIDDEN if crate::github_gateway::indicates_rate_limit(body) => {
+            AppError::coded_retryable(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "github_api_error",
+                format!("GitHub rate limited {path} with HTTP 403"),
+            )
+        }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => permission_denied(format!(
             "GitHub refused {path} with HTTP {}: {snippet}",
             status.as_u16()
@@ -1270,6 +1277,35 @@ mod tests {
     fn urls_encode_path_segments_and_slashes_are_kept() {
         assert_eq!(encode_path("feature/x y"), "feature/x%20y");
         assert_eq!(encode_path("a?b#c"), "a%3Fb%23c");
+    }
+
+    #[test]
+    fn a_rate_limited_403_is_retryable_and_a_refused_one_is_not() {
+        let answer = |message: &str| {
+            map_http_failure(
+                StatusCode::FORBIDDEN,
+                &json!({"message": message}),
+                "/repos/x",
+            )
+        };
+        assert!(matches!(
+            answer("API rate limit exceeded for installation ID 1."),
+            AppError::Coded {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "github_api_error",
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            answer("Resource not accessible by integration"),
+            AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "github_permission_denied",
+                retryable: false,
+                ..
+            }
+        ));
     }
 
     #[test]

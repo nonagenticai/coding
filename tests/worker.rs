@@ -1197,14 +1197,15 @@ async fn a_retryable_failure_is_requeued_and_retried() {
         ("succeeded".to_owned(), 2),
         "the retry ran once and succeeded"
     );
-    let retried: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM job_events WHERE job_id = $1::uuid AND kind = 'retrying'",
+    let delays: Vec<i64> = sqlx::query_scalar(
+        "SELECT (payload ->> 'retry_in_seconds')::bigint FROM job_events
+         WHERE job_id = $1::uuid AND kind = 'retrying'",
     )
     .bind(&ids[0])
-    .fetch_one(&db.pool)
+    .fetch_all(&db.pool)
     .await
-    .expect("count retrying events");
-    assert_eq!(retried, 1, "one retrying event was recorded");
+    .expect("read retrying events");
+    assert_eq!(delays, [5], "one retry was recorded, after the first delay");
     db.finish().await;
 }
 
@@ -1246,6 +1247,78 @@ async fn a_retryable_failure_stops_at_the_attempt_budget() {
     assert_eq!(row.0, "failed");
     assert_eq!(row.1, 2, "two attempts were spent");
     assert_eq!(row.2.as_deref(), Some("runner_infrastructure"));
+    db.finish().await;
+}
+
+/// A short outage must not spend every attempt within seconds: each retry waits longer than the
+/// last, a longer `Retry-After` is respected up to a minute, and other jobs are not held up.
+#[tokio::test]
+async fn a_requeued_job_waits_longer_after_each_attempt() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    sqlx::query("UPDATE jobs SET max_attempts = 5 WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("raise the attempt budget");
+
+    for retry_after in [Some(45), None, Some(3600)] {
+        let claim = store::claim_job(&db.pool, "w-delay", 60)
+            .await
+            .expect("claim")
+            .expect("the job is due");
+        assert_eq!(claim.id, ids[0]);
+        let error = JobError {
+            code: "workspace_git_unavailable".to_owned(),
+            message: "GitHub is unavailable".to_owned(),
+            details: retry_after.map(|seconds| json!({ "retry_after_seconds": seconds })),
+            retryable: true,
+        };
+        assert!(
+            store::requeue_job(&db.pool, &claim.lease_owner, &claim.id, &error)
+                .await
+                .expect("requeue")
+        );
+        assert!(
+            store::claim_job(&db.pool, "w-delay", 60)
+                .await
+                .expect("early claim")
+                .is_none(),
+            "a requeued job is not claimable before its delay has passed"
+        );
+        // Let the delay pass without sleeping through it.
+        sqlx::query("UPDATE jobs SET not_before = now() WHERE id = $1::uuid")
+            .bind(&ids[0])
+            .execute(&db.pool)
+            .await
+            .expect("end the delay");
+    }
+
+    let delays: Vec<i64> = sqlx::query_scalar(
+        "SELECT (payload ->> 'retry_in_seconds')::bigint FROM job_events
+         WHERE job_id = $1::uuid AND kind = 'retrying' ORDER BY seq",
+    )
+    .bind(&ids[0])
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the delays");
+    assert_eq!(
+        delays,
+        [45, 20, 60],
+        "a longer Retry-After wins over the 5 s step, then the 20 s step, then the one-minute cap"
+    );
+
+    sqlx::query("UPDATE jobs SET not_before = now() + interval '1 hour' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("delay the first job");
+    let other = enqueue(&db.pool, 1).await;
+    let claim = store::claim_job(&db.pool, "w-delay", 60)
+        .await
+        .expect("claim another job")
+        .expect("a waiting job does not hold up the queue");
+    assert_eq!(claim.id, other[0]);
     db.finish().await;
 }
 
@@ -1575,6 +1648,16 @@ mod read_executor {
             p if p == format!("/repos/{REPO}/contents/forbidden.txt") => {
                 StatusCode::FORBIDDEN.into_response()
             }
+            p if p == format!("/repos/{REPO}/contents/throttled.txt") => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message": "You have exceeded a secondary rate limit."})),
+            )
+                .into_response(),
+            p if p == format!("/repos/{REPO}/commits/unknown") => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message": "No commit found for SHA: unknown"})),
+            )
+                .into_response(),
             _ => (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response(),
         }
     }
@@ -1831,5 +1914,27 @@ mod read_executor {
         .await
         .expect_err("a 403 is a typed refusal");
         assert_eq!(error.code, "github_permission_denied", "{}", error.message);
+        assert!(!error.retryable, "{}", error.message);
+
+        // A 403 that is a rate limit says nothing about access: retry later.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "throttled.txt"}),
+        )
+        .await
+        .expect_err("a rate limit fails the read");
+        assert_eq!(error.code, "github_api_error", "{}", error.message);
+        assert!(error.retryable, "{}", error.message);
+
+        // GitHub answers 422, not 404, for a ref it does not know.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoTree,
+            &json!({"repo": REPO, "ref": "unknown"}),
+        )
+        .await
+        .expect_err("an unknown ref is a typed refusal");
+        assert_eq!(error.code, "read_not_found", "{}", error.message);
     }
 }

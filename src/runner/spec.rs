@@ -61,6 +61,19 @@ pub struct BuildUpload {
     pub token: String,
 }
 
+/// Where a Rust build restores and saves its built dependencies. Signed by the worker for exactly
+/// one object of this job's tenant and workspace; the Pod holds no bucket credential.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCacheOffer {
+    /// Reads the archive.
+    pub get_url: String,
+    /// Replaces the archive.
+    pub put_url: String,
+    /// The largest compressed archive to read or write.
+    pub max_bytes: u64,
+}
+
 /// One job as the worker hands it to a Pod.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +109,10 @@ pub struct RunnerSpec {
     /// Where a `dev_env_build` Pod uploads its OCI archive. Minted by the worker for that kind.
     #[serde(default)]
     pub build_upload: Option<BuildUpload>,
+    /// The dependency cache for this job. Absent when the worker has none configured or the job
+    /// has no lasting source identity.
+    #[serde(default)]
+    pub dependency_cache: Option<DependencyCacheOffer>,
 }
 
 fn default_deadline() -> u64 {
@@ -592,6 +609,7 @@ mod tests {
             files_upload: None,
             artifact_upload: None,
             build_upload: None,
+            dependency_cache: None,
         }
     }
 

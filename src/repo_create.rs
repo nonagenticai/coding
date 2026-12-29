@@ -78,12 +78,7 @@ pub async fn execute_with_allowlist(
     let (token, api) = app
         .token_and_api_for(&spec.repo)
         .await
-        .map_err(|err| JobError {
-            code: "github_app_error".to_owned(),
-            message: err,
-            details: None,
-            retryable: false,
-        })?;
+        .map_err(JobError::from)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))

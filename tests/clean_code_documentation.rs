@@ -65,6 +65,7 @@ fn spec_with(
         files_upload: None,
         artifact_upload: None,
         build_upload: None,
+        dependency_cache: None,
     }
 }
 

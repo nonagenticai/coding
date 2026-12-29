@@ -115,7 +115,8 @@ export interface SearchResponse {
 	bytes_searched: number;
 	truncated: boolean;
 	/** Set when the result does not cover every file: why, and how to continue. */
-	incomplete_reason?: 'max_results' | 'time_budget';
+	incomplete_reason?: 'max_results' | 'time_budget' | 'database_timeout' | 'busy' | 'line_too_long';
+	lines_skipped?: number;
 	files_remaining?: number;
 	next_cursor?: string;
 	hint?: string;

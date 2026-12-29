@@ -33,6 +33,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use crate::domain::JobError;
+use crate::github_refusal::{Outage, Refusal};
+
 /// `CODING_GITHUB_APP_ID`.
 pub const APP_ID_ENV: &str = "CODING_GITHUB_APP_ID";
 /// `CODING_GITHUB_APP_INSTALLATION_ID`: the App's installation on the account that owns the repos.
@@ -158,9 +161,9 @@ impl Identity {
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the app JWT cannot be signed, the token request
-    /// fails or is refused, or the response is unreadable or carries an empty token.
-    async fn installation_token(&self) -> Result<String, String> {
+    /// [`TokenError`] when the app JWT cannot be signed, the token request fails or is refused, or
+    /// the response is unreadable or carries an empty token.
+    async fn installation_token(&self) -> Result<String, TokenError> {
         // The lock covers the cache, never the mint: holding it across `mint().await` lets one
         // hung token request block every clone and delivery in the process. A concurrent pair of
         // callers may mint twice; an installation token is not single-use, so that is harmless.
@@ -190,7 +193,7 @@ impl Identity {
     }
 
     /// Exchange a fresh App JWT for an installation token.
-    async fn mint(&self) -> Result<Minted, String> {
+    async fn mint(&self) -> Result<Minted, TokenError> {
         let jwt = self.jwt()?;
         let url = format!(
             "{}/app/installations/{}/access_tokens",
@@ -211,19 +214,25 @@ impl Identity {
             .bearer_auth(&jwt)
             .send()
             .await
-            .map_err(|err| format!("the GitHub App token request failed: {err}"))?;
+            .map_err(|err| {
+                TokenError::transport(format!("the GitHub App token request failed: {err}"))
+            })?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!(
-                "GitHub refused the installation token ({status}): {}",
-                body.chars().take(300).collect::<String>()
-            ));
+            return Err(TokenError {
+                message: format!("GitHub refused the installation token ({status})"),
+                outage: Refusal::read(response).await.outage(),
+            });
         }
+        let body = response.text().await.map_err(|err| {
+            TokenError::transport(format!("the GitHub App token answer was cut off: {err}"))
+        })?;
         let minted: Minted = serde_json::from_str(&body)
             .map_err(|err| format!("unreadable token response: {err}"))?;
         if minted.token.is_empty() {
-            return Err("GitHub returned an empty installation token".to_owned());
+            return Err("GitHub returned an empty installation token"
+                .to_owned()
+                .into());
         }
         Ok(minted)
     }
@@ -252,6 +261,47 @@ impl Identity {
         let signing_input = format!("{header}.{claims}");
         let signature = (self.sign)(signing_input.as_bytes())?;
         Ok(format!("{signing_input}.{}", base64_url(&signature)))
+    }
+}
+
+/// Why no installation token could be obtained. The message never quotes GitHub's answer.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct TokenError {
+    pub(crate) message: String,
+    /// Set when GitHub is throttling or down; `None` for a refused or misconfigured App.
+    pub(crate) outage: Option<Outage>,
+}
+
+impl TokenError {
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            outage: Some(Outage::TRANSPORT),
+        }
+    }
+}
+
+impl From<String> for TokenError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            outage: None,
+        }
+    }
+}
+
+impl From<TokenError> for JobError {
+    fn from(error: TokenError) -> Self {
+        Self {
+            code: "github_app_error".to_owned(),
+            message: error.message,
+            details: error
+                .outage
+                .and_then(|outage| outage.retry_after)
+                .map(|seconds| serde_json::json!({"retry_after_seconds": seconds})),
+            retryable: error.outage.is_some(),
+        }
     }
 }
 
@@ -663,7 +713,7 @@ impl GitHubApp {
     ///
     /// The same classes as [`Self::installation_token_for`], plus `no GitHub credential is
     /// configured`.
-    pub async fn installation_token(&self) -> Result<String, String> {
+    pub async fn installation_token(&self) -> Result<String, TokenError> {
         if let Some(token) = &self.user_token {
             return Ok(token.clone());
         }
@@ -679,9 +729,9 @@ impl GitHubApp {
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the app JWT cannot be signed, the token request
-    /// fails or is refused, or the response is unreadable or carries an empty token.
-    pub async fn installation_token_for(&self, repo: &str) -> Result<String, String> {
+    /// [`TokenError`] when the app JWT cannot be signed, the token request fails or is refused, or
+    /// the response is unreadable or carries an empty token.
+    pub async fn installation_token_for(&self, repo: &str) -> Result<String, TokenError> {
         if let Some(public) = self.public_identity_for(repo) {
             return public.installation_token().await;
         }
@@ -700,7 +750,7 @@ impl GitHubApp {
     /// # Errors
     ///
     /// The same classes as [`Self::installation_token_for`].
-    pub async fn token_and_api_for(&self, repo: &str) -> Result<(String, String), String> {
+    pub async fn token_and_api_for(&self, repo: &str) -> Result<(String, String), TokenError> {
         if let Some(public) = self.public_identity_for(repo) {
             let token = public.installation_token().await?;
             return Ok((token, public.api_base().trim_end_matches('/').to_owned()));
