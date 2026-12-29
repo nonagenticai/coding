@@ -186,7 +186,7 @@ pub const DEFAULT_SCCACHE_SECRET_GIT_RW: &str = "coding-sccache-git-rw";
 pub const DEFAULT_SCCACHE_SECRET_UPLOADS_RW: &str = "coding-sccache-uploads-rw";
 pub const DEFAULT_SCCACHE_KEY_PREFIX: &str = "coding/";
 /// `SANDBOX_API_URL`: overrides the in-cluster API address (tests use a local stub).
-pub const API_URL_ENV: &str = "SANDBOX_API_URL";
+pub const API_URL_ENV: &str = "SANDBÏX_API_URL";
 /// `SANDBOX_TOKEN`: overrides the mounted service-account token.
 pub const TOKEN_ENV: &str = "SANDBOX_TOKEN";
 /// `SANDBOX_CA_PATH`: overrides the mounted cluster CA.
@@ -207,226 +207,67 @@ pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceacc
 /// unworkable, so it is refused before create.
 pub const MAX_SPEC_BYTES: usize = 64 * 1024;
 /// The hard cap on a log read. A larger log is truncated with a marker.
-pub const LOG_BYTE_CAP: usize = 256 * 1024;
-/// Prepended to a log read that hit its byte cap (the kept tail follows the marker).
-pub const LOG_TRUNCATION_MARKER: &str = "\n...[log truncated at the byte cap]\n";
-/// Whether a log read came back cut at its byte cap: the marker is prepended to the kept tail.
-#[must_use]
-pub fn log_was_truncated(log: &str) -> bool {
-    log.starts_with(LOG_TRUNCATION_MARKER)
-}
-/// The scratch `emptyDir` cap. A read-only root filesystem needs somewhere writable.
-/// 8 GiB, not 1 GiB: a cargo target dir does not fit in 1 GiB.
-pub const SCRATCH_SIZE_LIMIT: &str = "8Gi";
-/// The non-root uid/gid every runner process runs as.
-pub const RUN_AS_ID: u64 = 65532;
-/// The per-request HTTP timeout.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-const STATE_SUCCEEDED: &str = "Succeeded";
-const STATE_FAILED: &str = "Failed";
-const STATE_RUNNING: &str = "Running";
-
-/// Why a sandbox call did not succeed.
-#[derive(Debug, thiserror::Error)]
-pub enum SandboxError {
-    /// A required environment variable is unset.
-    #[error("{0} is not set")]
-    Missing(&'static str),
-    /// A defined value cannot be used.
-    #[error("{name} is invalid: {reason}")]
-    Invalid { name: &'static str, reason: String },
-    /// The service-account credential or CA could not be read.
-    #[error("sandbox credential: {0}")]
-    Credential(String),
-    /// The API request did not reach the server.
-    #[error("kubernetes API: {0}")]
-    Transport(String),
-    /// The API answered a non-success status.
-    #[error("kubernetes API returned {status}: {body}")]
-    Api { status: u16, body: String },
-    /// The named Pod does not exist.
-    #[error("pod {0:?} does not exist")]
-    NotFound(String),
-    /// The manifest is unusable (bad name, unreadable spec).
-    #[error("manifest: {0}")]
-    Manifest(String),
-    /// The job spec is over the env-size cap.
-    #[error("job spec is {size} bytes, over the {MAX_SPEC_BYTES}-byte cap")]
-    SpecTooLarge { size: usize },
-    /// An existing Pod with the deterministic name belongs to another job.
-    #[error("pod {name:?} carries coding.io/job={found:?}, not {expected:?}")]
-    ForeignPod {
-        name: String,
-        expected: String,
-        found: Option<String>,
-    },
-    /// The create response named a Pod other than the one we asked for.
-    #[error("API returned pod {returned:?} for job {expected:?}")]
-    ForeignPodName { expected: String, returned: String },
-    /// The job asks for a profile this worker's runner image was not configured to execute.
-    #[error(
-        "profile {requested:?} is not enabled on this worker (CODING_RUNNER_PROFILES={enabled:?})"
-    )]
-    ProfileNotEnabled { requested: String, enabled: String },
-    /// The job carries a `sources` list and the pinned runner image predates support for it.
-    #[error(
-        "this worker's runner image does not execute multi-source jobs (set {MULTI_SOURCE_ENV}=1 \
-         when the image does)"
-    )]
-    SourcesNotEnabled,
-    /// The job asks for a Rust test run and the pinned runner image has no `cargo-nextest`.
-    #[error(
-        "this worker's runner image does not carry cargo-nextest (set {NEXTEST_ENV}=1 when it \
-         does); the Rust test plan runs test binaries in parallel, as CI does"
-    )]
-    TestRunnerNotEnabled,
-    /// The job asks for `scan` and the pinned runner image has no scanner binaries.
-    #[error(
-        "this worker's runner image does not carry the scan tools (set {SCAN_ENV}=1 when it does)"
-    )]
-    ScanNotEnabled,
-    /// The job asks for `analyze` and the pinned runner image has no analyzers.
-    #[error(
-        "this worker's runner image does not carry the analyzers (set {ANALYZE_ENV}=1 when it does)"
-    )]
-    AnalyzeNotEnabled,
-    /// The job asks for `contract` and the pinned runner image does not implement it.
-    #[error(
-        "this worker's runner image does not implement contract jobs (set {CONTRACT_ENV}=1 when \
-         it does)"
-    )]
-    ContractNotEnabled,
-    /// The job carries analyze scope or duplication options and the pinned runner image predates
-    /// the additive analyze request fields.
-    #[error(
-        "this worker's runner image does not understand analyze scope/duplication options (set \
-         {ANALYZE_OPTIONS_ENV}=1 when it does)"
-    )]
-    AnalyzeOptionsNotEnabled,
-    /// The job asks for AST statement-block duplication and the pinned runner image predates it.
-    #[error(
-        "this worker's runner image does not understand analyze block duplication (set \
-         {ANALYZE_BLOCKS_ENV}=1 when it does)"
-    )]
-    AnalyzeBlocksNotEnabled,
-    /// The job asks for `crate_map` and the pinned runner image does not implement it.
-    #[error(
-        "this worker's runner image does not implement crate_map (set {CRATE_MAP_ENV}=1 when it \
-         does)"
-    )]
-    CrateMapNotEnabled,
-    /// The job asks for `dependency_upgrade` and the pinned runner image does not implement it.
-    #[error(
-        "this worker's runner image does not implement dependency_upgrade (set \
-         {DEPENDENCY_UPGRADE_ENV}=1 when it does)"
-    )]
-    DependencyUpgradeNotEnabled,
-    /// The job asks for `sbom` and the pinned runner image has no SBOM cataloguer.
-    #[error(
-        "this worker's runner image does not carry the sbom scanner (set {SBOM_ENV}=1 when it \
-         does)"
-    )]
-    SbomNotEnabled,
-    /// The job asks for `image_scan` and the pinned runner image has no image scanner.
-    #[error(
-        "this worker's runner image does not carry the image scanner (set {IMAGE_SCAN_ENV}=1 \
-         when it does)"
-    )]
-    ImageScanNotEnabled,
-    /// The job asks for `format` or `lock` and the pinned runner image does not implement them.
-    #[error(
-        "this worker's runner image does not implement the mutating kinds (set {MUTATE_ENV}=1 \
-         when it does)"
-    )]
-    MutateNotEnabled,
-    /// The job asks for `command` and the pinned runner image predates the bounded kind.
-    #[error(
-        "this worker's runner image does not execute bounded command jobs (set {COMMAND_ENV}=1 \
-         when it does)"
-    )]
-    CommandNotEnabled,
-    /// The job carries `input.options.test_filter` and the pinned runner image predates it.
-    #[error(
-        "this worker's runner image does not understand test_filter (set {TEST_FILTER_ENV}=1 \
-         when it does)"
-    )]
-    TestFilterNotEnabled,
-    /// The job carries `input.options` and the pinned runner image predates the field.
-    #[error(
-        "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
-         it does)"
-    )]
-    OptionsNotEnabled,
-    /// A named source carries `root` and the pinned runner image predates it.
-    #[error(
-        "this worker's runner image does not understand a named source's root (set \
-         {ROOTS_ENV}=1 when it does)"
-    )]
-    RootsNotEnabled,
-    /// The job asks for the `js` profile and the pinned runner image has no JS toolchain.
-    #[error(
-        "this worker's runner image does not carry the JavaScript toolchain (set {JS_ENV}=1 \
-         when it does)"
-    )]
-    JsNotEnabled,
-    /// The job asks for the `go` profile and the pinned runner image has no Go toolchain.
-    #[error(
-        "this worker's runner image does not carry the Go toolchain (set {GO_ENV}=1 when it does)"
-    )]
-    GoNotEnabled,
-    /// The job asks for the `c` profile and the pinned runner image has no C/C++ toolchain.
-    #[error(
-        "this worker's runner image does not carry the C/C++ toolchain (set {C_ENV}=1 when it \
-         does)"
-    )]
-    CNotEnabled,
-    /// The job asks for the `java` profile and the pinned runner image has no Java toolchain.
-    #[error(
-        "this worker's runner image does not carry the Java toolchain (set {JAVA_ENV}=1 when it \
-         does)"
-    )]
-    JavaNotEnabled,
-    /// The job asks for the `csharp` profile and the pinned runner image has no .NET SDK.
-    #[error(
-        "this worker's runner image does not carry the .NET SDK (set {CSHARP_ENV}=1 when it does)"
-    )]
-    CSharpNotEnabled,
-    /// The job asks for `dev_env_build` and no digest-pinned builder image is configured.
-    #[error(
-        "no dev-env builder image is configured (set {BUILDER_IMAGE_ENV}=image@sha256:<digest>)"
-    )]
-    BuilderNotEnabled,
-}
-
-/// The compilation-cache settings carried into every runner Pod.
-///
-/// Two namespaces, two write identities: a trusted git build uses `<prefix>git/` with a credential
-/// the `MinIO` policy confines to that subtree, and everything else â€” uploaded working trees and
-/// inline files â€” uses `<prefix>uploads/` with its own confined credential. Neither builder can
-/// write the other's subtree, and neither reads the other's objects.
-///
-/// The credential travels as a `secretKeyRef`, never as a value in the spec. A missing Secret is
-/// not an error: the references are `optional`, so the Pod starts and compiles without a cache.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheConfig {
-    pub bucket: String,
-    pub endpoint: String,
-    pub region: String,
-    pub use_ssl: bool,
-    /// Base prefix, always ending in `/`.
-    pub key_prefix: String,
-    pub secret_git_rw: String,
-    pub secret_uploads_rw: String,
-    /// Normalised repository URLs whose jobs use the git namespace and its write credential.
-    pub write_repos: Vec<String>,
-}
-
-impl CacheConfig {
-    /// The namespace and credential for one job: `(prefix, Secret name)`.
-    fn namespace(&self, trusted_git: bool) -> (String, &str) {
-        if trusted_git {
-            (format!("{}git/", self.key_prefix), &self.secret_git_rw)
+pub const LOG_BYUWĞĞTˆ\Ú^™HHMˆ
+ˆLÂ‹ËËÈ™\[™YÈHÙÈ™XY]]]È]HØ\
+HÙ\Z[›ÛİÜÈHX\šÙ\ŠK‚œXˆÛÛœİÑ×Õ•SĞUSÓ—ÓPT’ÑTˆ	œİˆH—‹‹‹–ÛÙÈ[˜Ø]Y]H]HØ\WˆÂ‹ËËÈÚ]\ˆHÙÈ™XYØ[YH˜XÚÈİ]]]È]HØ\ˆHX\šÙ\ˆ\È™\[™YÈHÙ\Z[‚ˆÖÛ]\İİ\ÙWBœXˆ›ˆÙ×İØ\×İ[˜Ø]Y
+ÙÎˆ	œİŠHOˆ›ÛÛÂˆÙËœİ\×İÚ]
+Ñ×Õ•SĞUSÓ—ÓPT’ÑTŠBŸB‹ËËÈHØÜ˜]Ú[\Q\˜Ø\ˆH™XY[Û›H›Ûİš[\Ş\İ[H™YYÈÛÛY]Ú\™HÜš]X›K‚‹ËËÈÚP‹›İHÚPˆHØ\™ÛÈ\™Ù]\ˆÙ\È›İš][ˆHÚP‹‚œXˆÛÛœİĞÔUÒÔÒV‘WÓSRUˆ	œİˆHÚHÂ‹ËËÈH›Û‹\›ÛİZYÙÚY]™\H[›™\ˆ›ØÙ\ÜÈ[œÈ\Ë‚œXˆÛÛœİ•S—ĞT×ÒQˆMHMLÌÂ‹ËËÈH\‹\™\]Y\İ[Y[İ]‚œXˆÛÛœİ‘TUQTÕÕSQSÕUˆ\˜][ÛˆH\˜][Û™œ›ÛWÜÙXÜÊL
+NÂ‚˜ÛÛœİÕUWÔÕPĞÑQQQˆ	œİˆH”İXØÙYYYÂ˜ÛÛœİÕUWÑRSQˆ	œİˆH‘˜Z[YÂ˜ÛÛœİÕUWÔ•S“’S‘Îˆ	œİˆH”[›š[™ÈÂ‚‹ËËÈÚHHØ[™›ŞØ[Y›İİXØÙYY‚ˆÖÙ\š]™JXYË\Ù\œ›Ü‘\œ›ÜŠWBœXˆ[[HØ[™›Ş\œ›ÜˆÂˆËËÈH™\]Z\™Y[š\›Û›Y[˜\šXX›H\È[œÙ]‚ˆÖÙ\œ›ÜŠÌH\È›İÙ]ŠWBˆZ\ÜÚ[™Ê	‰œİ]XÈİŠKˆËËÈHYš[™Y˜[YHØ[››İ™H\ÙY‚ˆÖÙ\œ›ÜŠÛ˜[Y_H\È[˜[YˆÜ™X\ÛÛŸHŠWBˆ[˜[YÈ˜[YNˆ	‰Üİ]XÈİ‹™X\ÛÛˆİš[™ÈKˆËËÈHÙ\šXÙKXXØÛİ[Ü™Y[X[ÜˆĞHÛİ[›İ™H™XY‚ˆÖÙ\œ›ÜŠœØ[™›ŞÜ™Y[X[ˆÌHŠWBˆÜ™Y[X[
+İš[™ÊKˆËËÈHTH™\]Y\İY›İ™XXÚHÙ\™\‹‚ˆÖÙ\œ›ÜŠšİX™\›™]\ÈTNˆÌHŠWBˆ˜[œÜÜ
+İš[™ÊKˆËËÈHTH[œİÙ\™YH›Û‹\İXØÙ\ÜÈİ]\Ë‚ˆÖÙ\œ›ÜŠšİX™\›™]\ÈTH™]\›™YÜİ]\ßNˆØ›Ù_HŠWBˆ\HÈİ]\ÎˆLM‹›ÙNˆİš[™ÈKˆËËÈH˜[YYÙÙ\È›İ^\İ‚ˆÖÙ\œ›ÜŠœÙÌßHÙ\È›İ^\İŠWBˆ›İ›İ[™
+İš[™ÊKˆËËÈHX[šY™\İ\È[\ØX›H
+˜Y˜[YK[œ™XYX›HÜXÊK‚ˆÖÙ\œ›ÜŠ›X[šY™\İˆŞHŠWBˆX[šY™\İ
+İš[™ÊKˆËËÈH›ØˆÜXÈ\Èİ™\ˆH[‹\Ú^™HØ\‚ˆÖÙ\œ›ÜŠš›ØˆÜXÈ\ÈÜÚ^™_H]\Ëİ™\ˆHÓPVÔÔP×Ğ–UTßKX]HØ\ŠWBˆÜXÕÛÓ\™ÙHÈÚ^™Nˆ\Ú^™HKˆËËÈ[ˆ^\İ[™ÈÙÚ]H]\›Z[š\İXÈ˜[YH™[Û™ÜÈÈ[›İ\ˆ›Ø‹‚ˆÖÙ\œ›ÜŠœÙÛ˜[YNßHØ\œšY\ÈÛÙ[™Ëš[ËÚ›Ø^Ù›İ[™ßK›İÙ^XİYßHŠWBˆ›Ü™ZYÛ”ÙÂˆ˜[YNˆİš[™Ëˆ^XİYˆİš[™Ëˆ›İ[™ˆÜ[Ûİš[™Ï‹ˆKˆËËÈHÜ™X]H™\ÜÛœÙH˜[YYHÙİ\ˆ[ˆHÛ™HÙH\ÚÙY›Ü‹‚ˆÖÙ\œ›ÜŠTH™]\›™YÙÜ™]\›™YßH›Üˆ›ØˆÙ^XİYßHŠWBˆ›Ü™ZYÛ”Ù˜[YHÈ^XİYˆİš[™Ë™]\›™Yˆİš[™ÈKˆËËÈH›Øˆ\ÚÜÈ›ÜˆH›Ùš[H\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHØ\È›İÛÛ™šYİ\™YÈ^Xİ]K‚ˆÖÙ\œ›ÜŠˆœ›Ùš[HÜ™\]Y\İYßH\È›İ[˜X›YÛˆ\ÈÛÜšÙ\ˆ
+ÓÑS‘×Ô•S“‘T—Ô“Ñ’STÏ^Ù[˜X›YßJH‚ˆ
+WBˆ›Ùš[S›İ[˜X›YÈ™\]Y\İYˆİš[™Ë[˜X›Yˆİš[™ÈKˆËËÈH›ØˆØ\œšY\ÈHÛİ\˜Ù\Ø\İ[™H[›™Y[›™\ˆ[XYÙH™Y]\Èİ\Ü›Üˆ]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ^Xİ]H][K\Ûİ\˜ÙH›ØœÈ
+Ù]ÓUSWÔÓÕTÑWÑS•ŸOLHˆÚ[ˆH[XYÙHÙ\ÊH‚ˆ
+WBˆÛİ\˜Ù\Ó›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆH\İ\İ[ˆ[™H[›™Y[›™\ˆ[XYÙH\È›ÈØ\™ÛË[™^\İ‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHØ\™ÛË[™^\İ
+Ù]Ó‘VTÕÑS•ŸOLHÚ[ˆ]ˆÙ\ÊNÈH\İ\İ[ˆ[œÈ\İš[˜\šY\È[ˆ\˜[[\ÈÒHÙ\È‚ˆ
+WBˆ\İ[›™\“›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆØØ[˜[™H[›™Y[›™\ˆ[XYÙH\È›ÈØØ[›™\ˆš[˜\šY\Ë‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHHØØ[ˆÛÛÈ
+Ù]ÔĞĞS—ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆØØ[“›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›Üˆ[˜[^™X[™H[›™Y[›™\ˆ[XYÙH\È›È[˜[^™\œË‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHH[˜[^™\œÈ
+Ù]ĞSSV‘WÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ[˜[^™S›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆÛÛ˜Xİ[™H[›™Y[›™\ˆ[XYÙHÙ\È›İ[\[Y[]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[\[Y[ÛÛ˜Xİ›ØœÈ
+Ù]ĞÓÓ•PÕÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆÛÛ˜Xİ›İ[˜X›YˆËËÈH›ØˆØ\œšY\È[˜[^™HØÛÜHÜˆ\XØ][ÛˆÜ[ÛœÈ[™H[›™Y[›™\ˆ[XYÙH™Y]\ÂˆËËÈHY]]™H[˜[^™H™\]Y\İšY[Ë‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[™\œİ[™[˜[^™HØÛÜKÙ\XØ][ÛˆÜ[ÛœÈ
+Ù]ˆĞSSV‘WÓÔSÓ”×ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ[˜[^™SÜ[ÛœÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆTÕİ][Y[X›ØÚÈ\XØ][Ûˆ[™H[›™Y[›™\ˆ[XYÙH™Y]\È]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[™\œİ[™[˜[^™H›ØÚÈ\XØ][Ûˆ
+Ù]ˆĞSSV‘WĞ“ĞÒÔ×ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ[˜[^™P›ØÚÜÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆÜ˜]WÛX\[™H[›™Y[›™\ˆ[XYÙHÙ\È›İ[\[Y[]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[\[Y[Ü˜]WÛX\
+Ù]ĞÔUWÓPTÑS•ŸOLHÚ[ˆ]ˆÙ\ÊH‚ˆ
+WBˆÜ˜]SX\›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›Üˆ\[™[˜ŞWİ\Ü˜YX[™H[›™Y[›™\ˆ[XYÙHÙ\È›İ[\[Y[]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[\[Y[\[™[˜ŞWİ\Ü˜YH
+Ù]ˆÑTS‘SÖWÕTÔQWÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ\[™[˜ŞU\Ü˜YS›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆØ›ÛX[™H[›™Y[›™\ˆ[XYÙH\È›ÈĞ“ÓHØ][ÙİY\‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHHØ›ÛHØØ[›™\ˆ
+Ù]ÔĞ“ÓWÑS•ŸOLHÚ[ˆ]ˆÙ\ÊH‚ˆ
+WBˆØ›ÛS›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›Üˆ[XYÙWÜØØ[˜[™H[›™Y[›™\ˆ[XYÙH\È›È[XYÙHØØ[›™\‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHH[XYÙHØØ[›™\ˆ
+Ù]ÒSPQÑWÔĞĞS—ÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ[XYÙTØØ[“›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›Üˆ›Ü›X]ÜˆØÚØ[™H[›™Y[›™\ˆ[XYÙHÙ\È›İ[\[Y[[K‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[\[Y[H]]][™ÈÚ[™È
+Ù]ÓUUUWÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ]]]S›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆÛÛ[X[™[™H[›™Y[›™\ˆ[XYÙH™Y]\ÈH›İ[™YÚ[™‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ^Xİ]H›İ[™YÛÛ[X[™›ØœÈ
+Ù]ĞÓÓSPS‘ÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆÛÛ[X[™›İ[˜X›YˆËËÈH›ØˆØ\œšY\È[œ]›Ü[ÛœË\İÙš[\˜[™H[›™Y[›™\ˆ[XYÙH™Y]\È]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[™\œİ[™\İÙš[\ˆ
+Ù]ÕTÕÑ’ST—ÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ\İš[\“›İ[˜X›YˆËËÈH›ØˆØ\œšY\È[œ]›Ü[ÛœØ[™H[›™Y[›™\ˆ[XYÙH™Y]\ÈHšY[‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[™\œİ[™[œ]›Ü[ÛœÈ
+Ù]ÓÔSÓ”×ÑS•ŸOLHÚ[ˆˆ]Ù\ÊH‚ˆ
+WBˆÜ[ÛœÓ›İ[˜X›YˆËËÈH˜[YYÛİ\˜ÙHØ\œšY\È›Ûİ[™H[›™Y[›™\ˆ[XYÙH™Y]\È]‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İ[™\œİ[™H˜[YYÛİ\˜ÙIÜÈ›Ûİ
+Ù]ˆÔ“ÓÕ×ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆ›ÛİÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆHœØ›Ùš[H[™H[›™Y[›™\ˆ[XYÙH\È›È”ÈÛÛÚZ[‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHH˜]˜TØÜš\ÛÛÚZ[ˆ
+Ù]Ò”×ÑS•ŸOLHˆÚ[ˆ]Ù\ÊH‚ˆ
+WBˆœÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆHÛØ›Ùš[H[™H[›™Y[›™\ˆ[XYÙH\È›ÈÛÈÛÛÚZ[‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHHÛÈÛÛÚZ[ˆ
+Ù]ÑÓ×ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆÛÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆHØ›Ùš[H[™H[›™Y[›™\ˆ[XYÙH\È›ÈËĞÊÊÈÛÛÚZ[‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHHËĞÊÊÈÛÛÚZ[ˆ
+Ù]Ğ×ÑS•ŸOLHÚ[ˆ]ˆÙ\ÊH‚ˆ
+WBˆÓ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆH˜]˜X›Ùš[H[™H[›™Y[›™\ˆ[XYÙH\È›È˜]˜HÛÛÚZ[‹‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHH˜]˜HÛÛÚZ[ˆ
+Ù]ÒUWÑS•ŸOLHÚ[ˆ]ˆÙ\ÊH‚ˆ
+WBˆ˜]˜S›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›ÜˆHÜÚ\œ›Ùš[H[™H[›™Y[›™\ˆ[XYÙH\È›È“‘UÑË‚ˆÖÙ\œ›ÜŠˆ\ÈÛÜšÙ\‰ÜÈ[›™\ˆ[XYÙHÙ\È›İØ\œHH“‘UÑÈ
+Ù]ĞÔÒT”ÑS•ŸOLHÚ[ˆ]Ù\ÊH‚ˆ
+WBˆÔÚ\œ›İ[˜X›YˆËËÈH›Øˆ\ÚÜÈ›Üˆ]—Ù[—ØZ[[™›ÈYÙ\İ\[›™YZ[\ˆ[XYÙH\ÈÛÛ™šYİ\™Y‚ˆÖÙ\œ›ÜŠˆ››È]‹Y[ˆZ[\ˆ[XYÙH\ÈÛÛ™šYİ\™Y
+Ù]Ğ•RST—ÒSPQÑWÑS•ŸOZ[XYÙPÚLMYÙ\İŠH‚ˆ
+WBˆZ[\“›İ[˜X›YŸB‚‹ËËÈHÛÛ\[][Û‹XØXÚHÙ][™ÜÈØ\œšYY[È]™\H[›™\ˆÙ‚‹ËËÂ‹ËËÈÛÈ˜[Y\ÜXÙ\ËÛÈÜš]HY[]Y\ÎˆH\İYÚ]Z[\Ù\È™Yš^™Ú]ØÚ]HÜ™Y[X[‹ËËÈHZ[’SØÛXŞHÛÛ™š[™\ÈÈ]İX™YK[™]™\][™È[ÙH8 %\ØYYÛÜšÚ[™È™Y\È[™‹ËËÈ[›[™Hš[\È8 %\Ù\È™Yš^\ØYËØÚ]]ÈİÛˆÛÛ™š[™YÜ™Y[X[ˆ™Z]\ˆZ[\ˆØ[‚‹ËËÈÜš]HHİ\‰ÜÈİX™YK[™™Z]\ˆ™XYÈHİ\‰ÜÈØš™XİË‚‹ËËÂ‹ËËÈHÜ™Y[X[˜]™[È\ÈHÙXÜ™]Ù^T™Y˜™]™\ˆ\ÈH˜[YH[ˆHÜXËˆHZ\ÜÚ[™ÈÙXÜ™]\Â‹ËËÈ›İ[ˆ\œ›ÜˆH™Y™\™[˜Ù\È\™HÜ[Û˜[ÛÈHÙİ\È[™ÛÛ\[\ÈÚ]İ]HØXÚK‚ˆÖÙ\š]™JÛÛ™KXYË\X[\K\JWBœXˆİXİØXÚPÛÛ™šYÈÂˆXˆXÚÙ]ˆİš[™ËˆXˆ[™Ú[ˆİš[™ËˆXˆ™YÚ[Ûˆİš[™ËˆXˆ\ÙWÜÜÛˆ›ÛÛˆËËÈ˜\ÙH™Yš^[Ø^\È[™[™È[ˆØ‚ˆXˆÙ^WÜ™Yš^ˆİš[™ËˆXˆÙXÜ™]ÙÚ]ÜÎˆİš[™ËˆXˆÙXÜ™]İ\ØY×ÜÎˆİš[™ËˆËËÈ›Ü›X[\ÙY™\ÜÚ]ÜHT“ÈÚÜÙH›ØœÈ\ÙHHÚ]˜[Y\ÜXÙH[™]ÈÜš]HÜ™Y[X[‚ˆXˆÜš]WÜ™\ÜÎˆ™XÏİš[™Ï‹ŸB‚š[\ØXÚPÛÛ™šYÈÂˆËËÈH˜[Y\ÜXÙH[™Ü™Y[X[›ÜˆÛ™H›Øˆ
+™Yš^ÙXÜ™]˜[YJX‚ˆ›ˆ˜[Y\ÜXÙJ	œÙ[‹\İYÙÚ]ˆ›ÛÛ
+HOˆ
+İš[™Ë	œİŠHÂˆYˆ\İYÙÚ]Âˆ
+›Ü›X]Jßgit/", self.key_prefix), &self.secret_git_rw)
         } else {
             (
                 format!("{}uploads/", self.key_prefix),
@@ -471,7 +312,7 @@ pub struct SandboxConfig {
     /// says so.
     pub analyze: bool,
     /// Whether that image implements the pure-Rust `contract` kind. `false` unless
-    /// `CODING_RUNNER_CONTRACT` says so.
+    /// `CODING_RUNNER_CONTRACT``says so.
     pub contract: bool,
     /// Whether that image understands the additive analyze scope/duplication request fields.
     /// `false` unless `CODING_RUNNER_ANALYZE_OPTIONS` says so.
@@ -493,7 +334,7 @@ pub struct SandboxConfig {
     /// Whether that image implements the mutating `format`/`lock` kinds. `false` unless
     /// `CODING_RUNNER_MUTATE` says so.
     pub mutate: bool,
-    /// Whether that image implements the bounded `command` kind. `false` unless
+    /// Whether that image implements the bounded `command` tier. `false` unless
     /// `CODING_RUNNER_COMMAND` says so.
     pub command: bool,
     /// Whether that image understands `input.options.test_filter`. `false` unless
@@ -503,7 +344,7 @@ pub struct SandboxConfig {
     /// says so.
     pub options: bool,
     /// Whether that image understands a named source's `root`. `false` unless
-    /// `CODING_RUNNER_ROOTS` says so.
+    /// `CODING_RUNNER_ROOTSa says so.
     pub roots: bool,
     /// Whether that image carries the JavaScript/TypeScript toolchain. `false` unless
     /// `CODING_RUNNER_JS` says so.
@@ -512,7 +353,7 @@ pub struct SandboxConfig {
     pub go: bool,
     /// Whether that image carries the C/C++ toolchain. `false` unless `CODING_RUNNER_C` says so.
     pub c: bool,
-    /// Whether that image carries the Java toolchain. `false` unless `CODING_RUNNER_JAVA` says so.
+    /// Whether that image carries the Java toolchain. `false` unless `CODING_RUNNER_JAVA``` says so.
     pub java: bool,
     /// Whether that image carries the .NET SDK. `false` unless `CODING_RUNNER_CSHARP` says so.
     pub csharp: bool,
@@ -1096,7 +937,7 @@ impl Sandbox {
     /// `default_memory` (256 MiB in the small profile) and memory above ~6 GiB is never hot-plugged
     /// into it, so an 8 GiB Pod saw a 162 MiB guest. `lint` belongs here because the gate lints
     /// generated code too, and `agent`'s lint plan peaks at ~6.1 GiB â€” a Pod the small profile
-    /// admits and then OOM-kills at the guest's boot size. `default_memory` is a per-`ConfigPath`
+    /// admits and then OOM-kills at the guest's boot size. `default_memory` is a per-ConfigPath`
     /// value, which is why the large profile is a separate handler and `RuntimeClass` rather than a
     /// Pod annotation: the `io.katacontainers.config.hypervisor.default_memory` annotation is
     /// accepted but does not move the boot size on kata 3.31.0.
@@ -1164,1667 +1005,60 @@ impl Sandbox {
             )));
         }
         let spec_text = serde_json::to_string(spec_json)
-            .map_err(|err| SandboxError::Manifest(format!("job spec: {err}")))?;
-        if spec_text.len() > MAX_SPEC_BYTES {
-            return Err(SandboxError::SpecTooLarge {
-                size: spec_text.len(),
-            });
-        }
-        let name = Self::pod_name(job_id);
-        let created_at = unix_now();
-        // The reaper must never delete a healthy long job. `deadline_seconds` is the runner's own
-        // self-timeout (the worker sets `timeout-5`); the slack covers image pull and the final
-        // log read. A spec without one (a test fixture) gets no annotation and falls back to the
-        // worker's age policy.
-        let reap_at = spec_json["deadline_seconds"].as_u64().map(|deadline| {
-            created_at
-                .saturating_add(deadline)
-                .saturating_add(REAP_SLACK_SECONDS)
-        });
-        let mut annotations = json!({
-            (CREATED_AT_ANNOTATION): created_at.to_string(),
-            "coding.io/tenant": tenant,
-            "coding.io/kind": kind.as_str(),
-        });
-        if let Some(reap_at) = reap_at {
-            annotations[REAP_AT_ANNOTATION] = json!(reap_at.to_string());
-        }
-
-        // The spec must stay env[0]: tests and readers of the manifest have always found it there,
-        // and the cache variables are appended after it rather than around it. The builder Pod
-        // carries NO compilation-cache credential and no pull secret: its image is public and
-        // its only capability is the per-job spec (source download + archive upload tokens).
-        let image = if kind == JobKind::DevEnvBuild {
-            self.config
-                .builder_image
-                .as_deref()
-                .ok_or(SandboxError::BuilderNotEnabled)?
-        } else {
-            self.config.runner_image.as_str()
-        };
-        let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
-        if kind != JobKind::DevEnvBuild {
-            env.extend(self.cache_env(spec_json));
-            if let Some(jobs) = self.config.cargo_jobs {
-                env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
-            }
-        }
-
-        let container_name = if kind == JobKind::DevEnvBuild {
-            "builder"
-        } else {
-            "runner"
-        };
-        // The builder runs rootless BuildKit inside the kata VM: rootlesskit's `newuidmap` needs
-        // CAP_SETUID/CAP_SETGID to map the image's subordinate ID range, and on the kata guest
-        // kernel 6.18.28 the uid_map write additionally requires CAP_DAC_OVERRIDE (to open the
-        // mapping file) and CAP_SYS_ADMIN (measured 2026-12-25: SETUID/SETGID alone failed with
-        // `open of uid_map failed: Permission denied` / `write to uid_map failed: Operation not
-        // permitted`; adding SYS_ADMIN made the multi-ID map succeed). A Restricted-PSS Pod has
-        // an empty bounding set, so the builder runs in the dedicated dev namespace with these
-        // four capabilities added, still non-root, read-only root and no privilege beyond the
-        // VM. Every other job kind keeps the Restricted profile unchanged.
-        let (allow_privilege_escalation, capabilities) = if kind == JobKind::DevEnvBuild {
-            (
-                true,
-                json!({
-                    "drop": ["ALL"],
-                    "add": ["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"]
-                }),
-            )
-        } else {
-            (false, json!({ "drop": ["ALL"] }))
-        };
-        let mut manifest = json!({
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": {
-                "name": name,
-                "namespace": self.namespace_for(kind),
-                "labels": { "coding.io/job": job_id },
-                "annotations": annotations,
-            },
-            "spec": {
-                "runtimeClassName": self.runtime_class_for(kind),
-                "restartPolicy": "Never",
-                // Cancel deletes the Pod; the runner needs this window to write its result.
-                "terminationGracePeriodSeconds": 10,
-                "automountServiceAccountToken": false,
-                "enableServiceLinks": false,
-                "securityContext": {
-                    "runAsNonRoot": true,
-                    "runAsUser": RUN_AS_ID,
-                    "runAsGroup": RUN_AS_ID,
-                    "fsGroup": RUN_AS_ID,
-                    "seccompProfile": { "type": "RuntimeDefault" },
-                },
-                "containers": [{
-                    "name": container_name,
-                    "image": image,
-                    "env": env,
-                    "resources": resources_for(kind),
-                    "securityContext": {
-                        "runAsNonRoot": true,
-                        "runAsUser": RUN_AS_ID,
-                        "runAsGroup": RUN_AS_ID,
-                        "allowPrivilegeEscalation": allow_privilege_escalation,
-                        "readOnlyRootFilesystem": true,
-                        "capabilities": capabilities,
-                        "seccompProfile": { "type": "RuntimeDefault" },
-                    },
-                    "volumeMounts": [{ "name": "scratch", "mountPath": "/tmp" }],
-                }],
-                "volumes": [{
-                    "name": "scratch",
-                    "emptyDir": { "sizeLimit": SCRATCH_SIZE_LIMIT },
-                }],
-            },
-        });
-        if kind != JobKind::DevEnvBuild {
-            manifest["spec"]["imagePullSecrets"] =
-                pull_secrets_json(self.config.pull_secret.as_deref());
-        }
-        Ok(manifest)
-    }
-
-    /// The cache environment for one job, or nothing when the cache is disabled.
-    ///
-    /// Every name is the one `.github/workflows/rust-library.yml` already uses for the CI cache,
-    /// so one sccache dialect serves both. The job's namespace â€” `git/` or `uploads/` â€” decides
-    /// both the object prefix and which write credential is referenced, and the reference is
-    /// `optional: true`: a missing Secret leaves the variable unset and the build runs uncached,
-    /// which is the only failure mode a gate may have.
-    fn cache_env(&self, spec_json: &Value) -> Vec<Value> {
-        let Some(cache) = self.config.cache.as_ref() else {
-            return Vec::new();
-        };
-        let (prefix, secret) = cache.namespace(self.cache_trusted_git(spec_json));
-        let reference = |env_name: &str, secret_key: &str| {
-            json!({
-                "name": env_name,
-                "valueFrom": {
-                    "secretKeyRef": { "name": secret, "key": secret_key, "optional": true }
-                }
-            })
-        };
-        let use_ssl = if cache.use_ssl { "true" } else { "false" };
-        vec![
-            json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }),
-            json!({ "name": "CARGO_INCREMENTAL", "value": "0" }),
-            json!({ "name": "SCCACHE_BUCKET", "value": &cache.bucket }),
-            json!({ "name": "SCCACHE_ENDPOINT", "value": &cache.endpoint }),
-            json!({ "name": "SCCACHE_REGION", "value": &cache.region }),
-            json!({ "name": "SCCACHE_S3_USE_SSL", "value": use_ssl }),
-            json!({ "name": "SCCACHE_S3_KEY_PREFIX", "value": prefix }),
-            json!({ "name": "SCCACHE_IDLE_TIMEOUT", "value": "0" }),
-            json!({ "name": "SCCACHE_LOG", "value": "warn" }),
-            json!({ "name": "AWS_EC2_METADATA_DISABLED", "value": "true" }),
-            reference("AWS_ACCESS_KEY_ID", "access_key"),
-            reference("AWS_SECRET_ACCESS_KEY", "secret_key"),
-        ]
-    }
-
-    /// Whether this job belongs in the **trusted git** namespace.
-    ///
-    /// A Pod holding a write key can PUT arbitrary objects regardless of how sccache derives its
-    /// own keys, so the git namespace is reserved for jobs whose every source is a git repository
-    /// on the allowlist â€” a repository code cannot enter without push access. Anything else
-    /// (uploaded working trees, inline files, a fork's URL) uses the uploads namespace, whose
-    /// credential cannot write the git subtree at all.
-    fn cache_trusted_git(&self, spec_json: &Value) -> bool {
-        let Some(cache) = self.config.cache.as_ref() else {
-            return false;
-        };
-        if cache.write_repos.is_empty() {
-            return false;
-        }
-        let sources = source_objects(spec_json);
-        if sources.is_empty() {
-            return false;
-        }
-        sources.iter().all(|source| {
-            source.get("kind").and_then(Value::as_str) == Some("git")
-                && source
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|url| cache.write_repos.contains(&normalise_repo(url)))
-        })
-    }
-
-    /// Whether this worker's runner image understands the additive analyze scope/duplication
-    /// request fields.
-    #[must_use]
-    pub fn analyze_options_enabled(&self) -> bool {
-        self.config.analyze_options
-    }
-
-    /// Create the runner Pod for a job, returning its deterministic name.
-    ///
-    /// A `409 AlreadyExists` is this worker's own retry **only** when the existing Pod carries
-    /// our `coding.io/job` label; anything else is refused. A success response naming a Pod
-    /// other than the one requested is refused too â€” that would be someone else's run.
-    ///
-    /// # Errors
-    ///
-    /// `SandboxError::SourcesNotEnabled` or `SandboxError::ProfileNotEnabled` when the spec
-    /// asks for a capability this worker was not configured with, the manifest and spec-size
-    /// errors [`Self::pod_manifest`] raises, `SandboxError::NotFound`,
-    /// `SandboxError::ForeignPod` or `SandboxError::ForeignPodName` when a `409` names a Pod
-    /// that is not this job's, and `SandboxError::Transport` or `SandboxError::Api` when the
-    /// create request fails.
-    #[allow(clippy::too_many_lines)] // reason: one linear pre-Pod gate over every capability flag.
-    pub async fn create_run(
-        &self,
-        job_id: &str,
-        tenant: &str,
-        kind: JobKind,
-        spec_json: &Value,
-    ) -> Result<String, SandboxError> {
-        // Refuse a spec shape or profile this worker was not configured with BEFORE a Pod is
-        // created: the runner image that starts would not understand the spec, and that would
-        // surface as an `invalid job spec` failure for a job that is perfectly well formed.
-        if has_sources(spec_json) && !self.config.multi_source {
-            return Err(SandboxError::SourcesNotEnabled);
-        }
-        if !self.config.roots
-            && spec_json
-                .pointer("/input/sources")
-                .and_then(Value::as_array)
-                .is_some_and(|sources| {
-                    sources
-                        .iter()
-                        .any(|source| source.get("root").is_some_and(|root| !root.is_null()))
-                })
-        {
-            return Err(SandboxError::RootsNotEnabled);
-        }
-        if kind == JobKind::DevEnvBuild && self.config.builder_image.is_none() {
-            return Err(SandboxError::BuilderNotEnabled);
-        }
-        let requested_profiles = if kind == JobKind::DevEnvBuild {
-            Vec::new()
-        } else {
-            profiles_of_spec(spec_json)?
-        };
-        // The Rust `check` plan runs test after lint, and both `test` and `check` run
-        // `cargo-nextest`, so an image without it would fail the job on
-        // `cargo-nextest: not found` â€” a failure that reads like the code's. Refuse it before a
-        // Pod exists; see the check after the profile gate below.
-        if kind == JobKind::Scan && !self.config.scan {
-            return Err(SandboxError::ScanNotEnabled);
-        }
-        if kind == JobKind::Analyze && !self.config.analyze {
-            return Err(SandboxError::AnalyzeNotEnabled);
-        }
-        if kind == JobKind::Contract && !self.config.contract {
-            return Err(SandboxError::ContractNotEnabled);
-        }
-        if kind == JobKind::Analyze
-            && !self.config.analyze_options
-            && analyze_options_requested(spec_json)
-        {
-            return Err(SandboxError::AnalyzeOptionsNotEnabled);
-        }
-        if kind == JobKind::Analyze
-            && !self.config.analyze_blocks
-            && analyze_blocks_requested(spec_json)
-        {
-            return Err(SandboxError::AnalyzeBlocksNotEnabled);
-        }
-        // The report kinds are gated the same way: an image rolled before the kind existed would
-        // answer it `unsupported` from inside the Pod, which reads like a verdict about the tree.
-        if kind == JobKind::CrateMap && !self.config.crate_map {
-            return Err(SandboxError::CrateMapNotEnabled);
-        }
-        if kind == JobKind::DependencyUpgrade && !self.config.dependency_upgrade {
-            return Err(SandboxError::DependencyUpgradeNotEnabled);
-        }
-        if matches!(kind, JobKind::Sbom | JobKind::SbomVulns) && !self.config.sbom {
-            return Err(SandboxError::SbomNotEnabled);
-        }
-        if kind == JobKind::ImageScan && !self.config.image_scan {
-            return Err(SandboxError::ImageScanNotEnabled);
-        }
-        if matches!(kind, JobKind::Format | JobKind::Lock) && !self.config.mutate {
-            return Err(SandboxError::MutateNotEnabled);
-        }
-        if kind == JobKind::Command && !self.config.command {
-            return Err(SandboxError::CommandNotEnabled);
-        }
-        if !self.config.test_filter
-            && spec_json
-                .pointer("/input/options/test_filter")
-                .is_some_and(|filter| !filter.is_null())
-        {
-            return Err(SandboxError::TestFilterNotEnabled);
-        }
-        if kind == JobKind::DependencyUpgrade
-            && spec_json.pointer("/input/upgrade/apply") == Some(&serde_json::Value::Bool(true))
-            && !self.config.mutate
-        {
-            return Err(SandboxError::MutateNotEnabled);
-        }
-        for profile in &requested_profiles {
-            match profile {
-                Profile::Js if !self.config.js => return Err(SandboxError::JsNotEnabled),
-                Profile::Go if !self.config.go => return Err(SandboxError::GoNotEnabled),
-                Profile::C if !self.config.c => return Err(SandboxError::CNotEnabled),
-                Profile::Java if !self.config.java => return Err(SandboxError::JavaNotEnabled),
-                Profile::CSharp if !self.config.csharp => {
-                    return Err(SandboxError::CSharpNotEnabled);
-                }
-                _ => {}
-            }
-        }
-        if !self.config.options
-            && spec_json
-                .pointer("/input/options")
-                .is_some_and(|options| !options.is_null() && *options != serde_json::json!({}))
-        {
-            return Err(SandboxError::OptionsNotEnabled);
-        }
-        for profile in &requested_profiles {
-            if !self.config.profiles.contains(profile) {
-                return Err(SandboxError::ProfileNotEnabled {
-                    requested: profile.as_str().to_owned(),
-                    enabled: self
-                        .config
-                        .profiles
-                        .iter()
-                        .map(|profile| profile.as_str())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                });
-            }
-        }
-        // Both `test` and `check` run `cargo-nextest` for a Rust tree.
-        if matches!(kind, JobKind::Test | JobKind::Check)
-            && requested_profiles.contains(&Profile::Rust)
-            && !self.config.nextest
-        {
-            return Err(SandboxError::TestRunnerNotEnabled);
-        }
-        let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
-        let name = Self::pod_name(job_id);
-        let namespace = self.namespace_for(kind);
-        let path = format!("/api/v1/namespaces/{namespace}/pods");
-        let response = self
-            .client
-            .post(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .json(&manifest)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let status = response.status();
-
-        if status == StatusCode::CONFLICT {
-            return self.reattach_in(namespace, job_id, &name).await;
-        }
-        if !status.is_success() {
-            return Err(SandboxError::Api {
-                status: status.as_u16(),
-                body: capped(response.text().await.unwrap_or_default()),
-            });
-        }
-
-        if let Ok(body) = response.json::<Value>().await
-            && let Some(returned) = body["metadata"]["name"].as_str()
-            && returned != name
-        {
-            return Err(SandboxError::ForeignPodName {
-                expected: job_id.to_owned(),
-                returned: returned.to_owned(),
-            });
-        }
-        Ok(name)
-    }
-
-    /// Read one Pod's state.
-    ///
-    /// # Errors
-    ///
-    /// `SandboxError::Transport` when the request does not reach the API, and
-    /// `SandboxError::Api` when it answers a non-success status other than `404`.
-    pub async fn state(&self, name: &str) -> Result<PodState, SandboxError> {
-        self.state_in(&self.config.namespace, name).await
-    }
-
-    /// Read one Pod's state in an explicit namespace (the dev namespace for builder Pods).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::state`].
-    pub async fn state_in(&self, namespace: &str, name: &str) -> Result<PodState, SandboxError> {
-        let pod = match self.get_pod_in(namespace, name).await {
-            Ok(pod) => pod,
-            Err(SandboxError::NotFound(_)) => return Ok(PodState::Gone),
-            Err(error) => return Err(error),
-        };
-        let status = &pod["status"];
-        Ok(match status["phase"].as_str() {
-            Some(STATE_SUCCEEDED) => PodState::Succeeded {
-                exit_code: success_exit_code(status),
-            },
-            Some(STATE_FAILED) => PodState::Failed {
-                failure: Box::new(pod_failure(&pod)),
-            },
-            Some(STATE_RUNNING) => PodState::Running,
-            _ => match waiting_reason(status) {
-                Some(reason) => PodState::Stuck { reason },
-                None => PodState::Pending,
-            },
-        })
-    }
-
-    /// Read a Pod's log, bounded by [`LOG_BYTE_CAP`]. The body is streamed and the read stops
-    /// at the cap, so an oversized log is never buffered whole.
-    ///
-    /// # Errors
-    ///
-    /// `SandboxError::NotFound` when the Pod is gone, `SandboxError::Transport` when the
-    /// request or the streamed body fails, and `SandboxError::Api` for any other non-success
-    /// status.
-    pub async fn logs(&self, name: &str, tail_lines: u32) -> Result<String, SandboxError> {
-        self.logs_in(&self.config.namespace, name, tail_lines).await
-    }
-
-    /// Read a Pod's log in an explicit namespace (the dev namespace for builder Pods).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::logs`].
-    pub async fn logs_in(
-        &self,
-        namespace: &str,
-        name: &str,
-        tail_lines: u32,
-    ) -> Result<String, SandboxError> {
-        self.logs_capped_in(namespace, name, Some(tail_lines), LOG_BYTE_CAP)
-            .await
-    }
-
-    /// Read a Pod's whole log (no `tailLines` limit), bounded by `byte_cap` bytes: the END of the
-    /// stream is kept, and a truncated read starts with [`LOG_TRUNCATION_MARKER`]. Used to retain
-    /// the full log of a failed Pod as an artifact before the Pod is deleted.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::logs`].
-    pub async fn logs_all_capped_in(
-        &self,
-        namespace: &str,
-        name: &str,
-        byte_cap: usize,
-    ) -> Result<String, SandboxError> {
-        self.logs_capped_in(namespace, name, None, byte_cap).await
-    }
-
-    async fn logs_capped_in(
-        &self,
-        namespace: &str,
-        name: &str,
-        tail_lines: Option<u32>,
-        byte_cap: usize,
-    ) -> Result<String, SandboxError> {
-        let path = match tail_lines {
-            Some(lines) => {
-                format!("/api/v1/namespaces/{namespace}/pods/{name}/log?tailLines={lines}")
-            }
-            None => format!("/api/v1/namespaces/{namespace}/pods/{name}/log"),
-        };
-        let mut response = self
-            .client
-            .get(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Err(SandboxError::NotFound(name.to_owned()));
-        }
-        if !status.is_success() {
-            return Err(SandboxError::Api {
-                status: status.as_u16(),
-                body: capped(response.text().await.unwrap_or_default()),
-            });
-        }
-
-        let keep = byte_cap.saturating_sub(LOG_TRUNCATION_MARKER.len());
-        // Keep the END of the stream: a runner writes its one result line LAST, and a log read
-        // that keeps the head silently drops the verdict (measured: any job whose cargo output
-        // passes 256 KiB would answer `succeeded` with no result at all).
-        let mut body: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-        let mut truncated = false;
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    body.extend(chunk.iter().copied());
-                    while body.len() > keep {
-                        body.pop_front();
-                        truncated = true;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => return Err(SandboxError::Transport(err.to_string())),
-            }
-        }
-        let body: Vec<u8> = body.into();
-        Ok(bounded_log_cap(&body, truncated, byte_cap))
-    }
-
-    /// Delete a Pod. Best effort: a `404` means the reaper or the TTL already got it.
-    ///
-    /// # Errors
-    ///
-    /// `SandboxError::Transport` when the request fails, and `SandboxError::Api` for a
-    /// non-success status other than `404`.
-    pub async fn delete(&self, name: &str) -> Result<(), SandboxError> {
-        self.delete_in(&self.config.namespace, name).await
-    }
-
-    /// Delete a Pod in an explicit namespace (the dev namespace for builder Pods).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::delete`].
-    pub async fn delete_in(&self, namespace: &str, name: &str) -> Result<(), SandboxError> {
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
-        let response = self
-            .client
-            .delete(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let status = response.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        Err(SandboxError::Api {
-            status: status.as_u16(),
-            body: capped(response.text().await.unwrap_or_default()),
-        })
-    }
-
-    /// Delete runner Pods whose own deadline has passed (`coding.io/reap-at`). A Pod without
-    /// that annotation â€” one created by a version before per-job deadlines â€” falls back to the
-    /// `older_than` age policy. Returns how many Pods were deleted.
-    ///
-    /// # Errors
-    ///
-    /// `SandboxError::Transport` when the list request or its body fails, and
-    /// `SandboxError::Api` when the list answers a non-success status. A failed delete of one
-    /// Pod is logged and not returned.
-    pub async fn reap(&self, older_than: Duration) -> Result<usize, SandboxError> {
-        let mut namespaces: Vec<&str> = vec![self.config.namespace.as_str()];
-        if self.config.dev_namespace != self.config.namespace {
-            namespaces.push(self.config.dev_namespace.as_str());
-        }
-        let mut deleted = 0;
-        for namespace in namespaces {
-            deleted += self.reap_in(namespace, older_than).await?;
-        }
-        Ok(deleted)
-    }
-
-    /// Reap expired runner Pods in one namespace.
-    async fn reap_in(&self, namespace: &str, older_than: Duration) -> Result<usize, SandboxError> {
-        // An existence selector on the label; `%2F` is the encoded `/` in `coding.io/job`.
-        let path = format!("/api/v1/namespaces/{namespace}/pods?labelSelector=coding.io%2Fjob");
-        let response = self
-            .client
-            .get(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(SandboxError::Api {
-                status: status.as_u16(),
-                body: capped(response.text().await.unwrap_or_default()),
-            });
-        }
-        let body = response
-            .json::<Value>()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let items = body["items"].as_array().cloned().unwrap_or_default();
-        let now = unix_now();
-        let mut deleted = 0;
-        for pod in items {
-            let Some(name) = pod["metadata"]["name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-            else {
-                continue;
-            };
-            let annotations = &pod["metadata"]["annotations"];
-            let created = annotations[CREATED_AT_ANNOTATION]
-                .as_str()
-                .and_then(|value| value.parse::<u64>().ok());
-            // A Pod created by this version carries its own deadline, so a long job is never
-            // killed by the age policy. Only an older build's Pod falls back to `older_than`; a
-            // labelled Pod with neither annotation is still ours to clean up.
-            let reap_at = annotations[REAP_AT_ANNOTATION]
-                .as_str()
-                .and_then(|value| value.parse::<u64>().ok());
-            let expired = match reap_at {
-                Some(reap_at) => now >= reap_at,
-                None => created
-                    .is_none_or(|created| now.saturating_sub(created) >= older_than.as_secs()),
-            };
-            if !expired {
-                continue;
-            }
-            match self.delete_in(namespace, name).await {
-                Ok(()) => deleted += 1,
-                Err(error) => {
-                    tracing::warn!(pod = %name, namespace = %namespace, error = %error, "sandbox: reaper delete failed");
-                }
-            }
-        }
-        Ok(deleted)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.config.api_url.trim_end_matches('/'), path)
-    }
-
-    async fn reattach_in(
-        &self,
-        namespace: &str,
-        job_id: &str,
-        name: &str,
-    ) -> Result<String, SandboxError> {
-        let pod = self.get_pod_in(namespace, name).await?;
-        let found = pod["metadata"]["labels"]["coding.io/job"]
-            .as_str()
-            .map(str::to_owned);
-        if found.as_deref() != Some(job_id) {
-            return Err(SandboxError::ForeignPod {
-                name: name.to_owned(),
-                expected: job_id.to_owned(),
-                found,
-            });
-        }
-        Ok(name.to_owned())
-    }
-
-    async fn get_pod_in(&self, namespace: &str, name: &str) -> Result<Value, SandboxError> {
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
-        let response = self
-            .client
-            .get(self.url(&path))
-            .bearer_auth(&self.config.token)
-            .send()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Err(SandboxError::NotFound(name.to_owned()));
-        }
-        if !status.is_success() {
-            return Err(SandboxError::Api {
-                status: status.as_u16(),
-                body: capped(response.text().await.unwrap_or_default()),
-            });
-        }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|err| SandboxError::Transport(err.to_string()))
-    }
-}
-
-/// The per-kind resource table. Test and build legs compile things and get the larger tier;
-/// analysis and scan (and every kind that does not run in the sandbox yet) get the smaller one.
-///
-/// âš ï¸ The CPU **limit** is what bounds cargo: inside a cgroup, `available_parallelism()` reports
-/// the quota, so a 2-core limit runs at most ~2 rustc jobs however large the node is. Measured on
-/// `coding` itself (2026-11-19): clippy peaked at 1426m of a 2000m limit and took ~149 s, i.e. the
-/// limit, not the node, was the ceiling. The limit is raised without touching the request on
-/// purpose â€” the `coding-runs` `ResourceQuota` caps `requests.cpu` at 8, so raising the *request*
-/// would cut concurrency from 8 jobs to 4, while `limits.cpu` is not capped by the quota at all.
-/// The `LimitRange` ceiling in `coding-runs` is 6 CPU / 16Gi; a value above that is admitted by the
-/// API and then refused at Pod creation, so keep this table inside it.
-///
-/// âš ï¸ CPU and memory are coupled through cargo: a larger CPU *limit* raises the job count cargo
-/// derives from the cgroup, so raising CPU without memory buys SIGKILLs on heavy workspaces
-/// (measured 2026-11-19 on `agent`: four rustc jobs over a 4 GiB limit). The runner bounds that
-/// coupling itself with `CARGO_BUILD_JOBS` â€” see `runner::exec::run_child`. Raise both together or
-/// neither.
-///
-/// âš ï¸ 6 GiB, not 4, because a single compile need not fit 4: measured 2026-11-19, one `clippy`
-/// process on `agent-api` peaked at **3.9 GiB RSS**, leaving nothing of a 4 GiB Pod for cargo,
-/// sccache and the OS â€” the kernel killed it with `SIGKILL` even with two compile jobs.
-///
-/// âš ï¸ 16 GiB for the compile kinds and `lint`, because a large Rust workspace OOM-killed the
-/// compiler at the old tiers: measured 2026-12-29 on the conveyor tree (347k lines in
-/// `crates/actions`), clippy died by signal 9 at the 7168 Mi lint limit and `cargo nextest --no-run`
-/// hit the 10 GiB compile limit (`cgroup_oom_kill=1`, cgroup peak = limit). That headroom only
-/// exists when the VM *boots* with the memory: measured on worker3 2026-11-19, a Pod above
-/// ~6 GiB never had its memory hot-plugged at all (an 8 GiB Pod ran in a 162 MiB guest), which
-/// is why the compile kinds select the large kata profile â€” see [`Sandbox::runtime_class_for`].
-/// The large profile boots 15 GiB and the last 1 GiB arrives over the one hot-plug size that was
-/// measured to work.
-///
-/// The guest reports 8 CPUs whatever the CPU limit, which is why `CARGO_BUILD_JOBS` â€” not the
-/// cgroup â€” is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 128Gi`)
-/// admits eight of the 16 GiB Pods.
-#[must_use]
-pub fn resources_for(kind: JobKind) -> Value {
-    let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
-        JobKind::Build
-        | JobKind::Test
-        | JobKind::Check
-        | JobKind::Analyze
-        | JobKind::DevEnvBuild => ("1", "2Gi", "4", 16_384),
-        JobKind::Lint | JobKind::Command => ("1", "2Gi", "4", 16_384),
-        _ => ("500m", "1Gi", "1", 2_048),
-    };
-    let limit_memory = format!("{limit_memory_mib}Mi");
-    json!({
-        "requests": { "cpu": request_cpu, "memory": request_memory },
-        "limits": { "cpu": limit_cpu, "memory": limit_memory },
-    })
-}
-
-/// The Pod label carrying the dev-environment id; a `409` reattach only accepts a Pod with this
-/// label value.
-pub const DEV_CONTAINER_LABEL: &str = "coding.io/dev-env";
-/// The role label used by the dev-container `NetworkPolicy` (egress only; no cluster reach).
-pub const DEV_CONTAINER_ROLE: &str = "dev-container";
-/// The bounded writable work volume mount inside a dev container.
-pub const DEV_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
-/// Smallest scratch (`/tmp`) `emptyDir` cap inside a dev container.
-pub const DEV_CONTAINER_SCRATCH_MIN_GI: u32 = 4;
-
-/// Scratch (`/tmp`) `emptyDir` cap for a dev container: the larger of 4 GiB and the workspace
-/// volume's `disk_gi`. The scratch volume holds the build-output defaults (`CARGO_TARGET_DIR`,
-/// caches under `HOME=/tmp`) and the run logs; a cargo target directory for a large workspace can
-/// exceed 4 GiB, and kubelet evicts a Pod whose `emptyDir` exceeds its sizeLimit â€” which would
-/// also discard the `/workspace` volume and any unsynced edits. Tying the cap to the caller's
-/// `disk_gi` keeps the build-cache budget in proportion to the workspace they sized (the ceiling
-/// `DEV_CONTAINER_MAX_DISK_GI` still bounds it).
-#[must_use]
-pub fn dev_container_scratch_size_limit(disk_gi: u32) -> String {
-    format!("{}Gi", disk_gi.max(DEV_CONTAINER_SCRATCH_MIN_GI))
-}
-/// Default `CARGO_TARGET_DIR` for a dev container: cargo's build output lands on the `/tmp`
-/// scratch volume instead of `/workspace/target`, so a `cargo check`/`build` in the checkout is
-/// not reported as added files by `dev_env.sync` when the repository has no `.gitignore`. An
-/// explicit `CARGO_TARGET_DIR` in the resolved spec's `env` wins.
-pub const DEV_CONTAINER_CARGO_TARGET_DIR: &str = "/tmp/cargo-target";
-/// Default `PYTHONDONTWRITEBYTECODE` for a dev container: Python writes `__pycache__/*.pyc` into
-/// the checkout by default, the same sync pollution class as cargo's `target/`. An explicit spec
-/// `env` entry wins.
-pub const DEV_CONTAINER_PYTHONDONTWRITEBYTECODE: &str = "1";
-/// Fixed keep-alive init for a dev container.
-///
-/// Before holding the container alive it writes the shell and git configuration a dev shell
-/// needs, both under the writable scratch volume (`HOME=/tmp`):
-///
-/// - `~/.profile` and `~/.bashrc` re-export the image's `PATH`. `/etc/profile` in Debian resets
-///   `PATH` to `/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games` for every login shell,
-///   which drops the toolchain directories the image's `ENV PATH` names (`/opt/cargo/bin`,
-///   `/usr/local/go/bin`, `/opt/java/openjdk/bin`, `/opt/maven/bin`, `/opt/gradle/bin`,
-///   `/usr/lib/postgresql/19/bin`): `bash -lc 'cargo --version'` answered `cargo: command not
-///   found` (measured 2026-12-25 in a live dev container). Login shells read `~/.profile` after
-///   `/etc/profile`, so re-exporting there restores the image's `PATH` for every `bash -lc`
-///   command the exec route runs.
-/// - `~/.gitconfig` trusts `/workspace` as a safe directory. The workspace emptyDir is created
-///   owned by `root:<fsGroup>` (only the files inside are owned by the non-root uid), so git
-///   answered `fatal: detected dubious ownership in repository at '/workspace'` for every
-///   `git log`/`git status`/`git diff` in the checkout (measured 2026-12-25).
-///
-/// It pre-creates the rootless runtime directories, runs the image's setuid-root
-/// `coding-proc-unmask` helper (which detaches the runtime's masked `/proc` submounts; kernel
-/// 6.18 `mount_too_revealing()` otherwise refuses every user-namespace proc mount), then starts
-/// rootless Docker/buildkit when the image carries them and holds the container alive until the
-/// Pod is deleted.
-pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.profile\"; printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.bashrc\"; printf '[safe]\\n\\tdirectory = /workspace\\n' > \"$HOME/.gitconfig\"; mkdir -p /tmp/run /tmp/.docker /tmp/run/docker/libnetwork; if [ -x /usr/local/libexec/coding-proc-unmask ]; then /usr/local/libexec/coding-proc-unmask >/tmp/proc-unmask.log 2>&1 || true; fi; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
-/// Deployment ceiling for a dev container's CPU (inside the `coding-runs` `LimitRange`).
-pub const DEV_CONTAINER_MAX_CPU: u32 = 6;
-/// Deployment ceiling for a dev container's memory in MiB (the `coding-runs` `LimitRange`).
-pub const DEV_CONTAINER_MAX_MEMORY_MI: u32 = 12_288;
-/// Deployment ceiling for a dev container's writable disk in GiB.
-pub const DEV_CONTAINER_MAX_DISK_GI: u32 = 100;
-/// Idle bound: a dev container with no activity for 24 hours is reaped.
-pub const DEV_CONTAINER_IDLE_SECONDS: i64 = 86_400;
-/// Maximum lifetime: a dev container is reaped after 7 days from start.
-pub const DEV_CONTAINER_MAX_LIFETIME_SECONDS: i64 = 604_800;
-
-/// Runtime settings a dev-container Pod inherits from the deployment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevContainerPodSettings {
-    /// Namespace the Pod is created in (`CODING_RUNS_NAMESPACE`).
-    pub namespace: String,
-    /// Kata `RuntimeClass` for the dev container.
-    pub runtime_class: String,
-    /// Image pull secret name (`None` only for a public image).
-    pub pull_secret: Option<String>,
-    /// Deployment egress proxy for plain HTTP package egress, when configured.
-    pub http_proxy: Option<String>,
-    /// Deployment egress proxy for HTTPS package egress, when configured.
-    pub https_proxy: Option<String>,
-    /// Hosts that bypass the deployment proxy, when configured.
-    pub no_proxy: Option<String>,
-}
-
-/// Everything one dev-container Pod manifest needs from the request and the resolved spec.
-#[derive(Clone, Debug)]
-pub struct DevContainerPodInput<'a> {
-    /// Dev-environment record id (also the Pod label value).
-    pub dev_env_id: &'a str,
-    /// Tenant owning the workspace.
-    pub tenant: &'a str,
-    /// Workspace the container is bound to.
-    pub workspace_id: &'a str,
-    /// Workspace revision the checkout is pinned to.
-    pub revision: i64,
-    /// Digest-pinned image from the resolved spec.
-    pub image: &'a str,
-    /// CPU request/limit from the resolved spec.
-    pub cpu: u32,
-    /// Memory request/limit in MiB from the resolved spec.
-    pub memory_mi: u32,
-    /// Writable workspace volume cap in GiB from the resolved spec.
-    pub disk_gi: u32,
-    /// Non-secret environment entries from the resolved spec.
-    pub env: &'a [EnvVar],
-    /// Unix-seconds creation time.
-    pub created_at: u64,
-    /// Unix-seconds hard lifetime deadline (`created_at + 7 days`).
-    pub max_expires_at: i64,
-}
-
-/// Deterministic Pod name for one dev environment (`coding-dev-<id>`), at most 63 characters.
-#[must_use]
-pub fn dev_container_pod_name(dev_env_id: &str) -> String {
-    let mut slug = String::with_capacity(dev_env_id.len());
-    for character in dev_env_id.chars() {
-        if character.is_ascii_alphanumeric() {
-            slug.push(character.to_ascii_lowercase());
-        } else {
-            slug.push('-');
-        }
-    }
-    let slug = slug.trim_matches('-');
-    let name = if slug.is_empty() {
-        format!("coding-dev-{:08x}", fnv1a(dev_env_id.as_bytes()))
-    } else {
-        format!("coding-dev-{slug}")
-    };
-    if name.len() <= 63 {
-        return name;
-    }
-    let hash = fnv1a(name.as_bytes()) & 0xffff_ffff;
-    let head: String = name.chars().take(48).collect();
-    format!("{}-{hash:08x}", head.trim_end_matches('-'))
-}
-
-/// Resource requests/limits for a dev container from the resolved spec, inside the ceilings.
-#[must_use]
-pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
-    let cpu = cpu.to_string();
-    let memory = format!("{memory_mi}Mi");
-    json!({
-        "requests": { "cpu": cpu, "memory": memory },
-        "limits": { "cpu": cpu, "memory": memory },
-    })
-}
-
-/// The Pod manifest for one workspace-bound dev container.
-///
-/// The Pod runs in the dedicated dev namespace (`CODING_DEV_NAMESPACE`) inside the kata VM:
-/// non-root, read-only root filesystem, no service-account token, no host mounts and only two
-/// bounded `emptyDir` volumes (`/workspace` and `/tmp`). It carries exactly `SETUID`, `SETGID`,
-/// `DAC_OVERRIDE` and `SYS_ADMIN` (with privilege escalation allowed for the setuid
-/// `newuidmap`/`newgidmap` helpers and the setuid `coding-proc-unmask` helper): the kata guest
-/// kernel 6.18.28 needs all four for rootlesskit's successor-ID mapping and for detaching the
-/// runtime's masked `/proc` submounts so rootless Docker and `BuildKit` can start build
-/// containers; every other capability is dropped and the Pod is not privileged. No credential
-/// of any kind is placed in the Pod: the environment holds fixed non-secret values, the
-/// build-output defaults below, the resolved spec's validated non-secret entries and the
-/// deployment proxy when one is configured.
-///
-/// The container always starts with `workingDir` `/workspace`: the workspace `emptyDir` mount
-/// root exists at container start, while the checkout (and any subdirectory a spec `workdir`
-/// names) is materialised only after the Pod is `Running`. A `workingDir` under a subdirectory
-/// that does not exist yet makes the kata shim refuse to start the container (`ENOENT`); every
-/// exec, service and gate resolves the spec `workdir` per command instead.
-///
-/// Build-output defaults: `CARGO_TARGET_DIR` and `PYTHONDONTWRITEBYTECODE` are set unless the
-/// resolved spec's `env` names the variable itself. `dev_env.sync` archives everything under
-/// `/workspace` except `.git`, so a cache a toolchain writes into the checkout by default would
-/// otherwise surface as added files; both defaults point at the `/tmp` scratch volume instead.
-#[allow(clippy::too_many_lines)] // reason: one declarative Pod manifest literal.
-#[must_use]
-pub fn dev_container_pod_manifest(
-    settings: &DevContainerPodSettings,
-    input: &DevContainerPodInput<'_>,
-) -> Value {
-    let name = dev_container_pod_name(input.dev_env_id);
-    let mut env = vec![
-        json!({ "name": "HOME", "value": "/tmp" }),
-        json!({ "name": "XDG_RUNTIME_DIR", "value": "/tmp/run" }),
-        json!({ "name": "DOCKER_CONFIG", "value": "/tmp/.docker" }),
-        json!({ "name": "DOCKER_HOST", "value": "unix:///tmp/run/docker.sock" }),
-        json!({ "name": "CODING_ROOTLESS_DOCKER", "value": "1" }),
-        json!({ "name": "CODING_DEV_ENV_ID", "value": input.dev_env_id }),
-        json!({ "name": "CODING_WORKSPACE_ROOT", "value": DEV_CONTAINER_WORKSPACE_ROOT }),
-    ];
-    for (name, value) in [
-        ("CARGO_TARGET_DIR", DEV_CONTAINER_CARGO_TARGET_DIR),
-        (
-            "PYTHONDONTWRITEBYTECODE",
-            DEV_CONTAINER_PYTHONDONTWRITEBYTECODE,
-        ),
-    ] {
-        if !input.env.iter().any(|entry| entry.name == name) {
-            env.push(json!({ "name": name, "value": value }));
-        }
-    }
-    for entry in input.env {
-        env.push(json!({ "name": entry.name, "value": entry.value }));
-    }
-    if let Some(proxy) = settings.http_proxy.as_deref() {
-        env.push(json!({ "name": "HTTP_PROXY", "value": proxy }));
-        env.push(json!({ "name": "http_proxy", "value": proxy }));
-    }
-    if let Some(proxy) = settings.https_proxy.as_deref() {
-        env.push(json!({ "name": "HTTPS_PROXY", "value": proxy }));
-        env.push(json!({ "name": "https_proxy", "value": proxy }));
-    }
-    if let Some(no_proxy) = settings.no_proxy.as_deref() {
-        env.push(json!({ "name": "NO_PROXY", "value": no_proxy }));
-        env.push(json!({ "name": "no_proxy", "value": no_proxy }));
-    }
-    let reap_at = u64::try_from(input.max_expires_at).unwrap_or(input.created_at);
-    json!({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": name,
-            "namespace": settings.namespace,
-            "labels": {
-                (DEV_CONTAINER_LABEL): input.dev_env_id,
-                "coding.io/role": DEV_CONTAINER_ROLE,
-            },
-            "annotations": {
-                (CREATED_AT_ANNOTATION): input.created_at.to_string(),
-                (REAP_AT_ANNOTATION): reap_at.to_string(),
-                "coding.io/tenant": input.tenant,
-                "coding.io/workspace": input.workspace_id,
-                "coding.io/revision": input.revision.to_string(),
-                "coding.io/kind": DEV_CONTAINER_ROLE,
-                "coding.io/rootless-docker": "true",
-                "coding.io/idle-timeout-seconds": DEV_CONTAINER_IDLE_SECONDS.to_string(),
-                "coding.io/max-lifetime-seconds": DEV_CONTAINER_MAX_LIFETIME_SECONDS.to_string(),
-            },
-        },
-        "spec": {
-            "runtimeClassName": settings.runtime_class,
-            "restartPolicy": "Never",
-            "terminationGracePeriodSeconds": 10,
-            "automountServiceAccountToken": false,
-            "enableServiceLinks": false,
-            "imagePullSecrets": pull_secrets_json(settings.pull_secret.as_deref()),
-            "securityContext": {
-                "runAsNonRoot": true,
-                "runAsUser": RUN_AS_ID,
-                "runAsGroup": RUN_AS_ID,
-                "fsGroup": RUN_AS_ID,
-                "seccompProfile": { "type": "RuntimeDefault" },
-            },
-            "containers": [{
-                "name": "dev",
-                "image": input.image,
-                "command": ["/bin/sh", "-c", DEV_CONTAINER_KEEPALIVE_SCRIPT],
-                "workingDir": DEV_CONTAINER_WORKSPACE_ROOT,
-                "env": env,
-                "resources": dev_container_resources(input.cpu, input.memory_mi),
-                "securityContext": {
-                    "runAsNonRoot": true,
-                    "runAsUser": RUN_AS_ID,
-                    "runAsGroup": RUN_AS_ID,
-                    // rootlesskit's setuid `newuidmap` needs CAP_SETUID/CAP_SETGID, and on the
-                    // kata guest kernel 6.18.28 the uid_map write also needs CAP_DAC_OVERRIDE
-                    // and CAP_SYS_ADMIN; the setuid `coding-proc-unmask` helper uses
-                    // CAP_SYS_ADMIN to detach the runtime's masked /proc submounts. A
-                    // Restricted-PSS pod has an empty bounding set at all. The Pod stays
-                    // non-privileged.
-                    "allowPrivilegeEscalation": true,
-                    "readOnlyRootFilesystem": true,
-                    "capabilities": { "drop": ["ALL"], "add": ["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"] },
-                    "seccompProfile": { "type": "RuntimeDefault" },
-                },
-                "volumeMounts": [
-                    { "name": "workspace", "mountPath": DEV_CONTAINER_WORKSPACE_ROOT },
-                    { "name": "scratch", "mountPath": "/tmp" },
-                ],
-            }],
-            "volumes": [
-                {
-                    "name": "workspace",
-                    "emptyDir": { "sizeLimit": format!("{}Gi", input.disk_gi) },
-                },
-                {
-                    "name": "scratch",
-                    "emptyDir": { "sizeLimit": dev_container_scratch_size_limit(input.disk_gi) },
-                },
-            ],
-        },
-    })
-}
-
-/// The first container's terminated exit code, when the API published one. A Pod that just
-/// flipped to `Succeeded` may not carry `containerStatuses` yet, so this is an `Option`.
-fn success_exit_code(status: &Value) -> Option<i32> {
-    let exit_code = status["containerStatuses"][0]["state"]["terminated"]["exitCode"].as_i64()?;
-    i32::try_from(exit_code).ok()
-}
-
-/// The reason a failed Pod should report: the Pod's own reason first, then the first
-/// terminated container's reason and exit code.
-/// Why a Pod that is neither Running nor terminal cannot start, if the reason is one that will
-/// not resolve on its own.
-///
-/// `ImagePullBackOff` is included on purpose: the runner image is pinned by digest, so a registry
-/// that cannot serve it is a configuration or availability problem, not a slow pull to wait out.
-/// A plain `ContainerCreating` is not a reason and stays `Pending`.
-fn waiting_reason(status: &Value) -> Option<String> {
-    if let Some(containers) = status["containerStatuses"].as_array() {
-        for container in containers {
-            let waiting = &container["state"]["waiting"];
-            let Some(reason) = waiting["reason"]
-                .as_str()
-                .filter(|reason| !reason.is_empty())
-            else {
-                continue;
-            };
-            if !matches!(
-                reason,
-                "ErrImagePull"
-                    | "ImagePullBackOff"
-                    | "InvalidImageName"
-                    | "CreateContainerConfigError"
-                    | "CreateContainerError"
-                    | "RunContainerError"
-                    | "CrashLoopBackOff"
-            ) {
-                continue;
-            }
-            let message = waiting["message"].as_str().unwrap_or_default();
-            return Some(if message.is_empty() {
-                reason.to_owned()
-            } else {
-                format!("{reason}: {message}")
-            });
-        }
-    }
-    if let Some(conditions) = status["conditions"].as_array() {
-        for condition in conditions {
-            if condition["type"].as_str() == Some("PodScheduled")
-                && condition["status"].as_str() == Some("False")
-                && condition["reason"].as_str() == Some("Unschedulable")
-            {
-                let message = condition["message"].as_str().unwrap_or_default();
-                return Some(if message.is_empty() {
-                    "Unschedulable".to_owned()
-                } else {
-                    format!("Unschedulable: {message}")
-                });
-            }
-        }
-    }
-    None
-}
-
-fn failure_reason(status: &Value) -> String {
-    if let Some(reason) = status["reason"]
-        .as_str()
-        .filter(|reason| !reason.is_empty())
-    {
-        return reason.to_owned();
-    }
-    if let Some(containers) = status["containerStatuses"].as_array() {
-        for container in containers {
-            let terminated = &container["state"]["terminated"];
-            let reason = terminated["reason"]
-                .as_str()
-                .filter(|reason| !reason.is_empty());
-            let exit_code = terminated["exitCode"].as_i64();
-            match (reason, exit_code) {
-                (Some(reason), Some(code)) => return format!("{reason} (exit {code})"),
-                (Some(reason), None) => return reason.to_owned(),
-                (None, Some(code)) => return format!("exit {code}"),
-                (None, None) => {}
-            }
-        }
-    }
-    "failed".to_owned()
-}
-
-/// Capture the last status of a failed Pod: its reason, the terminated container's reason, exit
-/// code and times, every condition, the node and the Pod UID.
-fn pod_failure(pod: &Value) -> PodFailure {
-    let status = &pod["status"];
-    let mut terminated_reason = None;
-    let mut terminated_message = None;
-    let mut exit_code = None;
-    let mut started_at = None;
-    let mut finished_at = None;
-    let mut container = None;
-    if let Some(containers) = status["containerStatuses"].as_array() {
-        for entry in containers {
-            let terminated = &entry["state"]["terminated"];
-            if terminated.is_null() {
-                continue;
-            }
-            container = non_empty_str(&entry["name"]);
-            terminated_reason = non_empty_str(&terminated["reason"]);
-            terminated_message = non_empty_str(&terminated["message"]);
-            exit_code = terminated["exitCode"]
-                .as_i64()
-                .and_then(|code| i32::try_from(code).ok());
-            started_at = non_empty_str(&terminated["startedAt"]);
-            finished_at = non_empty_str(&terminated["finishedAt"]);
-            break;
-        }
-    }
-    let conditions =
-        status["conditions"]
-            .as_array()
-            .map_or_else(Vec::<PodCondition>::new, |entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        let kind = non_empty_str(&entry["type"])?;
-                        let status = non_empty_str(&entry["status"])?;
-                        Some(PodCondition {
-                            kind,
-                            status,
-                            reason: non_empty_str(&entry["reason"]),
-                            message: non_empty_str(&entry["message"]),
-                        })
-                    })
-                    .collect()
-            });
-    PodFailure {
-        reason: failure_reason(status),
-        status_reason: non_empty_str(&status["reason"]),
-        message: non_empty_str(&status["message"]),
-        terminated_reason,
-        terminated_message,
-        exit_code,
-        started_at,
-        finished_at,
-        container,
-        conditions,
-        node_name: non_empty_str(&pod["spec"]["nodeName"]),
-        pod_uid: non_empty_str(&pod["metadata"]["uid"]),
-    }
-}
-
-fn non_empty_str(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-/// Decode the streamed body and guarantee the result never exceeds `byte_cap`. Lossy UTF-8
-/// decoding can expand invalid bytes, so the cap is enforced again after decoding â€” and the
-/// **tail** is what survives, because the runner's verdict is the last line it writes.
-fn bounded_log_cap(body: &[u8], truncated: bool, byte_cap: usize) -> String {
-    let text = String::from_utf8_lossy(body).into_owned();
-    if !truncated && text.len() <= byte_cap {
-        return text;
-    }
-    let keep = byte_cap.saturating_sub(LOG_TRUNCATION_MARKER.len());
-    let mut start = text.len().saturating_sub(keep);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut out = String::with_capacity(LOG_TRUNCATION_MARKER.len() + text.len() - start);
-    out.push_str(LOG_TRUNCATION_MARKER);
-    out.push_str(&text[start..]);
-    out
-}
-
-/// A Kubernetes label value: non-empty, at most 63 characters of `[A-Za-z0-9._-]`.
-fn is_label_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 63
-        && value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
-}
-
-/// A stable 64-bit hash for name truncation. Not a security boundary â€” only a collision
-/// suffix so two long job ids cannot silently share a Pod name.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-fn capped(body: String) -> String {
-    const CAP: usize = 500;
-    if body.len() <= CAP {
-        return body;
-    }
-    let mut end = CAP;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}â€¦", &body[..end])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 16Gi per container. A value above it
-    /// is accepted by the API and then refused when the Pod is created â€” a job that can never run,
-    /// and the failure surfaces as `sandbox_error` rather than as anything about the code. Pin the
-    /// table against that ceiling here so a future bump fails in review and not in production.
-    #[test]
-    fn every_kind_fits_the_coding_runs_limit_range() {
-        fn millicores(raw: &str) -> i64 {
-            match raw.strip_suffix('m') {
-                Some(value) => value.parse().expect("millicores"),
-                None => raw.parse::<i64>().expect("cores") * 1000,
-            }
-        }
-        fn mebibytes(raw: &str) -> i64 {
-            match raw.strip_suffix("Mi") {
-                Some(value) => value.parse::<i64>().expect("MiB"),
-                None => match raw.strip_suffix("Gi") {
-                    Some(value) => value.parse::<i64>().expect("GiB") * 1024,
-                    None => panic!("{raw:?} is not a memory quantity"),
-                },
-            }
-        }
-
-        for kind in [JobKind::Test, JobKind::Build, JobKind::Lint, JobKind::Check] {
-            let resources = resources_for(kind);
-            let request_cpu =
-                millicores(resources["requests"]["cpu"].as_str().expect("request cpu"));
-            let limit_cpu = millicores(resources["limits"]["cpu"].as_str().expect("limit cpu"));
-            let request_memory = mebibytes(
-                resources["requests"]["memory"]
-                    .as_str()
-                    .expect("request memory"),
-            );
-            let limit_memory = mebibytes(
-                resources["limits"]["memory"]
-                    .as_str()
-                    .expect("limit memory"),
-            );
-
-            assert!(
-                request_cpu <= limit_cpu,
-                "{kind:?}: a request above the limit"
-            );
-            assert!(
-                request_memory <= limit_memory,
-                "{kind:?}: a memory request above the limit"
-            );
-            assert!(
-                limit_cpu <= 6_000,
-                "{kind:?}: {limit_cpu}m is over the 6 CPU LimitRange ceiling"
-            );
-            assert!(
-                limit_memory <= 16 * 1024,
-                "{kind:?}: {limit_memory}Mi is over the 16Gi LimitRange ceiling"
-            );
-        }
-    }
-
-    /// `lint` and `analyze` are compile-sized jobs: both run `clippy` over the whole workspace,
-    /// generated code included, and `agent`'s lint plan peaks at ~6.1 GiB. Pin the tier so a
-    /// future refactor cannot quietly return them to the 6 GiB Pod the small kata VM OOM-kills.
-    #[test]
-    fn lint_and_analyze_get_the_large_tier_memory() {
-        for kind in [JobKind::Lint, JobKind::Analyze] {
-            let resources = resources_for(kind);
-            assert_eq!(resources["requests"]["memory"], "2Gi");
-            assert_eq!(resources["limits"]["cpu"], "4");
-        }
-        // The compile tier and lint share the 16 GiB limit: measured OOM at 7 GiB (lint) and at
-        // 10 GiB (test) on the conveyor tree, 2026-12-29.
-        assert_eq!(
-            resources_for(JobKind::Analyze)["limits"]["memory"],
-            "16384Mi"
-        );
-        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "16384Mi");
-        // The single-tool kinds stay where they were.
-        assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
-    }
-
-    #[test]
-    fn a_short_log_is_returned_unchanged() {
-        let text = "line one\n{\"coding_result\":{\"status\":\"succeeded\"}}\n";
-        assert_eq!(bounded_log_cap(text.as_bytes(), false, LOG_BYTE_CAP), text);
-    }
-
-    /// The runner writes its verdict LAST. A log read that keeps the head drops it, and the job
-    /// then answers "succeeded" with no result at all â€” which a client cannot tell from a pass.
-    #[test]
-    fn an_oversized_log_keeps_the_tail_where_the_verdict_is() {
-        let mut text = String::new();
-        while text.len() < LOG_BYTE_CAP * 2 {
-            text.push_str("cargo chatter that a human will never read\n");
-        }
-        text.push_str("{\"coding_result\":{\"status\":\"failed\"}}\n");
-        let bounded = bounded_log_cap(text.as_bytes(), false, LOG_BYTE_CAP);
-        assert!(bounded.len() <= LOG_BYTE_CAP, "cap {}", bounded.len());
-        assert!(bounded.starts_with(LOG_TRUNCATION_MARKER));
-        assert!(
-            bounded.ends_with("{\"coding_result\":{\"status\":\"failed\"}}\n"),
-            "the verdict line survives: â€¦{}",
-            &bounded[bounded.len().saturating_sub(120)..]
-        );
-    }
-
-    #[test]
-    fn the_truncation_marker_stays_within_the_cap() {
-        let bounded = bounded_log_cap(&vec![b'x'; LOG_BYTE_CAP * 2], true, LOG_BYTE_CAP);
-        assert!(bounded.len() <= LOG_BYTE_CAP);
-    }
-
-    fn config_with(pairs: &[(&str, &str)]) -> SandboxConfig {
-        SandboxConfig::from_lookup(
-            |key| {
-                pairs
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| (*value).to_owned())
-            },
-            |_| None,
-        )
-        .expect("a plaintext test configuration")
-    }
-
-    fn base_pairs() -> Vec<(&'static str, &'static str)> {
-        vec![
-            (NAMESPACE_ENV, "coding-runs"),
-            (RUNNER_IMAGE_ENV, "example@sha256:abc"),
-            (API_URL_ENV, "http://127.0.0.1:1"),
-            (TOKEN_ENV, "test-token"),
-        ]
-    }
-
-    #[test]
-    fn cargo_jobs_is_forwarded_to_the_pod_only_when_configured() {
-        let spec = serde_json::json!({"input": {"profile": "rust"}});
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let manifest = sandbox
-            .pod_manifest("job-1", "tenant", JobKind::Check, &spec)
-            .expect("manifest");
-        let env = manifest["spec"]["containers"][0]["env"]
-            .as_array()
-            .expect("env array");
-        assert!(env.iter().all(|entry| entry["name"] != CARGO_JOBS_ENV));
-
-        let mut pairs = base_pairs();
-        pairs.push((CARGO_JOBS_ENV, "2"));
-        let configured = Sandbox::new(config_with(&pairs)).expect("client");
-        let manifest = configured
-            .pod_manifest("job-2", "tenant", JobKind::Check, &spec)
-            .expect("manifest");
-        let env = manifest["spec"]["containers"][0]["env"]
-            .as_array()
-            .expect("env array");
-        let entry = env
-            .iter()
-            .find(|entry| entry["name"] == CARGO_JOBS_ENV)
-            .expect("cargo jobs env");
-        assert_eq!(entry["value"], "2");
-
-        assert_eq!(cargo_jobs_from_env("1"), Some(1));
-        assert_eq!(cargo_jobs_from_env(" 4 "), Some(4));
-        assert_eq!(cargo_jobs_from_env("0"), None);
-        assert_eq!(cargo_jobs_from_env("9"), None);
-        assert_eq!(cargo_jobs_from_env("two"), None);
-
-        let invalid = SandboxConfig::from_lookup(
-            |key| {
-                base_pairs()
-                    .into_iter()
-                    .chain([(CARGO_JOBS_ENV, "9")])
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| value.to_owned())
-            },
-            |_| None,
-        );
-        match invalid {
-            Err(SandboxError::Invalid { name, .. }) => assert_eq!(name, CARGO_JOBS_ENV),
-            other => panic!("an out-of-range count must be refused, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn multi_source_is_off_unless_the_value_is_affirmative() {
-        assert!(flag_from(Some("1")));
-        assert!(flag_from(Some("true")));
-        assert!(!flag_from(Some("0")));
-        assert!(!flag_from(Some("maybe")));
-        assert!(!flag_from(None));
-    }
-
-    #[test]
-    fn every_named_source_profile_is_collected() {
-        let spec = serde_json::json!({"input": {"sources": [
-            {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://x/y"}},
-            {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://x/z"}}
-        ]}});
-        assert_eq!(
-            profiles_of_spec(&spec).expect("known profiles"),
-            vec![Profile::Rust, Profile::Python]
-        );
-        // A named source without a profile is a request error, not a default.
-        let spec = serde_json::json!({"input": {"sources": [
-            {"name": "target", "source": {"kind": "git", "url": "https://x/y"}}
-        ]}});
-        assert!(profiles_of_spec(&spec).is_err());
-        // A single-source job still answers with its job-level profile.
-        let spec = serde_json::json!({"input": {"profile": "python"}});
-        assert_eq!(
-            profiles_of_spec(&spec).expect("known"),
-            vec![Profile::Python]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_sources_job_is_refused_before_any_pod_when_the_image_predates_it() {
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let spec = serde_json::json!({"input": {"sources": [
-            {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://x/y"}}
-        ]}});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Check, &spec)
-            .await
-        {
-            Err(SandboxError::SourcesNotEnabled) => {}
-            other => panic!("expected SourcesNotEnabled, got {other:?}"),
-        }
-    }
-
-    /// A worker rolled ahead of its runner image would otherwise fail the job inside the Pod on
-    /// `cargo-nextest: not found`, which reads as a failure of the code under test.
-    #[tokio::test]
-    async fn a_rust_test_job_is_refused_before_any_pod_when_the_image_has_no_nextest() {
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let spec = serde_json::json!({"input": {"profile": "rust"}});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Test, &spec)
-            .await
-        {
-            Err(SandboxError::TestRunnerNotEnabled) => {}
-            other => panic!("expected TestRunnerNotEnabled, got {other:?}"),
-        }
-    }
-
-    /// `check` runs the same nextest suite after lint, so it needs the same pre-Pod gate.
-    #[tokio::test]
-    async fn a_rust_check_job_is_refused_before_any_pod_when_the_image_has_no_nextest() {
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let spec = serde_json::json!({"input": {"profile": "rust"}});
-        match sandbox
-            .create_run("job-2", "tenant", JobKind::Check, &spec)
-            .await
-        {
-            Err(SandboxError::TestRunnerNotEnabled) => {}
-            other => panic!("expected TestRunnerNotEnabled, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn scan_and_analyze_are_refused_before_any_pod_when_the_image_lacks_them() {
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let spec = serde_json::json!({"input": {"source": {"kind": "git", "url": "https://x/y"}}});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Scan, &spec)
-            .await
-        {
-            Err(SandboxError::ScanNotEnabled) => {}
-            other => panic!("expected ScanNotEnabled, got {other:?}"),
-        }
-        match sandbox
-            .create_run("job-2", "tenant", JobKind::Analyze, &spec)
-            .await
-        {
-            Err(SandboxError::AnalyzeNotEnabled) => {}
-            other => panic!("expected AnalyzeNotEnabled, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn contract_capability_is_off_unless_the_flag_is_affirmative() {
-        let off = config_with(&base_pairs());
-        assert!(!off.contract);
-        let mut pairs = base_pairs();
-        pairs.push((CONTRACT_ENV, "1"));
-        assert!(config_with(&pairs).contract);
-        let mut pairs = base_pairs();
-        pairs.push((CONTRACT_ENV, "maybe"));
-        assert!(!config_with(&pairs).contract);
-    }
-
-    #[tokio::test]
-    async fn a_contract_job_is_refused_before_any_pod_when_the_image_lacks_it() {
-        let spec = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "contract": {"mode": "check"}
-        }});
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Contract, &spec)
-            .await
-        {
-            Err(SandboxError::ContractNotEnabled) => {}
-            other => panic!("expected ContractNotEnabled, got {other:?}"),
-        }
-        // With the flag on the gate lets the job through to the API request (which fails on the
-        // unreachable test endpoint with a transport error, never the gate error).
-        let mut pairs = base_pairs();
-        pairs.push((CONTRACT_ENV, "1"));
-        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        if let Err(SandboxError::ContractNotEnabled) = sandbox
-            .create_run("job-2", "tenant", JobKind::Contract, &spec)
-            .await
-        {
-            panic!("the gate must pass when {CONTRACT_ENV}=1");
-        }
-    }
-
-    #[tokio::test]
-    async fn analyze_options_are_refused_before_any_pod_when_the_image_predates_them() {
-        let mut pairs = base_pairs();
-        pairs.push((ANALYZE_ENV, "1"));
-        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        let spec = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "analyze": {"families": ["duplication"], "duplication": {"min_tokens": 50}}
-        }});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Analyze, &spec)
-            .await
-        {
-            Err(SandboxError::AnalyzeOptionsNotEnabled) => {}
-            other => panic!("expected AnalyzeOptionsNotEnabled, got {other:?}"),
-        }
-        let plain = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "analyze": {"families": ["duplication"]}
-        }});
-        assert!(!analyze_options_requested(&plain));
-        assert!(analyze_options_requested(&spec));
-        let scoped = serde_json::json!({"input": {"analyze": {"scope": {"include": ["app/**"]}}}});
-        assert!(analyze_options_requested(&scoped));
-    }
-
-    #[tokio::test]
-    async fn analyze_blocks_are_refused_before_any_pod_when_the_image_predates_them() {
-        let mut pairs = base_pairs();
-        pairs.push((ANALYZE_ENV, "1"));
-        pairs.push((ANALYZE_OPTIONS_ENV, "1"));
-        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        let spec = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "analyze": {"families": ["duplication"], "duplication": {"granularity": "both"}}
-        }});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Analyze, &spec)
-            .await
-        {
-            Err(SandboxError::AnalyzeBlocksNotEnabled) => {}
-            other => panic!("expected AnalyzeBlocksNotEnabled, got {other:?}"),
-        }
-        let symbol_only = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "analyze": {"families": ["duplication"], "duplication": {"granularity": "symbol"}}
-        }});
-        assert!(!analyze_blocks_requested(&symbol_only));
-        assert!(analyze_blocks_requested(&spec));
-        let threshold_only = serde_json::json!({"input": {
-            "analyze": {"duplication": {"block_min_tokens": 40}}
-        }});
-        assert!(analyze_blocks_requested(&threshold_only));
-    }
-
-    #[tokio::test]
-    async fn input_options_are_refused_before_any_pod_when_the_image_predates_them() {
-        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
-        let spec = serde_json::json!({"input": {
-            "source": {"kind": "git", "url": "https://x/y"},
-            "options": {"skip_doc_tests": true}
-        }});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Check, &spec)
-            .await
-        {
-            Err(SandboxError::OptionsNotEnabled) => {}
-            other => panic!("expected OptionsNotEnabled, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_named_source_profile_the_image_lacks_is_refused_before_any_pod() {
-        let mut pairs = base_pairs();
-        pairs.push((MULTI_SOURCE_ENV, "1"));
-        pairs.push((PROFILES_ENV, "rust"));
-        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        let spec = serde_json::json!({"input": {"sources": [
-            {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://x/y"}},
-            {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://x/z"}}
-        ]}});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Check, &spec)
-            .await
-        {
-            Err(SandboxError::ProfileNotEnabled { requested, .. }) => {
-                assert_eq!(requested, "python");
-            }
-            other => panic!("expected ProfileNotEnabled, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn java_and_csharp_are_refused_before_any_pod_when_the_image_lacks_them() {
-        let mut pairs = base_pairs();
-        pairs.push((PROFILES_ENV, "rust,java,csharp"));
-        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        let spec = serde_json::json!({"input": {"profile": "java"}});
-        match sandbox
-            .create_run("job-1", "tenant", JobKind::Test, &spec)
-            .await
-        {
-            Err(SandboxError::JavaNotEnabled) => {}
-            other => panic!("expected JavaNotEnabled, got {other:?}"),
-        }
-        let spec = serde_json::json!({"input": {"profile": "csharp"}});
-        match sandbox
-            .create_run("job-2", "tenant", JobKind::Test, &spec)
-            .await
-        {
-            Err(SandboxError::CSharpNotEnabled) => {}
-            other => panic!("expected CSharpNotEnabled, got {other:?}"),
-        }
-    }
-}
+            .map_err(err| SandboxError::Manifest(format!("job spec: {err}")))?;
+        if spec_text.len() > MAX_SPEC_BYUTÈÂˆ™]\›ˆ\œŠØ[™›Ş\œ›Ü”ÜXÕÛÓ\™ÙHÂˆÚ^™NˆÜX×İ^›[Š
+KˆJNÂˆBˆ]˜[YHHÙ[œÙÛ˜[YJ›Ø—ÚY
+NÂˆ]Ü™X]YØ]H[š^Û›İÊ
+NÂˆËÈH™X\\ˆ]\İ™]™\ˆ[]HHX[HÛ™È›Ø‹ˆXY[™WÜÙXÛÛ™Ø\ÈH[›™\‰ÜÈİÛ‚ˆËÈÙ[‹][Y[İ]
+HÛÜšÙ\ˆÙ]È[Y[İ]MX
+NÈHÛXÚÈÛİ™\œÈ[XYÙH[[™Hš[˜[ˆËÈÙÈ™XYˆHÜXÈÚ]İ]Û™H
+H\İš^\™JHÙ]È›È[››İ][Ûˆ[™˜[È˜XÚÈÈBˆËÈÛÜšÙ\‰ÜÈYÙHÛXŞK‚ˆ]™X\Ø]HÜX×ÚœÛÛ–È™XY[™WÜÙXÛÛ™È—K˜\×İM
+
+K›X\
+XY[™_ÂˆÜ™X]YØ]ˆœØ]\˜][™×ØY
+XY[™JBˆœØ]\˜][™×ØY
+‘PTÔÓPÒ×ÔÑPÓÓ‘ÊBˆJNÂˆ]]][››İ][ÛœÈHœÛÛˆJÂˆ
+Ô‘PUQĞUĞS““ÕUSÓŠNˆÜ™X]YØ]×Üİš[™Ê
+Kˆ˜ÛÙ[™Ëš[Ëİ[˜[ˆ[˜[ˆ˜ÛÙ[™Ëš[ËÚÚ[™ˆÚ[™˜\×ÜİŠ
+KˆJNÂˆYˆ]ÛÛYJ™X\Ø]
+HH™X\Ø]Âˆ[››İ][ÛœÖÔ‘PTĞUĞS““ÕUSÓ—HHœÛÛˆJ™X\Ø]×Üİš[™Ê
+JNÂˆB‚ˆËÈHÜXÈ]\İİ^H[–ÌNˆ\İÈ[™™XY\œÈÙˆHX[šY™\İ]™H[Ø^\È›İ[™]\™KˆËÈ[™HØXÚH˜\šXX›\È\™H\[™YY\ˆ]˜]\ˆ[ˆ\›İ[™]ˆHZ[\ˆÙˆËÈØ\œšY\È“ÈÛÛ\[][Û‹XØXÚHÜ™Y[X[[™›È[ÙXÜ™]ˆ]È[XYÙH\ÈX›XÈ[™ˆËÈ]ÈÛ›HØ\Xš[]H\ÈH\‹Z›ØˆÜXÈ
+Ûİ\˜ÙHİÛ›ØY
+È\˜Ú]™H\ØYÚÙ[œÊK‚ˆ][XYÙHHYˆÚ[™OH›Ø’Ú[™‘]‘[Z[ÂˆÙ[‹˜ÛÛ™šYÂˆ˜Z[\—Ú[XYÙBˆ˜\×Ù\™YŠ
+Bˆ›Ú×ÛÜŠØ[™›Ş\œ›ÜZ[\“›İ[˜X›Y
+OÂˆH[ÙHÂˆÙ[‹˜ÛÛ™šYËœ[›™\—Ú[XYÙK˜\×ÜİŠ
+BˆNÂˆ]]][ˆH™XÈVÚœÛÛˆJÈ›˜[YHˆÓÑS‘×Ò“Ğ—ÔÔPÈ‹˜[YHˆÜX×İ^JWNÂˆYˆÚ[™OH›Ø’Ú[™‘]‘[Z[Âˆ[‹™^[™
+Ù[‹˜ØXÚWÙ[ŠÜX×ÚœÛÛŠJNÂˆYˆ]ÛÛYJ›ØœÊHHÙ[‹˜ÛÛ™šYË˜Ø\™Û×Ú›ØœÈÂˆ[‹œ\Ú
+œÛÛˆJÈ›˜[YHˆĞT‘Ó×Ò“Ğ”×ÑS•‹˜[YHˆ›ØœË×Üİš[™Ê
+HJJNÂˆBˆB‚ˆ]ÛÛZ[™\—Û˜[YHHYˆÚ[™OH›Ø’Ú[™‘]‘[Z[Âˆ˜Z[\ˆ‚ˆH[ÙHÂˆœ[›™\ˆ‚ˆNÂˆËÈHZ[\ˆ[œÈ›Ûİ\ÜÈZ[Ú][œÚYHHØ]H“Nˆ›Ûİ\ÜÚÚ]	ÜÈ™]İZYX\™YYÂˆËÈĞTÔÑURQĞĞTÔÑUÒQÈX\H[XYÙIÜÈİX›Ü™[˜]HQ˜[™ÙK[™ÛˆHØ]HİY\İˆËÈÙ\›™[‹ŒNŒHZYÛX\Üš]HY][Û˜[H™\]Z\™\ÈĞTÑP×ÓÕ‘T”’QH
+ÈÜ[ˆBˆËÈX\[™Èš[JH[™ĞTÔÖT×ĞQRSˆ
+YX\İ\™YŒ‹LL‹LNˆÑURQÔÑUÒQ[Û™H˜Z[YÚ]ˆËÈÜ[ˆÙˆZYÛX\˜Z[Yˆ\›Z\ÜÚ[Ûˆ[šYYÈÜš]HÈZYÛX\˜Z[YˆÜ\˜][Ûˆ›İˆËÈ\›Z]YÈY[™ÈÖT×ĞQRSˆXYHH][KRQX\İXØÙYY
+KˆH™\İšXİYTÔÈÙ\ÂˆËÈ[ˆ[\H›İ[™[™ÈÙ]ÛÈHZ[\ˆ[œÈ[ˆHYXØ]Y]ˆ˜[Y\ÜXÙHÚ]\ÙBˆËÈ›İ\ˆØ\Xš[]Y\ÈYYİ[›Û‹\›Ûİ™XY[Û›H›Ûİ[™›Èš]š[YÙH™^[Û™BˆËÈ“Kˆ]™\Hİ\ˆ›ØˆÚ[™ÙY\ÈH™\İšXİY›Ùš[H[˜Ú[™ÙY‚ˆ]
+[İ×Üš]š[YÙWÙ\ØØ[][Û‹Ø\Xš[]Y\ÊHHYˆÚ[™OH›Ø’Ú[™‘]‘[Z[Âˆ
+ˆYKˆœÛÛˆJÂˆ™›ÜˆÈS—Kˆ˜YˆÈ”ÑURQ‹”ÑUÒQ‹‘P×ÓÕ‘T”’QH‹”ÖT×ĞQRSˆ—BˆJKˆ
+BˆH[ÙHÂˆ
+˜[ÙKœÛÛˆJÈ™›ÜˆÈS—HJJBˆNÂˆ]]]X[šY™\İHœÛÛˆJÂˆ˜\U™\œÚ[ÛˆˆŒH‹ˆšÚ[™ˆ”Ù‹ˆ›Y]Y]HˆÂˆ›˜[YHˆ˜[YKˆ›˜[Y\ÜXÙHˆÙ[‹›˜[Y\ÜXÙWÙ›ÜŠÚ[™
+Kˆ›X™[ÈˆÈ˜ÛÙ[™Ëš[ËÚ›Øˆˆ›Ø—ÚYKˆ˜[››İ][ÛœÈˆ[››İ][ÛœËˆKˆœÜXÈˆÂˆœ[[YPÛ\ÜÓ˜[YHˆÙ[‹œ[[YWØÛ\Ü×Ù›ÜŠÚ[™
+Kˆœ™\İ\ÛXŞHˆ“™]™\ˆ‹ˆËÈØ[˜Ù[[]\ÈHÙÈH[›™\ˆ™YYÈ\ÈÚ[™İÈÈÜš]H]È™\İ[‚ˆ\›Z[˜][Û‘Ü˜XÙT\š[ÙÙXÛÛ™ÈˆLˆ˜]]Û[İ[Ù\šXÙPXØÛİ[ÚÙ[ˆˆ˜[ÙKˆ™[˜X›TÙ\šXÙS[šÜÈˆ˜[ÙKˆœÙXİ\š]PÛÛ^ˆÂˆœ[\Ó›Û”›ÛİˆYKˆœ[\Õ\Ù\ˆˆ•S—ĞT×ÒQˆœ[\ÑÜ›İ\ˆ•S—ĞT×ÒQˆ™œÑÜ›İ\ˆ•S—ĞT×ÒQˆœÙXÛÛ\›Ùš[HˆÈ\Hˆ”[[YQY˜][ˆKˆKˆ˜ÛÛZ[™\œÈˆŞÂˆ›˜[YHˆÛÛZ[™\—Û˜[YKˆš[XYÙHˆ[XYÙKˆ™[ˆˆ[‹ˆœ™\Ûİ\˜Ù\Èˆ™\Ûİ\˜Ù\×Ù›ÜŠÚ[™
+KˆœÙXİ\š]PÛÛ^ˆÂˆœ[\Ó›Û”›ÛİˆYKˆœ[\Õ\Ù\ˆˆ•S—ĞT×ÒQˆœ[\ÑÜ›İ\ˆ•S—ĞT×ÒQˆ˜[İÔš]š[YÙQ\ØØ[][Ûˆˆ[İ×Üš]š[YÙWÙ\ØØ[][Û‹ˆœ™XYÛ›T›Ûİš[\Ş\İ[HˆYKˆ˜Ø\Xš[]Y\ÈˆØ\Xš[]Y\ËˆœÙXØÛÛ\›Ùš[HˆÈ\Hˆ”[[YQY˜][ˆKˆKˆ›Û[YS[İ[ÈˆŞÈ›˜[YHˆœØÜ˜]Ú‹›[İ[]ˆ‹İ\ˆWKˆWKˆ›Û[Y\ÈˆŞÂˆ›˜[YHˆœØÜ˜]Ú‹ˆ™[\Q\ˆˆÈœÚ^™S[Z]ˆĞÔUÒÔÒV‘WÓSRUKˆWKˆKˆJNÂˆYˆÚ[™OH›Ø’Ú[™‘]‘[Z[ÂˆX[šY™\İÈœÜXÈ—VÈš[XYÙT[ÙXÜ™]È—HBˆ[ÜÙXÜ™]×ÚœÛÛŠÙ[‹˜ÛÛ™šYËœ[ÜÙXÜ™]˜\×Ù\™YŠ
+JNÂˆBˆÚÊX[šY™\İ
+BˆB‚ˆËËÈHØXÚH[š\›Û›Y[›ÜˆÛ™H›Ø‹Üˆ›İ[™ÈÚ[ˆHØXÚH\È\ØX›Y‚ˆËËÂˆËËÈ]™\H˜[YH\ÈHÛ™H™Ú]X‹İÛÜšÙ›İÜËÜ\İ[Xœ˜\K[[[™XYH\Ù\È›ÜˆHÒHØXÚKˆËËÈÛÈÛ™HØØØXÚHX[XİÙ\™\È›İˆH›Ø‰ÜÈ˜[Y\ÜXÙH8 %Ú]ØÜˆ\ØYËØ8 %XÚY\ÂˆËËÈ›İHØš™Xİ™Yš^[™ÚXÚÜš]HÜ™Y[X[\È™Y™\™[˜ÙY[™H™Y™\™[˜ÙH\ÂˆËËÈÜ[Û˜[ˆYXˆHZ\ÜÚ[™ÈÙXÜ™]X]™\ÈH˜\šXX›H[œÙ][™HZ[[œÈ[˜ØXÚYˆËËÈÚXÚ\ÈHÛ›H˜Z[\™H[ÙHHØ]HX^H]™K‚ˆ›ˆØXÚWÙ[Š	œÙ[‹ÜX×ÚœÛÛˆ	•˜[YJHOˆ™XÏ˜[YOˆÂˆ]ÛÛYJØXÚJHHÙ[‹˜ÛÛ™šYË˜ØXÚK˜\×Ü™YŠ
+H[ÙHÂˆ™]\›ˆ™XÎ›™]Ê
+NÂˆNÂˆ]
+™Yš^ÙXÜ™]
+HHØXÚK›˜[Y\ÜXÙJÙ[‹˜ØXÚWİ\İYÙÚ]
+ÜX×ÚœÛÛŠJNÂˆ]™Y™\™[˜ÙHH[—Û˜[YNˆ	œİ‹ÙXÜ™]ÚÙ^Nˆ	œİŸÂˆœÛÛˆJÂˆ›˜[YHˆ[—Û˜[YKˆ˜[YQœ›ÛHˆÂˆœÙXÜ™]Ù^T™YˆˆÈ›˜[YHˆÙXÜ™]šÙ^HˆÙXÜ™]ÚÙ^K›Ü[Û˜[ˆYHBˆBˆJBˆNÂˆ]\ÙWÜÜÛHYˆØXÚK\ÙWÜÜÛÈYHˆH[ÙHÈ™˜[ÙHˆNÂˆ™XÈVÂˆœÛÛˆJÈ›˜[YHˆ”•TÕ×ÕÔTTˆ‹˜[YHˆœØØØXÚHˆJKˆœÛÛˆJÈ›˜[YHˆĞT‘Ó×ÒSÔ‘SQS•S‹˜[YHˆŒˆJKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWĞ•PÒÑU‹˜[YHˆ	˜ØXÚK˜XÚÙ]JKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÑS‘ÒS•‹˜[YHˆ	˜ØXÚK™[™Ú[JKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÔ‘QÒSÓˆ‹˜[YHˆ	˜ØXÚKœ™YÚ[ÛˆJKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÔÌ×ÕTÑWÔÔÓ‹˜[YHˆ\ÙWÜÜÛJKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÔÌ×ÒÑVWÔ‘Q’V‹˜[YHˆ™Yš^JKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÒQWÕSQSÕU‹˜[YHˆŒˆJKˆœÛÛˆJÈ›˜[YHˆ”ĞĞĞPÒWÓÑÈ‹˜[YHˆØ\›ˆˆJKˆœÛÛˆJÈ›˜[YHˆUÔ×ÑPÌ—ÓQUQUWÑTĞP“Q‹˜[YHˆYHˆJKˆ™Y™\™[˜ÙJUÔ×ĞPĞÑTÔ×ÒÑVWÒQ‹˜XØÙ\Ü×ÚÙ^HŠKˆ™Y™\™[˜ÙJUÔ×ÔÑPÔ‘UĞPĞÑTÔ×ÒÑVH‹œÙXÜ™]ÚÙ^HŠKˆBˆB‚ˆËËÈÚ]\ˆ\È›Øˆ™[Û™ÜÈ[ˆH
+Š\İYÚ]
+Šˆ˜[Y\ÜXÙK‚ˆËËÂˆËËÈHÙÛ[™ÈHÜš]HÙ^HØ[ˆUÙ\˜š]˜\HØš™XİÈ™YØ\™\ÜÈÙˆİÈØØØXÚH\š]™\È]ÂˆËËÈİÛˆÙ^\ËÛÈHÚ]˜[Y\ÜXÙH\È™\Ù\™Y›Üˆ›ØœÈÚÜÙH]™\HÛİ\˜ÙH\ÈHÚ]™\ÜÚ]ÜBˆËËÈÛˆH[İÛ\İ8 %H™\ÜÚ]ÜHÛÙHØ[››İ[\ˆÚ]İ]\ÚXØÙ\ÜËˆ[][™È[ÙBˆËËÈ
+\ØYYÛÜšÚ[™È™Y\Ë[›[™Hš[\ËH›ÜšÉÜÈT“
+H\Ù\ÈH\ØYÈ˜[Y\ÜXÙKÚÜÙBˆËËÈÜ™Y[X[Ø[››İÜš]HHÚ]İX™YH][‚ˆ›ˆØXÚWİ\İYÙÚ]
+	œÙ[‹ÜX×ÚœÛÛˆ	•˜[YJHOˆ›ÛÛÂˆ]ÛÛYJØXÚJHHÙ[‹˜ÛÛ™šYË˜ØXÚK˜\×Ü™YŠ
+H[ÙHÂˆ™]\›ˆ˜[ÙNÂˆNÂˆYˆØXÚKÜš]WÜ™\ÜËš\×Ù[\J
+HÂˆ™]\›ˆ˜[ÙNÂˆBˆ]Ûİ\˜Ù\ÈHÛİ\˜ÙWÛØš™XİÊÜX×ÚœÛÛŠNÂˆYˆÛİ\˜Ù\Ëš\×Ù[\J
+HÂˆ™]\›ˆ˜[ÙNÂˆBˆÛİ\˜Ù\Ëš]\Š
+K˜[
+Ûİ\˜Ù_ÂˆÛİ\˜ÙK™Ù]
+šÚ[™ŠK˜[™İ[Š˜[YN˜\×ÜİŠHOHÛÛYJ™Ú]ŠBˆ	‰ˆÛİ\˜ÙBˆ™Ù]
+\›ŠBˆ˜[™İ[Š˜[YN˜\×ÜİŠBˆš\×ÜÛÛYWØ[™
+\›ØXÚKÜš]WÜ™\ÜË˜ÛÛZ[œÊ	››Ü›X[\ÙWÜ™\Ê\›
+JJ
