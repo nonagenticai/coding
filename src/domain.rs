@@ -691,10 +691,42 @@ pub enum UpgradeMode {
     #[default]
     InRange,
     /// Bump every outdated direct dependency to its newest stable release: each manifest
-    /// version constraint is rewritten to that release and the lockfile is refreshed. Rust
-    /// (`Cargo.lock`) only. `all` and `major` are accepted as aliases.
+    /// version constraint is rewritten to that release and the lockfile is refreshed.
+    /// Implemented for Rust (`Cargo.lock`), Python (`uv.lock`), JavaScript/TypeScript
+    /// (`package-lock.json`/`pnpm-lock.yaml`/`bun.lock`) and Go (`go.mod`); C/C++, Java and C#
+    /// answer `unsupported`. `all` and `major` are accepted as aliases.
     #[serde(alias = "all", alias = "major")]
     Latest,
+}
+
+/// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, PyPI
+/// or npm package name (including an `@scope/name`) or a Go module path. Path-traversal segments,
+/// whitespace, URLs and shell characters are rejected.
+#[must_use]
+pub fn valid_upgrade_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with('/') || name.ends_with('/') {
+        return false;
+    }
+    for (index, segment) in name.split('/').enumerate() {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        let plain = segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~'));
+        let scoped = index == 0
+            && segment.strip_prefix('@').is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~')
+                    })
+            });
+        if !plain && !scoped {
+            return false;
+        }
+    }
+    // `@` is only the npm scope marker at the start; Go module paths must not carry one.
+    name.matches('@').count() <= 1 && (!name.contains('@') || name.starts_with('@'))
 }
 
 impl UpgradeMode {
@@ -3949,15 +3981,10 @@ impl JobInput {
             ));
         }
         for package in &upgrade.packages {
-            let valid = !package.is_empty()
-                && package.len() <= 128
-                && package
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-            if !valid {
+            if !valid_upgrade_package_name(package) {
                 return Err(InputError::new(format!(
-                    "input.upgrade.packages entry {package:?} must be 1..=128 characters of \
-                     [A-Za-z0-9_.-]"
+                    "input.upgrade.packages entry {package:?} must be 1..=128 characters of a \
+                     package name, npm @scope/name or Go module path"
                 )));
             }
         }
@@ -5651,6 +5678,41 @@ mod tests {
         let mut valid = input;
         valid.upgrade.as_mut().unwrap().packages.truncate(64);
         assert!(valid.validate(JobKind::DependencyUpgrade).is_ok());
+    }
+
+    #[test]
+    fn upgrade_package_names_accept_npm_scopes_and_go_module_paths() {
+        for valid in [
+            "serde",
+            "typing_extensions",
+            "requests-oauthlib",
+            "@scope/pkg",
+            "@types/node",
+            "github.com/pkg/errors",
+            "golang.org/x/sync",
+            "example.com/mod/v2",
+        ] {
+            assert!(valid_upgrade_package_name(valid), "{valid} must be valid");
+        }
+        for invalid in [
+            "",
+            "has space",
+            "../escape",
+            "a/../b",
+            "a//b",
+            "/abs",
+            "trailing/",
+            "https://example.com/pkg",
+            "foo@1.2.3",
+            "@scope/pkg@1",
+            "a;rm",
+            "@",
+        ] {
+            assert!(
+                !valid_upgrade_package_name(invalid),
+                "{invalid} must be rejected"
+            );
+        }
     }
 
     #[test]

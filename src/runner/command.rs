@@ -181,7 +181,7 @@ const PNPM_SAFE: &[&str] = &[
 ];
 const GO_SAFE: &[&str] = &[
     "build", "test", "vet", "fmt", "run", "generate", "mod", "doc", "list", "version", "env",
-    "clean", "bench",
+    "clean", "bench", "get",
 ];
 const GO_MOD_SAFE: &[&str] = &[
     "tidy", "download", "verify", "graph", "why", "vendor", "edit",
@@ -1496,7 +1496,7 @@ fn validate_go(args: &[String]) -> Result<(), String> {
     let sub = subcommand("go", args)?;
     if !GO_SAFE.contains(&sub) {
         return Err(format!(
-            "go: subcommand {sub:?} is not on the allowlist (get and install are refused)"
+            "go: subcommand {sub:?} is not on the allowlist (install is refused)"
         ));
     }
     if sub == "mod" {
@@ -1510,8 +1510,89 @@ fn validate_go(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    if sub == "get" {
+        validate_go_get(&args[1..])?;
+    }
     reject_options("go", &args[1..], &["-c", "-e"])?;
     Ok(())
+}
+
+/// Safe `go get` arguments: `-u` / `-u=patch` plus relative package patterns (`./...`) or module
+/// paths with an optional `@version` (`example.com/mod@latest`). URLs, absolute or `..` paths,
+/// other flags and shell metacharacters are refused.
+fn validate_go_get(args: &[String]) -> Result<(), String> {
+    let mut targets = 0usize;
+    for arg in args {
+        if arg.starts_with('-') {
+            if !matches!(arg.as_str(), "-u" | "-u=patch") {
+                return Err(format!("go get: option {arg:?} is not on the allowlist"));
+            }
+            continue;
+        }
+        if arg == "." || arg == "..." || arg.starts_with("./") {
+            let relative = arg.strip_prefix("./").unwrap_or(arg);
+            let valid = if relative.is_empty() {
+                true
+            } else {
+                relative.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && segment != "."
+                        && segment != ".."
+                        && segment.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'.' | b'_' | b'-' | b'*')
+                        })
+                })
+            };
+            if !valid {
+                return Err(format!("go get: package pattern {arg:?} is not allowed"));
+            }
+            targets += 1;
+            continue;
+        }
+        if arg.starts_with('/') || arg.starts_with('~') {
+            return Err(format!(
+                "go get: argument {arg:?} must be a module path, not a path"
+            ));
+        }
+        let (module, version) = match arg.split_once('@') {
+            Some((module, version)) => (module, Some(version)),
+            None => (arg.as_str(), None),
+        };
+        if !valid_go_module_arg(module) {
+            return Err(format!("go get: module path {module:?} is not valid"));
+        }
+        if let Some(version) = version {
+            let valid = !version.is_empty()
+                && version.len() <= 64
+                && version.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                });
+            if !valid {
+                return Err(format!("go get: version {version:?} is not allowed"));
+            }
+        }
+        targets += 1;
+    }
+    if targets == 0 {
+        return Err("go get: expected at least one module path or package pattern".to_owned());
+    }
+    Ok(())
+}
+
+fn valid_go_module_arg(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 200
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                })
+        })
 }
 
 fn validate_cmake(args: &[String]) -> Result<(), String> {
@@ -2227,6 +2308,11 @@ mod tests {
             &["go", "build", "./..."][..],
             &["go", "vet", "./..."][..],
             &["go", "test", "-json", "-count=1", "./..."][..],
+            &["go", "get", "-u", "./..."][..],
+            &["go", "get", "-u=patch", "./internal/..."][..],
+            &["go", "get", "example.com/pkg"][..],
+            &["go", "get", "github.com/pkg/errors@latest"][..],
+            &["go", "get", "github.com/pkg/errors@v1.2.3"][..],
             &["java", "-jar", "app.jar"][..],
             &["java", "--version"][..],
         ] {
@@ -2258,7 +2344,12 @@ mod tests {
             &["dotnet", "test", "--configuration", "Evil"][..],
             &["dotnet", "test", "--filter", "a|b"][..],
             &["dotnet", "test", "--filter", "$(id)"][..],
-            &["go", "get", "example.com/pkg"][..],
+            &["go", "get", "-modfile=/tmp/go.mod", "example.com/pkg"][..],
+            &["go", "get", "../escape"][..],
+            &["go", "get", "example.com/pkg@../evil"][..],
+            &["go", "get", "https://example.com/pkg"][..],
+            &["go", "get"][..],
+            &["go", "install", "example.com/pkg"][..],
             &["go", "test", "-run=foo|bar", "./..."][..],
             &["go", "test", ";", "sh", "-c", "id"][..],
             &["java", "-jar", "../escape.jar"][..],

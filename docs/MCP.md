@@ -458,7 +458,10 @@ defaults to `in_range`, which refreshes the lockfile within the manifests' const
 `mode: "latest"` (aliases `all` and `major`) bumps every outdated direct dependency to its newest
 stable release, rewriting the manifest version constraints to that release and refreshing the
 lockfile, and returns the outdated list as `findings` beside the changed files. `mode: "latest"`
-is implemented for Rust (`Cargo.lock`) trees only; Python answers `unsupported`. `run_report`
+is implemented for Rust (`Cargo.lock`), Python (`uv.lock`), JavaScript/TypeScript
+(`package-lock.json`/`pnpm-lock.yaml`/`bun.lock`) and Go (`go.mod`) trees; C/C++, Java and C#
+answer `unsupported` with a reason (their images have no allowlisted outdated/update task). C
+trees have no package manager/lockfile in the runner image. `run_report`
 selects a report kind via `report` (or `kind`): `crate_map`, `sbom`, `image_scan`
 (`image` argument), `repo_tree`/`repo_file` (`read` argument), `scan` or `analyze`.
 `run_parity` submits `kind` `parity_schema` or `parity_behaviour` (also `parity_openapi`) with
@@ -473,9 +476,64 @@ verifies its declared `size`/`sha256`, and sends **one** atomic `POST /api/works
 with `expected_revision` equal to the recorded revision. A server `revision_conflict` is
 returned as `conflict_revision` with no retry.
 
-### Rust toolchain and dependency bump (through MCP)
+### Toolchain and dependency bump by language (through MCP)
 
-A Rust toolchain bump is executed through the same workspace edit, job and delivery tools:
+Every language profile is bumped through the same workspace edit, job and delivery tools.
+`dependency_upgrade` keeps one support matrix:
+
+| profile / ecosystem | outdated lookup | `apply: true` `in_range` | `apply: true` `mode: "latest"` | runner image toolchain (fixed) |
+|---|---|---|---|---|
+| `rust` (`Cargo.lock`) | `cargo metadata` + crates.io sparse index | `cargo update [-p <crate>]` | rewrite `Cargo.toml` constraints to newest stable + `cargo update` | Rust **1.100.0** (`RUSTUP_TOOLCHAIN`, ignores repo `rust-toolchain.toml`) |
+| `python` (`uv.lock`) | `uv tree --outdated --depth 1 --all-groups --frozen` | `uv lock --upgrade[-package <pkg>]` | rewrite `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` + `uv lock --upgrade[-package <pkg>]` | uv 0.13.7; CPython **3.12, 3.13, 3.14** (`UV_PYTHON_DOWNLOADS=never`) |
+| `js` / TypeScript (npm/pnpm/bun lockfile) | `npm outdated --json`, `pnpm outdated --json`, `bun outdated` table | `<pm> update [pkg]` (`npm`/`pnpm`/`bun`) | rewrite `package.json` constraints to `^<latest>` + `<pm> install` | Node **26.15.1** + npm, pnpm 9.15.3, bun 1.1.38 (**no yarn**) |
+| `go` (`go.mod`) | `go list -m -u -json all` (direct modules) | `go get -u ./...` (or `go get -u <module>`) + `go mod tidy` | `go get <module>@latest` per outdated direct module + `go mod tidy` | Go **1.23.4** with `GOTOOLCHAIN=local` (no toolchain download) |
+| `java` (Maven/Gradle) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | JDK 21.0.5, Maven 3.9.9, Gradle 8.10.2 |
+| `csharp` (.NET) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | .NET SDK 8.0.404 |
+| `c` (CMake/Make) | `unsupported` (no package manager/lockfile) | `unsupported` | `unsupported` | cmake/make/clang-format only |
+
+Details and limits per language:
+
+- **Rust** — `mode: "latest"` rewrites `Cargo.toml` version constraints (renames, workspace
+  dependencies, target-specific sections and dev/build dependencies included) to the newest
+  stable index release, then `cargo update` (or `cargo update -p <crate>` for a named subset).
+  Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
+  (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`), not the workspace's `rust-toolchain.toml`.
+- **Python** — `mode: "latest"` rewrites `pyproject.toml` (`[project] dependencies`,
+  optional dependencies, dependency groups, Poetry tables) and `requirements*.txt` constraints
+  to `>=<latest>` and refreshes `uv.lock`; options, comments, markers and direct-URL
+  requirements are left intact, and transitive dependencies stay untouched. **Toolchain pins are
+  never changed:** `requires-python`, `.python-version`, and Dockerfile `python:3.x-slim` stay
+  exactly as declared, so an estate pin such as OpenPlanner's
+  `requires-python = ">=3.12,<3.13"` is respected and is never bumped past `<3.13` unless the
+  caller migrates it through workspace edit ops. The image carries CPython 3.12, 3.13 and 3.14;
+  a project pinning another version fails with uv's own message because downloads are off.
+- **JavaScript/TypeScript** — `latest` selects only direct registry dependencies declared in
+  `package.json` manifests (transitive entries reported by the manager are dropped; local
+  paths, `workspace:`/`file:`/`link:` specs, git URLs and npm aliases are skipped), rewrites
+  their constraints to `^<latest>`, then runs `<pm> install` to refresh the lockfile. `in_range`
+  runs `<pm> update` (within ranges). Yarn is not installed (npm/pnpm/bun only), and the runner
+  accepts a tree only when a resolved lockfile exists. Monorepo manifests are scanned for
+  rewrites; the manager command runs at the tree root.
+- **Go** — `latest` runs `go get <module>@latest` for each outdated direct module and `go mod
+  tidy`; `in_range` runs `go get -u ./...` (or `go get -u <module>`) + `go mod tidy`. Major
+  module upgrades still require a new module path (`/v2`), which Go resolves as a different
+  module. `GOTOOLCHAIN=local` with Go 1.23.4 means a `go`/`toolchain` directive above 1.23.4
+  fails with Go's own message (unsupported/failed, never a silent download).
+- **Java, C#, C** — `dependency_upgrade` answers `unsupported` with an explicit reason (Maven
+  `versions:*` is not allowlisted and Gradle has no dependency-update task in the image; .NET
+  has no allowlisted `dotnet list package --outdated`/update command and no `dotnet-outdated`;
+  C has no package manager or lockfile).
+- **Toolchain pins are always workspace edits** (`write`, `edit`, `apply`, `patch`; use `grep`
+  to find every reference), with the target version an explicit caller input — the service
+  never guesses or downloads a toolchain. Per language, edit: Rust `rust-toolchain.toml` and
+  Dockerfile `ARG RUST_TOOLCHAIN`; Python `.python-version`, `requires-python` and Dockerfile
+  `FROM python:3.x`; JS `.nvmrc`, `package.json engines`/`packageManager` and Dockerfile
+  `FROM node:…`; Go `go.mod` `go`/`toolchain` (or `command go mod edit -go=…`) and Dockerfile
+  `FROM golang:…`; Java `pom.xml` compiler release / Gradle toolchain and Dockerfile JDK;
+  C# `TargetFramework`, `global.json` and Dockerfile .NET base; C toolchain pins and Dockerfile
+  base.
+
+A Rust toolchain and dependency bump, end to end:
 
 1. **Open the workspace** (`workspace_open` from an allowlisted git repository or an uploaded
    tree).
@@ -483,9 +541,7 @@ A Rust toolchain bump is executed through the same workspace edit, job and deliv
    find every reference). Update `rust-toolchain.toml`'s `channel`, every Dockerfile
    `ARG RUST_TOOLCHAIN=…` default (for example root `Dockerfile`,
    `images/runner-base/Dockerfile`, `images/builder/Dockerfile`), test fixtures and README
-   mentions in one atomic `apply` batch. The target toolchain version is an explicit caller
-   input in those edits — the service does not query rustup, GitHub Releases or any index for
-   the latest stable toolchain and never guesses one.
+   mentions in one atomic `apply` batch.
 3. **Bump every dependency** with `run_upgrade` (`kind: dependency_upgrade`,
    `input.upgrade {apply: true, mode: "latest"}` on the Rust workspace, optionally restricted by
    `packages`). The job looks up every outdated direct crates.io dependency via `cargo metadata`
@@ -496,15 +552,19 @@ A Rust toolchain bump is executed through the same workspace edit, job and deliv
    with `expected_revision`). A failed lookup or update is a `failed` check, never an empty
    success. Limits: only direct crates.io dependencies are candidates (path/git dependencies are
    skipped); constraint rewrites do not write code migrations, so incompatible API changes must
-   be fixed in code and will be caught by the check/test jobs; Python has no `latest` mode.
+   be fixed in code and will be caught by the check/test jobs. The same flow applies to Python,
+   JavaScript/TypeScript and Go trees with the rewrite/refresh rules above.
 4. **Surface and fix newer-clippy lints**: run `run_check`, `run_lint` or `run_test` (the Rust
    plan is `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, doctests
    and nextest). Fix lints through the bounded `command` job (`job_submit` with
    `kind: "command"`, `input.command {argv, mutates: true}` or the generated
    `coding_action_job_command`) and apply the changed files with `job_apply_files`. The command
    allowlist accepts `cargo update` (including `--workspace`, `-p`, `--precise`),
-   `cargo clippy --fix --allow-dirty --all-targets -- -D warnings` and
-   `cargo fix --allow-dirty --all-targets`; shells, `--git` and `--config` remain refused.
+   `cargo clippy --fix --allow-dirty --all-targets -- -D warnings`,
+   `cargo fix --allow-dirty --all-targets`, `go get -u ./...` / `go get <module>@latest` and
+   `npm`/`pnpm`/`bun update|outdated`; shells, URLs, `--git`, `--config`, `go install` and
+   non-allowlisted flags remain refused. Command jobs for JS/Go/Java/C#/dotnet programs receive
+   the same writable `/tmp` cache environment as the plan steps.
    **Toolchain limit:** job Pods compile with the runner image's pinned toolchain
    (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`, built from this repository's `rust-toolchain.toml`),
    not the workspace's `rust-toolchain.toml`; a workspace pinned newer than the deployed runner

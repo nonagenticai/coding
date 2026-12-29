@@ -146,7 +146,7 @@ pub struct PackageUpgradeInRangeRequest {
     /// Apply the lockfile rewrite (default true).
     #[serde(default = "default_true")]
     pub apply: bool,
-    /// Ecosystem to target when both Rust and Python lockfiles exist.
+    /// Ecosystem to target when several ecosystem lockfiles exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecosystem: Option<Ecosystem>,
     /// Job timeout in seconds (default 900, 10..=1800).

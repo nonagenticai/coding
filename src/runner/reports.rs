@@ -1327,13 +1327,22 @@ fn crate_map_summary(report: &CrateMapReport) -> String {
 /// A human name for what a tree is, for an `unsupported` summary.
 fn describe_tree(dir: &Path) -> &'static str {
     if dir.join("package.json").is_file() {
-        "a TypeScript/JavaScript tree (no dependency-upgrade lookup for it)"
+        "a TypeScript/JavaScript tree"
+    } else if dir.join("go.mod").is_file() {
+        "a Go module tree"
+    } else if dir.join("pom.xml").is_file()
+        || dir.join("build.gradle").is_file()
+        || dir.join("build.gradle.kts").is_file()
+    {
+        "a Java build tree"
+    } else if dir.join("CMakeLists.txt").is_file() || dir.join("Makefile").is_file() {
+        "a C/C++ build tree"
     } else if dir.join("index.html").is_file() || has_extension(dir, "html") {
-        "a static/HTML tree (no dependency-upgrade lookup for it)"
+        "a static/HTML tree"
     } else if has_extension(dir, "sh") {
-        "a shell tree (no dependency-upgrade lookup for it)"
+        "a shell tree"
     } else {
-        "a tree with no resolved uv.lock or Cargo.lock"
+        "a tree with no supported dependency manifest or lockfile"
     }
 }
 

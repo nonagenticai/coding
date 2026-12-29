@@ -228,6 +228,15 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert_eq!(runner["analyze_exhaustive"], true);
+    assert_eq!(runner["dependency_upgrade"], true);
+    assert_eq!(
+        runner["dependency_upgrade_profiles"],
+        serde_json::json!(["rust", "python", "js", "go"])
+    );
+    assert_eq!(
+        runner["dependency_upgrade_modes"],
+        serde_json::json!(["in_range", "latest"])
+    );
     assert!(runner["profiles"].is_array());
     assert_eq!(
         doc["duplication_modes"],

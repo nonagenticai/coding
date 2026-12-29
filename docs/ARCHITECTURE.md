@@ -125,9 +125,13 @@ cancellation within one 200 ms cancel poll.
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
   `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
   `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
-  `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
-  rather than reporting an empty "current" when
-  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
+  `Cargo.lock` tree, `npm/pnpm outdated --json` or the `bun outdated` table for a
+  JavaScript/TypeScript lockfile tree, and `go list -m -u -json all` for a `go.mod` tree; a
+  manifest without a resolved lock is `unsupported` — as are C/C++, Java and C#, with an
+  explicit reason — and the check fails rather than reporting an empty "current" when
+  the lookup could not run; `apply: true` rewrites the lockfile within constraints or with
+  `mode: "latest"` rewrites manifests and refreshes the lockfile), `sbom` (a `CycloneDX`
+  catalog of the materialised tree by syft),
   `sbom_vulns` (syft then grype over the materialised tree, bounded findings), `image_scan`
   (trivy over `input.image` or the `FROM` base images of a Dockerfile tree in `input.source`),
   the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
@@ -217,7 +221,9 @@ cancellation within one 200 ms cancel poll.
 - `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
   coverage support and formats, and `list_tests` discovery support; the document also lists
   accepted/refused job kinds and static compiled-in `runner_capabilities` flags (including
-  `java`, `csharp`, `coverage`, `list_tests`, `race`). Those flags describe this build's runner
+  `java`, `csharp`, `coverage`, `list_tests`, `race`, `dependency_upgrade` with
+  `dependency_upgrade_profiles: ["rust","python","js","go"]` and `dependency_upgrade_modes:
+  ["in_range","latest"]`). Those flags describe this build's runner
   plans, not the worker's `CODING_RUNNER_*` environment gates. Additive fields for task-facing
   clients: `analyze_families[]` (`name`, `description`, `result_key`, `supported_ecosystems`,
   and fixed `thresholds[]`/`caps[]` entries of `{name, value, unit, description}`),
@@ -362,17 +368,26 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   lock is `unsupported`.
 - `dependency_upgrade` asks for the newest release of each direct dependency: `uv tree
   --outdated` for a `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
-  `Cargo.lock` tree. The check is green only when the lookup completed; an unreachable index is
-  `failed`, never an empty "everything is current". With `input.upgrade.apply: true` it instead
-  runs `cargo update` (optionally `-p <package>`) or `uv lock --upgrade[-package <package>]`
-  within the manifest's constraints and returns the changed files gzip+base64 in `result.files`
-  (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode: "latest"}` (aliases
-  `all`/`major`) on a Rust tree it bumps every outdated direct crates.io dependency to its newest
-  stable release: it rewrites `Cargo.toml` version constraints to that release (renames,
-  workspace dependencies and target-specific sections included), runs `cargo update`
-  (or `cargo update -p <crate>` for a named subset), and returns the outdated list as check
-  findings beside the changed manifests and `Cargo.lock`; Python answers `unsupported` for
-  `latest`.
+  `Cargo.lock` tree, `npm outdated --json` / `pnpm outdated --json` or the `bun outdated` table
+  for a JavaScript/TypeScript tree (kept to direct `package.json` dependencies, manager
+  `package-lock.json`/`pnpm-lock.yaml`/`bun.lock` selected by lockfile or `packageManager`), and
+  `go list -m -u -json all` for a `go.mod` tree. The check is green only when the lookup
+  completed; an unreachable index, a failed tool or unparseable output is `failed`, never an
+  empty "everything is current". C/C++, Java and C# answer `unsupported` with a reason (no
+  allowlisted outdated/update task; no C package manager). With `input.upgrade.apply: true` it
+  runs the ecosystem's in-range update (`cargo update [-p]`, `uv lock --upgrade[-package]`,
+  `<pm> update [pkg]`, `go get -u …` + `go mod tidy`) and returns the changed files gzip+base64
+  in `result.files` (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode:
+  "latest"}` (aliases `all`/`major`) it bumps every outdated direct dependency to its newest
+  stable release: Rust rewrites `Cargo.toml` constraints and runs `cargo update`; Python
+  rewrites `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` and runs `uv lock
+  --upgrade[-package]` (toolchain pins `requires-python`/`.python-version` are never touched);
+  JavaScript/TypeScript rewrites `package.json` constraints to `^<latest>` and runs `<pm>
+  install`; Go runs `go get <module>@latest` per outdated direct module plus `go mod tidy`.
+  Findings list the outdated dependencies beside the changed manifests and lockfiles. The
+  runner image toolchains are fixed (Rust 1.100.0, uv with CPython 3.12/3.13/3.14, Node 26.15.1
+  + npm/pnpm/bun, Go 1.23.4 with `GOTOOLCHAIN=local`, JDK 21/Maven/Gradle, .NET 8): toolchain
+  bumps are explicit workspace edits, documented in `docs/MCP.md`.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
 - `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
   `unsupported`, an unparseable report or nonzero exit is `failed`, never green.
@@ -615,11 +630,15 @@ commit `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`. Every download is pinned by r
 sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, so a stale image
 cannot serve a stale DB silently.
 
-The language profiles pin their toolchains too: Node.js 26.15.1 (with npm), pnpm 9.15.3,
-Bun 1.1.38, Go 1.23.4 (go + gofmt), Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
-google-java-format 1.22.0 (sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from
-version-pinned official images or release assets; CMake/CTest and clang-format come from the
-Debian trixie apt packages of the `postgres:19` runtime base. Coverage and discovery tools are
+The language profiles pin their toolchains too: Rust 1.100.0 (`RUSTUP_TOOLCHAIN`; ignores a
+repository's `rust-toolchain.toml`), uv 0.13.7 with CPython 3.12, 3.13 and 3.14
+(`UV_PYTHON_DOWNLOADS=never`; any other Python version fails with uv's own message), Node.js
+26.15.1 (with npm), pnpm 9.15.3, Bun 1.1.38 (no yarn), Go 1.23.4 (go + gofmt,
+`GOTOOLCHAIN=local`; a `go`/`toolchain` directive above 1.23.4 fails with Go's message),
+Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2, google-java-format 1.22.0
+(sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from version-pinned official images or
+release assets; CMake/CTest and clang-format come from the Debian trixie apt packages of the
+`postgres:19` runtime base. Coverage and discovery tools are
 installed in the build/image too: the `llvm-tools-preview` component plus `cargo-llvm-cov` 0.6.19
 (from the pinned Rust toolchain), `gcovr` 8.2 and `pytest-cov` 7.0.0 (in the baked pytest tool
 environment) via uv tool installs. The runner image build smoke-checks `node`, `npm`, `pnpm`,

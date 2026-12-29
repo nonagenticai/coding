@@ -812,7 +812,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         ),
         json!({
             "name": "run_upgrade",
-            "description": "Run dependency_upgrade on a workspace (outdated lookup, an in-range lockfile rewrite with apply, or apply with mode latest to bump every outdated direct Rust dependency and rewrite manifest constraints) and wait up to 45 seconds.",
+            "description": "Run dependency_upgrade on a workspace (outdated lookup, an in-range lockfile rewrite with apply, or apply with mode latest to bump every outdated direct dependency of Rust, Python uv, JavaScript/TypeScript npm/pnpm/bun or Go and rewrite manifest constraints; C/C++, Java and C# answer unsupported) and wait up to 45 seconds.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -822,7 +822,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "mode": {
                         "type": "string",
                         "enum": ["in_range", "latest", "all", "major"],
-                        "description": "in_range (default) refreshes the lockfile within manifest constraints; latest (aliases all/major) bumps every outdated direct dependency to its newest stable release, rewriting manifest constraints and the lockfile (Rust only)."
+                        "description": "in_range (default) refreshes the lockfile within manifest constraints; latest (aliases all/major) bumps every outdated direct dependency to its newest stable release, rewriting manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go; C/C++, Java and C# answer unsupported)."
                     },
                     "profile": {"type": "string"},
                     "timeout_seconds": {"type": "integer"},

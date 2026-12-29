@@ -1,23 +1,28 @@
-//! The `dependency_upgrade` report: which direct dependencies have a newer release available.
+//! The `dependency_upgrade` report: which direct dependencies have a newer release available,
+//! plus the manifest rewrites a `mode: latest` bump applies.
 //!
-//! One check, `outdated`, for either ecosystem:
+//! One check, `outdated`, per ecosystem:
 //!
 //! * **Python** runs `uv tree --outdated --depth 1 --all-groups --frozen` and reads the
 //!   `(latest: v…)` annotations off its stdout.
 //! * **Rust** runs `cargo metadata --locked --no-deps` for the workspace's direct dependencies,
 //!   reads the versions `Cargo.lock` resolved, and asks the crates.io sparse index for each
 //!   package's newest release.
+//! * **JavaScript/TypeScript** runs `npm outdated --json` / `pnpm outdated --json`, or parses the
+//!   `bun outdated` table, and keeps the direct dependencies declared in the tree's
+//!   `package.json` manifests.
+//! * **Go** runs `go list -m -u -json all` and keeps the direct modules that report an `Update`.
 //!
-//! The check is green only when the lookup actually completed. A `uv`/`cargo` that failed, a
-//! missing binary, unparseable output, a lockfile the lookup mutated, or an unreachable index is
-//! a `failed` check carrying the tool's own words — never an empty success, which would read as
+//! The check is green only when the lookup actually completed. A tool that failed, a missing
+//! binary, unparseable output, a lockfile the lookup mutated, or an unreachable index is a
+//! `failed` check carrying the tool's own words — never an empty success, which would read as
 //! "everything is current".
 //!
 //! The tree is untrusted input. argv is compiled in, and the only network request is a sparse-
 //! index GET whose URL is derived from a package name the lock already resolved.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use semver::Version;
@@ -26,10 +31,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::routes::packages::engine::manifest as manifest_helpers;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
 use crate::runner::result::{Check, CheckStatus, Finding, Findings};
 use crate::runner::security::Tools;
+use crate::runner::{JsManager, detect_js_manager};
 
 /// The check name every `dependency_upgrade` result carries.
 const CHECK: &str = "outdated";
@@ -37,11 +44,11 @@ const CHECK: &str = "outdated";
 const INDEX_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most stderr text a failed check carries.
 const MAX_TAIL: usize = 2048;
-/// Bounds on the manifest scan a `latest` bump performs: at most this many `Cargo.toml` files
-/// and visited directory entries, each manifest at most this many bytes.
-const MAX_CARGO_MANIFESTS: usize = 256;
+/// Bounds on the manifest scan a `latest` bump performs: at most this many manifests and visited
+/// directory entries, each manifest at most this many bytes.
+const MAX_MANIFESTS: usize = 256;
 const MAX_MANIFEST_ENTRIES: usize = 20_000;
-const MAX_CARGO_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 /// Directories never scanned for workspace `Cargo.toml` manifests (build output, vendored trees,
 /// VCS metadata and environments).
 const MANIFEST_SKIP_DIRS: &[&str] = &[
@@ -67,12 +74,25 @@ pub enum Ecosystem {
     Python,
     /// A tree with a resolved `Cargo.lock`.
     Rust,
+    /// A JavaScript/TypeScript tree with a supported package manager's lockfile.
+    Js(JsManager),
+    /// A Go module tree (`go.mod`).
+    Go,
 }
+
+/// The lockfiles a JavaScript dependency upgrade resolves from, per manager.
+const JS_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
 
 impl Ecosystem {
     /// Detect the ecosystem from the tree's own resolved lockfile. `Err` carries an honest reason
-    /// for a recognized manager this lookup does not support (Poetry, Pipenv, Conda, npm/bun/yarn/
-    /// pnpm, Maven/Gradle, `NuGet`) or for a tree with no resolved lockfile at all.
+    /// for a recognized manager this lookup does not support (Poetry, Pipenv, Conda, Yarn,
+    /// Maven/Gradle, `NuGet`, C/C++) or for a tree with no resolved lockfile at all.
     ///
     /// # Errors
     ///
@@ -89,60 +109,116 @@ impl Ecosystem {
                 .is_ok_and(|text| text.contains("[tool.poetry]"))
         {
             return Err(
-                "Poetry projects have no outdated lookup in the runner image (only uv.lock and \
-                 Cargo.lock are supported)"
+                "Poetry projects have no dependency_upgrade lookup in the runner image (only \
+                 uv.lock, Cargo.lock, package-lock.json/pnpm-lock.yaml/bun.lock and go.mod are \
+                 supported)"
                     .to_owned(),
             );
         }
         if dir.join("Pipfile.lock").is_file() || dir.join("Pipfile").is_file() {
             return Err(
-                "Pipenv projects have no outdated lookup in the runner image (only uv.lock and \
-                 Cargo.lock are supported)"
+                "Pipenv projects have no dependency_upgrade lookup in the runner image (only \
+                 uv.lock, Cargo.lock, package-lock.json/pnpm-lock.yaml/bun.lock and go.mod are \
+                 supported)"
                     .to_owned(),
             );
         }
         if dir.join("environment.yml").is_file() || dir.join("environment.yaml").is_file() {
             return Err(
-                "Conda environments have no outdated lookup in the runner image (only uv.lock and \
-                 Cargo.lock are supported)"
+                "Conda environments have no dependency_upgrade lookup in the runner image (only \
+                 uv.lock, Cargo.lock, package-lock.json/pnpm-lock.yaml/bun.lock and go.mod are \
+                 supported)"
                     .to_owned(),
             );
         }
-        if [
-            "package-lock.json",
-            "bun.lock",
-            "bun.lockb",
-            "yarn.lock",
-            "pnpm-lock.yaml",
-        ]
-        .iter()
-        .any(|name| dir.join(name).is_file())
-            || dir.join("package.json").is_file()
-        {
+        if dir.join("pyproject.toml").is_file() {
             return Err(
-                "JavaScript projects have no outdated lookup in the runner image (only uv.lock and \
-                 Cargo.lock are supported)"
+                "Python projects need a resolved uv.lock for dependency_upgrade; pyproject.toml \
+                 without uv.lock is unsupported"
                     .to_owned(),
             );
+        }
+        if JS_LOCKFILES.iter().any(|name| dir.join(name).is_file()) {
+            return Ok(Self::Js(detect_js_manager(dir)));
+        }
+        if dir.join("yarn.lock").is_file() {
+            return Err(
+                "Yarn projects have no dependency_upgrade lookup: yarn is not installed in the \
+                 runner image (only npm, pnpm and bun are available)"
+                    .to_owned(),
+            );
+        }
+        if dir.join("package.json").is_file() {
+            return Err(
+                "JavaScript projects need a resolved package-lock.json, pnpm-lock.yaml or bun.lock \
+                 for dependency_upgrade"
+                    .to_owned(),
+            );
+        }
+        if dir.join("go.mod").is_file() {
+            return Ok(Self::Go);
         }
         if ["pom.xml", "build.gradle", "build.gradle.kts"]
             .iter()
             .any(|name| dir.join(name).is_file())
         {
             return Err(
-                "Maven/Gradle projects have no outdated lookup in the runner image (only uv.lock \
-                 and Cargo.lock are supported)"
+                "Maven/Gradle projects have no dependency_upgrade lookup: the runner image has \
+                 Maven 3.9.9 and Gradle 8.10.2 but no allowlisted outdated/update task"
                     .to_owned(),
             );
         }
-        if dir.join("packages.lock.json").is_file() || dir.join("packages.config").is_file() {
+        if dir.join("packages.lock.json").is_file()
+            || dir.join("packages.config").is_file()
+            || crate::domain::Profile::CSharp.has_marker(dir)
+        {
             return Err(
-                "NuGet projects have no outdated lookup in the runner image (only uv.lock and \
-                 Cargo.lock are supported)"
+                "NuGet/.NET projects have no dependency_upgrade lookup: the runner image has .NET \
+                 SDK 8.0.404 and no allowlisted outdated/package-update command"
                     .to_owned(),
             );
         }
-        Err("no resolved uv.lock or Cargo.lock in this tree".to_owned())
+        if crate::runner::detect_c_build(dir).is_some() {
+            return Err(
+                "C/C++ projects have no dependency_upgrade lookup: the runner image has no package \
+                 manager or lockfile for C/C++"
+                    .to_owned(),
+            );
+        }
+        Err(
+            "no resolved uv.lock, Cargo.lock, package-lock.json/pnpm-lock.yaml/bun.lock or go.mod \
+             in this tree"
+                .to_owned(),
+        )
+    }
+}
+
+/// One outdated direct dependency, with the current and newest versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutdatedPackage {
+    /// Dependency name (PyPI project, npm package or Go module path).
+    pub name: String,
+    /// Version currently resolved.
+    pub current: String,
+    /// Newest version reported by the lookup.
+    pub latest: String,
+}
+
+impl OutdatedPackage {
+    /// The result finding reported for this dependency.
+    #[must_use]
+    pub fn finding(&self) -> Finding {
+        Finding {
+            id: self.name.clone(),
+            title: format!("{} -> {}", self.current, self.latest),
+            severity: None,
+            path: None,
+            line: None,
+            package: Some(self.name.clone()),
+            version: Some(self.current.clone()),
+            latest_version: Some(self.latest.clone()),
+            fixed_version: None,
+        }
     }
 }
 
@@ -156,12 +232,12 @@ pub enum Verdict {
     Cancelled(String),
 }
 
-/// One outdated dependency, with the dependency group it was found in.
-struct Outdated {
+/// One outdated Python dependency, with the dependency group it was found in.
+struct OutdatedUv {
     /// Whether the dependency comes from a dev/test group.
     dev: bool,
-    /// The finding reported for it.
-    finding: Finding,
+    /// The dependency and its versions.
+    package: OutdatedPackage,
 }
 
 /// One outdated direct crate dependency.
@@ -216,6 +292,46 @@ pub enum RustOutdated {
     Failed { reason: String, tail: String },
 }
 
+/// What the Python outdated lookup produced for one tree.
+pub enum PythonOutdated {
+    /// The lookup completed; `entries` is empty when every direct dependency is current.
+    Completed(Vec<OutdatedPackage>),
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+    /// The lookup could not complete; `reason` names the cause and `tail` carries tool output.
+    Failed { reason: String, tail: String },
+}
+
+/// What the JavaScript outdated lookup produced for one tree.
+pub enum JsOutdated {
+    /// The lookup completed; `entries` is empty when every direct dependency is current.
+    Completed(Vec<OutdatedPackage>),
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+    /// The lookup could not complete; `reason` names the cause and `tail` carries tool output.
+    Failed { reason: String, tail: String },
+}
+
+/// What the Go outdated lookup produced for one tree.
+pub enum GoOutdated {
+    /// The lookup completed; `outdated` is empty when every direct dependency is current and
+    /// `direct` names every direct module dependency (`go.mod` require, not indirect/replaced).
+    Completed {
+        outdated: Vec<OutdatedPackage>,
+        direct: Vec<String>,
+    },
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+    /// The lookup could not complete; `reason` names the cause and `tail` carries tool output.
+    Failed { reason: String, tail: String },
+}
+
 /// Run the outdated lookup for one materialised tree.
 #[must_use]
 pub async fn outdated(
@@ -230,6 +346,10 @@ pub async fn outdated(
     match ecosystem {
         Ecosystem::Python => python(tools, dir, source, target_dir, deadline, cancel).await,
         Ecosystem::Rust => rust(tools, dir, source, target_dir, deadline, cancel).await,
+        Ecosystem::Js(manager) => {
+            js(tools, manager, dir, source, target_dir, deadline, cancel).await
+        }
+        Ecosystem::Go => go(tools, dir, source, target_dir, deadline, cancel).await,
     }
 }
 
@@ -243,6 +363,35 @@ async fn python(
     cancel: &mut Cancellation,
 ) -> Verdict {
     let started = Instant::now();
+    match python_outdated(tools, dir, target_dir, deadline, cancel).await {
+        PythonOutdated::Completed(entries) => {
+            let items = entries.iter().map(OutdatedPackage::finding).collect();
+            Verdict::Checks(vec![passed(source, items, started)])
+        }
+        PythonOutdated::TimedOut(reason) => Verdict::TimedOut(reason),
+        PythonOutdated::Cancelled(reason) => Verdict::Cancelled(reason),
+        PythonOutdated::Failed { reason, tail } => {
+            Verdict::Checks(vec![failed(source, reason, &tail, started)])
+        }
+    }
+}
+
+/// Look up every outdated direct dependency of a Python (`uv.lock`) tree via `uv tree --outdated`.
+/// The lookup is `--frozen`, and a run that mutates the lockfile is a failure.
+///
+/// # Errors / Failures
+///
+/// Every failure is returned as [`PythonOutdated::Failed`] with the tool's own words; a timeout,
+/// cancellation or mutated lockfile is never reported as "everything is current".
+#[allow(clippy::too_many_lines)] // reason: one lookup flow over spawn, stop class and parse.
+#[must_use]
+pub async fn python_outdated(
+    tools: &Tools,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> PythonOutdated {
     let lock = dir.join("uv.lock");
     let before = sha256_of(&lock);
     let env = python_env();
@@ -273,51 +422,341 @@ async fn python(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
-            return Verdict::Checks(vec![failed(
-                source,
-                format!("`uv tree --outdated` could not start: {err}"),
-                "",
-                started,
-            )]);
+            return PythonOutdated::Failed {
+                reason: format!("`uv tree --outdated` could not start: {err}"),
+                tail: String::new(),
+            };
         }
     };
     match outcome.stop {
         Stop::TimedOut => {
-            return Verdict::TimedOut(
+            return PythonOutdated::TimedOut(
                 "the job deadline was reached during the dependency lookup".to_owned(),
             );
         }
         Stop::Cancelled => {
-            return Verdict::Cancelled(
+            return PythonOutdated::Cancelled(
                 "the job was cancelled during the dependency lookup".to_owned(),
             );
         }
         Stop::Exited { .. } => {}
     }
     if sha256_of(&lock) != before {
-        return Verdict::Checks(vec![failed(
-            source,
-            "the lookup mutated the lockfile".to_owned(),
-            "",
-            started,
-        )]);
+        return PythonOutdated::Failed {
+            reason: "the lookup mutated the lockfile".to_owned(),
+            tail: String::new(),
+        };
     }
     if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
-        return Verdict::Checks(vec![failed(
-            source,
-            format!(
+        return PythonOutdated::Failed {
+            reason: format!(
                 "`uv tree --outdated` exited {}: {}",
                 exit_text(outcome.stop),
                 first_line(&outcome.stderr)
             ),
-            &outcome.stderr,
-            started,
-        )]);
+            tail: outcome.stderr,
+        };
     }
-    match parse_uv_tree(&outcome.stdout) {
-        Ok(items) => Verdict::Checks(vec![passed(source, items, started)]),
-        Err(reason) => Verdict::Checks(vec![failed(source, reason, &outcome.stderr, started)]),
+    match parse_uv_tree_entries(&outcome.stdout) {
+        Ok(entries) => PythonOutdated::Completed(entries),
+        Err(reason) => PythonOutdated::Failed {
+            reason,
+            tail: outcome.stderr,
+        },
     }
+}
+
+/// `npm/pnpm outdated --json` or `bun outdated` for a JavaScript/TypeScript tree.
+async fn js(
+    tools: &Tools,
+    manager: JsManager,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Verdict {
+    let started = Instant::now();
+    match js_outdated(tools, manager, dir, target_dir, deadline, cancel).await {
+        JsOutdated::Completed(entries) => {
+            let items = entries.iter().map(OutdatedPackage::finding).collect();
+            Verdict::Checks(vec![passed(source, items, started)])
+        }
+        JsOutdated::TimedOut(reason) => Verdict::TimedOut(reason),
+        JsOutdated::Cancelled(reason) => Verdict::Cancelled(reason),
+        JsOutdated::Failed { reason, tail } => {
+            Verdict::Checks(vec![failed(source, reason, &tail, started)])
+        }
+    }
+}
+
+/// Look up every outdated direct dependency of a JavaScript/TypeScript tree and keep only the
+/// dependencies declared in the tree's `package.json` manifests (transitive entries reported by a
+/// manager are dropped).
+///
+/// # Errors / Failures
+///
+/// Every failure is returned as [`JsOutdated::Failed`] with the tool's own words; an empty or
+/// unparseable report is never reported as "everything is current".
+#[allow(clippy::too_many_lines)] // reason: one lookup flow over spawn, exit code, parse and filter.
+#[must_use]
+pub async fn js_outdated(
+    tools: &Tools,
+    manager: JsManager,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> JsOutdated {
+    let declared = match js_declared_dependencies(dir) {
+        Ok(declared) => declared,
+        Err(reason) => {
+            return JsOutdated::Failed {
+                reason,
+                tail: String::new(),
+            };
+        }
+    };
+    let lock = js_lockfile(dir, manager);
+    let before = lock.as_deref().and_then(sha256_of);
+    let env = js_env();
+    let (program, args): (&str, &[&str]) = match manager {
+        JsManager::Bun => (tools.bun, &["outdated"][..]),
+        JsManager::Npm => (tools.npm, &["outdated", "--json"][..]),
+        JsManager::Pnpm => (tools.pnpm, &["outdated", "--json"][..]),
+    };
+    let outcome = run_child(
+        Mode::Capture,
+        program,
+        args,
+        &ChildCtx {
+            dir,
+            target_dir,
+            env: env.as_slice(),
+            no_cache: false,
+        },
+        deadline,
+        cancel,
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return JsOutdated::Failed {
+                reason: format!("`{program} {}` could not start: {err}", args.join(" ")),
+                tail: String::new(),
+            };
+        }
+    };
+    match outcome.stop {
+        Stop::TimedOut => {
+            return JsOutdated::TimedOut(
+                "the job deadline was reached during the dependency lookup".to_owned(),
+            );
+        }
+        Stop::Cancelled => {
+            return JsOutdated::Cancelled(
+                "the job was cancelled during the dependency lookup".to_owned(),
+            );
+        }
+        Stop::Exited { .. } => {}
+    }
+    if lock.as_deref().and_then(sha256_of) != before {
+        return JsOutdated::Failed {
+            reason: "the lookup mutated the lockfile".to_owned(),
+            tail: String::new(),
+        };
+    }
+    let exit = exit_code(&outcome.stop);
+    let stdout_empty = outcome.stdout.trim().is_empty();
+    if stdout_empty {
+        if exit == Some(0) {
+            return JsOutdated::Completed(Vec::new());
+        }
+        return JsOutdated::Failed {
+            reason: format!(
+                "`{program} {}` exited {}: {}",
+                args.join(" "),
+                exit_text(outcome.stop),
+                first_line(&outcome.stderr)
+            ),
+            tail: outcome.stderr,
+        };
+    }
+    // npm and pnpm exit 1 when outdated packages exist; that is a completed lookup when the
+    // output parses. Any other exit status is a failure.
+    if !matches!(exit, Some(0) | Some(1)) {
+        return JsOutdated::Failed {
+            reason: format!(
+                "`{program} {}` exited {}: {}",
+                args.join(" "),
+                exit_text(outcome.stop),
+                first_line(&outcome.stderr)
+            ),
+            tail: outcome.stderr,
+        };
+    }
+    let parsed = match manager {
+        JsManager::Bun => parse_bun_outdated(&outcome.stdout),
+        JsManager::Npm | JsManager::Pnpm => parse_js_outdated_json(manager, &outcome.stdout),
+    };
+    let parsed = match parsed {
+        Ok(entries) => entries,
+        Err(reason) => {
+            return JsOutdated::Failed {
+                reason,
+                tail: outcome.stderr,
+            };
+        }
+    };
+    let mut by_name: BTreeMap<String, OutdatedPackage> = BTreeMap::new();
+    for entry in parsed {
+        if !declared.contains(&entry.name) {
+            continue;
+        }
+        let name = entry.name.clone();
+        if let Some(existing) = by_name.get_mut(&name) {
+            if newer_available(&existing.latest, &entry.latest) {
+                *existing = entry;
+            }
+        } else {
+            by_name.insert(name, entry);
+        }
+    }
+    JsOutdated::Completed(by_name.into_values().collect())
+}
+
+/// `go list -m -u -json all` for a Go module tree.
+async fn go(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Verdict {
+    let started = Instant::now();
+    match go_outdated(tools, dir, target_dir, deadline, cancel).await {
+        GoOutdated::Completed { outdated, .. } => {
+            let items = outdated.iter().map(OutdatedPackage::finding).collect();
+            Verdict::Checks(vec![passed(source, items, started)])
+        }
+        GoOutdated::TimedOut(reason) => Verdict::TimedOut(reason),
+        GoOutdated::Cancelled(reason) => Verdict::Cancelled(reason),
+        GoOutdated::Failed { reason, tail } => {
+            Verdict::Checks(vec![failed(source, reason, &tail, started)])
+        }
+    }
+}
+
+/// Look up every outdated direct module of a Go tree via `go list -m -u -json all`.
+///
+/// # Errors / Failures
+///
+/// Every failure is returned as [`GoOutdated::Failed`] with the tool's own words; a `go.mod`
+/// `go`/`toolchain` directive newer than the image's Go fails with Go's own message (the runner
+/// sets `GOTOOLCHAIN=local` and never downloads a toolchain).
+#[allow(clippy::too_many_lines)] // reason: one lookup flow over spawn, stop class and module parse.
+#[must_use]
+pub async fn go_outdated(
+    tools: &Tools,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> GoOutdated {
+    let mod_file = dir.join("go.mod");
+    let sum_file = dir.join("go.sum");
+    let mod_before = sha256_of(&mod_file);
+    let sum_before = sha256_of(&sum_file);
+    let env = go_env();
+    let outcome = run_child(
+        Mode::Capture,
+        tools.go,
+        &["list", "-m", "-u", "-json", "all"],
+        &ChildCtx {
+            dir,
+            target_dir,
+            env: env.as_slice(),
+            no_cache: false,
+        },
+        deadline,
+        cancel,
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return GoOutdated::Failed {
+                reason: format!("`go list -m -u -json all` could not start: {err}"),
+                tail: String::new(),
+            };
+        }
+    };
+    match outcome.stop {
+        Stop::TimedOut => {
+            return GoOutdated::TimedOut(
+                "the job deadline was reached during the dependency lookup".to_owned(),
+            );
+        }
+        Stop::Cancelled => {
+            return GoOutdated::Cancelled(
+                "the job was cancelled during the dependency lookup".to_owned(),
+            );
+        }
+        Stop::Exited { .. } => {}
+    }
+    if sha256_of(&mod_file) != mod_before || sha256_of(&sum_file) != sum_before {
+        return GoOutdated::Failed {
+            reason: "the lookup mutated go.mod or go.sum".to_owned(),
+            tail: String::new(),
+        };
+    }
+    if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+        return GoOutdated::Failed {
+            reason: format!(
+                "`go list -m -u -json all` exited {}: {}",
+                exit_text(outcome.stop),
+                first_line(&outcome.stderr)
+            ),
+            tail: outcome.stderr,
+        };
+    }
+    let modules = match parse_go_list(&outcome.stdout) {
+        Ok(modules) => modules,
+        Err(reason) => {
+            return GoOutdated::Failed {
+                reason,
+                tail: outcome.stderr,
+            };
+        }
+    };
+    let mut direct = Vec::new();
+    let mut outdated = Vec::new();
+    for module in modules {
+        if module.main || module.indirect || module.replace.is_some() || module.path.is_empty() {
+            continue;
+        }
+        direct.push(module.path.clone());
+        let Some(update) = module.update else {
+            continue;
+        };
+        if update.version.is_empty()
+            || module.version.is_empty()
+            || update.version == module.version
+        {
+            continue;
+        }
+        outdated.push(OutdatedPackage {
+            name: module.path,
+            current: module.version,
+            latest: update.version,
+        });
+    }
+    direct.sort();
+    direct.dedup();
+    outdated.sort_by(|left, right| left.name.cmp(&right.name));
+    GoOutdated::Completed { outdated, direct }
 }
 
 /// `cargo metadata` plus the crates.io sparse index for a Rust tree.
@@ -585,14 +1024,14 @@ async fn lookup(
     }
 }
 
-/// Parse `uv tree --outdated` stdout into one finding per outdated direct dependency.
+/// Parse `uv tree --outdated` stdout into one entry per outdated direct dependency.
 ///
 /// `uv` prints a `name v<version>` line per package, with `(latest: v<version>)` on an outdated
 /// one and `(group: dev)` on a dependency that comes from a dev/test group. Tree glyphs are
 /// cosmetic; the version tokens are the data. A line that does not carry the `name v<version>`
 /// head is not a tree line, so the whole output is refused rather than reported as current.
-fn parse_uv_tree(stdout: &str) -> Result<Vec<Finding>, String> {
-    let mut outdated: BTreeMap<String, Outdated> = BTreeMap::new();
+fn parse_uv_tree_entries(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
+    let mut outdated: BTreeMap<String, OutdatedUv> = BTreeMap::new();
     let mut saw_line = false;
     for (index, raw) in stdout.lines().enumerate() {
         let line = raw.trim_start_matches(['│', '├', '└', '─', '╰', '╭', ' ', '\t']);
@@ -626,18 +1065,12 @@ fn parse_uv_tree(stdout: &str) -> Result<Vec<Finding>, String> {
         outdated
             .entry(name.to_owned())
             .and_modify(|existing| existing.dev &= dev)
-            .or_insert_with(|| Outdated {
+            .or_insert_with(|| OutdatedUv {
                 dev,
-                finding: Finding {
-                    id: name.to_owned(),
-                    title: format!("{current} -> {latest}"),
-                    severity: None,
-                    path: None,
-                    line: None,
-                    package: Some(name.to_owned()),
-                    version: Some(current.to_owned()),
-                    latest_version: Some(latest.to_owned()),
-                    fixed_version: None,
+                package: OutdatedPackage {
+                    name: name.to_owned(),
+                    current: current.to_owned(),
+                    latest: latest.to_owned(),
                 },
             });
     }
@@ -651,15 +1084,24 @@ fn parse_uv_tree(stdout: &str) -> Result<Vec<Finding>, String> {
         outdated
             .values()
             .filter(|entry| !entry.dev)
-            .map(|entry| entry.finding.clone()),
+            .map(|entry| entry.package.clone()),
     );
     items.extend(
         outdated
             .values()
             .filter(|entry| entry.dev)
-            .map(|entry| entry.finding.clone()),
+            .map(|entry| entry.package.clone()),
     );
     Ok(items)
+}
+
+/// Parse `uv tree --outdated` stdout into findings (used by the unit tests).
+#[cfg(test)]
+fn parse_uv_tree(stdout: &str) -> Result<Vec<Finding>, String> {
+    Ok(parse_uv_tree_entries(stdout)?
+        .iter()
+        .map(OutdatedPackage::finding)
+        .collect())
 }
 
 /// The version token of a `(latest: v<version>)` annotation.
@@ -758,13 +1200,19 @@ fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<Direc
     Ok(direct)
 }
 
-/// Every `Cargo.toml` under `dir` (relative path, absolute path), bounded by file count, visited
-/// entries and each file's size. Symlinks are never followed.
-fn cargo_manifests(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+/// Every manifest matching `wanted` under `dir` (relative path, absolute path), bounded by file
+/// count and visited entries. Symlinks are never followed.
+fn manifest_files(
+    dir: &Path,
+    kind: &str,
+    wanted: fn(&str) -> bool,
+) -> Result<Vec<(String, PathBuf)>, String> {
     fn walk(
         root: &Path,
         dir: &Path,
-        manifests: &mut Vec<(String, std::path::PathBuf)>,
+        kind: &str,
+        wanted: fn(&str) -> bool,
+        manifests: &mut Vec<(String, PathBuf)>,
         entries: &mut usize,
     ) -> Result<(), String> {
         let mut children: Vec<_> = std::fs::read_dir(dir)
@@ -776,25 +1224,25 @@ fn cargo_manifests(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, Stri
             if *entries >= MAX_MANIFEST_ENTRIES {
                 return Err(format!(
                     "the workspace has more than {MAX_MANIFEST_ENTRIES} entries; refusing a partial \
-                     Cargo.toml scan"
+                     {kind} scan"
                 ));
             }
             *entries += 1;
-            let Ok(kind) = entry.file_type() else {
+            let Ok(entry_kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() {
+            if entry_kind.is_dir() {
                 let name = entry.file_name();
                 if MANIFEST_SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
                     continue;
                 }
-                walk(root, &path, manifests, entries)?;
-            } else if kind.is_file() && entry.file_name().to_str() == Some("Cargo.toml") {
-                if manifests.len() >= MAX_CARGO_MANIFESTS {
+                walk(root, &path, kind, wanted, manifests, entries)?;
+            } else if entry_kind.is_file() && entry.file_name().to_str().is_some_and(wanted) {
+                if manifests.len() >= MAX_MANIFESTS {
                     return Err(format!(
-                        "the workspace has more than {MAX_CARGO_MANIFESTS} Cargo.toml manifests; \
-                         refusing a partial manifest rewrite"
+                        "the workspace has more than {MAX_MANIFESTS} {kind} manifests; refusing a \
+                         partial manifest rewrite"
                     ));
                 }
                 let relative = path
@@ -808,8 +1256,13 @@ fn cargo_manifests(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, Stri
     }
     let mut manifests = Vec::new();
     let mut entries = 0usize;
-    walk(dir, dir, &mut manifests, &mut entries)?;
+    walk(dir, dir, kind, wanted, &mut manifests, &mut entries)?;
     Ok(manifests)
+}
+
+/// Every `Cargo.toml` under `dir`, bounded.
+fn cargo_manifests(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    manifest_files(dir, "Cargo.toml", |name| name == "Cargo.toml")
 }
 
 /// Dependency keys in one `Cargo.toml` that carry a version constraint (a string value, an
@@ -882,9 +1335,9 @@ pub fn rewrite_manifests_for_latest(
         let size = std::fs::metadata(&path)
             .map_err(|err| format!("Cargo.toml {relative:?} could not be inspected: {err}"))?
             .len();
-        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_CARGO_MANIFEST_BYTES {
+        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_MANIFEST_BYTES {
             return Err(format!(
-                "Cargo.toml {relative:?} is over the {MAX_CARGO_MANIFEST_BYTES}-byte manifest cap"
+                "Cargo.toml {relative:?} is over the {MAX_MANIFEST_BYTES}-byte manifest cap"
             ));
         }
         let text = std::fs::read_to_string(&path)
@@ -931,6 +1384,736 @@ pub fn rewrite_manifests_for_latest(
         changed.push(relative);
     }
     Ok(changed)
+}
+
+// ── Python `latest` manifest rewrite ─────────────────────────────────────────────────────
+
+/// The Python manifest files a `latest` bump rewrites: `pyproject.toml` and `requirements*.txt`.
+fn python_manifest_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    manifest_files(dir, "Python", |name| {
+        name == "pyproject.toml" || (name.starts_with("requirements") && name.ends_with(".txt"))
+    })
+}
+
+/// The direct dependency names declared in one `pyproject.toml` (normalized).
+fn pyproject_direct_names(text: &str, relative: &str) -> Result<BTreeSet<String>, String> {
+    let value: toml::Value =
+        toml::from_str(text).map_err(|err| format!("{relative} is not valid TOML: {err}"))?;
+    let mut names = BTreeSet::new();
+    if let Some(project) = value.get("project").and_then(toml::Value::as_table) {
+        if let Some(toml::Value::Array(items)) = project.get("dependencies") {
+            add_requirement_names(items, &mut names);
+        }
+        match project.get("optional-dependencies") {
+            Some(toml::Value::Array(items)) => add_requirement_names(items, &mut names),
+            Some(toml::Value::Table(groups)) => {
+                for items in groups.values().filter_map(toml::Value::as_array) {
+                    add_requirement_names(items, &mut names);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(groups) = value
+        .get("dependency-groups")
+        .and_then(toml::Value::as_table)
+    {
+        for items in groups.values().filter_map(toml::Value::as_array) {
+            add_requirement_names(items, &mut names);
+        }
+    }
+    if let Some(poetry) = value
+        .get("tool")
+        .and_then(|tool| tool.get("poetry"))
+        .and_then(toml::Value::as_table)
+    {
+        for key in ["dependencies", "dev-dependencies"] {
+            if let Some(table) = poetry.get(key).and_then(toml::Value::as_table) {
+                add_poetry_names(table, &mut names);
+            }
+        }
+        if let Some(groups) = poetry.get("group").and_then(toml::Value::as_table) {
+            for group in groups.values() {
+                if let Some(table) = group.get("dependencies").and_then(toml::Value::as_table) {
+                    add_poetry_names(table, &mut names);
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn add_requirement_names(items: &[toml::Value], names: &mut BTreeSet<String>) {
+    for item in items {
+        if let Some(value) = item.as_str()
+            && let Some(name) = manifest_helpers::requirement_registry_name(value)
+        {
+            names.insert(name);
+        }
+    }
+}
+
+fn add_poetry_names(table: &toml::map::Map<String, toml::Value>, names: &mut BTreeSet<String>) {
+    for (name, spec) in table {
+        if name.eq_ignore_ascii_case("python") {
+            continue;
+        }
+        let registry = match spec {
+            toml::Value::String(_) => true,
+            other => {
+                other.get("path").is_none()
+                    && other.get("git").is_none()
+                    && other.get("url").is_none()
+            }
+        };
+        if registry {
+            names.insert(manifest_helpers::normalized_name(name));
+        }
+    }
+}
+
+/// The direct registry dependency names declared in one `requirements*.txt` (normalized).
+fn requirements_direct_names(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        if let Some(name) = manifest_helpers::requirement_registry_name(trimmed) {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Rewrite `pyproject.toml` and `requirements*.txt` version constraints for the selected
+/// outdated Python dependencies to `>=<latest>`, returning the selected entries. `packages`
+/// restricts the selection to named direct dependencies (an unknown name fails). Toolchain pins
+/// (`requires-python`, `.python-version`, Dockerfile `python:3.x`) are never touched: a project
+/// pin such as `>=3.12,<3.13` stays exactly as declared.
+///
+/// # Errors
+///
+/// A manifest scan cap, unreadable or invalid manifest, an unknown requested package, or an
+/// outdated dependency with no constraint in any manifest.
+#[allow(clippy::too_many_lines)] // reason: scan → select → rewrite → write is one bounded flow.
+pub fn rewrite_python_manifests_for_latest(
+    dir: &Path,
+    outdated: &[OutdatedPackage],
+    packages: &[String],
+) -> Result<Vec<OutdatedPackage>, String> {
+    let manifests = python_manifest_files(dir)?;
+    let mut texts: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut declared = BTreeSet::new();
+    for (relative, path) in manifests {
+        let size = std::fs::metadata(&path)
+            .map_err(|err| format!("{relative:?} could not be inspected: {err}"))?
+            .len();
+        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "{relative:?} is over the {MAX_MANIFEST_BYTES}-byte manifest cap"
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("{relative:?} could not be read: {err}"))?;
+        let is_pyproject =
+            path.file_name().and_then(|name| name.to_str()) == Some("pyproject.toml");
+        let names = if is_pyproject {
+            pyproject_direct_names(&text, &relative)?
+        } else {
+            requirements_direct_names(&text)
+        };
+        declared.extend(names);
+        texts.push((relative, path, text));
+    }
+    let selected = select_python_entries(outdated, packages, &declared)?;
+    if selected.is_empty() {
+        return Ok(selected);
+    }
+    let updates: Vec<(String, String)> = selected
+        .iter()
+        .map(|entry| (entry.name.clone(), format!(">={}", entry.latest)))
+        .collect();
+    let mut matched = BTreeSet::new();
+    let mut planned: Vec<(String, PathBuf, String)> = Vec::new();
+    for (relative, path, text) in texts {
+        let is_pyproject =
+            path.file_name().and_then(|name| name.to_str()) == Some("pyproject.toml");
+        let (rewritten, matched_names, _missing) = if is_pyproject {
+            manifest_helpers::pyproject_update_constraints(&relative, &text, &updates)?
+        } else {
+            manifest_helpers::requirements_update_constraints(&relative, &text, &updates)?
+        };
+        for name in matched_names {
+            matched.insert(manifest_helpers::normalized_name(&name));
+        }
+        if let Some(new_text) = rewritten
+            && new_text != text
+        {
+            planned.push((relative, path, new_text));
+        }
+    }
+    for entry in &selected {
+        if !matched.contains(&manifest_helpers::normalized_name(&entry.name)) {
+            return Err(format!(
+                "could not find a pyproject.toml or requirements*.txt constraint for `{}`",
+                entry.name
+            ));
+        }
+    }
+    for (relative, path, text) in planned {
+        std::fs::write(&path, text)
+            .map_err(|err| format!("could not write {relative:?}: {err}"))?;
+    }
+    Ok(selected)
+}
+
+fn select_python_entries(
+    outdated: &[OutdatedPackage],
+    packages: &[String],
+    declared: &BTreeSet<String>,
+) -> Result<Vec<OutdatedPackage>, String> {
+    if packages.is_empty() {
+        return Ok(outdated.to_vec());
+    }
+    let mut requested = BTreeSet::new();
+    for package in packages {
+        let normalized = manifest_helpers::normalized_name(package);
+        let is_outdated = outdated
+            .iter()
+            .any(|entry| manifest_helpers::normalized_name(&entry.name) == normalized);
+        if !declared.contains(&normalized) && !is_outdated {
+            return Err(format!(
+                "`{package}` is not a direct dependency of this project"
+            ));
+        }
+        requested.insert(normalized);
+    }
+    let mut selected: Vec<OutdatedPackage> = outdated
+        .iter()
+        .filter(|entry| requested.contains(&manifest_helpers::normalized_name(&entry.name)))
+        .cloned()
+        .collect();
+    selected.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(selected)
+}
+
+// ── JavaScript/TypeScript `latest` manifest rewrite ─────────────────────────────────────
+
+/// The lockfile a JavaScript manager resolves, if present.
+fn js_lockfile(dir: &Path, manager: JsManager) -> Option<PathBuf> {
+    let names: &[&str] = match manager {
+        JsManager::Npm => &["package-lock.json", "npm-shrinkwrap.json"],
+        JsManager::Pnpm => &["pnpm-lock.yaml"],
+        JsManager::Bun => &["bun.lock", "bun.lockb"],
+    };
+    for name in names {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Whether a `package.json` dependency spec names a registry release (not a local path,
+/// workspace link, git URL or npm alias, which a `latest` bump must not rewrite).
+fn is_registry_spec(spec: &str) -> bool {
+    let spec = spec.trim();
+    let lower = spec.to_ascii_lowercase();
+    !(spec.is_empty()
+        || spec.starts_with("file:")
+        || spec.starts_with("link:")
+        || spec.starts_with("portal:")
+        || spec.starts_with("workspace:")
+        || spec.starts_with("patch:")
+        || spec.starts_with("npm:")
+        || spec.starts_with("../")
+        || spec.starts_with("./")
+        || spec.starts_with('/')
+        || lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://"))
+}
+
+fn js_manifests(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    manifest_files(dir, "package.json", |name| name == "package.json")
+}
+
+fn package_json_registry_deps(text: &str, relative: &str) -> Result<BTreeSet<String>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|err| format!("{relative} is not valid JSON: {err}"))?;
+    let Some(root) = value.as_object() else {
+        return Err(format!("{relative}: package.json root is not an object"));
+    };
+    let mut names = BTreeSet::new();
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(map) = root.get(section).and_then(Value::as_object) {
+            for (name, spec) in map {
+                if spec.as_str().is_some_and(is_registry_spec) {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn js_declared_dependencies(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let manifests = js_manifests(dir)?;
+    let mut names = BTreeSet::new();
+    for (relative, path) in manifests {
+        let size = std::fs::metadata(&path)
+            .map_err(|err| format!("{relative:?} could not be inspected: {err}"))?
+            .len();
+        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "{relative:?} is over the {MAX_MANIFEST_BYTES}-byte manifest cap"
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("{relative:?} could not be read: {err}"))?;
+        names.extend(package_json_registry_deps(&text, &relative)?);
+    }
+    Ok(names)
+}
+
+/// Rewrite every `package.json` that declares a selected outdated registry dependency so its
+/// version constraint permits `^<latest>`, returning the selected entries. Transitive entries a
+/// manager reports are dropped; `packages` restricts to named direct dependencies (an unknown
+/// name fails). Local paths, workspace links, git URLs and npm aliases are never rewritten.
+///
+/// # Errors
+///
+/// A manifest scan cap, unreadable or invalid `package.json`, an unknown requested package, or a
+/// selected dependency that no manifest declares.
+#[allow(clippy::too_many_lines)] // reason: scan → select → rewrite → write is one bounded flow.
+pub fn rewrite_js_manifests_for_latest(
+    dir: &Path,
+    outdated: &[OutdatedPackage],
+    packages: &[String],
+) -> Result<Vec<OutdatedPackage>, String> {
+    let manifests = js_manifests(dir)?;
+    let mut texts: Vec<(String, PathBuf, String, BTreeSet<String>)> = Vec::new();
+    let mut declared = BTreeSet::new();
+    for (relative, path) in manifests {
+        let size = std::fs::metadata(&path)
+            .map_err(|err| format!("{relative:?} could not be inspected: {err}"))?
+            .len();
+        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "{relative:?} is over the {MAX_MANIFEST_BYTES}-byte manifest cap"
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("{relative:?} could not be read: {err}"))?;
+        let names = package_json_registry_deps(&text, &relative)?;
+        declared.extend(names.iter().cloned());
+        texts.push((relative, path, text, names));
+    }
+    let mut requested = BTreeSet::new();
+    for package in packages {
+        if !declared.contains(package) {
+            return Err(format!(
+                "`{package}` is not a direct dependency in any package.json"
+            ));
+        }
+        requested.insert(package.clone());
+    }
+    let mut selected: Vec<OutdatedPackage> = outdated
+        .iter()
+        .filter(|entry| declared.contains(&entry.name))
+        .filter(|entry| packages.is_empty() || requested.contains(&entry.name))
+        .cloned()
+        .collect();
+    selected.sort_by(|left, right| left.name.cmp(&right.name));
+    if selected.is_empty() {
+        return Ok(selected);
+    }
+    let mut matched = BTreeSet::new();
+    let mut planned: Vec<(String, PathBuf, String)> = Vec::new();
+    for (relative, path, text, names) in texts {
+        let updates: Vec<(String, String)> = selected
+            .iter()
+            .filter(|entry| names.contains(&entry.name))
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    manifest_helpers::derive_constraint(
+                        manifest_helpers::Ecosystem::JavaScript,
+                        &entry.latest,
+                    ),
+                )
+            })
+            .collect();
+        if updates.is_empty() {
+            continue;
+        }
+        let (rewritten, matched_names, _missing) =
+            manifest_helpers::package_json_update_constraints(&relative, &text, &updates)?;
+        matched.extend(matched_names);
+        if let Some(new_text) = rewritten
+            && new_text != text
+        {
+            planned.push((relative, path, new_text));
+        }
+    }
+    for entry in &selected {
+        if !matched.contains(&entry.name) {
+            return Err(format!(
+                "could not find a package.json dependency constraint for `{}`",
+                entry.name
+            ));
+        }
+    }
+    for (relative, path, text) in planned {
+        std::fs::write(&path, text)
+            .map_err(|err| format!("could not write {relative:?}: {err}"))?;
+    }
+    Ok(selected)
+}
+
+// ── JavaScript/TypeScript outdated parsers ──────────────────────────────────────────────
+
+/// Whether `latest` is a newer release than `current` (semver when both parse, else differing).
+fn newer_available(current: &str, latest: &str) -> bool {
+    if current == latest {
+        return false;
+    }
+    match (Version::parse(current), Version::parse(latest)) {
+        (Ok(current), Ok(latest)) => latest > current,
+        _ => true,
+    }
+}
+
+/// One parsed `outdated --json` entry.
+enum JsJsonEntry {
+    /// The entry has current/latest versions and is up to date.
+    Current,
+    /// The entry has a newer release.
+    Outdated(OutdatedPackage),
+}
+
+/// Parse one JSON outdated entry; `None` when the object has no usable current/latest pair.
+fn js_json_outdated_entry(
+    name: &str,
+    body: &serde_json::Map<String, Value>,
+) -> Option<JsJsonEntry> {
+    let current = body.get("current").and_then(Value::as_str)?.trim();
+    let latest = body.get("latest").and_then(Value::as_str)?.trim();
+    if name.is_empty() || current.is_empty() || latest.is_empty() {
+        return None;
+    }
+    if newer_available(current, latest) {
+        Some(JsJsonEntry::Outdated(OutdatedPackage {
+            name: name.to_owned(),
+            current: current.to_owned(),
+            latest: latest.to_owned(),
+        }))
+    } else {
+        Some(JsJsonEntry::Current)
+    }
+}
+
+/// Parse `npm outdated --json` / `pnpm outdated --json` stdout into outdated packages.
+fn parse_js_outdated_json(
+    manager: JsManager,
+    stdout: &str,
+) -> Result<Vec<OutdatedPackage>, String> {
+    let program = manager.as_str();
+    if stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(stdout)
+        .map_err(|err| format!("`{program} outdated --json` did not return JSON: {err}"))?;
+    let mut entries = Vec::new();
+    let mut saw_fields = false;
+    match &value {
+        Value::Object(map) => {
+            for (name, body) in map {
+                if let Some(object) = body.as_object()
+                    && let Some(entry) = js_json_outdated_entry(name, object)
+                {
+                    saw_fields = true;
+                    if let JsJsonEntry::Outdated(entry) = entry {
+                        entries.push(entry);
+                    }
+                }
+            }
+            if !map.is_empty() && !saw_fields {
+                return Err(format!(
+                    "`{program} outdated --json` returned entries with no current/latest versions"
+                ));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    continue;
+                };
+                let Some(name) = object
+                    .get("name")
+                    .or_else(|| object.get("package"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if let Some(entry) = js_json_outdated_entry(name, object) {
+                    saw_fields = true;
+                    if let JsJsonEntry::Outdated(entry) = entry {
+                        entries.push(entry);
+                    }
+                }
+            }
+            if !items.is_empty() && !saw_fields {
+                return Err(format!(
+                    "`{program} outdated --json` returned entries with no current/latest versions"
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "`{program} outdated --json` returned an unexpected JSON value"
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// Remove ANSI CSI escapes from a tool's table output.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parse the `bun outdated` table (`| Package | Current | Update | Latest |`) into outdated
+/// packages. Bun has no JSON output mode; the header names the columns so an extra Workspace
+/// column is tolerated, and `(dev)` suffixes are stripped from package names.
+fn parse_bun_outdated(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
+    let clean = strip_ansi(stdout);
+    if clean.trim().is_empty() || clean.to_ascii_lowercase().contains("no outdated") {
+        return Ok(Vec::new());
+    }
+    let mut columns: Option<(usize, usize, usize)> = None;
+    let mut entries = Vec::new();
+    for raw in clean.lines() {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed
+            .strip_prefix('|')
+            .or_else(|| trimmed.strip_prefix('│'))
+        else {
+            continue;
+        };
+        let normalized = rest.replace('│', "|");
+        let without_end = normalized.strip_suffix('|').unwrap_or(&normalized);
+        let cells: Vec<&str> = without_end.split('|').map(str::trim).collect();
+        if cells.iter().all(|cell| {
+            cell.is_empty()
+                || cell
+                    .chars()
+                    .all(|ch| matches!(ch, '-' | ':' | '─' | '=' | ' '))
+        }) {
+            continue;
+        }
+        if columns.is_none() {
+            let header = (
+                cells
+                    .iter()
+                    .position(|cell| cell.eq_ignore_ascii_case("Package")),
+                cells
+                    .iter()
+                    .position(|cell| cell.eq_ignore_ascii_case("Current")),
+                cells
+                    .iter()
+                    .position(|cell| cell.eq_ignore_ascii_case("Latest")),
+            );
+            if let (Some(package), Some(current), Some(latest)) = header {
+                columns = Some((package, current, latest));
+            }
+            continue;
+        }
+        let Some((package_col, current_col, latest_col)) = columns else {
+            continue;
+        };
+        let Some(package) = cells.get(package_col).copied() else {
+            continue;
+        };
+        let name = package
+            .strip_suffix(" (dev)")
+            .or_else(|| package.strip_suffix("(dev)"))
+            .unwrap_or(package)
+            .trim();
+        let Some(current) = cells
+            .get(current_col)
+            .copied()
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+        else {
+            continue;
+        };
+        let Some(latest) = cells
+            .get(latest_col)
+            .copied()
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+        else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if newer_available(current, latest) {
+            entries.push(OutdatedPackage {
+                name: name.to_owned(),
+                current: current.to_owned(),
+                latest: latest.to_owned(),
+            });
+        }
+    }
+    if columns.is_none() {
+        return Err("`bun outdated` printed no table".to_owned());
+    }
+    Ok(entries)
+}
+
+// ── Go outdated parsing and selection ───────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct GoListModule {
+    #[serde(rename = "Path", default)]
+    path: String,
+    #[serde(rename = "Version", default)]
+    version: String,
+    #[serde(rename = "Main", default)]
+    main: bool,
+    #[serde(rename = "Indirect", default)]
+    indirect: bool,
+    #[serde(rename = "Replace", default)]
+    replace: Option<Value>,
+    #[serde(rename = "Update", default)]
+    update: Option<GoListUpdate>,
+    #[serde(rename = "Error", default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoListUpdate {
+    #[serde(rename = "Version", default)]
+    version: String,
+}
+
+/// Parse `go list -m -u -json all`'s concatenated JSON stream into modules.
+fn parse_go_list(stdout: &str) -> Result<Vec<GoListModule>, String> {
+    let mut modules = Vec::new();
+    let stream = serde_json::Deserializer::from_str(stdout).into_iter::<GoListModule>();
+    for item in stream {
+        let module =
+            item.map_err(|err| format!("`go list -m -u -json all` did not return JSON: {err}"))?;
+        if let Some(error) = &module.error {
+            let message = error
+                .get("Err")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!(
+                "`go list -m -u -json all` reported an error for `{}`: {message}",
+                module.path
+            ));
+        }
+        modules.push(module);
+    }
+    if modules.is_empty() {
+        return Err("`go list -m -u -json all` printed no modules".to_owned());
+    }
+    Ok(modules)
+}
+
+/// Whether `path` is a safe Go module path (the only shape passed as `go get <path>@latest`).
+#[must_use]
+pub fn valid_go_module_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 200
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                })
+        })
+}
+
+/// Select the outdated Go modules to bump for `packages` (empty = every outdated direct module).
+///
+/// # Errors
+///
+/// A requested name that is not a direct module dependency, or a module path that is not a safe
+/// Go module path.
+#[must_use]
+pub fn select_go_outdated(
+    outdated: &[OutdatedPackage],
+    direct: &[String],
+    packages: &[String],
+) -> Result<Vec<OutdatedPackage>, String> {
+    let is_direct = |name: &str| direct.iter().any(|candidate| candidate.as_str() == name);
+    let mut selected = Vec::new();
+    if packages.is_empty() {
+        selected.extend(
+            outdated
+                .iter()
+                .filter(|entry| is_direct(&entry.name))
+                .cloned(),
+        );
+    } else {
+        let mut seen = BTreeSet::new();
+        for requested in packages {
+            if !seen.insert(requested.as_str()) {
+                continue;
+            }
+            if !is_direct(requested) {
+                return Err(format!(
+                    "`{requested}` is not a direct module dependency of this workspace"
+                ));
+            }
+            if let Some(entry) = outdated
+                .iter()
+                .find(|entry| entry.name.as_str() == requested.as_str())
+            {
+                selected.push(entry.clone());
+            }
+        }
+    }
+    for entry in &selected {
+        if !valid_go_module_path(&entry.name) {
+            return Err(format!("`{}` is not a valid Go module path", entry.name));
+        }
+    }
+    selected.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(selected)
 }
 
 /// The package name out of a `cargo metadata` package id (`path+file:///…#name@version`).
@@ -1121,6 +2304,13 @@ fn exit_text(stop: Stop) -> String {
         } => code.to_string(),
         Stop::Exited { .. } => "by signal".to_owned(),
         Stop::TimedOut | Stop::Cancelled => "without an exit status".to_owned(),
+    }
+}
+
+fn exit_code(stop: &Stop) -> Option<i32> {
+    match stop {
+        Stop::Exited { code, .. } => *code,
+        Stop::TimedOut | Stop::Cancelled => None,
     }
 }
 
@@ -1385,5 +2575,194 @@ mod tests {
         let reason = Ecosystem::detect(&dir).expect_err("poetry manifest is unsupported");
         assert!(reason.contains("Poetry"), "{reason}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ecosystem_detection_covers_js_go_and_explicit_unsupported_trees() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-detect-multilang-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("package.json"), "{}").expect("package");
+        let reason = Ecosystem::detect(&dir).expect_err("no js lock");
+        assert!(reason.contains("resolved"), "{reason}");
+        std::fs::write(dir.join("package-lock.json"), "{}").expect("npm lock");
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Js(JsManager::Npm)));
+        let _ = std::fs::remove_file(dir.join("package-lock.json"));
+        std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").expect("pnpm lock");
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Js(JsManager::Pnpm)));
+        let _ = std::fs::remove_file(dir.join("pnpm-lock.yaml"));
+        std::fs::write(dir.join("bun.lock"), "{}\n").expect("bun lock");
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Js(JsManager::Bun)));
+        let _ = std::fs::remove_file(dir.join("bun.lock"));
+        std::fs::write(dir.join("yarn.lock"), "# yarn lockfile v1\n").expect("yarn lock");
+        let reason = Ecosystem::detect(&dir).expect_err("yarn is unsupported");
+        assert!(reason.contains("Yarn"), "{reason}");
+        let _ = std::fs::remove_file(dir.join("yarn.lock"));
+        let _ = std::fs::remove_file(dir.join("package.json"));
+        std::fs::write(dir.join("go.mod"), "module example.com/x\n").expect("go mod");
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Go));
+        let _ = std::fs::remove_file(dir.join("go.mod"));
+        std::fs::write(dir.join("pom.xml"), "<project/>").expect("pom");
+        let reason = Ecosystem::detect(&dir).expect_err("maven is unsupported");
+        assert!(reason.contains("Maven"), "{reason}");
+        let _ = std::fs::remove_file(dir.join("pom.xml"));
+        std::fs::write(dir.join("App.csproj"), "<Project/>").expect("csproj");
+        let reason = Ecosystem::detect(&dir).expect_err("dotnet is unsupported");
+        assert!(reason.contains(".NET"), "{reason}");
+        let _ = std::fs::remove_file(dir.join("App.csproj"));
+        std::fs::write(dir.join("CMakeLists.txt"), "project(x)\n").expect("cmake");
+        let reason = Ecosystem::detect(&dir).expect_err("c is unsupported");
+        assert!(reason.contains("C/C++"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_outdated_json_and_bun_table_parse_direct_entries() {
+        let json = r#"{"react":{"current":"18.2.0","wanted":"18.3.1","latest":"19.0.0"},"current":{"current":"1.0.0","latest":"1.0.0"}}"#;
+        let entries = parse_js_outdated_json(JsManager::Npm, json).expect("npm json");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "react");
+        assert_eq!(entries[0].current, "18.2.0");
+        assert_eq!(entries[0].latest, "19.0.0");
+        assert!(
+            parse_js_outdated_json(JsManager::Pnpm, "{}")
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(parse_js_outdated_json(JsManager::Npm, "not json").is_err());
+        assert!(parse_js_outdated_json(JsManager::Npm, r#"{"x":{"latest":"2.0.0"}}"#).is_err());
+
+        let table = "| Package | Current | Update | Latest |\n\
+                     |---|---|---|---|\n\
+                     | react | 18.2.0 | 18.3.1 | 19.0.0 |\n\
+                     | eslint (dev) | 8.57.1 | 8.57.1 | 9.20.0 |\n\
+                     | current | 1.0.0 | 1.0.0 | 1.0.0 |\n";
+        let entries = parse_bun_outdated(table).expect("bun table");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "react");
+        assert_eq!(entries[0].latest, "19.0.0");
+        assert_eq!(entries[1].name, "eslint");
+        assert!(
+            parse_bun_outdated("no outdated dependencies")
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(parse_bun_outdated("error: offline").is_err());
+    }
+
+    #[test]
+    fn latest_rewrites_js_manifests_and_skips_non_registry_specs() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-latest-js-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("web")).expect("mkdir");
+        std::fs::write(
+            dir.join("package.json"),
+            concat!(
+                "{\n",
+                "  \"name\": \"root\",\n",
+                "  \"dependencies\": {\n",
+                "    \"react\": \"^18.2.0\",\n",
+                "    \"local\": \"file:../local\",\n",
+                "    \"alias\": \"npm:other@^1.0.0\"\n",
+                "  }\n",
+                "}\n",
+            ),
+        )
+        .expect("root package");
+        std::fs::write(
+            dir.join("web/package.json"),
+            concat!(
+                "{\n",
+                "  \"name\": \"web\",\n",
+                "  \"dependencies\": {\n",
+                "    \"react\": \"^17.0.0\",\n",
+                "    \"zod\": \"3.22.0\"\n",
+                "  }\n",
+                "}\n",
+            ),
+        )
+        .expect("web package");
+        let outdated = vec![
+            OutdatedPackage {
+                name: "react".to_owned(),
+                current: "18.2.0".to_owned(),
+                latest: "19.0.0".to_owned(),
+            },
+            OutdatedPackage {
+                name: "zod".to_owned(),
+                current: "3.22.0".to_owned(),
+                latest: "3.24.2".to_owned(),
+            },
+            OutdatedPackage {
+                name: "transitive".to_owned(),
+                current: "1.0.0".to_owned(),
+                latest: "2.0.0".to_owned(),
+            },
+        ];
+        let selected = rewrite_js_manifests_for_latest(&dir, &outdated, &[]).expect("rewrite");
+        let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["react", "zod"]);
+        let root = std::fs::read_to_string(dir.join("package.json")).expect("root");
+        assert!(root.contains("\"react\": \"^19.0.0\""), "{root}");
+        assert!(root.contains("\"local\": \"file:../local\""), "{root}");
+        assert!(root.contains("\"alias\": \"npm:other@^1.0.0\""), "{root}");
+        let web = std::fs::read_to_string(dir.join("web/package.json")).expect("web");
+        assert!(web.contains("\"react\": \"^19.0.0\""), "{web}");
+        assert!(web.contains("\"zod\": \"^3.24.2\""), "{web}");
+        let error = rewrite_js_manifests_for_latest(&dir, &outdated, &["missing".to_owned()])
+            .expect_err("unknown package must fail");
+        assert!(error.contains("missing"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_list_parses_direct_outdated_modules_and_rejects_errors() {
+        let stream = concat!(
+            r#"{"Path":"example.com/sample","Main":true}"#,
+            "\n",
+            r#"{"Path":"github.com/pkg/errors","Version":"v0.9.1","Update":{"Version":"v0.9.2"}}"#,
+            "\n",
+            r#"{"Path":"example.com/replaced","Version":"v1.0.0","Replace":{"Path":"../local"}}"#,
+            "\n",
+        );
+        let modules = parse_go_list(stream).expect("modules");
+        assert_eq!(modules.len(), 3);
+        assert!(modules[0].main);
+        assert_eq!(
+            modules[1]
+                .update
+                .as_ref()
+                .map(|update| update.version.as_str()),
+            Some("v0.9.2")
+        );
+        assert!(modules[2].replace.is_some());
+        assert!(parse_go_list("").is_err());
+        assert!(parse_go_list("not json").is_err());
+        let error = r#"{"Path":"example.com/sample","Error":{"Err":"missing go.sum entry"}}"#;
+        let reason = parse_go_list(error).expect_err("error is refused");
+        assert!(reason.contains("missing go.sum entry"), "{reason}");
+
+        let outdated = vec![OutdatedPackage {
+            name: "github.com/pkg/errors".to_owned(),
+            current: "v0.9.1".to_owned(),
+            latest: "v0.9.2".to_owned(),
+        }];
+        let direct = vec!["github.com/pkg/errors".to_owned()];
+        let selected = select_go_outdated(&outdated, &direct, &[]).expect("all");
+        assert_eq!(selected.len(), 1);
+        let error = select_go_outdated(&outdated, &direct, &["example.com/nope".to_owned()])
+            .expect_err("unknown");
+        assert!(error.contains("example.com/nope"), "{error}");
+        assert!(valid_go_module_path("golang.org/x/sync"));
+        assert!(!valid_go_module_path("../escape"));
+        assert!(!valid_go_module_path("example.com/pkg@latest"));
     }
 }

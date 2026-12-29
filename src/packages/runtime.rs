@@ -138,16 +138,14 @@ fn validate_upgrade_package_names(packages: &[String]) -> Result<(), AppError> {
         ));
     }
     for name in packages {
-        let valid = !name.is_empty()
-            && name.len() <= 128
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-        if !valid {
+        if !crate::domain::valid_upgrade_package_name(name) {
             return Err(AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "invalid_package_name",
-                format!("package name {name:?} must be 1..=128 characters of [A-Za-z0-9_.-]"),
+                format!(
+                    "package name {name:?} must be 1..=128 characters of a package name, npm \
+                     @scope/name or Go module path"
+                ),
             ));
         }
     }
@@ -639,6 +637,22 @@ pub async fn upgrade_in_range(
         .files
         .iter()
         .any(|file| file.file_kind == "lockfile" && file.path.ends_with("uv.lock"));
+    let has_js = scan.files.iter().any(|file| {
+        file.file_kind == "lockfile"
+            && [
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                "pnpm-lock.yaml",
+                "bun.lock",
+                "bun.lockb",
+            ]
+            .iter()
+            .any(|name| file.path.ends_with(name))
+    });
+    let has_yarn = scan
+        .files
+        .iter()
+        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("yarn.lock"));
     let ecosystem = match req.ecosystem {
         Some(Ecosystem::Rust) if has_rust => Ecosystem::Rust,
         Some(Ecosystem::Rust) => {
@@ -658,33 +672,52 @@ pub async fn upgrade_in_range(
                     .to_owned(),
             ));
         }
+        Some(Ecosystem::JavaScript) if has_js => Ecosystem::JavaScript,
         Some(Ecosystem::JavaScript) => {
-            return Ok(unavailable_in_range(
-                req,
-                revision,
-                "the dependency_upgrade runner supports only Rust (Cargo.lock) and Python (uv.lock); JavaScript lockfile upgrades are unavailable"
-                    .to_owned(),
-            ));
+            let reason = if has_yarn {
+                "only yarn.lock was found: yarn is not installed in the runner image (only npm, pnpm and bun lockfiles are supported)"
+            } else {
+                "no package-lock.json, pnpm-lock.yaml or bun.lock was found in this workspace; the in-range lockfile upgrade is unavailable (this is not an up-to-date verdict)"
+            };
+            return Ok(unavailable_in_range(req, revision, reason.to_owned()));
         }
-        None => match (has_rust, has_python) {
-            (true, false) => Ecosystem::Rust,
-            (false, true) => Ecosystem::Python,
-            (false, false) => {
-                return Ok(unavailable_in_range(
-                    req,
-                    revision,
-                    "the dependency_upgrade runner supports only Rust (Cargo.lock) and Python (uv.lock); no resolved lockfile was found, so the in-range upgrade is unavailable (this is not an up-to-date verdict)"
-                        .to_owned(),
-                ));
+        None => {
+            let candidates: Vec<Ecosystem> = [
+                (has_rust, Ecosystem::Rust),
+                (has_python, Ecosystem::Python),
+                (has_js, Ecosystem::JavaScript),
+            ]
+            .into_iter()
+            .filter_map(|(present, ecosystem)| present.then_some(ecosystem))
+            .collect();
+            match candidates.as_slice() {
+                [only] => *only,
+                [] => {
+                    if has_yarn {
+                        return Ok(unavailable_in_range(
+                            req,
+                            revision,
+                            "only yarn.lock was found: yarn is not installed in the runner image (only npm, pnpm and bun lockfiles are supported)"
+                                .to_owned(),
+                        ));
+                    }
+                    return Ok(unavailable_in_range(
+                        req,
+                        revision,
+                        "the dependency_upgrade runner supports Cargo.lock, uv.lock and JavaScript lockfiles (package-lock.json/pnpm-lock.yaml/bun.lock); no resolved lockfile was found, so the in-range upgrade is unavailable (this is not an up-to-date verdict)"
+                            .to_owned(),
+                    ));
+                }
+                _ => {
+                    return Ok(unavailable_in_range(
+                        req,
+                        revision,
+                        "multiple lockfiles exist (Cargo.lock, uv.lock and/or a JavaScript lockfile); name the target ecosystem"
+                            .to_owned(),
+                    ));
+                }
             }
-            (true, true) => {
-                return Ok(unavailable_in_range(
-                    req,
-                    revision,
-                    "both Cargo.lock and uv.lock exist; name the target ecosystem".to_owned(),
-                ));
-            }
-        },
+        }
     };
     let profile = match ecosystem {
         Ecosystem::Rust => Profile::Rust,
@@ -714,7 +747,7 @@ pub async fn upgrade_in_range(
         packages: req.packages.clone(),
         apply: req.apply,
         job: Some(job),
-        note: "Lockfile upgrade submitted as a dependency_upgrade job; submission is not proof the lockfile changed, and the runner supports Cargo.lock and uv.lock only."
+        note: "Lockfile upgrade submitted as a dependency_upgrade job; submission is not proof the lockfile changed, and the runner supports Cargo.lock, uv.lock and JavaScript manager lockfiles (package-lock.json/pnpm-lock.yaml/bun.lock)."
             .to_owned(),
     })
 }

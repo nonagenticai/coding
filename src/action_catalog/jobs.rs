@@ -781,7 +781,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             JobKind::DependencyUpgrade,
             "Upgrade dependencies",
-            "Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest, Rust only) when apply is set; changed files are returned with the outdated list as findings.",
+            "Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest) when apply is set; supported for Rust, Python (uv), JavaScript/TypeScript (npm/pnpm/bun) and Go, with C/C++, Java and C# answering unsupported. Changed files are returned with the outdated list as findings.",
             vec![
                 source(),
                 profile(),
@@ -792,7 +792,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::choice(
                     "mode",
                     "Mode",
-                    "in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust only).",
+                    "in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go).",
                     UPGRADE_MODES,
                 )
                 .default_value(json!("in_range")),
