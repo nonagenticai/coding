@@ -3692,6 +3692,14 @@ pub(crate) async fn run_child(
         // what makes a target directory multi-gigabyte. The gate exists to reproduce CI's
         // verdict, so it builds the way CI builds.
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        // Bound rustc's backend (codegen) parallelism: the kata guest reports 8 CPUs whatever
+        // the CPU limit, and `--jobs-backend` defaults to that count. On the conveyor tree
+        // (347k lines in `crates/actions`) the 8-way codegen OOM-killed the guest at the 16 GiB
+        // tier (job ead84e60, 2026-12-29) while CI builds the same workspace on a 4-vCPU 16 GB
+        // runner; 4 matches the CPU limit and the CI runner. `--jobs-backend` is an unstable
+        // flag, so the child needs RUSTC_BOOTSTRAP=1 and -Z unstable-options.
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", "-Z unstable-options --jobs-backend=4")
         .kill_on_drop(true);
     // A cache that cannot work must never fail a check. The Pod environment carries
     // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
