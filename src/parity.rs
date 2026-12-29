@@ -309,6 +309,7 @@ pub async fn execute(
             name: "openapi documents".to_owned(),
             status: CheckStatus::Failed,
             exit_code: Some(1),
+            signal: None,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             output_tail: Some(load_errors.join("\n")),
             findings: None,
@@ -373,6 +374,7 @@ pub async fn execute(
         name: "openapi documents".to_owned(),
         status: CheckStatus::Passed,
         exit_code: Some(0),
+        signal: None,
         duration_ms: elapsed,
         output_tail: None,
         findings: None,
@@ -387,6 +389,7 @@ pub async fn execute(
             CheckStatus::Failed
         },
         exit_code: Some(i32::from(!comparison.passed())),
+        signal: None,
         duration_ms: elapsed,
         output_tail: (!comparison.passed()).then(|| comparison.summary_lines()),
         findings: None,
@@ -403,6 +406,7 @@ pub async fn execute(
                 CheckStatus::Failed
             },
             exit_code: Some(i32::from(extras != 0)),
+            signal: None,
             duration_ms: 0,
             output_tail: (extras != 0).then(|| {
                 comparison

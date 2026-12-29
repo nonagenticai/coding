@@ -627,7 +627,7 @@ async fn scan_secrets(
             started,
         )),
         ToolRun::Exited(outcome) => {
-            if outcome.stop != Stop::Exited(Some(0)) {
+            if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
                 return Ok(report_check(
                     source,
                     "secret",
@@ -1253,7 +1253,7 @@ async fn uv_step(
             &error,
             started,
         ))),
-        ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
+        ToolRun::Exited(outcome) if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) => {
             Ok(Some(uv_step_failure(
                 source,
                 "the Python dependency environment",
@@ -1310,7 +1310,7 @@ async fn export_requirements(
             &error,
             started,
         )])),
-        ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
+        ToolRun::Exited(outcome) if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) => {
             Err(Verdict::Checks(vec![uv_step_failure(
                 source,
                 "the Python dependency export",
@@ -1591,7 +1591,7 @@ pub(crate) async fn run_tool(
     match run_child(Mode::Report, program, args, &ctx, deadline, cancel).await {
         Err(error) => ToolRun::CouldNotStart(error.to_string()),
         Ok(outcome) => match outcome.stop {
-            Stop::Exited(_) => ToolRun::Exited(outcome),
+            Stop::Exited { .. } => ToolRun::Exited(outcome),
             Stop::TimedOut => {
                 ToolRun::TimedOut("the job deadline was reached during a scan".to_owned())
             }
@@ -1634,7 +1634,7 @@ pub(crate) fn classify_report(
         ),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
                 }
@@ -1701,7 +1701,7 @@ pub(crate) fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: 
         ),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
                 }
@@ -1802,6 +1802,7 @@ pub(crate) fn report_check(
         name: name.to_owned(),
         status,
         exit_code: None,
+        signal: None,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output_tail: None,
         findings,
@@ -2120,7 +2121,7 @@ fn classify_cargo_deny(source: Option<&str>, outcome: ToolRun, started: Instant)
         ),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
                 }

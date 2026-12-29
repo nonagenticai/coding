@@ -622,6 +622,7 @@ pub async fn run_with_base(
             name: check_name(family).to_owned(),
             status: check_status,
             exit_code: None,
+            signal: None,
             duration_ms,
             output_tail: None,
             findings: check_findings,
@@ -4101,7 +4102,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
         ))),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to separate variants")
                 }
@@ -4198,7 +4199,7 @@ async fn run_google_java_format(
         ))),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to separate variants")
                 }
@@ -4283,7 +4284,7 @@ async fn run_dotnet_format(
         ))),
         ToolRun::Exited(outcome) => {
             let code = match outcome.stop {
-                Stop::Exited(code) => code,
+                Stop::Exited { code, .. } => code,
                 Stop::TimedOut | Stop::Cancelled => {
                     unreachable!("run_tool maps those stops to separate variants")
                 }

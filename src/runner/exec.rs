@@ -19,6 +19,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
+use crate::runner::Planned;
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
 use crate::runner::postgres;
@@ -106,12 +107,27 @@ impl Cancellation {
 /// Why a child stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// It exited on its own.
-    Exited(Option<i32>),
+    /// It exited on its own. `code` is the exit status when it exited normally; `signal` is the
+    /// terminating signal when the kernel killed it (one of the two is always `None` on unix).
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
     /// The job deadline was reached; the runner killed it.
     TimedOut,
     /// SIGTERM arrived; the runner killed it.
     Cancelled,
+}
+
+impl Stop {
+    /// The stop for a finished child, keeping both the exit code and any terminating signal.
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        Self::Exited {
+            code: status.code(),
+            signal: status.signal(),
+        }
+    }
 }
 
 /// What one child produced. `stdout`/`stderr` are only filled in capture mode; `tail` is the
@@ -342,6 +358,7 @@ async fn run_test_discovery(
                 name: check.to_owned(),
                 status: CheckStatus::Passed,
                 exit_code: Some(0),
+                signal: None,
                 duration_ms: 0,
                 output_tail: None,
                 findings: None,
@@ -429,7 +446,7 @@ async fn run_test_discovery(
                 }
             };
             match outcome.stop {
-                Stop::Exited(code) => {
+                Stop::Exited { code, signal } => {
                     let step_failed = code != Some(0);
                     checks.push(Check {
                         source: unit.name.map(str::to_owned),
@@ -440,6 +457,7 @@ async fn run_test_discovery(
                             CheckStatus::Passed
                         },
                         exit_code: code,
+                        signal,
                         duration_ms,
                         output_tail: if step_failed {
                             failed_output_tail(
@@ -1004,6 +1022,7 @@ pub async fn run_in_with(
                     name: "files".to_owned(),
                     status: CheckStatus::Failed,
                     exit_code: None,
+                    signal: None,
                     duration_ms: 0,
                     output_tail: None,
                     findings: None,
@@ -1093,6 +1112,7 @@ pub async fn run_in_with(
                         name: "unsupported".to_owned(),
                         status: CheckStatus::Unavailable,
                         exit_code: None,
+                        signal: None,
                         duration_ms: 0,
                         output_tail: None,
                         findings: None,
@@ -1323,6 +1343,7 @@ pub async fn run_in_with(
                     name: step.name.to_owned(),
                     status: CheckStatus::Unavailable,
                     exit_code: None,
+                    signal: None,
                     duration_ms: 0,
                     output_tail: None,
                     findings: None,
@@ -1641,7 +1662,7 @@ pub async fn run_in_with(
                     }
                 };
                 match outcome.stop {
-                    Stop::Exited(code) => {
+                    Stop::Exited { code, signal } => {
                         let stdout_empty = outcome.stdout.trim().is_empty();
                         let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
                         // A kernel OOM kill inside the job's cgroup is infrastructure, never a
@@ -1663,6 +1684,31 @@ pub async fn run_in_with(
                             println!("== memory: {message}");
                             result.status = Status::Failed;
                             result.summary = format!("the job ran out of memory during {label}");
+                            result.error = Some(message);
+                            return result;
+                        }
+                        // A child killed by a signal, or `cargo clippy` exiting 255, is a dead
+                        // compiler rather than a verdict on the code: rust-clippy maps a
+                        // signal-killed inner `cargo check` to `-1 as u8` = 255. Report it as an
+                        // error so the client maps it to infrastructure (exit 3), and check it
+                        // before the cache classification just like the OOM branch above.
+                        if failed && is_signal_or_clippy_255_failure(step, outcome.stop) {
+                            let detail = crate::runner::security::first_line(
+                                outcome
+                                    .first_error
+                                    .as_deref()
+                                    .unwrap_or(outcome.tail.as_str()),
+                            );
+                            let message = format!(
+                                "the compiler was killed by a signal during {label}: \
+                                 rust-clippy maps a signal-killed inner `cargo check` to -1 as \
+                                 u8 (exit 255); inner cargo check killed by signal or likely \
+                                 OOM. Reported as infrastructure (exit 3): {detail}"
+                            );
+                            println!("== memory: {message}");
+                            result.status = Status::Failed;
+                            result.summary =
+                                format!("the compiler was killed by a signal during {label}");
                             result.error = Some(message);
                             return result;
                         }
@@ -1941,6 +1987,7 @@ pub async fn run_in_with(
                             name: step.name.to_owned(),
                             status,
                             exit_code: code,
+                            signal,
                             duration_ms,
                             output_tail: if failed {
                                 failed_output_tail(
@@ -3121,7 +3168,7 @@ impl Failure {
         result.status = match self.stop {
             Stop::TimedOut => Status::Timeout,
             Stop::Cancelled => Status::Cancelled,
-            Stop::Exited(_) => Status::Failed,
+            Stop::Exited { .. } => Status::Failed,
         };
         let message = match source_name {
             Some(name) => format!("source {name:?}: {}", self.message),
@@ -3158,12 +3205,18 @@ async fn materialise(
                 let path = dir.join(&file.path);
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|err| Failure {
-                        stop: Stop::Exited(None),
+                        stop: Stop::Exited {
+                            code: None,
+                            signal: None,
+                        },
                         message: format!("could not create {:?}: {err}", parent.display()),
                     })?;
                 }
                 std::fs::write(&path, file.text.as_bytes()).map_err(|err| Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!("could not write {:?}: {err}", path.display()),
                 })?;
             }
@@ -3224,7 +3277,10 @@ async fn materialise(
             sha256,
         } => {
             let url = url.as_deref().ok_or_else(|| Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: "upload source has no url".to_owned(),
             })?;
             let blob =
@@ -3235,14 +3291,20 @@ async fn materialise(
                 && got != expected
             {
                 return Err(Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!(
                         "the downloaded source hashes to {got}, not the recorded {expected}"
                     ),
                 });
             }
             let manifest = crate::source_archive::unpack(&blob, dir).map_err(|err| Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: format!("uploaded source {id} could not be unpacked: {err}"),
             })?;
             Ok(Materialised {
@@ -3251,7 +3313,10 @@ async fn materialise(
             })
         }
         Source::Workspace { .. } => Err(Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message: "a workspace source is resolved by the worker; a runner never receives it"
                 .to_owned(),
         }),
@@ -3274,7 +3339,10 @@ async fn download(
     cancel: &mut Cancellation,
 ) -> Result<Vec<u8>, Failure> {
     let client = reqwest::Client::builder().build().map_err(|err| Failure {
-        stop: Stop::Exited(None),
+        stop: Stop::Exited {
+            code: None,
+            signal: None,
+        },
         message: format!("could not build an http client: {err}"),
     })?;
 
@@ -3350,7 +3418,10 @@ async fn fetch_once(
 ) -> Result<Vec<u8>, FetchError> {
     let setup = |message: String| FetchError {
         failure: Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message,
         },
         retryable: true,
@@ -3375,7 +3446,10 @@ async fn fetch_once(
         let message = format!("the source download answered {status}: {body}");
         return Err(FetchError {
             failure: Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message,
             },
             // A client error is the server saying no; a 5xx or 429 is worth one more try.
@@ -3401,7 +3475,10 @@ async fn fetch_once(
         if blob.len() + chunk.len() > cap {
             return Err(FetchError {
                 failure: Failure {
-                    stop: Stop::Exited(None),
+                    stop: Stop::Exited {
+                        code: None,
+                        signal: None,
+                    },
                     message: format!("the uploaded source is over the {cap}-byte cap"),
                 },
                 retryable: false,
@@ -3412,7 +3489,10 @@ async fn fetch_once(
     if blob.is_empty() {
         return Err(FetchError {
             failure: Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: "the source download returned no bytes".to_owned(),
             },
             retryable: true,
@@ -3443,7 +3523,10 @@ async fn run_git(
     let outcome = run_child(Mode::Capture, "git", args, ctx, deadline, cancel)
         .await
         .map_err(|err| Failure {
-            stop: Stop::Exited(None),
+            stop: Stop::Exited {
+                code: None,
+                signal: None,
+            },
             message: format!("git {} could not start: {err}", args.join(" ")),
         })?;
     match outcome.stop {
@@ -3451,15 +3534,15 @@ async fn run_git(
             stop: outcome.stop,
             message: "the job stopped during the git checkout".to_owned(),
         }),
-        Stop::Exited(code) if code != Some(0) => Err(Failure {
-            stop: Stop::Exited(code),
+        Stop::Exited { code, signal } if code != Some(0) => Err(Failure {
+            stop: Stop::Exited { code, signal },
             message: format!(
                 "git {} failed (exit {code:?}): {}",
                 args.join(" "),
                 tail(&outcome.stderr)
             ),
         }),
-        Stop::Exited(_) => Ok(outcome.stdout),
+        Stop::Exited { .. } => Ok(outcome.stdout),
     }
 }
 
@@ -3470,13 +3553,19 @@ fn reset_dir(dir: &Path) -> Result<(), Failure> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(Failure {
-                stop: Stop::Exited(None),
+                stop: Stop::Exited {
+                    code: None,
+                    signal: None,
+                },
                 message: format!("could not clear {:?}: {err}", dir.display()),
             });
         }
     }
     std::fs::create_dir_all(dir).map_err(|err| Failure {
-        stop: Stop::Exited(None),
+        stop: Stop::Exited {
+            code: None,
+            signal: None,
+        },
         message: format!("could not create {:?}: {err}", dir.display()),
     })
 }
@@ -3561,6 +3650,20 @@ fn cargo_jobs_from(raw: Option<&str>) -> String {
 /// a missing counter is a hole in the evidence, never a zero.
 fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if after > before)
+}
+
+/// Whether a failed step was killed by a signal, or is `cargo clippy` exiting 255.
+///
+/// `rust-clippy` maps a signal-killed inner `cargo check` to `-1 as u8` (255), so the signal
+/// itself never reaches this process. Both mean the compiler died — likely OOM — and the client
+/// maps the result to infrastructure (exit 3), never a verdict on the code.
+fn is_signal_or_clippy_255_failure(step: &Planned, stop: Stop) -> bool {
+    match stop {
+        Stop::Exited { code, signal } => {
+            signal.is_some() || (step.name == "cargo clippy" && code == Some(255))
+        }
+        Stop::TimedOut | Stop::Cancelled => false,
+    }
 }
 
 /// The repository's own nextest config (`<root>/.config/nextest.toml`), searched from the unit's
@@ -3649,6 +3752,8 @@ const SCCACHE_FAILURE_MARKERS: &[&str] = &[
     "failed to connect to sccache",
     "connection to sccache",
     "sccache: compile terminated",
+    "sccache: compiler killed",
+    "sccache: encountered",
 ];
 /// Lower-cased markers of a cargo cache/registry failure (scratch disk, registry download).
 /// Infrastructure either way: the compile never got to judge the code.
@@ -3831,7 +3936,7 @@ pub(crate) async fn run_child(
                 ))
             });
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -3890,7 +3995,7 @@ pub(crate) async fn run_child(
                 ))
             });
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -3953,7 +4058,7 @@ pub(crate) async fn run_child(
                 }
             };
             Ok(Outcome {
-                stop: Stop::Exited(output.status.code()),
+                stop: Stop::from_status(output.status),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 tail: String::new(),
@@ -3994,7 +4099,7 @@ pub(crate) async fn run_child(
                         match read? {
                             0 => {
                                 let status = child.wait().await?;
-                                break Stop::Exited(status.code());
+                                break Stop::from_status(status);
                             }
                             n => {
                                 let room = REPORT_CAPTURE_CAP.saturating_sub(out.len());
@@ -4055,7 +4160,7 @@ pub(crate) async fn run_child(
                 .take()
                 .map(|stderr| tokio::spawn(pump_bounded(stderr, err_buffer.clone())));
             let stop = tokio::select! {
-                status = child.wait() => Stop::Exited(status?.code()),
+                status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -4151,6 +4256,7 @@ const ERROR_LINE_MARKERS: &[&str] = &[
     "fatal:",
     "failed:",
     "assertion failed",
+    "sccache:",
 ];
 /// A single line longer than this is not scanned for error markers past its head.
 const MAX_ERROR_SCAN_LINE_BYTES: usize = 2048;
@@ -4463,6 +4569,45 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_kill_or_clippy_255_is_a_killed_compiler() {
+        let planned = |name: &'static str| Planned {
+            name,
+            program: "cargo",
+            args: &[],
+            needs_database: false,
+            needs_redis: false,
+            capture_stdout: false,
+            fail_on_stdout: false,
+        };
+        let clippy = planned("cargo clippy");
+        let test = planned("cargo nextest");
+        let killed = Stop::Exited {
+            code: None,
+            signal: Some(9),
+        };
+        let clippy_255 = Stop::Exited {
+            code: Some(255),
+            signal: None,
+        };
+        assert!(is_signal_or_clippy_255_failure(&clippy, killed));
+        assert!(is_signal_or_clippy_255_failure(&test, killed));
+        assert!(is_signal_or_clippy_255_failure(&clippy, clippy_255));
+        assert!(
+            !is_signal_or_clippy_255_failure(&test, clippy_255),
+            "exit 255 is only clippy's signal-mapping convention"
+        );
+        assert!(!is_signal_or_clippy_255_failure(
+            &clippy,
+            Stop::Exited {
+                code: Some(101),
+                signal: None,
+            }
+        ));
+        assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::TimedOut));
+        assert!(!is_signal_or_clippy_255_failure(&clippy, Stop::Cancelled));
+    }
+
+    #[test]
     fn nextest_config_keeps_the_repository_test_groups_and_bounds_threads() {
         let repo = r"
 [test-groups.serial-browser]
@@ -4576,6 +4721,8 @@ test-threads = 16
             "sccache: error: Server sent an error: connection refused\n",
             "sccache: error: failed to connect to the sccache server\n",
             "sccache: Compile terminated by signal 9\n",
+            "sccache: Compiler killed by signal 9\n",
+            "sccache: encountered an I/O error\n",
             "error: failed to download from `https://index.crates.io/...`\n",
             "error: failed to update the registry\n",
             "error: No space left on device (os error 28)\n",
@@ -4588,6 +4735,18 @@ test-threads = 16
         assert!(
             is_sccache_failure("sccache: error: Server sent an error\n"),
             "the sccache wrapper failure is retryable without the wrapper"
+        );
+        assert!(
+            is_sccache_failure("sccache: Compiler killed by signal 9\n"),
+            "a killed compiler through sccache is a wrapper failure"
+        );
+        assert!(
+            is_sccache_failure("sccache: encountered an I/O error\n"),
+            "an sccache encountered line is a wrapper failure"
+        );
+        assert!(
+            is_error_line("sccache: Compile terminated by signal 9"),
+            "an sccache line starts first-error capture before the compiler's own error"
         );
         assert!(
             !is_sccache_failure("error: failed to download from `https://index.crates.io/`\n"),
@@ -4793,6 +4952,7 @@ test-threads = 16
             name: name.to_owned(),
             status,
             exit_code: None,
+            signal: None,
             duration_ms: 0,
             output_tail: None,
             findings: None,

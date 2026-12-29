@@ -93,6 +93,7 @@ fn check_from_report(
             CheckStatus::Failed
         },
         exit_code: None,
+        signal: None,
         duration_ms,
         // Keep the bounded report JSON in the check output for consumers written before the
         // typed `contracts` field, and for multi-source jobs where each source has its own

@@ -1869,15 +1869,15 @@ impl Sandbox {
 /// kata profile — see [`Sandbox::runtime_class_for`]. The large profile boots 9 GiB and the last
 /// 1 GiB arrives over the one hot-plug size that was measured to work.
 ///
-/// ⚠️ `lint` takes the large profile for the same reason with a smaller limit: the gate lints
-/// generated code, and `agent`'s lint plan peaks at ~6.1 GiB — below the 8 GiB Pod the small
-/// profile admits, but above the ~6 GiB guest it boots, so admission succeeded and the OOM arrived
-/// mid-run. 7168 Mi sits under the ~8.2 GiB allocatable of the 9 GiB boot, so the limit is
-/// honoured rather than clamped.
+/// ⚠️ `lint` also takes the 10 GiB compile tier: `cargo clippy --all-targets --locked -- -D warnings`
+/// builds every test target in a virtual workspace (measured ~6.1 GiB rustc peak on
+/// `conveyor-actions`, and the 7 GiB lint Pod was OOM-killed — 2026-12-29). `command` keeps
+/// 7168 Mi, which sits under the ~8.2 GiB allocatable of the 9 GiB boot, so the limit is honoured
+/// rather than clamped.
 ///
 /// The guest reports 8 CPUs whatever the CPU limit, which is why `CARGO_BUILD_JOBS` — not the
 /// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 64Gi`)
-/// admits six of the 10 GiB Pods, or nine of the 7 GiB lint Pods.
+/// admits six of the 10 GiB Pods, or nine of the 7 GiB command Pods.
 #[must_use]
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
@@ -1885,8 +1885,9 @@ pub fn resources_for(kind: JobKind) -> Value {
         | JobKind::Test
         | JobKind::Check
         | JobKind::Analyze
-        | JobKind::DevEnvBuild => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint | JobKind::Command => ("1", "2Gi", "4", 7_168),
+        | JobKind::DevEnvBuild
+        | JobKind::Lint => ("1", "2Gi", "4", 10_240),
+        JobKind::Command => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -2461,7 +2462,7 @@ mod tests {
 
     /// `lint` and `analyze` are compile-sized jobs: both run `clippy` over the whole workspace,
     /// generated code included, and `agent`'s lint plan peaks at ~6.1 GiB. Pin the tier so a
-    /// future refactor cannot quietly return them to the 6 GiB Pod the small kata VM OOM-kills.
+    /// future refactor cannot quietly return them to the small kata VM the kernel OOM-kills.
     #[test]
     fn lint_and_analyze_get_the_large_tier_memory() {
         for kind in [JobKind::Lint, JobKind::Analyze] {
@@ -2470,14 +2471,20 @@ mod tests {
             assert_eq!(resources["limits"]["cpu"], "4");
         }
         // Exhaustive duplication discovery is the heaviest non-compile job: it gets the compile
-        // tier's 10 GiB limit (measured OOM at 7 GiB on the planningstool tree).
+        // tier's 10 GiB limit (measured OOM at 7 GiB on the planningstool tree). `lint` joins the
+        // same tier: `cargo clippy --all-targets` builds every test target (measured rustc peak
+        // ~6.1 GiB) and OOM-killed the old 7 GiB lint Pod.
         assert_eq!(
             resources_for(JobKind::Analyze)["limits"]["memory"],
             "10240Mi"
         );
-        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "7168Mi");
+        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "10240Mi");
         // The single-tool kinds stay where they were.
         assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
+        assert_eq!(
+            resources_for(JobKind::Command)["limits"]["memory"],
+            "7168Mi"
+        );
     }
 
     #[test]
