@@ -1848,7 +1848,7 @@ impl Sandbox {
 /// limit, not the node, was the ceiling. The limit is raised without touching the request on
 /// purpose — the `coding-runs` `ResourceQuota` caps `requests.cpu` at 8, so raising the *request*
 /// would cut concurrency from 8 jobs to 4, while `limits.cpu` is not capped by the quota at all.
-/// The `LimitRange` ceiling in `coding-runs` is 6 CPU / 12Gi; a value above that is admitted by the
+/// The `LimitRange` ceiling in `coding-runs` is 6 CPU / 16Gi; a value above that is admitted by the
 /// API and then refused at Pod creation, so keep this table inside it.
 ///
 /// ⚠️ CPU and memory are coupled through cargo: a larger CPU *limit* raises the job count cargo
@@ -1861,22 +1861,19 @@ impl Sandbox {
 /// process on `agent-api` peaked at **3.9 GiB RSS**, leaving nothing of a 4 GiB Pod for cargo,
 /// sccache and the OS — the kernel killed it with `SIGKILL` even with two compile jobs.
 ///
-/// ⚠️ 10 GiB for the compile kinds, because `agent-api` **codegen** peaks at ~6.1 GiB and a 6 GiB
-/// VM guest leaves only ~5.2 GiB allocatable. That headroom only exists when the VM *boots* with
-/// the memory: measured on worker3 2026-11-19, a Pod above ~6 GiB never had its memory hot-plugged
-/// at all (an 8 GiB Pod ran in a 162 MiB guest), which is why the compile kinds select the large
-/// kata profile — see [`Sandbox::runtime_class_for`]. The large profile boots 9 GiB and the last
-/// 1 GiB arrives over the one hot-plug size that was measured to work.
-///
-/// ⚠️ `lint` takes the large profile for the same reason with a smaller limit: the gate lints
-/// generated code, and `agent`'s lint plan peaks at ~6.1 GiB — below the 8 GiB Pod the small
-/// profile admits, but above the ~6 GiB guest it boots, so admission succeeded and the OOM arrived
-/// mid-run. 7168 Mi sits under the ~8.2 GiB allocatable of the 9 GiB boot, so the limit is
-/// honoured rather than clamped.
+/// ⚠️ 16 GiB for the compile kinds and `lint`, because a large Rust workspace OOM-killed the
+/// compiler at the old tiers: measured 2026-12-29 on the conveyor tree (347k lines in
+/// `crates/actions`), clippy died by signal 9 at the 7168 Mi lint limit and `cargo nextest --no-run`
+/// hit the 10 GiB compile limit (`cgroup_oom_kill=1`, cgroup peak = limit). That headroom only
+/// exists when the VM *boots* with the memory: measured on worker3 2026-11-19, a Pod above
+/// ~6 GiB never had its memory hot-plugged at all (an 8 GiB Pod ran in a 162 MiB guest), which
+/// is why the compile kinds select the large kata profile — see [`Sandbox::runtime_class_for`].
+/// The large profile boots 15 GiB and the last 1 GiB arrives over the one hot-plug size that was
+/// measured to work.
 ///
 /// The guest reports 8 CPUs whatever the CPU limit, which is why `CARGO_BUILD_JOBS` — not the
-/// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 64Gi`)
-/// admits six of the 10 GiB Pods, or nine of the 7 GiB lint Pods.
+/// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 128Gi`)
+/// admits eight of the 16 GiB Pods.
 #[must_use]
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
@@ -1884,8 +1881,9 @@ pub fn resources_for(kind: JobKind) -> Value {
         | JobKind::Test
         | JobKind::Check
         | JobKind::Analyze
-        | JobKind::DevEnvBuild => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint | JobKind::Command => ("1", "2Gi", "4", 7_168),
+        | JobKind::DevEnvBuild
+        | JobKind::Lint
+        | JobKind::Command => ("1", "2Gi", "4", 16_384),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -2401,7 +2399,7 @@ fn capped(body: String) -> String {
 mod tests {
     use super::*;
 
-    /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 12Gi per container. A value above it
+    /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 16Gi per container. A value above it
     /// is accepted by the API and then refused when the Pod is created — a job that can never run,
     /// and the failure surfaces as `sandbox_error` rather than as anything about the code. Pin the
     /// table against that ceiling here so a future bump fails in review and not in production.
@@ -2452,8 +2450,8 @@ mod tests {
                 "{kind:?}: {limit_cpu}m is over the 6 CPU LimitRange ceiling"
             );
             assert!(
-                limit_memory <= 12 * 1024,
-                "{kind:?}: {limit_memory}Mi is over the 12Gi LimitRange ceiling"
+                limit_memory <= 16 * 1024,
+                "{kind:?}: {limit_memory}Mi is over the 16Gi LimitRange ceiling"
             );
         }
     }
@@ -2468,13 +2466,13 @@ mod tests {
             assert_eq!(resources["requests"]["memory"], "2Gi");
             assert_eq!(resources["limits"]["cpu"], "4");
         }
-        // Exhaustive duplication discovery is the heaviest non-compile job: it gets the compile
-        // tier's 10 GiB limit (measured OOM at 7 GiB on the planningstool tree).
+        // The compile tier and lint share the 16 GiB limit: measured OOM at 7 GiB (lint) and at
+        // 10 GiB (test) on the conveyor tree, 2026-12-29.
         assert_eq!(
             resources_for(JobKind::Analyze)["limits"]["memory"],
-            "10240Mi"
+            "16384Mi"
         );
-        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "7168Mi");
+        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "16384Mi");
         // The single-tool kinds stay where they were.
         assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
     }
