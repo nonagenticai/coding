@@ -699,7 +699,7 @@ pub enum UpgradeMode {
     Latest,
 }
 
-/// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, PyPI
+/// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, `PyPI`
 /// or npm package name (including an `@scope/name`) or a Go module path. Path-traversal segments,
 /// whitespace, URLs and shell characters are rejected.
 #[must_use]

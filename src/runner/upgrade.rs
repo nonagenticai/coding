@@ -197,7 +197,7 @@ impl Ecosystem {
 /// One outdated direct dependency, with the current and newest versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutdatedPackage {
-    /// Dependency name (PyPI project, npm package or Go module path).
+    /// Dependency name (`PyPI` project, npm package or Go module path).
     pub name: String,
     /// Version currently resolved.
     pub current: String,
@@ -1392,7 +1392,11 @@ pub fn rewrite_manifests_for_latest(
 /// The Python manifest files a `latest` bump rewrites: `pyproject.toml` and `requirements*.txt`.
 fn python_manifest_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     manifest_files(dir, "Python", |name| {
-        name == "pyproject.toml" || (name.starts_with("requirements") && name.ends_with(".txt"))
+        name == "pyproject.toml"
+            || (name.starts_with("requirements")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt")))
     })
 }
 
@@ -2074,7 +2078,6 @@ pub fn valid_go_module_path(path: &str) -> bool {
 ///
 /// A requested name that is not a direct module dependency, or a module path that is not a safe
 /// Go module path.
-#[must_use]
 pub fn select_go_outdated(
     outdated: &[OutdatedPackage],
     direct: &[String],
@@ -2629,10 +2632,11 @@ mod tests {
         assert_eq!(entries[0].name, "react");
         assert_eq!(entries[0].current, "18.2.0");
         assert_eq!(entries[0].latest, "19.0.0");
-        assert!(
+        assert_eq!(
             parse_js_outdated_json(JsManager::Pnpm, "{}")
                 .expect("empty")
-                .is_empty()
+                .len(),
+            0
         );
         assert!(parse_js_outdated_json(JsManager::Npm, "not json").is_err());
         assert!(parse_js_outdated_json(JsManager::Npm, r#"{"x":{"latest":"2.0.0"}}"#).is_err());
@@ -2647,10 +2651,11 @@ mod tests {
         assert_eq!(entries[0].name, "react");
         assert_eq!(entries[0].latest, "19.0.0");
         assert_eq!(entries[1].name, "eslint");
-        assert!(
+        assert_eq!(
             parse_bun_outdated("no outdated dependencies")
                 .expect("empty")
-                .is_empty()
+                .len(),
+            0
         );
         assert!(parse_bun_outdated("error: offline").is_err());
     }

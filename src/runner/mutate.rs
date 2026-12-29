@@ -706,8 +706,15 @@ fn finish_upgrade_outcome(
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };
     let count = files.len();
-    let (summary, check_findings) = match findings {
-        Some(items) => {
+    let (summary, check_findings) = findings.map_or_else(
+        || {
+            let summary = match source {
+                Some(name) => format!("{count} file(s) changed by upgrade in source {name:?}"),
+                None => format!("{count} file(s) changed by upgrade"),
+            };
+            (summary, None)
+        },
+        |items| {
             let outdated_count = items.len();
             let summary = match source {
                 Some(name) => format!(
@@ -719,15 +726,8 @@ fn finish_upgrade_outcome(
                 ),
             };
             (summary, Some(Findings::bounded(items)))
-        }
-        None => {
-            let summary = match source {
-                Some(name) => format!("{count} file(s) changed by upgrade in source {name:?}"),
-                None => format!("{count} file(s) changed by upgrade"),
-            };
-            (summary, None)
-        }
-    };
+        },
+    );
     Outcome::Changed {
         checks: vec![Check {
             source: source.map(str::to_owned),

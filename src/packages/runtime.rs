@@ -614,6 +614,7 @@ pub async fn install(
 ///
 /// `workspace_not_found` (404), `revision_conflict` (409), invalid names/timeout (400), job
 /// refusal (400) and database errors.
+#[allow(clippy::too_many_lines)] // reason: ecosystem resolution + request validation + job submit in one route flow.
 pub async fn upgrade_in_range(
     state: &AppState,
     tenant: &str,
