@@ -3629,7 +3629,7 @@ pub(crate) async fn run_child(
         // would run eight rustc processes. Measured 2026-11-19 on `agent` under the 6 GiB guest:
         // the heaviest crate needs most of the VM by itself (`sccache: Compile terminated by
         // signal 9` even with two jobs), while every other crate comes from sccache (886 hits, 0
-        // misses). The VM now boots at 9 GiB with a 10 GiB limit (`sandbox::resources_for`), so
+        // misses). The VM now boots at 15 GiB with a 16 GiB limit (`sandbox::resources_for`), so
         // the worker may raise the count for repos whose crates fit two at a time — never for
         // every repo at once without measuring the memory.
         .env("CARGO_BUILD_JOBS", cargo_jobs())
