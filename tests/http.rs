@@ -2662,7 +2662,7 @@ async fn actions_routes_require_a_tenant_header() {
     assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
 }
 
-#[allow(clippy::similar_names)] // reason: repeated built request values in one scenario.
+#[allow(clippy::similar_names, clippy::too_many_lines)] // reason: repeated built request values across the catalog scenarios.
 #[tokio::test]
 async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests() {
     const TENANT: &str = "actions-test";
