@@ -1637,16 +1637,7 @@ async fn job_spec(
                     "url": format!("{}/api/jobs/files/upload", base.trim_end_matches('/')),
                 });
                 if mint_tokens {
-                    let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-                    let token = store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl)
-                        .await
-                        .map_err(app_to_job)?
-                        .ok_or_else(|| {
-                            invalid_spec(format!(
-                                "job {} has no row for an artifact upload token",
-                                claim.id
-                            ))
-                        })?;
+                    let token = mint_upload_token(pool, claim, UploadTokenKind::Files).await?;
                     upload["token"] = json!(token);
                 }
                 Some(upload)
@@ -1667,16 +1658,7 @@ async fn job_spec(
             "url": format!("{}/api/jobs/dev-env-build/upload", base.trim_end_matches('/')),
         });
         if mint_tokens {
-            let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-            let token = store::mint_dev_env_build_token(pool, &claim.tenant_id, &claim.id, ttl)
-                .await
-                .map_err(app_to_job)?
-                .ok_or_else(|| {
-                    invalid_spec(format!(
-                        "job {} has no row for a dev-env build upload token",
-                        claim.id
-                    ))
-                })?;
+            let token = mint_upload_token(pool, claim, UploadTokenKind::DevEnvBuild).await?;
             upload["token"] = json!(token);
         }
         Some(upload)
@@ -1695,16 +1677,7 @@ async fn job_spec(
                 "url": format!("{}/api/jobs/artifacts/upload", base.trim_end_matches('/')),
             });
             if mint_tokens {
-                let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
-                let token = store::mint_job_artifact_token(pool, &claim.tenant_id, &claim.id, ttl)
-                    .await
-                    .map_err(app_to_job)?
-                    .ok_or_else(|| {
-                        invalid_spec(format!(
-                            "job {} has no row for a report artifact upload token",
-                            claim.id
-                        ))
-                    })?;
+                let token = mint_upload_token(pool, claim, UploadTokenKind::Artifact).await?;
                 upload["token"] = json!(token);
             }
             Some(upload)
@@ -1735,6 +1708,52 @@ async fn job_spec(
         spec["artifact_upload"] = upload;
     }
     Ok(spec)
+}
+
+/// Which per-attempt upload capability token to mint for a runner Pod spec.
+#[derive(Clone, Copy)]
+enum UploadTokenKind {
+    Files,
+    DevEnvBuild,
+    Artifact,
+}
+
+impl UploadTokenKind {
+    fn missing_row_message(self) -> &'static str {
+        match self {
+            Self::Files => "an artifact upload token",
+            Self::DevEnvBuild => "a dev-env build upload token",
+            Self::Artifact => "a report artifact upload token",
+        }
+    }
+}
+
+/// Mint the per-attempt upload capability token for one upload kind.
+async fn mint_upload_token(
+    pool: &PgPool,
+    claim: &JobClaim,
+    kind: UploadTokenKind,
+) -> Result<String, JobError> {
+    let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+    let minted = match kind {
+        UploadTokenKind::Files => {
+            store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl).await
+        }
+        UploadTokenKind::DevEnvBuild => {
+            store::mint_dev_env_build_token(pool, &claim.tenant_id, &claim.id, ttl).await
+        }
+        UploadTokenKind::Artifact => {
+            store::mint_job_artifact_token(pool, &claim.tenant_id, &claim.id, ttl).await
+        }
+    };
+    let row = minted.map_err(app_to_job)?;
+    row.ok_or_else(|| {
+        invalid_spec(format!(
+            "job {} has no row for {}",
+            claim.id,
+            kind.missing_row_message()
+        ))
+    })
 }
 
 /// Look for an existing runner Pod an earlier attempt left that this retry can adopt without
