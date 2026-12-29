@@ -3657,8 +3657,8 @@ fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
 /// `rust-clippy` maps a signal-killed inner `cargo check` to `-1 as u8` (255), so the signal
 /// itself never reaches this process. Both mean the compiler died — likely OOM — and the client
 /// maps the result to infrastructure (exit 3), never a verdict on the code.
-fn is_signal_or_clippy_255_failure(step: &Planned, stop: Stop) -> bool {
-    match stop {
+fn is_signal_or_clippy_255_failure(step: &Planned, outcome: Stop) -> bool {
+    match outcome {
         Stop::Exited { code, signal } => {
             signal.is_some() || (step.name == "cargo clippy" && code == Some(255))
         }
