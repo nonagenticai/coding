@@ -138,7 +138,8 @@ pub const DEFAULT_PULL_SECRET: &str = "registry-pull-secret";
 /// may run at once, 1..=8. Unset leaves the runner's own default (1). The worker forwards it to
 /// the Pod as an env var and the runner reads it in `runner::exec::run_child`; raise it only with
 /// the compile tier's memory in mind — two rustc jobs share one 10 GiB VM, and `agent-api`
-/// codegen alone already peaks at ~6.1 GiB.
+/// codegen alone already peaks at ~6.1 GiB. The runner also caps the count to the Pod's memory
+/// (6 GiB per compile job), so a 10 GiB compile Pod runs one job whatever this is set to.
 pub const CARGO_JOBS_ENV: &str = "CODING_RUNNER_CARGO_JOBS";
 /// The compile-job count when `CODING_RUNNER_CARGO_JOBS` is unset (one job at a time).
 pub const DEFAULT_CARGO_JOBS: u8 = 1;

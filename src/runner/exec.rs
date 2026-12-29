@@ -1546,6 +1546,12 @@ pub async fn run_in_with(
                     spec.input.options.race,
                 );
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
+                if step.program == "cargo-nextest" {
+                    // nextest spawns cargo for its build phase; pass the bounded job count as a
+                    // flag too, so it cannot fall back to the guest's reported 8 CPUs.
+                    argv.push("--build-jobs".to_owned());
+                    argv.push(cargo_jobs());
+                }
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
@@ -1576,9 +1582,11 @@ pub async fn run_in_with(
                         argv.push(format!("--junitxml={}", report_path.display()));
                     } else if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
                         let config_path = work_dir.join(format!("nextest-{unit_tag}.toml"));
-                        let body = format!(
-                            "[profile.default.junit]\npath = {:?}\n",
-                            report_path.display().to_string()
+                        let repo_config = nextest_repo_config(&plan_dir, work_dir);
+                        let body = nextest_config_body(
+                            repo_config.as_deref(),
+                            report_path,
+                            Some(MAX_NEXTEST_TEST_THREADS),
                         );
                         if let Err(error) = std::fs::write(&config_path, body) {
                             println!(
@@ -1603,6 +1611,7 @@ pub async fn run_in_with(
                 } else {
                     Mode::Stream
                 };
+                let oom_before = postgres::cgroup_oom_kills();
                 let outcome = run_child(
                     mode,
                     tools.program(step.program),
@@ -1617,6 +1626,7 @@ pub async fn run_in_with(
                     cancel,
                 )
                 .await;
+                let oom_after = postgres::cgroup_oom_kills();
                 if let Some(config_path) = nextest_config {
                     let _ = std::fs::remove_file(config_path);
                 }
@@ -1634,6 +1644,28 @@ pub async fn run_in_with(
                     Stop::Exited(code) => {
                         let stdout_empty = outcome.stdout.trim().is_empty();
                         let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
+                        // A kernel OOM kill inside the job's cgroup is infrastructure, never a
+                        // verdict about the code. Check it before the cache classification:
+                        // sccache reports a SIGKILLed rustc as "Compile terminated by signal 9",
+                        // and retrying without the wrapper would only be OOM-killed again.
+                        if failed && oom_killed_during(oom_before, oom_after) {
+                            let memory = postgres::cgroup_memory();
+                            let detail = crate::runner::security::first_line(
+                                outcome
+                                    .first_error
+                                    .as_deref()
+                                    .unwrap_or(outcome.tail.as_str()),
+                            );
+                            let message = format!(
+                                "the kernel OOM-killed a process during {label} ({memory}): \
+                                 {detail}"
+                            );
+                            println!("== memory: {message}");
+                            result.status = Status::Failed;
+                            result.summary = format!("the job ran out of memory during {label}");
+                            result.error = Some(message);
+                            return result;
+                        }
                         // A compilation-cache failure (sccache or cargo's cache) is
                         // infrastructure, never a verdict about the code. sccache can be
                         // bypassed: re-run the step once without the wrapper; a failure that
@@ -3481,21 +3513,130 @@ fn sqlalchemy_dsn(url: &str) -> String {
     }
 }
 
-/// The `CARGO_BUILD_JOBS` value for this job, read from `CODING_RUNNER_CARGO_JOBS`.
+/// The memory budgeted for one cargo compile job: the worst measured single-`rustc` peak
+/// (`agent-api` codegen at ~6.1 GiB). Two jobs in a 10 GiB VM oversubscribe it and the kernel
+/// OOM-kills `rustc`.
+const CARGO_JOB_MEMORY_MIB: u64 = 6 * 1024;
+/// Most nextest test processes allowed at once. The compile tier's CPU limit is 4, but the kata
+/// guest reports 8 CPUs whatever the limit, so nextest's `num-cpus` default would run eight test
+/// binaries at once inside a 10 GiB VM.
+const MAX_NEXTEST_TEST_THREADS: u8 = 4;
+
+/// The `CARGO_BUILD_JOBS` value for this job: `CODING_RUNNER_CARGO_JOBS` (1..=8, else 1), capped
+/// to what the cgroup's memory limit can hold at one [`CARGO_JOB_MEMORY_MIB`] per compile job.
 fn cargo_jobs() -> String {
-    cargo_jobs_from(
+    let configured = configured_cargo_jobs(
         std::env::var(crate::sandbox::CARGO_JOBS_ENV)
             .ok()
             .as_deref(),
-    )
+    );
+    capped_cargo_jobs(configured, postgres::memory_limit_mib()).to_string()
+}
+
+/// The configured compile-job count, before the memory cap.
+fn configured_cargo_jobs(raw: Option<&str>) -> u8 {
+    raw.and_then(crate::sandbox::cargo_jobs_from_env)
+        .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
+}
+
+/// Cap compile parallelism so each job keeps [`CARGO_JOB_MEMORY_MIB`] of the VM's memory: a
+/// 10 GiB VM admits one job, 12 GiB two. An unreadable limit leaves the configured count alone.
+fn capped_cargo_jobs(configured: u8, memory_limit_mib: Option<u64>) -> u8 {
+    let Some(limit) = memory_limit_mib else {
+        return configured;
+    };
+    let fit = (limit / CARGO_JOB_MEMORY_MIB).max(1);
+    let capped = u64::from(configured).min(fit);
+    u8::try_from(capped).unwrap_or(configured).max(1)
 }
 
 /// The `CARGO_BUILD_JOBS` value for a raw `CODING_RUNNER_CARGO_JOBS` value: a valid count
 /// (1..=8), else one compile job at a time.
+#[cfg(test)]
 fn cargo_jobs_from(raw: Option<&str>) -> String {
-    raw.and_then(crate::sandbox::cargo_jobs_from_env)
-        .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
-        .to_string()
+    configured_cargo_jobs(raw).to_string()
+}
+
+/// Whether the cgroup's OOM-kill counter advanced between two snapshots. Both must be readable:
+/// a missing counter is a hole in the evidence, never a zero.
+fn oom_killed_during(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if after > before)
+}
+
+/// The repository's own nextest config (`<root>/.config/nextest.toml`), searched from the unit's
+/// plan directory up to the job's work directory.
+///
+/// The runner passes `--config-file` for the `JUnit` report, and that option *replaces* the file
+/// nextest would discover. Without the merge the repository's test groups and overrides would be
+/// silently dropped — conveyor's serial browser and Redis-loss groups among them.
+fn nextest_repo_config(plan_dir: &Path, work_dir: &Path) -> Option<String> {
+    let mut dir = plan_dir.to_path_buf();
+    loop {
+        let candidate = dir.join(".config").join("nextest.toml");
+        if candidate.is_file() {
+            return std::fs::read_to_string(candidate).ok();
+        }
+        if dir == work_dir {
+            return None;
+        }
+        match dir.parent() {
+            Some(parent) if parent.starts_with(work_dir) => dir = parent.to_path_buf(),
+            _ => return None,
+        }
+    }
+}
+
+/// The generated nextest config: the repository's own config when it parses, the `JUnit` report
+/// path, and a `test-threads` cap unless the repository already asked for fewer.
+fn nextest_config_body(
+    repo_config: Option<&str>,
+    junit_path: &Path,
+    max_test_threads: Option<u8>,
+) -> String {
+    let mut root = repo_config
+        .and_then(|text| toml::from_str::<toml::Value>(text).ok())
+        .and_then(|value| value.as_table().cloned())
+        .unwrap_or_default();
+    if let Some(default) = profile_default(&mut root) {
+        if let Some(junit) = child_table(default, "junit") {
+            junit.insert(
+                "path".to_owned(),
+                toml::Value::String(junit_path.display().to_string()),
+            );
+        }
+        if let Some(max) = max_test_threads {
+            let current = default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer);
+            let keep = current.is_some_and(|threads| (1..=i64::from(max)).contains(&threads));
+            if !keep {
+                default.insert(
+                    "test-threads".to_owned(),
+                    toml::Value::Integer(i64::from(max)),
+                );
+            }
+        }
+    }
+    toml::to_string(&toml::Value::Table(root)).unwrap_or_else(|_| {
+        format!(
+            "[profile.default.junit]\npath = {:?}\n",
+            junit_path.display().to_string()
+        )
+    })
+}
+
+/// The `profile.default` table of a nextest config, created when absent.
+fn profile_default(root: &mut toml::Table) -> Option<&mut toml::Table> {
+    let profile = child_table(root, "profile")?;
+    child_table(profile, "default")
+}
+
+/// One table-valued child of `parent`, created as an empty table when absent or not a table.
+fn child_table<'a>(parent: &'a mut toml::Table, key: &str) -> Option<&'a mut toml::Table> {
+    if !matches!(parent.get(key), Some(toml::Value::Table(_))) {
+        parent.insert(key.to_owned(), toml::Value::Table(toml::Table::new()));
+    }
+    parent.get_mut(key).and_then(toml::Value::as_table_mut)
 }
 
 /// Lower-cased markers of an sccache wrapper failure. A retry without `RUSTC_WRAPPER` bypasses
@@ -3633,10 +3774,15 @@ pub(crate) async fn run_child(
         // the worker may raise the count for repos whose crates fit two at a time — never for
         // every repo at once without measuring the memory.
         .env("CARGO_BUILD_JOBS", cargo_jobs())
-        // CI's rust job sets this; without it every dev-profile artifact carries DWARF, which is
-        // what makes a target directory multi-gigabyte. The gate exists to reproduce CI's
-        // verdict, so it builds the way CI builds.
+        // CI's rust job sets these; without them every dev/test-profile artifact carries DWARF,
+        // which is what makes a target directory multi-gigabyte. The gate exists to reproduce
+        // CI's verdict, so it builds the way CI builds. `TEST` is pinned separately because a
+        // tree may pin its own test profile and the test profile does not always inherit dev.
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_PROFILE_TEST_DEBUG", "0")
+        // Incremental artefacts are a large share of a fresh target dir and are never reused in
+        // a one-job Pod; CI disables them for the same reason.
+        .env("CARGO_INCREMENTAL", "0")
         .kill_on_drop(true);
     // A cache that cannot work must never fail a check. The Pod environment carries
     // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
@@ -4281,6 +4427,128 @@ mod tests {
         assert_eq!(cargo_jobs_from(Some("0")), "1");
         assert_eq!(cargo_jobs_from(Some("9")), "1");
         assert_eq!(cargo_jobs_from(Some("two")), "1");
+    }
+
+    #[test]
+    fn cargo_jobs_are_capped_by_the_cgroup_memory_limit() {
+        // 10 GiB (the compile tier) holds one 6 GiB compile job, whatever CODING_RUNNER_CARGO_JOBS
+        // says: two jobs were measured to OOM the kata VM.
+        assert_eq!(capped_cargo_jobs(2, Some(10_240)), 1);
+        assert_eq!(capped_cargo_jobs(8, Some(10_240)), 1);
+        assert_eq!(capped_cargo_jobs(1, Some(10_240)), 1);
+        // 12 GiB admits two; a tiny limit still admits one; an unreadable limit leaves the
+        // configured count unchanged rather than pretending to know the memory.
+        assert_eq!(capped_cargo_jobs(2, Some(12_288)), 2);
+        assert_eq!(capped_cargo_jobs(4, Some(24_576)), 4);
+        assert_eq!(capped_cargo_jobs(2, Some(512)), 1);
+        assert_eq!(capped_cargo_jobs(2, None), 2);
+    }
+
+    #[test]
+    fn a_new_oom_kill_during_a_step_is_detected_from_the_cgroup_counter() {
+        assert!(oom_killed_during(Some(0), Some(1)));
+        assert!(oom_killed_during(Some(2), Some(8)));
+        assert!(
+            !oom_killed_during(Some(1), Some(1)),
+            "an unchanged counter is not a kill"
+        );
+        assert!(
+            !oom_killed_during(None, Some(1)),
+            "a missing before snapshot is not evidence"
+        );
+        assert!(
+            !oom_killed_during(Some(1), None),
+            "a missing after snapshot is not evidence"
+        );
+    }
+
+    #[test]
+    fn nextest_config_keeps_the_repository_test_groups_and_bounds_threads() {
+        let repo = r"
+[test-groups.serial-browser]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(conveyor-media) & test(/browser/)'
+test-group = 'serial-browser'
+
+[profile.default]
+test-threads = 16
+";
+        let path = Path::new("/tmp/nextest.xml");
+        let body = nextest_config_body(Some(repo), path, Some(MAX_NEXTEST_TEST_THREADS));
+        let parsed: toml::Value = toml::from_str(&body).expect("valid TOML");
+        let default = parsed
+            .get("profile")
+            .and_then(|profile| profile.get("default"))
+            .expect("profile.default");
+        assert_eq!(
+            parsed
+                .get("test-groups")
+                .and_then(|groups| groups.get("serial-browser"))
+                .and_then(|group| group.get("max-threads"))
+                .and_then(toml::Value::as_integer),
+            Some(1),
+            "the repository's serial groups survive the generated config: {body}"
+        );
+        assert_eq!(
+            default
+                .get("overrides")
+                .and_then(toml::Value::as_array)
+                .and_then(|entries| entries.first())
+                .and_then(|entry| entry.get("test-group"))
+                .and_then(toml::Value::as_str),
+            Some("serial-browser"),
+            "the repository's overrides survive: {body}"
+        );
+        assert_eq!(
+            default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer),
+            Some(4),
+            "a higher repository test-threads value is capped: {body}"
+        );
+        assert_eq!(
+            default
+                .get("junit")
+                .and_then(|junit| junit.get("path"))
+                .and_then(toml::Value::as_str),
+            Some("/tmp/nextest.xml")
+        );
+
+        // A repository that already asked for fewer threads keeps its value.
+        let quiet =
+            nextest_config_body(Some("[profile.default]\ntest-threads = 1\n"), path, Some(4));
+        let parsed: toml::Value = toml::from_str(&quiet).expect("valid TOML");
+        assert_eq!(
+            parsed
+                .get("profile")
+                .and_then(|profile| profile.get("default"))
+                .and_then(|default| default.get("test-threads"))
+                .and_then(toml::Value::as_integer),
+            Some(1)
+        );
+
+        // No repository config: the base config is still valid and carries the cap and JUnit path.
+        let bare = nextest_config_body(None, path, Some(4));
+        let parsed: toml::Value = toml::from_str(&bare).expect("valid TOML");
+        let default = parsed
+            .get("profile")
+            .and_then(|profile| profile.get("default"))
+            .expect("profile.default");
+        assert_eq!(
+            default
+                .get("test-threads")
+                .and_then(toml::Value::as_integer),
+            Some(4)
+        );
+        assert_eq!(
+            default
+                .get("junit")
+                .and_then(|junit| junit.get("path"))
+                .and_then(toml::Value::as_str),
+            Some("/tmp/nextest.xml")
+        );
     }
 
     #[test]
