@@ -1887,7 +1887,7 @@ impl Sandbox {
 /// limit, not the node, was the ceiling. The limit is raised without touching the request on
 /// purpose — the `coding-runs` `ResourceQuota` caps `requests.cpu` at 8, so raising the *request*
 /// would cut concurrency from 8 jobs to 4, while `limits.cpu` is not capped by the quota at all.
-/// The `LimitRange` ceiling in `coding-runs` is 6 CPU / 16Gi; a value above that is admitted by the
+/// The `LimitRange` ceiling in `coding-runs` is 6 CPU / 20Gi; a value above that is admitted by the
 /// API and then refused at Pod creation, so keep this table inside it.
 ///
 /// ⚠️ CPU and memory are coupled through cargo: a larger CPU *limit* raises the job count cargo
@@ -1900,19 +1900,20 @@ impl Sandbox {
 /// process on `agent-api` peaked at **3.9 GiB RSS**, leaving nothing of a 4 GiB Pod for cargo,
 /// sccache and the OS — the kernel killed it with `SIGKILL` even with two compile jobs.
 ///
-/// ⚠️ 16 GiB for the compile kinds and `lint`, because a large Rust workspace OOM-killed the
+/// ⚠️ 19 GiB for the compile kinds and `lint`, because a large Rust workspace OOM-killed the
 /// compiler at the old tiers: measured 2026-12-29 on the conveyor tree (347k lines in
-/// `crates/actions`), clippy died by signal 9 at the 7168 Mi lint limit and `cargo nextest --no-run`
-/// hit the 10 GiB compile limit (`cgroup_oom_kill=1`, cgroup peak = limit). That headroom only
+/// `crates/actions`), clippy died by signal 9 at the 7168 Mi lint limit, `cargo nextest --no-run`
+/// hit the 10 GiB compile limit (`cgroup_oom_kill=1`, cgroup peak = limit), and the 16 GiB tier
+/// still lost the kata guest during codegen (build job ead84e60, exit 255). That headroom only
 /// exists when the VM *boots* with the memory: measured on worker3 2026-11-19, a Pod above
 /// ~6 GiB never had its memory hot-plugged at all (an 8 GiB Pod ran in a 162 MiB guest), which
 /// is why the compile kinds select the large kata profile — see [`Sandbox::runtime_class_for`].
-/// The large profile boots 15 GiB and the last 1 GiB arrives over the one hot-plug size that was
+/// The large profile boots 18 GiB and the last 1 GiB arrives over the one hot-plug size that was
 /// measured to work.
 ///
 /// The guest reports 8 CPUs whatever the CPU limit, which is why `CARGO_BUILD_JOBS` — not the
-/// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 128Gi`)
-/// admits eight of the 16 GiB Pods.
+/// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 160Gi`)
+/// admits eight of the 20 GiB Pods.
 #[must_use]
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
@@ -1922,7 +1923,7 @@ pub fn resources_for(kind: JobKind) -> Value {
         | JobKind::Analyze
         | JobKind::DevEnvBuild
         | JobKind::Lint
-        | JobKind::Command => ("1", "2Gi", "4", 16_384),
+        | JobKind::Command => ("1", "2Gi", "4", 19_456),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -2438,7 +2439,7 @@ fn capped(body: String) -> String {
 mod tests {
     use super::*;
 
-    /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 16Gi per container. A value above it
+    /// `coding-runs` carries a `LimitRange` of at most 6 CPU / 20Gi per container. A value above it
     /// is accepted by the API and then refused when the Pod is created — a job that can never run,
     /// and the failure surfaces as `sandbox_error` rather than as anything about the code. Pin the
     /// table against that ceiling here so a future bump fails in review and not in production.
@@ -2489,8 +2490,8 @@ mod tests {
                 "{kind:?}: {limit_cpu}m is over the 6 CPU LimitRange ceiling"
             );
             assert!(
-                limit_memory <= 16 * 1024,
-                "{kind:?}: {limit_memory}Mi is over the 16Gi LimitRange ceiling"
+                limit_memory <= 20 * 1024,
+                "{kind:?}: {limit_memory}Mi is over the 20Gi LimitRange ceiling"
             );
         }
     }
@@ -2505,13 +2506,13 @@ mod tests {
             assert_eq!(resources["requests"]["memory"], "2Gi");
             assert_eq!(resources["limits"]["cpu"], "4");
         }
-        // The compile tier and lint share the 16 GiB limit: measured OOM at 7 GiB (lint) and at
-        // 10 GiB (test) on the conveyor tree, 2026-12-29.
+        // The compile tier and lint share the 19 GiB limit: measured OOM at 7 GiB (lint), 10 GiB
+        // (test) and guest death at 16 GiB (build) on the conveyor tree, 2026-12-29.
         assert_eq!(
             resources_for(JobKind::Analyze)["limits"]["memory"],
-            "16384Mi"
+            "19456Mi"
         );
-        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "16384Mi");
+        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "19456Mi");
         // The single-tool kinds stay where they were.
         assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
     }
