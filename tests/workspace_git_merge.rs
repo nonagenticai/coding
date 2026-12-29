@@ -2063,8 +2063,13 @@ async fn commit_tree_sha_uses_the_stored_git_blob_sha1() {
 
     let commit_id = commit_branch(&state, &workspace_id, "main", "proof", 1).await;
 
-    type Row = (String, Option<String>, Option<String>, i64, Value);
-    let (message, author, committer, created_at_epoch, parents): Row = sqlx::query_as(
+    let (message, author, committer, created_at_epoch, parents): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Value,
+    ) = sqlx::query_as(
         "SELECT message, author, committer, \
                 floor(extract(epoch from created_at))::bigint, parents \
          FROM workspace_git_commits \
