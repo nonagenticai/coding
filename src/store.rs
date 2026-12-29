@@ -729,6 +729,26 @@ pub async fn requeue_job(
     Ok(delay.is_some())
 }
 
+/// Whether this job was already put back in the queue for an error with this `code`.
+///
+/// # Errors
+///
+/// `AppError::Database` when the read fails.
+pub async fn was_retried_for(pool: &PgPool, id: &str, code: &str) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar(
+        r"
+        SELECT EXISTS (
+            SELECT 1 FROM job_events
+            WHERE job_id = $1::uuid AND kind = 'retrying' AND payload ->> 'code' = $2
+        )
+        ",
+    )
+    .bind(id)
+    .bind(code)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Has this claim been asked to cancel? Losing the lease reads as `false`: the completion call
 /// is rejected anyway, so the answer cannot decide an outcome by itself.
 ///

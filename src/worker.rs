@@ -23,6 +23,7 @@ use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::routes::sessions::engine::kube::SessionKube;
+use crate::runner::result::SOURCE_UNAVAILABLE;
 use crate::sandbox::{
     LOG_BYTE_CAP, PodFailure, PodState, Sandbox, SandboxError, log_was_truncated,
 };
@@ -1536,9 +1537,20 @@ async fn execute_sandbox_with_context(
         .map_err(|error| sandbox_job_error(&error))?;
     let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
 
-    let outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
+    let mut outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
 
-    if let Err(error) = sandbox.delete_in(&pod_namespace, &pod).await {
+    if let Err(error) = &mut outcome
+        && may_requeue(error, claim.kind)
+    {
+        // The next attempt uses the same Pod name: it must not find this Pod, whose result is
+        // already known.
+        if !sandbox.delete_until_gone(&pod_namespace, &pod).await {
+            error.retryable = false;
+            error
+                .message
+                .push_str("; not retried, because the runner pod could not be removed");
+        }
+    } else if let Err(error) = sandbox.delete_in(&pod_namespace, &pod).await {
         tracing::warn!(
             job_id = %claim.id,
             pod = %pod,
@@ -1725,6 +1737,16 @@ async fn poll_pod(
                     "sandbox: runner pod succeeded"
                 );
                 return match result_from_log(&log, exit_code) {
+                    // The runner never saw the code, so this is no verdict about it.
+                    Ok(result) if result["error_code"] == SOURCE_UNAVAILABLE => Err(JobError {
+                        code: SOURCE_UNAVAILABLE.to_owned(),
+                        message: result["error"]
+                            .as_str()
+                            .unwrap_or("the runner could not fetch its source")
+                            .to_owned(),
+                        details: Some(json!({ "log_tail": tail_excerpt(&log, LOG_BYTE_CAP) })),
+                        retryable: true,
+                    }),
                     Ok(result) => Ok(attach_log_evidence(
                         sandbox, pool, claim, namespace, pod, &log, result,
                     )
@@ -2603,14 +2625,12 @@ async fn execute_claim(
             // budget instead of ending the job: a dead kata shim or a vanished Pod says nothing
             // about the code. A timeout keeps its terminal `timed_out` status, and a dev-env
             // build keeps its own retry policy (the build row's cap and cooldown), so neither is
-            // requeued here.
-            let requeued =
-                if error.retryable && error.code != "timeout" && claim.kind != JobKind::DevEnvBuild
-                {
-                    store::requeue_job(pool, &owner, &claim.id, &error).await?
-                } else {
-                    false
-                };
+            // requeued here. A source that could not be fetched is retried once: the worker publishes
+            // it again for a new Pod, and if that fails too, another try will not help.
+            let requeued = may_requeue(&error, claim.kind)
+                && !(error.code == SOURCE_UNAVAILABLE
+                    && store::was_retried_for(pool, &claim.id, SOURCE_UNAVAILABLE).await?)
+                && store::requeue_job(pool, &owner, &claim.id, &error).await?;
             if requeued {
                 tracing::warn!(
                     job_id = %claim.id,
@@ -2624,6 +2644,11 @@ async fn execute_claim(
         }
     }
     Ok(())
+}
+
+/// Whether a failed attempt of this kind goes back to the queue while attempts are left.
+fn may_requeue(error: &JobError, kind: JobKind) -> bool {
+    error.retryable && error.code != "timeout" && kind != JobKind::DevEnvBuild
 }
 
 /// Aborts a spawned task when dropped. The heartbeat must never outlive the claim it renews.

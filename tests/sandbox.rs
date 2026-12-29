@@ -205,23 +205,24 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(container["volumeMounts"][0]["mountPath"], "/tmp");
     assert_eq!(spec["volumes"][0]["emptyDir"]["sizeLimit"], "8Gi");
 
-    // Per-kind resources: build/test/check are the largest tier, lint/analyze the 7 GiB tier
-    // (both compile for clippy), and scan is the single-tool default.
+    // Per-kind resources: build/test/check/analyze and lint/command share the 16 GiB tier
+    // (all compile for clippy), and scan is the single-tool default.
     //
     // The CPU *limit* is what cargo actually sees: `available_parallelism()` reports the cgroup
     // quota, so 2 ran at most ~2 rustc jobs on any node. It is raised without raising the
     // request, because `requests.cpu` is quota-capped at 8 in `coding-runs` (8 concurrent jobs)
     // while `limits.cpu` is not capped at all. The LimitRange ceiling there is 6 CPU.
     //
-    // Memory is 10Gi for the compile kinds because `agent-api` codegen peaks at ~6.1 GiB and a
-    // 6 GiB guest leaves only ~5.2 GiB allocatable. That tier only exists because the Pod runs
-    // under the large kata profile, whose VM *boots* at 9 GiB: measured on worker3 2026-11-19, a
-    // Pod above ~6 GiB never had its memory hot-plugged at all (an 8 GiB Pod ran in a 162 MiB
-    // guest). The namespace quota's `limits.memory` (64Gi) is then the concurrency ceiling.
+    // Memory is 16Gi for the compile kinds and lint because a large Rust workspace OOM-killed the
+    // compiler at the old 10 GiB / 7168 Mi tiers (conveyor tree, 2026-12-29). That tier only
+    // exists because the Pod runs under the large kata profile, whose VM *boots* at 15 GiB:
+    // measured on worker3 2026-11-19, a Pod above ~6 GiB never had its memory hot-plugged at all
+    // (an 8 GiB Pod ran in a 162 MiB guest). The namespace quota's `limits.memory` (128Gi) is then
+    // the concurrency ceiling.
     assert_eq!(container["resources"]["requests"]["cpu"], "1");
     assert_eq!(container["resources"]["requests"]["memory"], "2Gi");
     assert_eq!(container["resources"]["limits"]["cpu"], "4");
-    assert_eq!(container["resources"]["limits"]["memory"], "10240Mi");
+    assert_eq!(container["resources"]["limits"]["memory"], "16384Mi");
 
     // `lint` shares the large profile: the gate lints generated code, and `agent`'s lint plan
     // peaks at ~6.1 GiB — the small VM's ~6 GiB boot size kills that Pod whatever its limit says.
@@ -232,10 +233,10 @@ fn manifest_is_restricted_and_carries_the_spec() {
     let lint = &lint["spec"]["containers"][0]["resources"];
     assert_eq!(lint["requests"]["memory"], "2Gi");
     assert_eq!(lint["limits"]["cpu"], "4");
-    assert_eq!(lint["limits"]["memory"], "7168Mi");
+    assert_eq!(lint["limits"]["memory"], "16384Mi");
 
     // `analyze` compiles for clippy and runs exhaustive duplication discovery; it needs the
-    // compile tier's 10 GiB so a large tree is not OOM-killed during exhaustive verification.
+    // compile tier's 16 GiB so a large tree is not OOM-killed during exhaustive verification.
     let analyze = sandbox
         .pod_manifest("job-analyze", "tenant-a", JobKind::Analyze, &json!({}))
         .expect("analyze manifest");
@@ -243,10 +244,10 @@ fn manifest_is_restricted_and_carries_the_spec() {
     let analyze = &analyze["spec"]["containers"][0]["resources"];
     assert_eq!(analyze["requests"]["memory"], "2Gi");
     assert_eq!(analyze["limits"]["cpu"], "4");
-    assert_eq!(analyze["limits"]["memory"], "10240Mi");
+    assert_eq!(analyze["limits"]["memory"], "16384Mi");
 
     // Only the single-tool kinds take the small profile, so an isolated 5 ms tool run does not
-    // pay for a 9 GiB boot.
+    // pay for a 15 GiB boot.
     let scan = sandbox
         .pod_manifest("job-scan", "tenant-a", JobKind::Scan, &json!({}))
         .expect("scan manifest");
@@ -556,6 +557,29 @@ async fn conflict_reattaches_only_to_our_own_pod() {
 }
 
 #[tokio::test]
+async fn a_pod_that_is_being_deleted_is_replaced_and_not_reattached() {
+    let stub = stub(StubInner {
+        pod: Some(json!({
+            "metadata": {
+                "name": "coding-run-job-1",
+                "labels": { "coding.io/job": "job-1" },
+                "deletionTimestamp": "2026-12-29T00:00:00Z",
+            }
+        })),
+        terminating: Some(1),
+        pod_on_create: Some(json!({ "status": { "phase": "Pending" } })),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let name = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Test, &json!({}))
+        .await
+        .expect("a new pod once the old one is gone");
+    assert_eq!(name, "coding-run-job-1");
+    assert_eq!(stub.inner.lock().expect("stub lock").created.len(), 1);
+}
+
+#[tokio::test]
 async fn a_success_naming_another_pod_is_refused() {
     let stub = stub(StubInner {
         create_status: StatusCode::OK.as_u16(),
@@ -772,6 +796,7 @@ async fn a_log_read_failure_after_success_is_infrastructure_not_a_runner_failure
     let stub = stub(StubInner {
         pod: Some(json!({ "status": { "phase": "Succeeded" } })),
         log_status: 500,
+        gone_after_reads: Some(0),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;
@@ -906,6 +931,7 @@ async fn infrastructure_pod_failures_are_retryable_and_persist_the_pod_status() 
         let stub = stub(StubInner {
             pod: Some(pod),
             log: log.to_owned(),
+            gone_after_reads: Some(0),
             ..Default::default()
         });
         let sandbox = sandbox_for(&stub).await;
@@ -933,6 +959,7 @@ async fn a_dead_agent_status_without_an_exit_code_is_retryable_infrastructure() 
                 "message": "failed to ping agent: DeadlineExceeded: Dead agent"
             }
         })),
+        gone_after_reads: Some(0),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;
