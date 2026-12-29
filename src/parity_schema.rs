@@ -740,6 +740,7 @@ async fn run_migration(
             dir,
             target_dir: &target_dir,
             env: &env_refs,
+            no_cache: false,
         },
         deadline,
         cancel,

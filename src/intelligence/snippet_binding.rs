@@ -926,19 +926,32 @@ static INSTALL_REQUIRES_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)install_requires\s*=\s*\[(.*?)\]").expect("install_requires regex")
 });
 
+/// Whether a lowercase file name declares Python dependencies.
+fn declares_python_packages(name: &str) -> bool {
+    matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py")
+        || (name.starts_with("requirements")
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
+}
+
+/// Whether binding Python imports may read the file at `path`: a module source or a
+/// dependency declaration. Everything else it only looks up by path.
+#[must_use]
+pub fn may_read_for_python_imports(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    std::path::Path::new(&name)
+        .extension()
+        .is_some_and(|extension| extension == "py")
+        || declares_python_packages(&name)
+}
+
 fn declared_packages(tree: &Tree) -> (BTreeSet<String>, bool) {
     let mut declared = BTreeSet::new();
     let mut ok = true;
     for (path, file) in tree {
         let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-        if name == "pyproject.toml"
-            || name == "setup.cfg"
-            || name == "setup.py"
-            || (name.starts_with("requirements")
-                && std::path::Path::new(&name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
-        {
+        if declares_python_packages(&name) {
             let Ok(text) = std::str::from_utf8(&file.data) else {
                 ok = false;
                 continue;

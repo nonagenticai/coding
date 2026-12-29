@@ -1329,6 +1329,8 @@ struct StaleScanner<'a> {
     unverified: bool,
     validated: BTreeMap<String, SymbolCheck>,
     findings: Vec<DocumentationFinding>,
+    /// Built lazily on the first symbol validation and reused for every later one.
+    symbol_index: Option<claim_references::SymbolIndex>,
 }
 
 impl<'a> StaleScanner<'a> {
@@ -1347,6 +1349,7 @@ impl<'a> StaleScanner<'a> {
             unverified: false,
             validated: BTreeMap::new(),
             findings: Vec::new(),
+            symbol_index: None,
         }
     }
 
@@ -1499,7 +1502,11 @@ impl<'a> StaleScanner<'a> {
                 return;
             }
             self.validation_budget -= 1;
-            let check = symbol_validation(self.tree, name);
+            let tree = self.tree;
+            let index = self
+                .symbol_index
+                .get_or_insert_with(|| claim_references::SymbolIndex::build(tree));
+            let check = symbol_validation(index, name);
             self.validated.insert(name.to_owned(), check);
             check
         };
@@ -1530,9 +1537,9 @@ impl<'a> StaleScanner<'a> {
     }
 }
 
-fn symbol_validation(tree: &Tree, name: &str) -> SymbolCheck {
+fn symbol_validation(index: &claim_references::SymbolIndex, name: &str) -> SymbolCheck {
     let mut computed = true;
-    match claim_references::validate_function_reference(tree, name, None) {
+    match claim_references::validate_function_reference_with_index(index, name, None) {
         Ok(report) => match report.valid {
             Some(true) => return SymbolCheck::Found,
             Some(false) => {}
@@ -1540,7 +1547,7 @@ fn symbol_validation(tree: &Tree, name: &str) -> SymbolCheck {
         },
         Err(_) => return SymbolCheck::Unverified,
     }
-    match claim_references::validate_class_reference(tree, name, None) {
+    match claim_references::validate_class_reference_with_index(index, name, None) {
         Ok(report) => match report.valid {
             Some(true) => SymbolCheck::Found,
             Some(false) => {

@@ -5,6 +5,7 @@
 //! schema in the shared database, and a stub Kubernetes API stands in for the cluster.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
+use coding::blob_cache::BlobCache;
 use coding::domain::JobKind;
 use coding::error::AppError;
 use coding::source_archive::{self, PackFile};
@@ -25,6 +27,7 @@ use coding::store;
 use coding::worker::{self, WorkerSettings};
 use coding::workspace::{EditOp, Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
+use coding::workspace_transfer::Transfer;
 use coding::{AppState, db};
 
 mod support;
@@ -458,6 +461,106 @@ async fn a_workspace_source_larger_than_one_batch_streams_byte_identically() {
         "a multi-batch streamed archive must match the in-memory pack byte-for-byte"
     );
 
+    db.finish().await;
+}
+
+/// The archive the worker stored for the `index`th Pod the stub saw.
+async fn archive_of_pod(db: &TestDb, stub: &support::Stub, index: usize) -> Vec<u8> {
+    let manifest = {
+        let inner = stub.inner.lock().expect("stub lock");
+        inner.created[index].clone()
+    };
+    let raw = manifest["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("env array")
+        .iter()
+        .find(|entry| entry["name"] == "CODING_JOB_SPEC")
+        .and_then(|entry| entry["value"].as_str())
+        .expect("CODING_JOB_SPEC")
+        .to_owned();
+    let spec: Value = serde_json::from_str(&raw).expect("spec JSON");
+    let source = &spec["input"]["source"];
+    store::source_blob(
+        &db.pool,
+        source["id"].as_str().expect("source id"),
+        source["token"].as_str().expect("token"),
+    )
+    .await
+    .expect("read stored snapshot")
+    .expect("snapshot exists")
+}
+
+#[tokio::test]
+async fn a_job_served_from_the_blob_cache_packs_the_edited_tree() {
+    let db = TestDb::new().await;
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let files = tree(&[("Cargo.toml", "[package]\n"), ("src/lib.rs", "fn a() {}\n")]);
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &files)
+        .await
+        .expect("create workspace");
+    let cache_dir = std::env::temp_dir().join(format!("coding-{}", db.schema));
+    let cache = Arc::new(BlobCache::open(&cache_dir, 1 << 20).expect("open cache"));
+
+    let stub = succeeded_stub();
+    let executor = worker::sandbox_executor_with(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+        Transfer::new(Some(Arc::clone(&cache)), None),
+    );
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    for (round, kind) in [JobKind::Check, JobKind::Check, JobKind::Evaluate]
+        .into_iter()
+        .enumerate()
+    {
+        let input = json!({"source": {"kind": "workspace", "id": workspace.id}});
+        let id = enqueue(&db.pool, kind, input).await;
+        let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+        assert_eq!(status, "succeeded", "{result:?}");
+        // The first job fills the cache; each edit adds exactly its own blob.
+        assert_eq!(cache.len(), 2 + round);
+
+        let (_, current) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+            .await
+            .expect("load snapshot");
+        let expected: Vec<PackFile> = current
+            .iter()
+            .map(|(path, file)| PackFile {
+                path: path.clone(),
+                data: file.data.clone(),
+                executable: file.executable,
+                symlink: file.symlink,
+            })
+            .collect();
+        assert_eq!(
+            archive_of_pod(&db, &stub, round).await,
+            source_archive::pack(&expected).expect("pack")
+        );
+        workspace_store::apply(
+            &db.pool,
+            TENANT,
+            &workspace.id,
+            None,
+            &[EditOp::Write {
+                path: "src/lib.rs".to_owned(),
+                text: Some(format!("fn edit_{round}() {{}}\n")),
+                base64: None,
+                encoding: None,
+                executable: None,
+            }],
+        )
+        .await
+        .expect("apply");
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    let _ = std::fs::remove_dir_all(cache_dir);
     db.finish().await;
 }
 

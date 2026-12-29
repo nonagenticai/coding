@@ -23,20 +23,20 @@ use crate::store;
 use crate::symbols::{self, Outline};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{
-    self, DiffSummary, EditOp, OpOutcome, PathFilter, SearchHit, SearchQuery, Tree, TreeFile,
-    WorkspaceError, is_binary, validate_path,
+    self, DiffSummary, EditOp, OpOutcome, PathFilter, SearchQuery, Tree, TreeFile, WorkspaceError,
+    is_binary, validate_path,
 };
 use crate::workspace_git;
+use crate::workspace_search::{self, SearchBudget, SearchResponse};
 use crate::workspace_store::{self, FileMeta, WorkspaceMeta, WorkspaceRevision};
+use crate::workspace_view;
 
 /// Default number of tree entries returned.
 const DEFAULT_TREE_LIMIT: u32 = 1_000;
 /// Largest tree page a request may ask for.
 const MAX_TREE_LIMIT: u32 = 20_000;
-/// Files scanned per blob-fetch batch in search and diff.
+/// Files per blob-fetch batch in diff and symbols.
 const BATCH_FILES: usize = 64;
-/// The most source bytes one search scans before reporting `truncated`.
-const MAX_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
 
 fn ws_error(error: &WorkspaceError) -> AppError {
     AppError::coded(error.status(), error.code(), error.to_string())
@@ -90,9 +90,25 @@ fn request_hash(action: &str, value: &serde_json::Value) -> String {
     workspace::sha256_hex(format!("{action}\n{value}").as_bytes())
 }
 
+/// Aborts the claim's heartbeat when the task that owns it ends — including on unwind — so a
+/// finished, failed or panicking run never leaves the heartbeat touching the claim forever.
+struct BeatGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for BeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run a mutating handler under its `Idempotency-Key`, when one is supplied: the first call runs
 /// it and stores the response; a replay with the same key and request returns the stored
 /// response and does not run again; the same key with a different request is 409.
+///
+/// The work and the claim settlement run in a detached task. Dropping the handler future (the
+/// client disconnected) therefore neither cancels a transaction mid-commit nor releases a claim
+/// whose work was committed: the task finishes the work, stores the answer under the key (or
+/// releases the claim when the work failed), and the retry replays the stored answer instead of
+/// running the work a second time.
 async fn idempotent(
     state: &AppState,
     tenant: &TenantId,
@@ -100,7 +116,7 @@ async fn idempotent(
     action: &str,
     request: &serde_json::Value,
     ok_status: StatusCode,
-    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>>,
+    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>> + Send + 'static,
 ) -> Result<Response, AppError> {
     let Some(key) = idempotency_key(headers)? else {
         let body = run.await?;
@@ -130,7 +146,7 @@ async fn idempotent(
         workspace_store::IdempotencyState::Fresh => {
             // Keep the claim fresh while a long mutation is still running, so a live request is
             // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
-            let pool = state.pool.clone();
+            let beat_pool = state.pool.clone();
             let beat_tenant = tenant.as_str().to_owned();
             let beat_key = key.clone();
             let beat_hash = hash.clone();
@@ -140,7 +156,7 @@ async fn idempotent(
                 loop {
                     ticker.tick().await;
                     let _ = workspace_store::idempotency_touch(
-                        &pool,
+                        &beat_pool,
                         &beat_tenant,
                         &beat_key,
                         &beat_hash,
@@ -148,31 +164,42 @@ async fn idempotent(
                     .await;
                 }
             });
-            let result = run.await;
-            beat.abort();
-            match result {
-                Ok(body) => {
-                    workspace_store::idempotency_finish(
-                        &state.pool,
-                        tenant.as_str(),
-                        &key,
-                        &hash,
-                        i32::from(ok_status.as_u16()),
+            let pool = state.pool.clone();
+            let task_tenant = tenant.as_str().to_owned();
+            let task_key = key.clone();
+            let task_hash = hash.clone();
+            let status = i32::from(ok_status.as_u16());
+            let worker = tokio::spawn(async move {
+                let _beat = BeatGuard(beat);
+                match run.await {
+                    Ok(body) => workspace_store::idempotency_finish(
+                        &pool,
+                        &task_tenant,
+                        &task_key,
+                        &task_hash,
+                        status,
                         &body,
                     )
-                    .await?;
-                    Ok((ok_status, Json(body)).into_response())
+                    .await
+                    .map(|()| body),
+                    Err(error) => {
+                        let _ = workspace_store::idempotency_release(
+                            &pool,
+                            &task_tenant,
+                            &task_key,
+                            &task_hash,
+                        )
+                        .await;
+                        Err(error)
+                    }
                 }
-                Err(error) => {
-                    let _ = workspace_store::idempotency_release(
-                        &state.pool,
-                        tenant.as_str(),
-                        &key,
-                        &hash,
-                    )
-                    .await;
-                    Err(error)
-                }
+            });
+            match worker.await {
+                Ok(Ok(body)) => Ok((ok_status, Json(body)).into_response()),
+                Ok(Err(error)) => Err(error),
+                Err(join_error) => Err(AppError::Unavailable(format!(
+                    "the keyed request task failed: {join_error}"
+                ))),
             }
         }
     }
@@ -278,6 +305,8 @@ pub async fn create_workspace(
     let result = async {
         let req = parse_body(payload)?;
         let request_value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -285,8 +314,8 @@ pub async fn create_workspace(
             "workspace.create",
             &request_value,
             StatusCode::CREATED,
-            async {
-                let meta = create_workspace_inner(&state, &tenant, req).await?;
+            async move {
+                let meta = create_workspace_inner(&run_state, &run_tenant, req).await?;
                 serde_json::to_value(meta).map_err(|_| {
                     AppError::Unavailable("workspace metadata could not be serialised".to_owned())
                 })
@@ -759,7 +788,10 @@ pub async fn workspace_tree(
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let filter = PathFilter::new(req.prefix.as_deref(), &req.include, &req.exclude)
         .map_err(|error| ws_error(&error))?;
-    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let mut metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    // `after` compares bytes, so page in byte order: the database orders by its own collation,
+    // and paging one order with the other's cursor drops entries.
+    metas.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut last_path: Option<String> = None;
@@ -916,29 +948,23 @@ pub async fn workspace_read(
     }
     validate_requested_revision(req.revision)?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
-    let all_meta = match req.revision {
-        Some(revision) => {
-            workspace_store::list_revision_files(&state.pool, tenant.as_str(), &req.id, revision)
-                .await?
-        }
-        None => workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?,
-    };
+    let all_meta =
+        workspace_view::files_at(&state.pool, tenant.as_str(), &req.id, req.revision, &wanted)
+            .await?;
     let by_path: BTreeMap<&str, &FileMeta> = all_meta
         .iter()
         .map(|meta| (meta.path.as_str(), meta))
         .collect();
-    let mut shas: BTreeSet<String> = BTreeSet::new();
     for path in &wanted {
-        let meta = by_path.get(path.as_str()).ok_or_else(|| {
-            AppError::coded(
+        if !by_path.contains_key(path.as_str()) {
+            return Err(AppError::coded(
                 StatusCode::NOT_FOUND,
                 "file_not_found",
                 format!("{path} is not in workspace {}", req.id),
-            )
-        })?;
-        shas.insert(meta.sha256.clone());
+            ));
+        }
     }
-    let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+    let blobs = workspace_view::load_contents(&state.pool, tenant.as_str(), &all_meta).await?;
     // No pre-allocation from the request's count: the batch cap already bounds `wanted`, and a
     // capacity argument read straight from a request field is an allocation-size finding.
     let mut files = Vec::new();
@@ -1107,25 +1133,22 @@ pub async fn workspace_blob(
     }
     validate_requested_revision(req.revision)?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
-    let metas = match req.revision {
-        Some(revision) => {
-            workspace_store::list_revision_files(&state.pool, tenant.as_str(), &req.id, revision)
-                .await?
-        }
-        None => workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?,
-    };
-    let meta = metas
-        .into_iter()
-        .find(|meta| meta.path == path)
-        .ok_or_else(|| {
-            AppError::coded(
-                StatusCode::NOT_FOUND,
-                "file_not_found",
-                format!("{path} is not in workspace {}", req.id),
-            )
-        })?;
-    let shas: BTreeSet<String> = std::iter::once(meta.sha256.clone()).collect();
-    let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+    let metas = workspace_view::files_at(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        req.revision,
+        std::slice::from_ref(&req.path),
+    )
+    .await?;
+    let meta = metas.into_iter().next().ok_or_else(|| {
+        AppError::coded(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            format!("{path} is not in workspace {}", req.id),
+        )
+    })?;
+    let blobs = workspace_view::load_contents(&state.pool, tenant.as_str(), [&meta]).await?;
     let data = blobs
         .get(&meta.sha256)
         .ok_or_else(|| workspace_store::blob_missing(&req.id, Some(&meta.sha256), path))?;
@@ -1233,6 +1256,10 @@ pub struct SearchRequest {
     pub context_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<usize>,
+    /// `next_cursor` of an incomplete response: continue that search, with the same query, on
+    /// the revision it started on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl SearchRequest {
@@ -1250,21 +1277,16 @@ impl SearchRequest {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct SearchResponse {
-    pub hits: Vec<SearchHit>,
-    pub files_searched: u64,
-    pub bytes_searched: u64,
-    /// True when the hit cap, the byte cap or the result cap stopped the scan early.
-    pub truncated: bool,
-}
-
-/// Search a workspace's text files for a literal or regular expression.
+/// Search all of a workspace's text files for a literal or regular expression.
+///
+/// A response covers every file unless `complete` is false. Then `incomplete_reason` says which
+/// limit stopped it, `files_remaining` how many files were not finished, and `next_cursor`
+/// continues from exactly there; a narrower `path_prefix` or `include` also helps.
 ///
 /// # Errors
 ///
-/// `workspace_not_found`, `workspace_invalid` for an invalid pattern or glob, or a database
-/// failure.
+/// `workspace_not_found`, `workspace_invalid` for an invalid pattern, glob or cursor,
+/// `revision_not_found` when the cursor's revision is gone, or a database failure.
 #[utoipa::path(
     post,
     path = "/api/workspaces/search",
@@ -1273,6 +1295,7 @@ pub struct SearchResponse {
     request_body = SearchRequest,
     responses(
         (status = 200, description = "Search hits", body = SearchResponse),
+        (status = 400, description = "Invalid pattern, glob or cursor"),
         (status = 404, description = "Workspace not found"),
     )
 )]
@@ -1282,54 +1305,16 @@ pub async fn workspace_search(
     payload: Result<Json<SearchRequest>, JsonRejection>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let req = parse_body(payload)?;
-    let compiled =
-        workspace::CompiledSearch::compile(&req.query()).map_err(|error| ws_error(&error))?;
-    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
-    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
-    let candidates: Vec<FileMeta> = metas
-        .into_iter()
-        .filter(|meta| !meta.binary && !meta.is_symlink() && compiled.matches_path(&meta.path))
-        .collect();
-    let mut hits: Vec<SearchHit> = Vec::new();
-    let mut files_searched: u64 = 0;
-    let mut bytes_searched: u64 = 0;
-    let mut truncated = false;
-
-    'outer: for chunk in candidates.chunks(BATCH_FILES) {
-        let shas: BTreeSet<String> = chunk.iter().map(|meta| meta.sha256.clone()).collect();
-        let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
-        for meta in chunk {
-            if hits.len() >= compiled.max_results() {
-                truncated = true;
-                break 'outer;
-            }
-            if bytes_searched >= MAX_SEARCH_BYTES {
-                truncated = true;
-                break 'outer;
-            }
-            let data = blobs.get(&meta.sha256).ok_or_else(|| {
-                workspace_store::blob_missing(&req.id, Some(&meta.sha256), &meta.path)
-            })?;
-            let Ok(text) = std::str::from_utf8(data) else {
-                continue;
-            };
-            files_searched += 1;
-            bytes_searched =
-                bytes_searched.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-            let remaining = compiled.max_results() - hits.len();
-            let found = compiled.search_text(&meta.path, text, remaining);
-            hits.extend(found);
-        }
-    }
-    if hits.len() >= compiled.max_results() {
-        truncated = true;
-    }
-    Ok(Json(SearchResponse {
-        hits,
-        files_searched,
-        bytes_searched,
-        truncated,
-    }))
+    let page = workspace_search::search(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        &req.query(),
+        req.cursor.as_deref(),
+        SearchBudget::default(),
+    )
+    .await?;
+    Ok(Json(page))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1380,6 +1365,8 @@ pub async fn workspace_apply(
 ) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
     let value = request_value(&req)?;
+    let run_state = state.clone();
+    let run_tenant = tenant.clone();
     idempotent(
         &state,
         &tenant,
@@ -1387,10 +1374,10 @@ pub async fn workspace_apply(
         "workspace.apply",
         &value,
         StatusCode::OK,
-        async {
+        async move {
             let (revision, results) = workspace_store::apply(
-                &state.pool,
-                tenant.as_str(),
+                &run_state.pool,
+                run_tenant.as_str(),
                 &req.id,
                 req.expected_revision,
                 &req.ops,
@@ -1501,6 +1488,8 @@ pub async fn workspace_import(
 ) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
     let value = request_value(&req)?;
+    let run_state = state.clone();
+    let run_tenant = tenant.clone();
     idempotent(
         &state,
         &tenant,
@@ -1508,7 +1497,7 @@ pub async fn workspace_import(
         "workspace.import",
         &value,
         StatusCode::OK,
-        async {
+        async move {
             let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
@@ -1522,14 +1511,14 @@ pub async fn workspace_import(
             let base_root = prefix.clone().unwrap_or_default();
             let (stream, forward, git_base) = match &req.from {
                 ImportSource::Upload { id } => {
-                    let (tree, skipped) = upload_tree(&state, &tenant, id).await?;
+                    let (tree, skipped) = upload_tree(&run_state, &run_tenant, id).await?;
                     let (rx, handle) = upload_stream(tree, skipped, &filter, prefix.as_deref())?;
                     (rx, handle, None::<(String, String, String)>)
                 }
                 ImportSource::Git { repo, git_ref } => {
                     let tarball = stream_git_tarball_for_tenant(
-                        &state,
-                        &tenant,
+                        &run_state,
+                        &run_tenant,
                         "workspace_import",
                         repo,
                         git_ref,
@@ -1565,8 +1554,8 @@ pub async fn workspace_import(
                 read_only: req.read_only,
             };
             let result = workspace_store::import_from_stream(
-                &state.pool,
-                tenant.as_str(),
+                &run_state.pool,
+                run_tenant.as_str(),
                 &req.id,
                 req.expected_revision,
                 req.replace,
@@ -1697,6 +1686,8 @@ pub async fn workspace_delete(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1704,15 +1695,15 @@ pub async fn workspace_delete(
             "workspace.delete",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 crate::dev_container::runtime::teardown_for_workspace(
-                    &state,
-                    tenant.as_str(),
+                    &run_state,
+                    run_tenant.as_str(),
                     &req.id,
                     "workspace_deleted",
                 )
                 .await;
-                if workspace_store::delete(&state.pool, tenant.as_str(), &req.id).await? {
+                if workspace_store::delete(&run_state.pool, run_tenant.as_str(), &req.id).await? {
                     serde_json::to_value(DeleteWorkspaceResponse {
                         id: req.id,
                         deleted: true,
@@ -1790,6 +1781,8 @@ pub async fn workspace_restore(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1797,15 +1790,15 @@ pub async fn workspace_restore(
             "workspace.restore",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 let paths = if req.paths.is_empty() {
                     None
                 } else {
                     Some(req.paths.as_slice())
                 };
                 let outcome = workspace_store::restore(
-                    &state.pool,
-                    tenant.as_str(),
+                    &run_state.pool,
+                    run_tenant.as_str(),
                     &req.id,
                     req.expected_revision,
                     req.revision,
@@ -1816,8 +1809,8 @@ pub async fn workspace_restore(
                 // container holds a checkout of the discarded tree, so tear it down and verify
                 // the Pod is gone.
                 crate::dev_container::runtime::teardown_for_workspace(
-                    &state,
-                    tenant.as_str(),
+                    &run_state,
+                    run_tenant.as_str(),
                     &req.id,
                     "workspace_restored",
                 )
@@ -1973,6 +1966,8 @@ pub async fn workspace_checkpoint(
     let result = async {
         let req = parse_body(payload)?;
         let value = request_value(&req)?;
+        let run_state = state.clone();
+        let run_tenant = tenant.clone();
         idempotent(
             &state,
             &tenant,
@@ -1980,7 +1975,7 @@ pub async fn workspace_checkpoint(
             "workspace.checkpoint",
             &value,
             StatusCode::OK,
-            async {
+            async move {
                 let label = req.label.as_deref().ok_or_else(|| {
                     AppError::coded(
                         StatusCode::BAD_REQUEST,
@@ -1989,8 +1984,8 @@ pub async fn workspace_checkpoint(
                     )
                 })?;
                 let entry = workspace_store::checkpoint(
-                    &state.pool,
-                    tenant.as_str(),
+                    &run_state.pool,
+                    run_tenant.as_str(),
                     &req.id,
                     req.revision,
                     label,
@@ -2233,13 +2228,11 @@ pub async fn workspace_symbols(
         truncated_files = true;
     }
     for chunk in files.chunks(BATCH_FILES) {
-        let mut shas: BTreeSet<String> = BTreeSet::new();
-        for path in chunk {
-            if let Some(meta) = by_path.get(path.as_str()) {
-                shas.insert(meta.sha256.clone());
-            }
-        }
-        let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+        let readable = chunk
+            .iter()
+            .filter_map(|path| by_path.get(path.as_str()).copied())
+            .filter(|meta| !meta.binary);
+        let blobs = workspace_view::load_contents(&state.pool, tenant.as_str(), readable).await?;
         for path in chunk {
             let Some(meta) = by_path.get(path.as_str()) else {
                 continue;
@@ -2400,6 +2393,19 @@ fn intelligence_scope(
     }
 }
 
+/// Load the workspace with the contents `scope` selects. The documents below are built from
+/// that selection alone (at most 2,000 files and 32 MiB), so nothing else is fetched.
+async fn load_scope(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+    scope: &Scope,
+) -> Result<Tree, AppError> {
+    let view =
+        workspace_view::load_scoped(&state.pool, tenant.as_str(), id, scope, |_| false).await?;
+    Ok(view.tree)
+}
+
 /// Build the code graph and optional analyses for a pinned workspace snapshot.
 ///
 /// # Errors
@@ -2438,8 +2444,7 @@ pub async fn workspace_graph(
         };
         kinds.push(kind);
     }
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document =
         crate::intelligence::graph_document(&tree, &scope, &kinds).map_err(AppError::BadRequest)?;
     Ok(Json(document))
@@ -2474,8 +2479,7 @@ pub async fn workspace_architecture(
         &req.exclude,
         &req.languages,
     );
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let bundle =
         crate::intelligence::architecture_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(bundle))
@@ -2539,8 +2543,7 @@ pub async fn workspace_diagrams(
         &req.exclude,
         &req.languages,
     );
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document = crate::intelligence::diagram_document(&tree, &scope, &requests)
         .map_err(AppError::BadRequest)?;
     Ok(Json(document))
@@ -2575,8 +2578,7 @@ pub async fn workspace_traceability(
         &req.exclude,
         &req.languages,
     );
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = crate::intelligence::traceability_document(&tree, &scope, &req.anchors)
         .map_err(AppError::BadRequest)?;
     Ok(Json(report))
@@ -2614,8 +2616,7 @@ pub async fn workspace_impact(
         &req.exclude,
         &req.languages,
     );
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let mut changed: BTreeSet<String> = req.paths.iter().cloned().collect();
     if req.include_workspace_diff {
         let current = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
@@ -2673,8 +2674,7 @@ pub async fn workspace_redundancy(
         &req.exclude,
         &req.languages,
     );
-    let (_meta, tree) =
-        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report =
         crate::intelligence::redundancy_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))

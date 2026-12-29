@@ -5,7 +5,7 @@
 //! `404 workspace_not_found`. Scans and dependency lookups report honestly: an engine that cannot
 //! run in this environment is degraded/unavailable with a reason, never summarized as clean.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::State;
@@ -22,7 +22,8 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{self, Tree, is_binary, validate_path};
-use crate::workspace_store::{self, WorkspaceMeta};
+use crate::workspace_store::{self, FileMeta};
+use crate::workspace_view;
 
 #[path = "../security/mod.rs"]
 pub mod engine;
@@ -77,12 +78,28 @@ fn clean_workspace_id(id: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
+/// Load the workspace with the contents `reads` names; every other file is listed but unread.
 async fn load_workspace(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    reads: impl Fn(&[FileMeta]) -> BTreeSet<String> + Send + Sync,
+) -> Result<Tree, AppError> {
+    let view =
+        workspace_view::load_view(pool, tenant, workspace_id, |files, _| reads(files)).await?;
+    Ok(view.tree)
+}
+
+/// Load the workspace with the dependency manifests and lockfiles the inventory parses.
+async fn load_dependency_files(
     state: &AppState,
     tenant: &TenantId,
     workspace_id: &str,
-) -> Result<(WorkspaceMeta, Tree), AppError> {
-    workspace_store::load_snapshot(&state.pool, tenant.as_str(), workspace_id).await
+) -> Result<Tree, AppError> {
+    load_workspace(&state.pool, tenant.as_str(), workspace_id, |files| {
+        workspace_view::paths_where(files, deps::may_read_dependency_file)
+    })
+    .await
 }
 
 async fn require_workspace_exists(
@@ -818,9 +835,19 @@ async fn validate_workspace(
     security_level: SecurityLevel,
     execution_context: String,
 ) -> Result<ValidateResponse, AppError> {
-    let (_meta, tree) = load_workspace(state, tenant, workspace_id).await?;
+    let normalized = req.language.as_deref().and_then(rules::normalize_language);
+    let tree = load_workspace(
+        &state.pool,
+        tenant.as_str(),
+        workspace_id,
+        |files| match &req.path {
+            Some(path) => BTreeSet::from([path.clone()]),
+            None => scan::scan_reads(files, None, scan::DEFAULT_SCAN_MAX_FILES, normalized),
+        },
+    )
+    .await?;
     let requested_language = match req.language.as_deref() {
-        Some(raw) => Some(rules::normalize_language(raw).ok_or_else(|| language_not_covered(raw))?),
+        Some(raw) => Some(normalized.ok_or_else(|| language_not_covered(raw))?),
         None => None,
     };
     if let Some(path) = &req.path {
@@ -1141,7 +1168,10 @@ async fn run_and_store_scan(
     options: &ScanOptions,
     stored_scan_type: &str,
 ) -> Result<ScanResponse, AppError> {
-    let (_meta, tree) = load_workspace(state, tenant, workspace_id).await?;
+    let tree = load_workspace(&state.pool, tenant.as_str(), workspace_id, |files| {
+        scan::run_scan_reads(files, options)
+    })
+    .await?;
     let result = scan::run_scan(&tree, options, workspace_id);
     let stored = security_store::insert_result(
         &state.pool,
@@ -1238,8 +1268,12 @@ async fn execute_async_scan(
             return;
         }
     }
-    let outcome = match workspace_store::load_snapshot(&pool, &tenant, &workspace_id).await {
-        Ok((_meta, tree)) => {
+    let loaded = load_workspace(&pool, &tenant, &workspace_id, |files| {
+        scan::run_scan_reads(files, &options)
+    })
+    .await;
+    let outcome = match loaded {
+        Ok(tree) => {
             let scan_workspace = workspace_id.clone();
             let scan_options = options.clone();
             match tokio::task::spawn_blocking(move || {
@@ -1551,7 +1585,10 @@ pub async fn security_report(
     let req = parse_body(payload)?;
     let workspace_id = clean_workspace_id(&req.workspace_id)?;
     let options = report_options_from(&req)?;
-    let (_meta, tree) = load_workspace(&state, &tenant, &workspace_id).await?;
+    let tree = load_workspace(&state.pool, tenant.as_str(), &workspace_id, |files| {
+        scan::run_scan_reads(files, &options)
+    })
+    .await?;
     let result = scan::run_scan(&tree, &options, &workspace_id);
     let stored = security_store::insert_result(
         &state.pool,
@@ -1619,7 +1656,7 @@ pub async fn dependencies_inventory(
 ) -> Result<Json<DependencyInventory>, AppError> {
     let req = parse_body(payload)?;
     let workspace_id = clean_workspace_id(&req.workspace_id)?;
-    let (_meta, tree) = load_workspace(&state, &tenant, &workspace_id).await?;
+    let tree = load_dependency_files(&state, &tenant, &workspace_id).await?;
     let generated_at = scan::now_rfc3339();
     Ok(Json(deps::inventory(&tree, &workspace_id, &generated_at)))
 }
@@ -1650,7 +1687,7 @@ pub async fn dependencies_outdated(
 ) -> Result<Json<DependencyOutdated>, AppError> {
     let req = parse_body(payload)?;
     let workspace_id = clean_workspace_id(&req.workspace_id)?;
-    let (_meta, tree) = load_workspace(&state, &tenant, &workspace_id).await?;
+    let tree = load_dependency_files(&state, &tenant, &workspace_id).await?;
     let generated_at = scan::now_rfc3339();
     let inventory = deps::inventory(&tree, &workspace_id, &generated_at);
     Ok(Json(deps::outdated(
@@ -1686,7 +1723,7 @@ pub async fn dependencies_vulnerable(
 ) -> Result<Json<DependencyVulnerable>, AppError> {
     let req = parse_body(payload)?;
     let workspace_id = clean_workspace_id(&req.workspace_id)?;
-    let (_meta, tree) = load_workspace(&state, &tenant, &workspace_id).await?;
+    let tree = load_dependency_files(&state, &tenant, &workspace_id).await?;
     let generated_at = scan::now_rfc3339();
     let inventory = deps::inventory(&tree, &workspace_id, &generated_at);
     Ok(Json(deps::vulnerable(
@@ -1722,7 +1759,7 @@ pub async fn dependencies_report(
 ) -> Result<Json<DependencyReport>, AppError> {
     let req = parse_body(payload)?;
     let workspace_id = clean_workspace_id(&req.workspace_id)?;
-    let (_meta, tree) = load_workspace(&state, &tenant, &workspace_id).await?;
+    let tree = load_dependency_files(&state, &tenant, &workspace_id).await?;
     let generated_at = scan::now_rfc3339();
     Ok(Json(deps::report(&tree, &workspace_id, &generated_at)))
 }
