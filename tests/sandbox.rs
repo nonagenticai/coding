@@ -556,6 +556,29 @@ async fn conflict_reattaches_only_to_our_own_pod() {
 }
 
 #[tokio::test]
+async fn a_pod_that_is_being_deleted_is_replaced_and_not_reattached() {
+    let stub = stub(StubInner {
+        pod: Some(json!({
+            "metadata": {
+                "name": "coding-run-job-1",
+                "labels": { "coding.io/job": "job-1" },
+                "deletionTimestamp": "2026-12-29T00:00:00Z",
+            }
+        })),
+        terminating: Some(1),
+        pod_on_create: Some(json!({ "status": { "phase": "Pending" } })),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let name = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Test, &json!({}))
+        .await
+        .expect("a new pod once the old one is gone");
+    assert_eq!(name, "coding-run-job-1");
+    assert_eq!(stub.inner.lock().expect("stub lock").created.len(), 1);
+}
+
+#[tokio::test]
 async fn a_success_naming_another_pod_is_refused() {
     let stub = stub(StubInner {
         create_status: StatusCode::OK.as_u16(),
@@ -772,6 +795,7 @@ async fn a_log_read_failure_after_success_is_infrastructure_not_a_runner_failure
     let stub = stub(StubInner {
         pod: Some(json!({ "status": { "phase": "Succeeded" } })),
         log_status: 500,
+        gone_after_reads: Some(0),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;
@@ -906,6 +930,7 @@ async fn infrastructure_pod_failures_are_retryable_and_persist_the_pod_status() 
         let stub = stub(StubInner {
             pod: Some(pod),
             log: log.to_owned(),
+            gone_after_reads: Some(0),
             ..Default::default()
         });
         let sandbox = sandbox_for(&stub).await;
@@ -933,6 +958,7 @@ async fn a_dead_agent_status_without_an_exit_code_is_retryable_infrastructure() 
                 "message": "failed to ping agent: DeadlineExceeded: Dead agent"
             }
         })),
+        gone_after_reads: Some(0),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;

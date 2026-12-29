@@ -26,7 +26,8 @@ use crate::runner::redis;
 use crate::runner::result::{
     CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
     FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES,
-    MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult, SourceInfo, Status, failed_output_tail,
+    MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult, SOURCE_UNAVAILABLE, SourceInfo, Status,
+    failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -62,8 +63,14 @@ const PUMP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How many times the first fetch of an uploaded source is attempted. A kata Pod is `Running`
 /// before its guest network is, so the first connect can be refused outright.
 const DOWNLOAD_ATTEMPTS: u32 = 6;
-/// The first wait between fetch attempts; each later wait doubles.
+/// How many times a fetch the API answers with 503 is attempted: the worker that held the archive
+/// is gone. Its job is claimed again once the lease expired (60 s, checked every 30 s), and the
+/// next worker then serves the same archive under the same address, so waiting about 165 s in
+/// total saves the Pod.
+const UNAVAILABLE_ATTEMPTS: u32 = 16;
+/// The first wait between fetch attempts; each later wait doubles, up to [`DOWNLOAD_MAX_WAIT`].
 const DOWNLOAD_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const DOWNLOAD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// SIGTERM, as a value the caller creates once. The worker's cancel deletes the Pod, which sends
 /// SIGTERM before SIGKILL; the runner uses that window to write `cancelled`.
@@ -3082,18 +3089,34 @@ struct Failure {
     message: String,
 }
 
-impl Failure {
+/// A [`Failure`] to put a source in place, and its code for the worker, if it has one.
+struct SourceFailure {
+    failure: Failure,
+    code: Option<&'static str>,
+}
+
+impl From<Failure> for SourceFailure {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            code: None,
+        }
+    }
+}
+
+impl SourceFailure {
     /// The result for a setup failure. `source_name` names which source could not be
     /// materialised; a multi-source job must not report an anonymous setup failure.
     fn into_result(self, mut result: RunnerResult, source_name: Option<&str>) -> RunnerResult {
-        result.status = match self.stop {
+        result.error_code = self.code;
+        result.status = match self.failure.stop {
             Stop::TimedOut => Status::Timeout,
             Stop::Cancelled => Status::Cancelled,
             Stop::Exited(_) => Status::Failed,
         };
         let message = match source_name {
-            Some(name) => format!("source {name:?}: {}", self.message),
-            None => self.message,
+            Some(name) => format!("source {name:?}: {}", self.failure.message),
+            None => self.failure.message,
         };
         result.summary.clone_from(&message);
         result.error = Some(message);
@@ -3118,7 +3141,7 @@ async fn materialise(
     target_dir: &Path,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
-) -> Result<Materialised, Failure> {
+) -> Result<Materialised, SourceFailure> {
     reset_dir(dir)?;
     match source {
         Source::Inline { files } => {
@@ -3207,7 +3230,8 @@ async fn materialise(
                     message: format!(
                         "the downloaded source hashes to {got}, not the recorded {expected}"
                     ),
-                });
+                }
+                .into());
             }
             let manifest = crate::source_archive::unpack(&blob, dir).map_err(|err| Failure {
                 stop: Stop::Exited(None),
@@ -3222,7 +3246,8 @@ async fn materialise(
             stop: Stop::Exited(None),
             message: "a workspace source is resolved by the worker; a runner never receives it"
                 .to_owned(),
-        }),
+        }
+        .into()),
     }
 }
 
@@ -3235,12 +3260,15 @@ async fn materialise(
 /// kata Pod is `Running` before its guest network is. Measured 2026-11-14: an immediate connect
 /// was refused while the same connect six seconds later reached the API, so a single attempt
 /// failed **every** job at startup.
+///
+/// A fetch that still fails is [`SOURCE_UNAVAILABLE`]; a deadline, a cancel and an oversized
+/// archive are not.
 async fn download(
     url: &str,
     token: &str,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Vec<u8>, SourceFailure> {
     let client = reqwest::Client::builder().build().map_err(|err| Failure {
         stop: Stop::Exited(None),
         message: format!("could not build an http client: {err}"),
@@ -3250,30 +3278,39 @@ async fn download(
     loop {
         match fetch_once(&client, url, token, deadline, cancel).await {
             Ok(blob) => return Ok(blob),
-            Err(error) if error.retryable && attempt < DOWNLOAD_ATTEMPTS => {
-                let wait = DOWNLOAD_BACKOFF * 2u32.pow(attempt - 1);
+            Err(error) if attempt < error.attempts => {
+                let wait = download_wait(attempt);
                 if TokioInstant::now() + wait >= deadline {
-                    return Err(error.failure);
+                    return Err(error.into());
                 }
                 println!(
-                    "== source fetch: {} — attempt {attempt}/{DOWNLOAD_ATTEMPTS}, retrying in {}ms",
+                    "== source fetch: {} — attempt {attempt}/{}, retrying in {}ms",
                     error.failure.message,
+                    error.attempts,
                     wait.as_millis()
                 );
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     () = tokio::time::sleep_until(deadline) => {
-                        return Err(Failure { stop: Stop::TimedOut, message: "the deadline was reached while waiting to retry the source fetch".to_owned() });
+                        return Err(Failure { stop: Stop::TimedOut, message: "the deadline was reached while waiting to retry the source fetch".to_owned() }.into());
                     }
                     _ = cancel.signal.recv() => {
-                        return Err(Failure { stop: Stop::Cancelled, message: "the job was cancelled while waiting to retry the source fetch".to_owned() });
+                        return Err(Failure { stop: Stop::Cancelled, message: "the job was cancelled while waiting to retry the source fetch".to_owned() }.into());
                     }
                 }
                 attempt += 1;
             }
-            Err(error) => return Err(error.failure),
+            Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// The wait after the `attempt`th failed fetch, counted from 1.
+fn download_wait(attempt: u32) -> std::time::Duration {
+    let doubled = 2_u32.saturating_pow(attempt.saturating_sub(1));
+    DOWNLOAD_BACKOFF
+        .saturating_mul(doubled)
+        .min(DOWNLOAD_MAX_WAIT)
 }
 
 /// Read a failing response's body with the job's own deadline and cancel, bounded to a tail.
@@ -3302,10 +3339,21 @@ async fn error_body(
     tail(&String::from_utf8_lossy(&body))
 }
 
-/// A failed fetch, and whether trying again could help.
+/// A failed fetch.
 struct FetchError {
     failure: Failure,
-    retryable: bool,
+    /// How often to try in total when this is the answer: 1 is not again from this Pod, and 0
+    /// means a new Pod would fail the same way.
+    attempts: u32,
+}
+
+impl From<FetchError> for SourceFailure {
+    fn from(error: FetchError) -> Self {
+        Self {
+            code: (error.attempts > 0).then_some(SOURCE_UNAVAILABLE),
+            failure: error.failure,
+        }
+    }
 }
 
 /// One attempt: connect, read the body to the cap, return it.
@@ -3321,16 +3369,16 @@ async fn fetch_once(
             stop: Stop::Exited(None),
             message,
         },
-        retryable: true,
+        attempts: DOWNLOAD_ATTEMPTS,
     };
 
     let response = tokio::select! {
         response = client.get(url).header("x-source-token", token).send() => response,
         () = tokio::time::sleep_until(deadline) => {
-            return Err(FetchError { failure: Failure { stop: Stop::TimedOut, message: "the deadline was reached while fetching the uploaded source".to_owned() }, retryable: false });
+            return Err(FetchError { failure: Failure { stop: Stop::TimedOut, message: "the deadline was reached while fetching the uploaded source".to_owned() }, attempts: 0 });
         }
         _ = cancel.signal.recv() => {
-            return Err(FetchError { failure: Failure { stop: Stop::Cancelled, message: "the job was cancelled while fetching the uploaded source".to_owned() }, retryable: false });
+            return Err(FetchError { failure: Failure { stop: Stop::Cancelled, message: "the job was cancelled while fetching the uploaded source".to_owned() }, attempts: 0 });
         }
     };
     let response =
@@ -3346,8 +3394,15 @@ async fn fetch_once(
                 stop: Stop::Exited(None),
                 message,
             },
-            // A client error is the server saying no; a 5xx or 429 is worth one more try.
-            retryable: status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+            // A client error is the server saying no to this address and token; a 5xx or 429 is
+            // worth another try.
+            attempts: if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                UNAVAILABLE_ATTEMPTS
+            } else if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                DOWNLOAD_ATTEMPTS
+            } else {
+                1
+            },
         });
     }
 
@@ -3359,10 +3414,10 @@ async fn fetch_once(
                 chunk.map_err(|err| setup(format!("the source download failed mid-body: {err}")))?
             }
             () = tokio::time::sleep_until(deadline) => {
-                return Err(FetchError { failure: Failure { stop: Stop::TimedOut, message: "the deadline was reached while reading the uploaded source".to_owned() }, retryable: false });
+                return Err(FetchError { failure: Failure { stop: Stop::TimedOut, message: "the deadline was reached while reading the uploaded source".to_owned() }, attempts: 0 });
             }
             _ = cancel.signal.recv() => {
-                return Err(FetchError { failure: Failure { stop: Stop::Cancelled, message: "the job was cancelled while reading the uploaded source".to_owned() }, retryable: false });
+                return Err(FetchError { failure: Failure { stop: Stop::Cancelled, message: "the job was cancelled while reading the uploaded source".to_owned() }, attempts: 0 });
             }
         };
         let Some(chunk) = next else { break };
@@ -3372,7 +3427,7 @@ async fn fetch_once(
                     stop: Stop::Exited(None),
                     message: format!("the uploaded source is over the {cap}-byte cap"),
                 },
-                retryable: false,
+                attempts: 0,
             });
         }
         blob.extend_from_slice(&chunk);
@@ -3383,7 +3438,7 @@ async fn fetch_once(
                 stop: Stop::Exited(None),
                 message: "the source download returned no bytes".to_owned(),
             },
-            retryable: true,
+            attempts: DOWNLOAD_ATTEMPTS,
         });
     }
     Ok(blob)
@@ -4271,6 +4326,16 @@ mod tests {
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
         OUTPUT_TRUNCATED_MARKER,
     };
+
+    #[test]
+    fn a_fetch_waits_longer_than_a_lease_for_the_next_worker() {
+        let total: std::time::Duration = (1..UNAVAILABLE_ATTEMPTS).map(download_wait).sum();
+        // The lease (60 s), the check for expired leases (30 s), and time to pack the tree.
+        assert!(total >= std::time::Duration::from_secs(150), "{total:?}");
+        assert!(total <= std::time::Duration::from_secs(180), "{total:?}");
+        assert_eq!(download_wait(1), DOWNLOAD_BACKOFF);
+        assert_eq!(download_wait(u32::MAX), DOWNLOAD_MAX_WAIT);
+    }
 
     #[test]
     fn cargo_jobs_defaults_to_one_and_honours_a_valid_count() {

@@ -37,6 +37,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A worker restart no longer fails a workspace job whose Pod had not fetched its source yet. The
+  next worker serves the same archive to that Pod again; if it cannot, the job ends the attempt
+  with the retryable `source_unavailable` and is requeued once. Before any requeue the worker now
+  waits until the old Pod is gone, so the retry cannot attach to it and read its old result.
+- The answer to a source fetch the relay cannot serve no longer contains the worker's address.
+- The worker's blob cache removes blobs that were not used for three days
+  (`CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS`), so deleted source does not stay on its disk.
 - Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with
   `tree_load_failed` on a workspace whose files include two identical files. Workspace blobs
   are content-addressed, so two files with the same content share one `sha256`; the revision
