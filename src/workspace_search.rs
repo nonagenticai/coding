@@ -11,16 +11,22 @@
 //! The prefilter may flag a file that does not match, never the reverse. A pattern without a
 //! required literal (`\d+`) has no prefilter, and its files are fetched.
 //!
-//! Two limits remain: the caller's `max_results`, and a time budget. Either makes the response
-//! `complete: false` with a `next_cursor` that continues at the exact line it stopped at, on the
-//! revision it started on.
+//! A response that does not cover everything says so: `complete: false`, a reason, and a
+//! `next_cursor` that continues at the exact line it stopped at, on the revision it started on.
+//!
+//! The API pod and the database serve others too, so a search may not hold either. Matching runs
+//! on blocking threads, a few at a time, and looks at the clock within a file; the prefilter runs
+//! under a statement timeout, a few at a time.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex_syntax::hir::{Hir, HirKind};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use utoipa::ToSchema;
 
 use crate::error::AppError;
@@ -34,13 +40,23 @@ use crate::workspace_view::{self, Content, Manifest};
 /// Most alternatives a prefilter tests; a pattern with more is searched without one.
 const MAX_NEEDLES: usize = 8;
 const CURSOR_VERSION: u8 = 1;
+/// Batches matched at once by this process; the pod has few cores and serves other requests.
+const MATCH_SLOTS: usize = 2;
+/// Prefilter statements this process runs at once; each holds a pooled connection.
+const FILTER_SLOTS: usize = 2;
+/// `query_canceled`: what Postgres answers when `statement_timeout` expires.
+const QUERY_CANCELED: &str = "57014";
 
 /// The bounds of one search response.
 #[derive(Debug, Clone, Copy)]
 pub struct SearchBudget {
-    /// No new batch starts after this long. The first batch always runs, so every response
-    /// makes progress.
+    /// The response ends at the first check after this long. The first step always runs, so
+    /// every response makes progress unless the service is busy.
     pub time: Duration,
+    /// Bytes matched between two looks at the clock.
+    pub check_bytes: usize,
+    /// Longest one prefilter statement may run in Postgres.
+    pub statement_timeout: Duration,
     /// Files and bytes one prefilter query covers.
     pub scan_files: usize,
     pub scan_bytes: u64,
@@ -53,6 +69,8 @@ impl Default for SearchBudget {
     fn default() -> Self {
         Self {
             time: Duration::from_secs(25),
+            check_bytes: 64 * 1024,
+            statement_timeout: Duration::from_secs(5),
             scan_files: 1024,
             scan_bytes: 32 * 1024 * 1024,
             fetch_files: 64,
@@ -69,6 +87,12 @@ pub enum IncompleteReason {
     MaxResults,
     /// The time budget of one response ran out.
     TimeBudget,
+    /// The database stopped filtering a batch at its statement timeout.
+    DatabaseTimeout,
+    /// Other searches held every search slot until the time budget ran out.
+    Busy,
+    /// Every file was covered, except lines too long for this regular expression.
+    LineTooLong,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -89,6 +113,9 @@ pub struct SearchResponse {
     pub bytes_searched: u64,
     /// Selected files that are not finished yet.
     pub files_remaining: u64,
+    /// Lines that were not matched because they are too long for this regular expression. A
+    /// literal search has no such limit.
+    pub lines_skipped: u64,
     /// Pass as `cursor`, with the same query, to continue.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -175,14 +202,22 @@ fn required_literals(hir: &Hir) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-/// Test the blobs of `files` inside Postgres: one flag per hash that has a stored blob.
+/// Test blobs inside Postgres: one flag per hash that has a stored blob, or `None` when the
+/// statement ran into `timeout`.
 async fn flag_blobs(
     pool: &PgPool,
     tenant: &str,
     prefilter: &Prefilter,
     shas: &[String],
-) -> Result<HashMap<String, bool>, AppError> {
-    let rows: Vec<(String, bool)> = if prefilter.ignore_case {
+    timeout: Duration,
+) -> Result<Option<HashMap<String, bool>>, AppError> {
+    let mut tx = pool.begin().await?;
+    // The transaction-local form of SET, with a bind. Zero would mean "no timeout".
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(timeout.as_millis().max(1).to_string())
+        .execute(&mut *tx)
+        .await?;
+    let rows: Result<Vec<(String, bool)>, sqlx::Error> = if prefilter.ignore_case {
         sqlx::query_as(
             r#"
             SELECT b.sha256,
@@ -203,8 +238,8 @@ async fn flag_blobs(
         .bind(shas)
         .bind(&prefilter.needles)
         .bind(prefilter.folds_beyond_ascii)
-        .fetch_all(pool)
-        .await?
+        .fetch_all(&mut *tx)
+        .await
     } else {
         sqlx::query_as(
             r"
@@ -220,10 +255,17 @@ async fn flag_blobs(
         .bind(tenant)
         .bind(shas)
         .bind(&prefilter.needles)
-        .fetch_all(pool)
-        .await?
+        .fetch_all(&mut *tx)
+        .await
     };
-    Ok(rows.into_iter().collect())
+    tx.rollback().await?;
+    match rows {
+        Ok(rows) => Ok(Some(rows.into_iter().collect())),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(QUERY_CANCELED) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -302,7 +344,125 @@ fn batch_len(files: &[&FileMeta], max_files: usize, max_bytes: u64) -> usize {
 struct Stop {
     index: usize,
     line: u64,
+    /// Whether part of the file at `index` was searched.
+    partial: bool,
     reason: IncompleteReason,
+}
+
+impl Stop {
+    /// Stop before the file at `index`.
+    fn before(index: usize, reason: IncompleteReason) -> Self {
+        Self {
+            index,
+            line: 0,
+            partial: false,
+            reason,
+        }
+    }
+}
+
+/// A slot from `slots`, or `None` when none came free before `deadline`. A free slot is granted
+/// even after the deadline. The permit moves with the work, so work whose request was dropped
+/// still counts.
+async fn slot(
+    slots: &'static OnceLock<Arc<Semaphore>>,
+    size: usize,
+    deadline: Instant,
+) -> Option<OwnedSemaphorePermit> {
+    let slots = Arc::clone(slots.get_or_init(|| Arc::new(Semaphore::new(size))));
+    tokio::time::timeout_at(deadline.into(), slots.acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+static MATCHING: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static FILTERING: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Looks at the clock once per `check_bytes` of matched text.
+struct Pace {
+    deadline: Instant,
+    check_bytes: usize,
+    unchecked: usize,
+    expired: bool,
+}
+
+impl Pace {
+    fn expired_after(&mut self, bytes: usize) -> bool {
+        self.unchecked = self.unchecked.saturating_add(bytes);
+        if self.unchecked >= self.check_bytes {
+            self.unchecked = 0;
+            self.expired = Instant::now() >= self.deadline;
+        }
+        self.expired
+    }
+}
+
+/// One file to match on a blocking thread.
+struct Target {
+    index: usize,
+    path: String,
+    content: Content,
+    after_line: u64,
+}
+
+#[derive(Default)]
+struct Matched {
+    hits: Vec<SearchHit>,
+    lines_skipped: u64,
+    stop: Option<Stop>,
+}
+
+/// Match `targets` in order, returning at most `room` hits.
+fn match_targets(
+    compiled: &CompiledSearch,
+    targets: &[Target],
+    room: usize,
+    mut pace: Pace,
+) -> Matched {
+    let mut matched = Matched::default();
+    for target in targets {
+        if pace.expired {
+            matched.stop = Some(Stop::before(target.index, IncompleteReason::TimeBudget));
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&target.content) else {
+            continue;
+        };
+        let room = room - matched.hits.len();
+        // One hit more than fits tells "exactly enough" from "more exist".
+        let mut scan =
+            compiled.scan_lines(&target.path, text, target.after_line, room + 1, |bytes| {
+                pace.expired_after(bytes)
+            });
+        matched.lines_skipped += scan.lines_skipped;
+        let more = scan.hits.len() > room;
+        scan.hits.truncate(room);
+        let last_hit = scan.hits.last().map_or(target.after_line, |hit| hit.line);
+        matched.hits.append(&mut scan.hits);
+        let stop = |line, reason| Stop {
+            index: target.index,
+            line,
+            partial: true,
+            reason,
+        };
+        if more {
+            matched.stop = Some(stop(last_hit, IncompleteReason::MaxResults));
+            break;
+        }
+        if let Some(line) = scan.stopped_after {
+            matched.stop = Some(stop(line, IncompleteReason::TimeBudget));
+            break;
+        }
+    }
+    matched
+}
+
+/// What the prefilter said about a chunk.
+enum Filtered<'f> {
+    /// The hashes that cannot match.
+    RuledOut(BTreeSet<&'f str>),
+    Gave(IncompleteReason),
 }
 
 /// Search the workspace's text files, from the start or from `cursor`.
@@ -320,8 +480,8 @@ pub async fn search(
     cursor: Option<&str>,
     budget: SearchBudget,
 ) -> Result<SearchResponse, AppError> {
-    let started = Instant::now();
-    let compiled = CompiledSearch::compile(query).map_err(|error| invalid(&error))?;
+    let deadline = Instant::now() + budget.time;
+    let compiled = Arc::new(CompiledSearch::compile(query).map_err(|error| invalid(&error))?);
     let identity = search_identity(id, query);
     let resume = cursor
         .map(|raw| Cursor::decode(raw, &identity))
@@ -345,88 +505,153 @@ pub async fn search(
         pool,
         tenant,
         id,
-        compiled: &compiled,
+        compiled: Arc::clone(&compiled),
         prefilter: Prefilter::new(query),
         files: &files,
         resume: resume.as_ref(),
         budget,
-        started,
+        deadline,
     };
-    let (hits, stop) = scan.run(first).await?;
-    Ok(respond(&manifest, &files, first, hits, stop, identity))
+    let matched = scan.run(first).await?;
+    Ok(respond(&manifest, &files, first, matched, identity))
 }
 
 struct Scan<'a> {
     pool: &'a PgPool,
     tenant: &'a str,
     id: &'a str,
-    compiled: &'a CompiledSearch,
+    compiled: Arc<CompiledSearch>,
     prefilter: Option<Prefilter>,
     files: &'a [&'a FileMeta],
     resume: Option<&'a Cursor>,
     budget: SearchBudget,
-    started: Instant,
+    deadline: Instant,
 }
 
 impl Scan<'_> {
-    async fn run(&self, first: usize) -> Result<(Vec<SearchHit>, Option<Stop>), AppError> {
-        let mut hits: Vec<SearchHit> = Vec::new();
+    async fn run(&self, first: usize) -> Result<Matched, AppError> {
+        let mut all = Matched::default();
         let mut index = first;
+        let mut chunk_files = self.budget.scan_files.max(1);
         while index < self.files.len() {
-            let rest = &self.files[index..];
-            let chunk = &rest[..batch_len(rest, self.budget.scan_files, self.budget.scan_bytes)];
             if index > first && self.out_of_time() {
-                return Ok((hits, Some(Self::time_stop(index))));
+                all.stop = Some(Stop::before(index, IncompleteReason::TimeBudget));
+                return Ok(all);
             }
-            let skip = self.ruled_out(chunk).await?;
+            let rest = &self.files[index..];
+            let mut chunk = &rest[..batch_len(rest, chunk_files, self.budget.scan_bytes)];
+            let skip = match self.ruled_out(chunk).await? {
+                Filtered::RuledOut(skip) => {
+                    chunk_files = (chunk_files * 2).min(self.budget.scan_files.max(1));
+                    skip
+                }
+                Filtered::Gave(reason) if index > first => {
+                    all.stop = Some(Stop::before(index, reason));
+                    return Ok(all);
+                }
+                // Nothing is finished yet, and a cursor that stands still helps nobody: try a
+                // smaller chunk, and in the end search one file without the prefilter.
+                Filtered::Gave(_) if chunk.len() > 1 && !self.out_of_time() => {
+                    chunk_files = (chunk.len() / 8).max(1);
+                    continue;
+                }
+                Filtered::Gave(_) => {
+                    chunk = &chunk[..1];
+                    BTreeSet::new()
+                }
+            };
             let mut done = 0;
             while done < chunk.len() {
                 if index + done > first && self.out_of_time() {
-                    return Ok((hits, Some(Self::time_stop(index + done))));
+                    all.stop = Some(Stop::before(index + done, IncompleteReason::TimeBudget));
+                    return Ok(all);
                 }
                 let (len, candidates) = self.next_fetch(&chunk[done..], &skip);
-                let contents =
-                    workspace_view::load_contents(self.pool, self.tenant, candidates).await?;
-                for (offset, file) in chunk[done..done + len].iter().enumerate() {
-                    if skip.contains(file.sha256.as_str()) {
-                        continue;
-                    }
-                    let content = contents.get(&file.sha256).ok_or_else(|| {
-                        workspace_store::blob_missing(self.id, Some(&file.sha256), &file.path)
-                    })?;
-                    if let Some(line) = self.search_file(file, content, &mut hits) {
-                        let stop = Stop {
-                            index: index + done + offset,
-                            line,
-                            reason: IncompleteReason::MaxResults,
-                        };
-                        return Ok((hits, Some(stop)));
-                    }
+                let room = self.compiled.max_results().saturating_sub(all.hits.len());
+                let mut matched = self
+                    .match_files(
+                        index + done,
+                        &chunk[done..done + len],
+                        candidates,
+                        &skip,
+                        room,
+                    )
+                    .await?;
+                all.hits.append(&mut matched.hits);
+                all.lines_skipped += matched.lines_skipped;
+                if matched.stop.is_some() {
+                    all.stop = matched.stop;
+                    return Ok(all);
                 }
                 done += len;
             }
             index += chunk.len();
         }
-        Ok((hits, None))
+        Ok(all)
+    }
+
+    /// Fetch `candidates`, the files of `files` not in `skip`, and match them off the runtime.
+    async fn match_files(
+        &self,
+        index: usize,
+        files: &[&FileMeta],
+        candidates: Vec<&FileMeta>,
+        skip: &BTreeSet<&str>,
+        room: usize,
+    ) -> Result<Matched, AppError> {
+        if candidates.is_empty() {
+            return Ok(Matched::default());
+        }
+        // Taken before the fetch, so that waiting searches hold no contents.
+        let Some(permit) = slot(&MATCHING, MATCH_SLOTS, self.deadline).await else {
+            return Ok(Matched {
+                stop: Some(Stop::before(index, IncompleteReason::Busy)),
+                ..Matched::default()
+            });
+        };
+        let contents = workspace_view::load_contents(self.pool, self.tenant, candidates).await?;
+        let mut targets = Vec::with_capacity(contents.len());
+        for (offset, file) in files.iter().enumerate() {
+            if skip.contains(file.sha256.as_str()) {
+                continue;
+            }
+            let content = contents.get(&file.sha256).ok_or_else(|| {
+                workspace_store::blob_missing(self.id, Some(&file.sha256), &file.path)
+            })?;
+            targets.push(Target {
+                index: index + offset,
+                path: file.path.clone(),
+                content: Arc::clone(content),
+                after_line: self
+                    .resume
+                    .filter(|cursor| cursor.path == file.path)
+                    .map_or(0, |cursor| cursor.line),
+            });
+        }
+        let compiled = Arc::clone(&self.compiled);
+        let pace = Pace {
+            deadline: self.deadline,
+            check_bytes: self.budget.check_bytes,
+            unchecked: 0,
+            expired: false,
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match_targets(&compiled, &targets, room, pace)
+        })
+        .await
+        .map_err(|error| AppError::Unavailable(format!("search did not finish: {error}")))
     }
 
     fn out_of_time(&self) -> bool {
-        self.started.elapsed() >= self.budget.time
-    }
-
-    fn time_stop(index: usize) -> Stop {
-        Stop {
-            index,
-            line: 0,
-            reason: IncompleteReason::TimeBudget,
-        }
+        Instant::now() >= self.deadline
     }
 
     /// The hashes in `chunk` that cannot match. Cached contents are not tested here: searching
     /// them costs no query.
-    async fn ruled_out<'f>(&self, chunk: &[&'f FileMeta]) -> Result<BTreeSet<&'f str>, AppError> {
+    async fn ruled_out<'f>(&self, chunk: &[&'f FileMeta]) -> Result<Filtered<'f>, AppError> {
         let Some(prefilter) = &self.prefilter else {
-            return Ok(BTreeSet::new());
+            return Ok(Filtered::RuledOut(BTreeSet::new()));
         };
         let unknown: Vec<&'f FileMeta> = chunk
             .iter()
@@ -434,11 +659,23 @@ impl Scan<'_> {
             .filter(|file| workspace_view::cached(self.tenant, file).is_none())
             .collect();
         if unknown.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(Filtered::RuledOut(BTreeSet::new()));
         }
         let shas: BTreeSet<String> = unknown.iter().map(|file| file.sha256.clone()).collect();
         let shas: Vec<String> = shas.into_iter().collect();
-        let flags = flag_blobs(self.pool, self.tenant, prefilter, &shas).await?;
+        let Some(permit) = slot(&FILTERING, FILTER_SLOTS, self.deadline).await else {
+            return Ok(Filtered::Gave(IncompleteReason::Busy));
+        };
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let timeout = self
+            .budget
+            .statement_timeout
+            .min(remaining.max(Duration::from_secs(1)));
+        let flags = flag_blobs(self.pool, self.tenant, prefilter, &shas, timeout).await?;
+        drop(permit);
+        let Some(flags) = flags else {
+            return Ok(Filtered::Gave(IncompleteReason::DatabaseTimeout));
+        };
         let mut ruled_out = BTreeSet::new();
         for file in unknown {
             match flags.get(&file.sha256) {
@@ -455,7 +692,7 @@ impl Scan<'_> {
                 }
             }
         }
-        Ok(ruled_out)
+        Ok(Filtered::RuledOut(ruled_out))
     }
 
     /// How many leading files the next fetch covers, and which of them have to be read.
@@ -480,45 +717,23 @@ impl Scan<'_> {
         }
         (files.len(), wanted)
     }
-
-    /// Append the file's hits. `Some(line)` when one more hit exists than may be returned: the
-    /// file is finished up to that line.
-    fn search_file(
-        &self,
-        file: &FileMeta,
-        content: &Content,
-        hits: &mut Vec<SearchHit>,
-    ) -> Option<u64> {
-        let text = std::str::from_utf8(content).ok()?;
-        let after = self
-            .resume
-            .filter(|cursor| cursor.path == file.path)
-            .map_or(0, |cursor| cursor.line);
-        let room = self.compiled.max_results().saturating_sub(hits.len());
-        let mut found = self
-            .compiled
-            .search_text_after(&file.path, text, after, room + 1);
-        let more = found.len() > room;
-        found.truncate(room);
-        let last = found.last().map_or(after, |hit| hit.line);
-        hits.append(&mut found);
-        more.then_some(last)
-    }
 }
 
 fn respond(
     manifest: &Manifest,
     files: &[&FileMeta],
     first: usize,
-    hits: Vec<SearchHit>,
-    stop: Option<Stop>,
+    matched: Matched,
     identity: String,
 ) -> SearchResponse {
+    let Matched {
+        hits,
+        lines_skipped,
+        stop,
+    } = matched;
     let end = stop.as_ref().map_or(files.len(), |stop| stop.index);
     // A file that was stopped halfway is counted as searched and as remaining.
-    let partial = stop
-        .as_ref()
-        .is_some_and(|stop| stop.reason == IncompleteReason::MaxResults);
+    let partial = stop.as_ref().is_some_and(|stop| stop.partial);
     let covered = &files[first..end + usize::from(partial)];
     let remaining = files.len() - end;
     let next_cursor = stop.as_ref().map(|stop| {
@@ -531,23 +746,17 @@ fn respond(
         }
         .encode()
     });
-    let hint = stop.as_ref().map(|stop| {
-        let why = match stop.reason {
-            IncompleteReason::MaxResults => "max_results was reached and more matches exist",
-            IncompleteReason::TimeBudget => "the time budget of one response ran out",
-        };
-        format!(
-            "Incomplete: {why}; {remaining} of {} files are not finished. Repeat the same search \
-             with cursor set to next_cursor, or narrow it with path_prefix or include.",
-            files.len()
-        )
-    });
+    let reason = stop
+        .as_ref()
+        .map(|stop| stop.reason)
+        .or((lines_skipped > 0).then_some(IncompleteReason::LineTooLong));
+    let hint = reason.map(|reason| hint(reason, remaining, files.len(), lines_skipped));
     SearchResponse {
         revision: manifest.revision,
         hits,
-        complete: stop.is_none(),
-        truncated: stop.is_some(),
-        incomplete_reason: stop.map(|stop| stop.reason),
+        complete: reason.is_none(),
+        truncated: reason.is_some(),
+        incomplete_reason: reason,
         files_total: count(files.len()),
         files_searched: count(covered.len()),
         bytes_searched: covered
@@ -555,9 +764,36 @@ fn respond(
             .map(|file| workspace_view::file_size(file))
             .sum(),
         files_remaining: count(remaining),
+        lines_skipped,
         next_cursor,
         hint,
     }
+}
+
+fn hint(reason: IncompleteReason, remaining: usize, total: usize, lines_skipped: u64) -> String {
+    let why = match reason {
+        IncompleteReason::MaxResults => "max_results was reached and more matches exist",
+        IncompleteReason::TimeBudget => "the time budget of one response ran out",
+        IncompleteReason::DatabaseTimeout => "the database stopped a filter step at its time limit",
+        IncompleteReason::Busy => "other searches kept the service busy",
+        IncompleteReason::LineTooLong => "some lines are too long for this regular expression",
+    };
+    let mut hint = format!("Incomplete: {why}.");
+    if reason != IncompleteReason::LineTooLong {
+        let _ = write!(
+            hint,
+            " {remaining} of {total} files are not finished. Repeat the same search with cursor \
+             set to next_cursor, or narrow it with path_prefix or include."
+        );
+    }
+    if lines_skipped > 0 {
+        let _ = write!(
+            hint,
+            " {lines_skipped} lines were not matched because of their length: search a literal, \
+             or read those files."
+        );
+    }
+    hint
 }
 
 fn count(value: usize) -> u64 {

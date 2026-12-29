@@ -397,9 +397,12 @@ entries, and commit messages at 4 KiB; anything clipped sets `patch_truncated` a
 | `write`, `edit`, `apply`, `patch`, `move`, `delete` | `POST /api/workspaces/apply` (one atomic ops batch) |
 
 `grep` covers every text file of the workspace when its result has `complete: true`. Otherwise
-`incomplete_reason` is `max_results` or `time_budget`, `files_remaining` counts the files that are
-not finished, and repeating the same call with `cursor` set to `next_cursor` continues at the
-line it stopped at, on the same revision. A narrower `path_prefix` or `include` also helps.
+`incomplete_reason` says why it stopped: `max_results`, `time_budget`, `database_timeout`, `busy`
+or `line_too_long`. When there is a `next_cursor`, repeating the same call with `cursor` set to it
+continues at the line it stopped at, on the same revision; `files_remaining` counts the files that
+are not finished. A narrower `path_prefix` or `include` also helps. `line_too_long` has no cursor:
+`lines_skipped` lines are too long to match this regular expression against, and a literal search
+covers them.
 
 `read_file` and `workspace_blob` accept an optional `revision` to read the workspace's files as
 recorded at that historical revision (omitted reads the current tree; an unknown revision is

@@ -88,6 +88,8 @@ async fn load_scope(
 /// The workspace tree for snippet checks. Only Python binding and the `file` mode comparison
 /// open workspace files: the default scope (reference index, call sites), Python modules and
 /// dependency declarations, and the target files. Any other snippet needs the path list alone.
+/// The Python files are not capped by themselves; the byte cap of a view refuses the request
+/// (413) when they are too much, rather than binding imports against half of them.
 async fn load_for_snippets(
     state: &AppState,
     tenant: &TenantId,

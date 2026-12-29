@@ -37,6 +37,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Workspace search no longer matches on the async runtime, where one expensive regular expression
+  could stall the API: it matches on blocking threads, two batches at a time, and checks its time
+  budget within a file. The filter step in Postgres runs under a 5 s statement timeout. A search
+  that hits a limit reports `database_timeout`, `busy` or `line_too_long` besides `max_results`
+  and `time_budget`. A regular expression may compile to at most 1 MiB (was 10 MiB).
+- Partly loaded workspace trees no longer keep files that turn out not to be text, nor copy a
+  shared blob into paths nobody reads. A request that needs more than 96 MiB of contents, or reads
+  more than 256 MiB to find text, is refused with `413 workspace_selection_too_large`.
 - Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with
   `tree_load_failed` on a workspace whose files include two identical files. Workspace blobs
   are content-addressed, so two files with the same content share one `sha256`; the revision
