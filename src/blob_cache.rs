@@ -13,6 +13,9 @@
 //!   least recently used entries. A session never removes entries it used itself: a tree larger
 //!   than the limit then keeps a stable part cached, instead of replacing everything on every
 //!   pass and never hitting.
+//! * **Age.** [`BlobCache::expire`] removes entries nobody used for a given time. Only a workspace
+//!   that lists a blob can use it, so deleted source leaves the disk after that time even when
+//!   the cache never fills. The file's modification time carries the last use over a restart.
 //!
 //! The cache is an optimisation only: every I/O failure is a miss or a skipped insert.
 
@@ -21,7 +24,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -31,6 +34,8 @@ use crate::workspace::sha256_hex;
 
 /// Files occupy whole blocks, and a source tree is mostly files smaller than one block.
 const BLOCK_BYTES: u64 = 4096;
+/// How far a file's modification time may lag behind its last use. It saves a write per read.
+const TOUCH_INTERVAL: Duration = Duration::from_hours(1);
 
 /// `(tenant directory, sha256)`.
 type Key = (String, String);
@@ -40,6 +45,7 @@ struct Entry {
     bytes: u64,
     /// The tick of the last use, which is also this entry's key in [`State::order`].
     tick: u64,
+    used_at: SystemTime,
 }
 
 #[derive(Default)]
@@ -57,11 +63,12 @@ impl State {
             self.tick += 1;
             self.order.remove(&entry.tick);
             entry.tick = self.tick;
+            entry.used_at = SystemTime::now();
             self.order.insert(self.tick, key.clone());
         }
     }
 
-    fn add(&mut self, key: Key, bytes: u64) {
+    fn add(&mut self, key: Key, bytes: u64, used_at: SystemTime) {
         self.remove(&key);
         self.tick += 1;
         self.used = self.used.saturating_add(bytes);
@@ -71,6 +78,7 @@ impl State {
             Entry {
                 bytes,
                 tick: self.tick,
+                used_at,
             },
         );
     }
@@ -130,8 +138,8 @@ impl BlobCache {
         }
         found.sort_by_key(|(modified, _, _)| *modified);
         let mut state = State::default();
-        for (_, key, bytes) in found {
-            state.add(key, bytes);
+        for (modified, key, bytes) in found {
+            state.add(key, bytes, modified);
         }
         let cache = Self {
             root: root.to_path_buf(),
@@ -190,6 +198,25 @@ impl BlobCache {
         true
     }
 
+    /// Remove every entry that was not used for `max_age`. Returns how many. Blocks on disk I/O.
+    pub fn expire(&self, max_age: Duration) -> usize {
+        let Some(oldest) = SystemTime::now().checked_sub(max_age) else {
+            return 0;
+        };
+        let mut state = self.state();
+        let expired: Vec<Key> = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.used_at < oldest)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            let _ = std::fs::remove_file(self.path(key));
+            state.remove(key);
+        }
+        expired.len()
+    }
+
     fn forget(&self, key: &Key) {
         let mut state = self.state();
         let _ = std::fs::remove_file(self.path(key));
@@ -202,7 +229,10 @@ impl BlobCache {
         }
         let data = std::fs::File::open(self.path(key))
             .ok()
-            .and_then(|file| decode(file).ok())
+            .and_then(|file| {
+                keep_young(&file);
+                decode(file).ok()
+            })
             .filter(|data| sha256_hex(data) == key.1);
         if data.is_some() {
             self.state().touch(key);
@@ -239,7 +269,7 @@ impl BlobCache {
             // Another session may have used the room in the meantime.
             if self.make_room(&mut state, need, since) {
                 std::fs::rename(&temp, &path)?;
-                state.add(key, need);
+                state.add(key, need, SystemTime::now());
             } else {
                 std::fs::remove_file(&temp)?;
             }
@@ -306,6 +336,18 @@ fn is_sha256(name: &str) -> bool {
 
 fn disk_usage(bytes: u64) -> u64 {
     bytes.div_ceil(BLOCK_BYTES).saturating_mul(BLOCK_BYTES)
+}
+
+/// Record a use in the file's modification time, unless it is recent enough already.
+fn keep_young(file: &std::fs::File) {
+    let now = SystemTime::now();
+    let recent = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified + TOUCH_INTERVAL > now);
+    if !recent && let Err(error) = file.set_modified(now) {
+        tracing::debug!(error = %error, "blob cache: could not record a use");
+    }
 }
 
 /// Decompress one entry, never past the largest file a workspace can hold.
@@ -443,6 +485,32 @@ mod tests {
         session.insert_many(&HashMap::from([(bad.clone(), b"x".to_vec())]));
         assert!(session.get_many(&[bad]).is_empty());
         assert!(session.cache.is_empty());
+    }
+
+    #[test]
+    fn an_entry_nobody_uses_expires_and_a_use_survives_a_restart() {
+        let root = TempRoot::new("expire");
+        let cache = root.open(1 << 20);
+        let session = CacheSession::new(&cache, "t");
+        let (used, used_blob) = blob("used");
+        let (deleted, deleted_blob) = blob("deleted");
+        session.insert_many(&used_blob);
+        session.insert_many(&deleted_blob);
+        let day = Duration::from_hours(24);
+        assert_eq!(cache.expire(day), 0);
+
+        let paths = [&used, &deleted].map(|sha| cache.path(&session.key(sha).expect("key")));
+        for path in &paths {
+            let file = std::fs::File::open(path).expect("open entry");
+            file.set_modified(SystemTime::now() - 2 * day).expect("age");
+        }
+        // A restarted worker knows the age from the file, and a use makes the entry young again.
+        assert!(has(&CacheSession::new(&root.open(1 << 20), "t"), &used));
+        let cache = root.open(1 << 20);
+        assert_eq!(cache.expire(day), 1);
+        assert_eq!(cache.used_bytes(), BLOCK_BYTES);
+        assert!(paths[0].exists());
+        assert!(!paths[1].exists());
     }
 
     #[test]

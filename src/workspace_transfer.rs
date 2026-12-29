@@ -18,7 +18,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use serde_json::Value;
@@ -32,11 +32,14 @@ use crate::workspace_store::{self, FileMeta};
 
 const CACHE_DIR_ENV: &str = "CODING_WORKER_BLOB_CACHE_DIR";
 const CACHE_BYTES_ENV: &str = "CODING_WORKER_BLOB_CACHE_BYTES";
+const CACHE_MAX_AGE_ENV: &str = "CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS";
 const RELAY_BYTES_ENV: &str = "CODING_WORKER_RELAY_BYTES";
 /// Fits the largest estate tree (`nonagenticai/conveyor`: about 220 MiB of compressed entries in
 /// whole blocks) and stays under half of the deployment's 512 MiB `/tmp`, whose size limit evicts
 /// the Pod.
 const DEFAULT_CACHE_BYTES: u64 = 240 * 1024 * 1024;
+/// Three days without a use, so a weekend does not empty the cache.
+const DEFAULT_CACHE_MAX_AGE_SECONDS: u64 = 3 * 24 * 60 * 60;
 /// Archives held in memory for running jobs: four of about 111 MiB, one per default job slot.
 const DEFAULT_RELAY_BYTES: u64 = 512 * 1024 * 1024;
 /// Blobs per request when a whole tree is loaded.
@@ -92,7 +95,7 @@ impl Transfer {
     /// Build the worker's transfer state from the environment. A part that cannot start is
     /// logged and left out: jobs then run as they did without it.
     pub async fn from_env(api_url: Option<&str>) -> Self {
-        let cache_bytes = bytes_from(CACHE_BYTES_ENV, DEFAULT_CACHE_BYTES);
+        let cache_bytes = number_from(CACHE_BYTES_ENV, DEFAULT_CACHE_BYTES);
         let cache = if cache_bytes == 0 {
             None
         } else {
@@ -105,15 +108,22 @@ impl Transfer {
             let opened =
                 tokio::task::spawn_blocking(move || BlobCache::open(&root, cache_bytes)).await;
             match opened.map_err(std::io::Error::other).flatten() {
-                Ok(cache) => Some(Arc::new(cache)),
+                Ok(cache) => {
+                    let cache = Arc::new(cache);
+                    let max_age = number_from(CACHE_MAX_AGE_ENV, DEFAULT_CACHE_MAX_AGE_SECONDS);
+                    if max_age > 0 {
+                        expire_regularly(&cache, Duration::from_secs(max_age));
+                    }
+                    Some(cache)
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "worker: no blob cache");
                     None
                 }
             }
         };
-        let relay_bytes =
-            usize::try_from(bytes_from(RELAY_BYTES_ENV, DEFAULT_RELAY_BYTES)).unwrap_or(usize::MAX);
+        let relay_bytes = usize::try_from(number_from(RELAY_BYTES_ENV, DEFAULT_RELAY_BYTES))
+            .unwrap_or(usize::MAX);
         let relay = match api_url {
             Some(api_url) if relay_bytes > 0 => match Relay::start(api_url, relay_bytes).await {
                 Ok(relay) => Some(Arc::new(relay)),
@@ -268,13 +278,33 @@ async fn copy_source(
     Ok(row.map(|(id,)| id))
 }
 
-fn bytes_from(name: &str, default: u64) -> u64 {
+/// Remove unused cache entries now and then regularly, until the cache is dropped.
+fn expire_regularly(cache: &Arc<BlobCache>, max_age: Duration) {
+    let cache = Arc::downgrade(cache);
+    let period = (max_age / 10).clamp(Duration::from_secs(1), Duration::from_hours(1));
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(period);
+        loop {
+            ticks.tick().await;
+            let Some(cache) = cache.upgrade() else {
+                return;
+            };
+            match tokio::task::spawn_blocking(move || cache.expire(max_age)).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "blob cache: removed unused entries"),
+                Err(error) => tracing::warn!(error = %error, "blob cache: the expiry failed"),
+            }
+        }
+    });
+}
+
+fn number_from(name: &str, default: u64) -> u64 {
     match std::env::var(name) {
         Ok(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or_else(|_| {
             tracing::warn!(
                 env = name,
                 value = raw,
-                "not a byte count; using the default"
+                "not a whole number; using the default"
             );
             default
         }),

@@ -2270,6 +2270,10 @@ pub struct TestReport {
     pub truncated: bool,
 }
 
+/// [`RunnerResult::error_code`] when an uploaded source could not be fetched. It says nothing about
+/// the code: the worker turns it into a retryable job error.
+pub const SOURCE_UNAVAILABLE: &str = "source_unavailable";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerResult {
     /// The verdict.
@@ -2292,6 +2296,9 @@ pub struct RunnerResult {
     /// Why the spec or the source setup failed, when that is the outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A stable code for an `error` the worker handles itself ([`SOURCE_UNAVAILABLE`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
     /// Compilation-cache counters, when a cache was configured and it answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheStats>,
@@ -2383,6 +2390,7 @@ impl RunnerResult {
             sources: Vec::new(),
             provenance: None,
             error: None,
+            error_code: None,
             cache: None,
             parity: None,
             parity_schema: None,
