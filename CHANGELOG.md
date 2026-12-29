@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
+  (source archive, changed files, report artifact, builder archive), each checked with its per-job
+  token. The deployment points the worker's `CODING_API_URL` at it.
 - Optional dependency cache for Rust `build`, `test`, `check` and `lint` jobs: the runner restores
   a workspace's built registry crates and saves them when they changed. One archive per tenant,
   workspace, git ref and kind, reached through URLs the worker signs; size limits and an hourly

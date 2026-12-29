@@ -14,11 +14,11 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use coding::blob_cache::BlobCache;
+use coding::db;
 use coding::source_relay::Relay;
 use coding::workspace::{EditOp, Tree, TreeFile, sha256_hex};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::workspace_transfer::{PackedArchive, PinnedRevision, Published, Transfer};
-use coding::{AppState, db};
 
 const TENANT: &str = "workspace-transfer-test";
 const JOB: &str = "11111111-1111-4111-8111-111111111111";
@@ -280,24 +280,14 @@ async fn a_delete_waits_until_the_pinned_revision_is_read() {
     db.finish().await;
 }
 
-/// Serve the real API on a loopback port.
+/// Serve the real listener for job Pods on a loopback port.
 async fn serve_api(pool: &PgPool) -> String {
-    let state = AppState {
-        pool: pool.clone(),
-        default_tenant: None,
-        source_repos: Vec::new(),
-        output_repos: Vec::new(),
-        github_app: None,
-        create_orgs: Vec::new(),
-        github_admin_repos: Vec::new(),
-        mcp_http: None,
-        github_key_root: None,
-    };
+    let router = coding::sandbox_listener::router(pool.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move { axum::serve(listener, coding::app(state)).await });
+    tokio::spawn(async move { axum::serve(listener, router).await });
     format!("http://{addr}")
 }
 

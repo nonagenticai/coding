@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -625,7 +626,7 @@ pub struct JobFilesPage {
 )]
 #[allow(clippy::too_many_lines)] // reason: one linear token-check/validate/store flow.
 pub async fn job_files_upload(
-    State(state): State<AppState>,
+    State(pool): State<PgPool>,
     headers: HeaderMap,
     payload: Result<Json<JobFilesUpload>, JsonRejection>,
 ) -> Result<Json<JobFilesUploaded>, AppError> {
@@ -637,7 +638,7 @@ pub async fn job_files_upload(
         return Err(AppError::NotFound("job files token".to_owned()));
     }
     let Json(body) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
-    let Some((job_id, tenant_id)) = store::job_files_token(&state.pool, token).await? else {
+    let Some((job_id, tenant_id)) = store::job_files_token(&pool, token).await? else {
         return Err(AppError::NotFound("job files token".to_owned()));
     };
     if body.files.is_empty() {
@@ -697,7 +698,7 @@ pub async fn job_files_upload(
         });
     }
     let count = files.len();
-    store::replace_job_files(&state.pool, &job_id, &tenant_id, &files).await?;
+    store::replace_job_files(&pool, &job_id, &tenant_id, &files).await?;
     Ok(Json(JobFilesUploaded { count, total_bytes }))
 }
 

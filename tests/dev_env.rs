@@ -4440,7 +4440,7 @@ async fn spawn_api(state: &AppState) -> String {
         .await
         .expect("bind api");
     let address = listener.local_addr().expect("api address");
-    let router = app(state.clone());
+    let router = coding::sandbox_listener::router(state.pool.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });

@@ -16,6 +16,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
@@ -185,7 +186,7 @@ pub async fn create_source(
     )
 )]
 pub async fn source_blob(
-    State(state): State<AppState>,
+    State(pool): State<PgPool>,
     Path(id): Path<String>,
     method: Method,
     headers: HeaderMap,
@@ -198,7 +199,7 @@ pub async fn source_blob(
         // Same answer as a wrong token: an absent credential is not a different kind of no.
         return AppError::NotFound(format!("source {id}")).into_response();
     }
-    match store::source_blob(&state.pool, &id, token).await {
+    match store::source_blob(&pool, &id, token).await {
         Ok(Some(blob)) => {
             let mut response = blob.into_response();
             response.headers_mut().insert(
@@ -208,7 +209,7 @@ pub async fn source_blob(
             response
         }
         // Not stored: a worker may be holding it for its own job.
-        Ok(None) => match crate::source_relay::forward(&state.pool, &id, token, &method).await {
+        Ok(None) => match crate::source_relay::forward(&pool, &id, token, &method).await {
             Ok(Some(response)) => response,
             Ok(None) => AppError::NotFound(format!("source {id}")).into_response(),
             Err(error) => error.into_response(),

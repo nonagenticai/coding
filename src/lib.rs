@@ -40,6 +40,7 @@ pub mod repo_create;
 pub mod routes;
 pub mod runner;
 pub mod sandbox;
+pub mod sandbox_listener;
 pub mod source_archive;
 pub mod source_relay;
 pub mod store;
@@ -56,6 +57,7 @@ pub mod workspace_transfer;
 pub mod workspace_view;
 
 use axum::Router;
+use axum::extract::FromRef;
 use axum::routing::get;
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
@@ -115,6 +117,14 @@ pub struct AppState {
     /// files as `<root>/<tenant>/<relative path>`. A tenant `private_key_ref` may only name a
     /// file inside its own directory; `None` refuses every file-path tenant key reference.
     pub github_key_root: Option<std::path::PathBuf>,
+}
+
+/// A handler that needs only the database takes `State<PgPool>`. The routes for job Pods do, so the
+/// listener in [`sandbox_listener`] can serve them without an [`AppState`].
+impl FromRef<AppState> for PgPool {
+    fn from_ref(state: &AppState) -> Self {
+        state.pool.clone()
+    }
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from
@@ -201,13 +211,16 @@ fn job_artifacts_router() -> OpenApiRouter<AppState> {
         ))
 }
 
+/// The largest changed-files request: the artifact cap plus its JSON envelope.
+const MAX_JOB_FILES_REQUEST_BYTES: usize = domain::MAX_ARTIFACT_BYTES + 2 * 1024 * 1024;
+
 /// The changed-file artifact routes, wrapped with a larger body limit for a runner's upload.
 fn job_files_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routes::jobs::job_files))
         .routes(routes!(routes::jobs::job_files_upload))
         .layer(axum::extract::DefaultBodyLimit::max(
-            crate::domain::MAX_ARTIFACT_BYTES + 2 * 1024 * 1024,
+            MAX_JOB_FILES_REQUEST_BYTES,
         ))
 }
 

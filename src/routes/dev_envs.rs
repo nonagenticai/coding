@@ -11,6 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sqlx::PgPool;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -229,7 +230,7 @@ pub struct DevEnvBuildUploaded {
 )]
 #[allow(clippy::too_many_lines)] // reason: one linear token-check/validate/push/record flow.
 pub async fn upload_dev_env_build(
-    State(state): State<AppState>,
+    State(pool): State<PgPool>,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Json<DevEnvBuildUploaded>, AppError> {
@@ -240,11 +241,10 @@ pub async fn upload_dev_env_build(
     if token.is_empty() {
         return Err(AppError::NotFound("dev env build token".to_owned()));
     }
-    let Some((job_id, tenant_id)) = crate::store::dev_env_build_token(&state.pool, token).await?
-    else {
+    let Some((job_id, tenant_id)) = crate::store::dev_env_build_token(&pool, token).await? else {
         return Err(AppError::NotFound("dev env build token".to_owned()));
     };
-    let Some(spec) = dev_env_build::build_job_spec(&state.pool, &tenant_id, &job_id).await? else {
+    let Some(spec) = dev_env_build::build_job_spec(&pool, &tenant_id, &job_id).await? else {
         return Err(AppError::NotFound("dev env build job".to_owned()));
     };
     let limit = dev_env_build::MAX_OCI_ARCHIVE_BYTES;
@@ -274,7 +274,7 @@ pub async fn upload_dev_env_build(
     }
     let Some((_, base_digest)) = spec.base_image.rsplit_once('@') else {
         let message = "builder job base_image is not digest-pinned".to_owned();
-        let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
+        let _ = dev_env_build::mark_job_failed(&pool, &tenant_id, &job_id, &message).await;
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "dev_env_build_invalid",
@@ -285,8 +285,7 @@ pub async fn upload_dev_env_build(
         Ok(image) => image,
         Err(error) => {
             let message = error.to_string();
-            let _ =
-                dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message).await;
+            let _ = dev_env_build::mark_job_failed(&pool, &tenant_id, &job_id, &message).await;
             let (status, code) = match error {
                 BuildError::TooLarge(_) => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "dev_env_build_too_large")
@@ -305,15 +304,14 @@ pub async fn upload_dev_env_build(
             Ok(digest) => digest,
             Err(error) => {
                 let message = error.to_string();
-                let _ = dev_env_build::mark_job_failed(&state.pool, &tenant_id, &job_id, &message)
-                    .await;
+                let _ = dev_env_build::mark_job_failed(&pool, &tenant_id, &job_id, &message).await;
                 return Err(error);
             }
         };
     let image =
         dev_env_build::image_reference(&policy, &tenant_id, &spec.content_hash, &manifest_digest);
     dev_env_build::record_completed(
-        &state.pool,
+        &pool,
         &tenant_id,
         &spec.content_hash,
         &spec.base_image,
