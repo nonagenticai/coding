@@ -681,8 +681,42 @@ pub struct EvaluateSpec {
     pub target: Option<String>,
 }
 
+/// How `dependency_upgrade` with `apply: true` changes dependency versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeMode {
+    /// Refresh the lockfile within the manifests' existing constraints (`cargo update`,
+    /// `uv lock --upgrade`). The default; omitted from the wire so older runner images accept
+    /// the spec.
+    #[default]
+    InRange,
+    /// Bump every outdated direct dependency to its newest stable release: each manifest
+    /// version constraint is rewritten to that release and the lockfile is refreshed. Rust
+    /// (`Cargo.lock`) only. `all` and `major` are accepted as aliases.
+    #[serde(alias = "all", alias = "major")]
+    Latest,
+}
+
+impl UpgradeMode {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InRange => "in_range",
+            Self::Latest => "latest",
+        }
+    }
+
+    /// Whether this is the default. Serde uses it to omit the field for in-range upgrades.
+    #[must_use]
+    pub fn is_in_range(&self) -> bool {
+        matches!(self, Self::InRange)
+    }
+}
+
 /// The `dependency_upgrade` settings. Without `apply` the kind is the outdated lookup; with
-/// `apply: true` it rewrites the lockfile (within the manifest's constraints) and returns the
+/// `apply: true` it rewrites the lockfile (within the manifest's constraints, or to every
+/// outdated direct dependency's newest stable release when `mode` is `latest`) and returns the
 /// changed files gzip+base64 in `result.files`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -693,6 +727,10 @@ pub struct UpgradeSpec {
     /// Restrict the upgrade to these direct dependency names; empty = every outdated one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+    /// How far to move dependencies when applying. Defaults to `in_range` and is omitted from
+    /// the wire then, so a runner image built before the field existed still parses the spec.
+    #[serde(default, skip_serializing_if = "UpgradeMode::is_in_range")]
+    pub mode: UpgradeMode,
 }
 
 /// One bounded, allowlisted command for the `command` kind. Closed and `deny_unknown_fields`:
@@ -5551,6 +5589,7 @@ mod tests {
         input.upgrade = Some(UpgradeSpec {
             apply: true,
             packages: vec!["serde".to_owned()],
+            ..UpgradeSpec::default()
         });
         assert!(input.validate(JobKind::DependencyUpgrade).is_ok());
         assert!(
@@ -5561,11 +5600,57 @@ mod tests {
         bad.upgrade = Some(UpgradeSpec {
             apply: true,
             packages: vec!["has space".to_owned()],
+            ..UpgradeSpec::default()
         });
         assert!(bad.validate(JobKind::DependencyUpgrade).is_err());
         let mut good = input;
         good.upgrade = None;
         assert!(good.validate(JobKind::DependencyUpgrade).is_ok());
+    }
+
+    #[test]
+    fn upgrade_mode_defaults_in_range_and_accepts_latest_aliases() {
+        // The default omits `mode` from the wire so a pre-field runner image still parses it.
+        let spec = UpgradeSpec {
+            apply: true,
+            packages: Vec::new(),
+            mode: UpgradeMode::InRange,
+        };
+        let json = serde_json::to_value(&spec).unwrap();
+        assert!(json.get("mode").is_none(), "{json}");
+        let parsed: UpgradeSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.mode, UpgradeMode::InRange);
+
+        for alias in ["latest", "all", "major"] {
+            let parsed: UpgradeSpec =
+                serde_json::from_value(serde_json::json!({"apply": true, "mode": alias})).unwrap();
+            assert_eq!(parsed.mode, UpgradeMode::Latest, "{alias}");
+        }
+        assert_eq!(UpgradeMode::Latest.as_str(), "latest");
+        assert_eq!(UpgradeMode::InRange.as_str(), "in_range");
+        assert!(
+            serde_json::from_value::<UpgradeSpec>(serde_json::json!({"mode": "publish"})).is_err(),
+            "unknown modes are refused at parse time"
+        );
+        // Existing validation bounds still apply to the extended spec.
+        let input = JobInput {
+            source: Some(Source::Inline {
+                files: vec![InlineFile {
+                    path: "Cargo.toml".to_owned(),
+                    text: "[package]\nname = \"x\"\n".to_owned(),
+                }],
+            }),
+            upgrade: Some(UpgradeSpec {
+                apply: true,
+                packages: (0..65).map(|index| format!("crate-{index}")).collect(),
+                mode: UpgradeMode::Latest,
+            }),
+            ..JobInput::default()
+        };
+        assert!(input.validate(JobKind::DependencyUpgrade).is_err());
+        let mut valid = input;
+        valid.upgrade.as_mut().unwrap().packages.truncate(64);
+        assert!(valid.validate(JobKind::DependencyUpgrade).is_ok());
     }
 
     #[test]

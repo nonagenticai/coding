@@ -1407,6 +1407,7 @@ fn tools_with(
         gradle: "gradle",
         google_java_format: "google-java-format",
         dotnet: "dotnet",
+        crates_index: coding::runner::security::IMAGE_CRATES_INDEX,
     }
 }
 
@@ -2383,6 +2384,7 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         gradle: "gradle",
         google_java_format: "google-java-format",
         dotnet: "dotnet",
+        crates_index: coding::runner::security::IMAGE_CRATES_INDEX,
     }
 }
 
@@ -3197,6 +3199,7 @@ async fn dependency_upgrade_apply_rewrites_the_lockfile_and_returns_it() {
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3247,6 +3250,7 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: vec!["fastapi".to_owned()],
+        ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3268,11 +3272,362 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
     assert_eq!(result.files.len(), 0, "{result:?}");
+}
+
+/// A local crates.io sparse-index fixture: one route per `(path, body)` pair, `404` otherwise.
+async fn serve_crates_index(entries: &[(&str, &str)]) -> &'static str {
+    let routes: Vec<(String, String)> = entries
+        .iter()
+        .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind index fixture");
+    let address = listener.local_addr().expect("index fixture address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => {
+                            buffer.extend_from_slice(&chunk[..count]);
+                            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                            if buffer.len() > 16 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .trim_start_matches('/');
+                let (status, body) = match routes.iter().find(|(route, _)| route == path) {
+                    Some((_, body)) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Box::leak(format!("http://{address}").into_boxed_str())
+}
+
+const LATEST_CARGO_TOML: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\ntokio = { version = \"1.2\", features = [\"full\"] }\n";
+const LATEST_CARGO_LOCK: &str = "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+const SERDE_INDEX: &str = r#"{"name":"serde","vers":"1.0.200","yanked":false}
+{"name":"serde","vers":"2.0.1","yanked":false}
+{"name":"serde","vers":"3.0.0-rc.1","yanked":false}
+"#;
+const TOKIO_INDEX: &str = r#"{"name":"tokio","vers":"1.2.0","yanked":false}
+{"name":"tokio","vers":"1.38.0","yanked":false}
+{"name":"tokio","vers":"1.40.0","yanked":false}
+"#;
+
+/// A fake `cargo` for the `latest` upgrade: answers `metadata` with two direct crates.io
+/// dependencies and rewrites `Cargo.lock` on `update`, logging every invocation.
+fn latest_cargo_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
+    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","kind":null},{"name":"tokio","kind":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "metadata" ]; then
+  cat <<'EOF'
+{metadata}
+EOF
+  exit 0
+fi
+if [ "$1" = "update" ]; then
+  printf 'version = 4\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "2.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n[[package]]\nname = "tokio"\nversion = "1.40.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' > Cargo.lock
+  exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 9"#,
+        log = log.display(),
+        metadata = metadata,
+    );
+    report_tools(work, "exit 1", &body)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end latest-upgrade journey over lookup/rewrite/lock.
+async fn dependency_upgrade_latest_bumps_all_direct_dependencies_and_reports_outdated() {
+    let work = WorkDir::new("upgrade-latest-rust");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index =
+        serve_crates_index(&[("se/rd/serde", SERDE_INDEX), ("to/ki/tokio", TOKIO_INDEX)]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "upgrade");
+    let findings = check.findings.as_ref().expect("outdated findings");
+    assert_eq!(findings.count, 2, "{findings:?}");
+    let serde = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "serde")
+        .expect("serde is outdated");
+    assert_eq!(serde.title, "1.0.200 -> 2.0.1");
+    assert_eq!(serde.version.as_deref(), Some("1.0.200"));
+    assert_eq!(serde.latest_version.as_deref(), Some("2.0.1"));
+    let tokio = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "tokio")
+        .expect("tokio is outdated");
+    assert_eq!(tokio.title, "1.2.0 -> 1.40.0");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"Cargo.toml"), "{paths:?}");
+    assert!(paths.contains(&"Cargo.lock"), "{paths:?}");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("rewritten Cargo.toml");
+    assert!(cargo_toml.contains("serde = \"2.0.1\""), "{cargo_toml}");
+    assert!(
+        cargo_toml.contains("tokio = { version = \"1.40.0\", features = [\"full\"] }"),
+        "{cargo_toml}"
+    );
+    let lock = std::fs::read_to_string(work.source().join("src/Cargo.lock"))
+        .expect("rewritten Cargo.lock");
+    assert!(lock.contains("version = \"2.0.1\""), "{lock}");
+    assert!(lock.contains("version = \"1.40.0\""), "{lock}");
+    let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec!["metadata --locked --no-deps --format-version 1", "update"]
+    );
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown() {
+    let work = WorkDir::new("upgrade-latest-selected");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[("se/rd/serde", SERDE_INDEX)]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["serde".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1, "{findings:?}");
+    assert_eq!(findings.items[0].id, "serde");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("rewritten Cargo.toml");
+    assert!(cargo_toml.contains("serde = \"2.0.1\""), "{cargo_toml}");
+    assert!(
+        cargo_toml.contains("tokio = { version = \"1.2\", features = [\"full\"] }"),
+        "an unselected dependency keeps its constraint: {cargo_toml}"
+    );
+    let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "metadata --locked --no-deps --format-version 1",
+            "update -p serde"
+        ]
+    );
+
+    // A requested name that is not a direct crates.io dependency fails before any index request.
+    let work = WorkDir::new("upgrade-latest-unknown");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["nope".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert_eq!(result.checks[0].name, "upgrade");
+    assert!(
+        result.checks[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("nope")),
+        "{result:?}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_fails_when_index_is_unreachable_and_rejects_python() {
+    let work = WorkDir::new("upgrade-latest-404");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let reason = result.checks[0].reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("404") && reason.contains("serde"),
+        "{reason}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("Cargo.toml untouched");
+    assert!(cargo_toml.contains("serde = \"1.0\""), "{cargo_toml}");
+
+    // Python has no `latest` implementation: an explicit unsupported verdict, never a partial bump.
+    let work = WorkDir::new("upgrade-latest-python");
+    let tools = report_tools(work.source(), "exit 1", "exit 1");
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("uv.lock", "version = 0\n"),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("Rust") && result.summary.contains("latest"),
+        "{}",
+        result.summary
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+}
+
+/// The repository's pinned toolchain channel; synthetic fixtures use it so a real `cargo` check
+/// in the temp tree never tries to download a different toolchain.
+fn repo_toolchain_channel() -> String {
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("rust-toolchain.toml"))
+            .expect("read rust-toolchain.toml");
+    text.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("channel")
+                .and_then(|rest| rest.trim().strip_prefix('='))
+                .map(|value| value.trim().trim_matches('"').to_owned())
+        })
+        .expect("rust-toolchain.toml names a channel")
+}
+
+/// A synthetic Rust workspace carrying `rust-toolchain.toml`, a Dockerfile with
+/// `ARG RUST_TOOLCHAIN` and matching README/fixture references passes the real check plan.
+#[tokio::test]
+async fn a_bumped_rust_workspace_including_dockerfile_passes_the_check_plan() {
+    let work = WorkDir::new("toolchain-bump-check");
+    let channel = repo_toolchain_channel();
+    let toolchain = format!(
+        "[toolchain]\nchannel = \"{channel}\"\ncomponents = [\"rustfmt\", \"clippy\"]\nprofile = \"minimal\"\n"
+    );
+    let dockerfile =
+        format!("FROM debian:13-slim\nARG RUST_TOOLCHAIN={channel}\nRUN rustc --version\n");
+    let runner_dockerfile =
+        format!("# base image\nARG RUST_TOOLCHAIN={channel}\nRUN rustc --version\n");
+    let readme = format!("Rust {channel} (pinned in rust-toolchain.toml).\n");
+    let fixture = format!("const FIXTURE_TOOLCHAIN: &str = \"{channel}\";\n");
+    let lib = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n\
+               #[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        \
+               assert_eq!(crate::add(1, 2), 3);\n    }\n}\n";
+    let source = inline_source(&[
+        ("rust-toolchain.toml", toolchain.as_str()),
+        ("Dockerfile", dockerfile.as_str()),
+        ("images/runner-base/Dockerfile", runner_dockerfile.as_str()),
+        ("README.md", readme.as_str()),
+        ("tests/fixtures/toolchain.txt", fixture.as_str()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "# This file is automatically @generated by Cargo.\nversion = 4\n\n\
+             [[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", lib),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::Check, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result
+        .checks
+        .iter()
+        .map(|check| check.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "cargo fmt",
+            "cargo clippy",
+            "cargo test --doc",
+            "cargo nextest"
+        ]
+    );
 }
 
 // ── language profiles: js, go, c (L7) ───────────────────────────────────────────────────────
@@ -4203,6 +4558,7 @@ async fn multi_source_unsupported_merges_earlier_results() {
     upgrade_spec.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let result = exec::run_in_with(&tools, &upgrade_spec, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");

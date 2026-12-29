@@ -1768,3 +1768,207 @@ async fn evaluate_passes_test_options_through_to_the_pod_spec() {
     }
     db.finish().await;
 }
+
+/// The repository's pinned toolchain channel; the synthetic fixture bumps to it so the bumped
+/// workspace matches the toolchain a real check job uses.
+fn repo_toolchain_channel() -> String {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("rust-toolchain.toml"),
+    )
+    .expect("read rust-toolchain.toml");
+    text.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("channel")
+                .and_then(|rest| rest.trim().strip_prefix('='))
+                .map(|value| value.trim().trim_matches('"').to_owned())
+        })
+        .expect("rust-toolchain.toml names a channel")
+}
+
+/// A synthetic Rust workspace with `rust-toolchain.toml`, Dockerfiles carrying
+/// `ARG RUST_TOOLCHAIN`, README and test-fixture references is bumped through the workspace edit
+/// API, checked by a queued `check` job, and a `dependency_upgrade` latest job is accepted.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end API/jobs journey over edits, check and upgrade submit.
+async fn toolchain_bump_through_workspace_edits_is_checked_by_jobs() {
+    let db = TestDb::new().await;
+    let state = app_state(&db.pool);
+    let channel = repo_toolchain_channel();
+    let old = "1.99.0";
+    let toolchain = format!(
+        "[toolchain]\nchannel = \"{old}\"\ncomponents = [\"rustfmt\", \"clippy\"]\nprofile = \"minimal\"\n"
+    );
+    let dockerfile = format!("ARG RUST_TOOLCHAIN={old}\nFROM debian:13-slim\n");
+    let runner_dockerfile = format!("ARG RUST_TOOLCHAIN={old}\n");
+    let fixture = format!("const FIXTURE_TOOLCHAIN: &str = \"{old}\";\n");
+    let readme = format!("Rust {old} is pinned in rust-toolchain.toml.\n");
+    let ws_tree = tree(&[
+        ("rust-toolchain.toml", toolchain.as_str()),
+        ("Dockerfile", dockerfile.as_str()),
+        ("images/runner-base/Dockerfile", runner_dockerfile.as_str()),
+        ("tests/fixtures/toolchain.txt", fixture.as_str()),
+        ("README.md", readme.as_str()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        ),
+    ]);
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+        .await
+        .expect("create workspace");
+
+    let new_toolchain = toolchain.replace(old, channel.as_str());
+    let new_dockerfile = dockerfile.replace(old, channel.as_str());
+    let new_runner_dockerfile = runner_dockerfile.replace(old, channel.as_str());
+    let new_fixture = fixture.replace(old, channel.as_str());
+    let new_readme = readme.replace(old, channel.as_str());
+    let (status, applied) = post_route(
+        &state,
+        "/api/workspaces/apply",
+        json!({
+            "id": workspace.id,
+            "expected_revision": 1,
+            "ops": [
+                {"op": "edit", "path": "rust-toolchain.toml", "old_text": format!("channel = \"{old}\""), "new_text": format!("channel = \"{channel}\"")},
+                {"op": "edit", "path": "Dockerfile", "old_text": format!("ARG RUST_TOOLCHAIN={old}"), "new_text": format!("ARG RUST_TOOLCHAIN={channel}")},
+                {"op": "edit", "path": "images/runner-base/Dockerfile", "old_text": format!("ARG RUST_TOOLCHAIN={old}"), "new_text": format!("ARG RUST_TOOLCHAIN={channel}")},
+                {"op": "edit", "path": "tests/fixtures/toolchain.txt", "old_text": format!("\"{old}\""), "new_text": format!("\"{channel}\"")},
+                {"op": "edit", "path": "README.md", "old_text": old, "new_text": channel, "replace_all": true}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["revision"], 2, "{applied}");
+    let outcomes = applied["results"].as_array().expect("op results");
+    assert_eq!(outcomes.len(), 5, "{applied}");
+    let (meta, snapshot) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+        .await
+        .expect("snapshot");
+    assert_eq!(meta.revision, 2);
+    assert_eq!(
+        snapshot["rust-toolchain.toml"].data.as_slice(),
+        new_toolchain.as_bytes()
+    );
+    assert_eq!(
+        snapshot["Dockerfile"].data.as_slice(),
+        new_dockerfile.as_bytes()
+    );
+    assert_eq!(
+        snapshot["images/runner-base/Dockerfile"].data.as_slice(),
+        new_runner_dockerfile.as_bytes()
+    );
+    assert_eq!(
+        snapshot["tests/fixtures/toolchain.txt"].data.as_slice(),
+        new_fixture.as_bytes()
+    );
+    assert_eq!(snapshot["README.md"].data.as_slice(), new_readme.as_bytes());
+
+    let (status, created) = post_route(
+        &state,
+        "/api/jobs",
+        json!({
+            "kind": "check",
+            "input": {
+                "source": {"kind": "workspace", "id": workspace.id, "revision": 2},
+                "profile": "rust"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let check_id = created["id"].as_str().expect("check job id").to_owned();
+
+    let stub = succeeded_stub();
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &check_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    let spec = first_pod_spec(&stub);
+    assert_eq!(spec["kind"], "check");
+    assert_eq!(spec["input"]["profile"], "rust");
+    let source_id = spec["input"]["source"]["id"].as_str().expect("source id");
+    let token = spec["input"]["source"]["token"]
+        .as_str()
+        .expect("source token");
+    let blob = store::source_blob(&db.pool, source_id, token)
+        .await
+        .expect("read snapshot")
+        .expect("snapshot exists");
+    let entries = source_archive::read_entries(&blob).expect("valid snapshot");
+    let toolchain_entry = entries
+        .iter()
+        .find(|entry| entry.path == "rust-toolchain.toml")
+        .expect("toolchain in snapshot");
+    assert_eq!(toolchain_entry.data.as_slice(), new_toolchain.as_bytes());
+    let dockerfile_entry = entries
+        .iter()
+        .find(|entry| entry.path == "Dockerfile")
+        .expect("Dockerfile in snapshot");
+    assert_eq!(dockerfile_entry.data.as_slice(), new_dockerfile.as_bytes());
+
+    // The job API accepts the extended input: apply with mode latest.
+    let (status, created) = post_route(
+        &state,
+        "/api/jobs",
+        json!({
+            "kind": "dependency_upgrade",
+            "input": {
+                "source": {"kind": "workspace", "id": workspace.id, "revision": 2},
+                "profile": "rust",
+                "upgrade": {"apply": true, "mode": "latest"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let upgrade_id = created["id"].as_str().expect("upgrade job id");
+    let input: Value = sqlx::query_scalar("SELECT input FROM jobs WHERE id = $1::uuid")
+        .bind(upgrade_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read stored input");
+    assert_eq!(input["upgrade"]["apply"], true);
+    assert_eq!(input["upgrade"]["mode"], "latest");
+
+    // An unknown mode is refused at job creation with the input-error envelope.
+    let (status, rejected) = post_route(
+        &state,
+        "/api/jobs",
+        json!({
+            "kind": "dependency_upgrade",
+            "input": {
+                "source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "[package]\nname = \"x\"\n"}]},
+                "upgrade": {"apply": true, "mode": "publish"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "invalid_job_input");
+
+    db.finish().await;
+}

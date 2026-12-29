@@ -1041,6 +1041,57 @@ async fn run_helpers_cover_gates_and_reports() {
 }
 
 #[tokio::test]
+async fn run_upgrade_exposes_latest_mode_and_refuses_unknown_mode() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push(
+        "/api/jobs",
+        202,
+        job("upgrade-job", "dependency_upgrade", "queued", None),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "upgrade-job",
+            "dependency_upgrade",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let journal = temp_journal("upgrade-mode");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client
+        .ok(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "mode": "latest"}),
+        )
+        .await;
+    client
+        .ok(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "mode": "all"}),
+        )
+        .await;
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 2);
+    assert_eq!(submits[0].body["kind"], "dependency_upgrade");
+    assert_eq!(submits[0].body["input"]["upgrade"]["mode"], "latest");
+    assert_eq!(submits[1].body["input"]["upgrade"]["mode"], "all");
+
+    let error = client
+        .err(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "mode": "publish"}),
+        )
+        .await;
+    assert_eq!(error["class"], "invalid_argument", "{error}");
+    assert_eq!(mock.requests("/api/jobs").len(), 2);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 async fn run_check_after_workspace_edit_derives_a_new_idempotency_key() {
     let (mock, url) = spawn_mock().await;
     mock.push("/api/workspaces", 201, meta(WS, None, 1));

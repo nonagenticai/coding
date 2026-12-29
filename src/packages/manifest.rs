@@ -825,6 +825,57 @@ fn cargo_dependency_section(header: &str) -> bool {
         || header == "build-dependencies"
         || header == "workspace.dependencies"
         || header.ends_with(".dependencies")
+        || header.ends_with(".dev-dependencies")
+        || header.ends_with(".build-dependencies")
+}
+
+/// The dependency name of a `[dependencies.<name>]`, `[workspace.dependencies.<name>]` or
+/// `[target.<cfg>.dependencies.<name>]` subtable header.
+fn cargo_dependency_subtable(header: &str) -> Option<&str> {
+    let direct = [
+        "dependencies.",
+        "dev-dependencies.",
+        "build-dependencies.",
+        "workspace.dependencies.",
+    ]
+    .into_iter()
+    .find_map(|prefix| header.strip_prefix(prefix));
+    if let Some(rest) = direct {
+        return Some(rest);
+    }
+    if !header.starts_with("target.") {
+        return None;
+    }
+    [
+        ".dependencies.",
+        ".dev-dependencies.",
+        ".build-dependencies.",
+    ]
+    .into_iter()
+    .find_map(|marker| {
+        header
+            .find(marker)
+            .map(|index| &header[index + marker.len()..])
+    })
+}
+
+/// Record each dependency key in a Cargo dependency table with its declared version, if any.
+fn record_cargo_dependency_table(
+    table: &toml::map::Map<String, toml::Value>,
+    existing: &mut BTreeMap<String, Option<String>>,
+) {
+    for (name, spec) in table {
+        existing.insert(
+            name.clone(),
+            match spec {
+                toml::Value::String(version) => Some(version.clone()),
+                other => other
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+            },
+        );
+    }
 }
 
 /// Update constraints for existing packages in a Cargo.toml, preserving the file layout.
@@ -841,24 +892,9 @@ pub fn cargo_update_constraints(
     let value: toml::Value =
         toml::from_str(content).map_err(|error| format!("{path} is not valid TOML: {error}"))?;
     let mut existing: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (table_name, _) in [
-        ("dependencies", "direct"),
-        ("dev-dependencies", "dev"),
-        ("build-dependencies", "build"),
-    ] {
+    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(table) = value.get(table_name).and_then(toml::Value::as_table) {
-            for (name, spec) in table {
-                existing.insert(
-                    name.clone(),
-                    match spec {
-                        toml::Value::String(version) => Some(version.clone()),
-                        other => other
-                            .get("version")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned),
-                    },
-                );
-            }
+            record_cargo_dependency_table(table, &mut existing);
         }
     }
     if let Some(table) = value
@@ -866,17 +902,15 @@ pub fn cargo_update_constraints(
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table)
     {
-        for (name, spec) in table {
-            existing.insert(
-                name.clone(),
-                match spec {
-                    toml::Value::String(version) => Some(version.clone()),
-                    other => other
-                        .get("version")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            );
+        record_cargo_dependency_table(table, &mut existing);
+    }
+    if let Some(targets_table) = value.get("target").and_then(toml::Value::as_table) {
+        for target in targets_table.values() {
+            for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = target.get(table_name).and_then(toml::Value::as_table) {
+                    record_cargo_dependency_table(table, &mut existing);
+                }
+            }
         }
     }
     let mut matched = Vec::new();
@@ -901,17 +935,9 @@ pub fn cargo_update_constraints(
         let trimmed = line.trim();
         let replacement = if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let header = trimmed.trim_start_matches('[').trim_end_matches(']');
-            if let Some(rest) = header
-                .strip_prefix("dependencies.")
-                .or_else(|| header.strip_prefix("dev-dependencies."))
-                .or_else(|| header.strip_prefix("build-dependencies."))
-            {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else if let Some(rest) = header.strip_prefix("workspace.dependencies.") {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else {
-                subtable = None;
-            }
+            subtable = cargo_dependency_subtable(header)
+                .filter(|rest| targets.contains_key(*rest))
+                .map(str::to_owned);
             header.clone_into(&mut section);
             None
         } else if cargo_dependency_section(&section) {
@@ -1873,22 +1899,34 @@ mod tests {
 
     #[test]
     fn cargo_constraint_update_add_remove_validate_toml() {
-        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n";
+        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n[target.'cfg(unix)'.dependencies.clap]\nversion = \"4\"\n";
         let (updated, matched, missing) = cargo_update_constraints(
             "Cargo.toml",
             content,
             &[
                 ("serde".to_owned(), "2".to_owned()),
                 ("tokio".to_owned(), "1.40".to_owned()),
+                ("libc".to_owned(), "0.3".to_owned()),
+                ("clap".to_owned(), "4.5".to_owned()),
                 ("nope".to_owned(), "1".to_owned()),
             ],
         )
         .expect("update");
-        assert_eq!(matched, vec!["serde".to_owned(), "tokio".to_owned()]);
+        assert_eq!(
+            matched,
+            vec![
+                "serde".to_owned(),
+                "tokio".to_owned(),
+                "libc".to_owned(),
+                "clap".to_owned()
+            ]
+        );
         assert_eq!(missing, vec!["nope".to_owned()]);
         let updated = updated.expect("changed");
         assert!(updated.contains("serde = \"2\""));
         assert!(updated.contains("tokio = { version = \"1.40\", features = [\"full\"] }"));
+        assert!(updated.contains("libc = \"0.3\""), "{updated}");
+        assert!(updated.contains("version = \"4.5\""), "{updated}");
         let added = add_manifest_dependency(
             Ecosystem::Rust,
             "Cargo.toml",

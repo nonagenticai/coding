@@ -453,7 +453,12 @@ Run helpers submit a job against the current/named workspace and wait bounded to
 `run_scan`, `run_analyze`, `run_upgrade`, `run_report`, `run_parity`.
 
 `run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
-`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?}`. `run_report`
+`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?, mode?}`: `mode`
+defaults to `in_range`, which refreshes the lockfile within the manifests' constraints;
+`mode: "latest"` (aliases `all` and `major`) bumps every outdated direct dependency to its newest
+stable release, rewriting the manifest version constraints to that release and refreshing the
+lockfile, and returns the outdated list as `findings` beside the changed files. `mode: "latest"`
+is implemented for Rust (`Cargo.lock`) trees only; Python answers `unsupported`. `run_report`
 selects a report kind via `report` (or `kind`): `crate_map`, `sbom`, `image_scan`
 (`image` argument), `repo_tree`/`repo_file` (`read` argument), `scan` or `analyze`.
 `run_parity` submits `kind` `parity_schema` or `parity_behaviour` (also `parity_openapi`) with
@@ -467,6 +472,45 @@ refuses a missing/mismatched snapshot with `stale_snapshot` (also when the resul
 verifies its declared `size`/`sha256`, and sends **one** atomic `POST /api/workspaces/apply`
 with `expected_revision` equal to the recorded revision. A server `revision_conflict` is
 returned as `conflict_revision` with no retry.
+
+### Rust toolchain and dependency bump (through MCP)
+
+A Rust toolchain bump is executed through the same workspace edit, job and delivery tools:
+
+1. **Open the workspace** (`workspace_open` from an allowlisted git repository or an uploaded
+   tree).
+2. **Bump the pins with workspace edit ops** (`write`, `edit`, `apply`, `patch`; use `grep` to
+   find every reference). Update `rust-toolchain.toml`'s `channel`, every Dockerfile
+   `ARG RUST_TOOLCHAIN=…` default (for example root `Dockerfile`,
+   `images/runner-base/Dockerfile`, `images/builder/Dockerfile`), test fixtures and README
+   mentions in one atomic `apply` batch. The target toolchain version is an explicit caller
+   input in those edits — the service does not query rustup, GitHub Releases or any index for
+   the latest stable toolchain and never guesses one.
+3. **Bump every dependency** with `run_upgrade` (`kind: dependency_upgrade`,
+   `input.upgrade {apply: true, mode: "latest"}` on the Rust workspace, optionally restricted by
+   `packages`). The job looks up every outdated direct crates.io dependency via `cargo metadata`
+   and the crates.io sparse index, rewrites `Cargo.toml` version constraints to the latest
+   stable release, runs `cargo update` (or `cargo update -p <crate>` for a named
+   subset), and returns the outdated list as check findings plus the changed `Cargo.toml` and
+   `Cargo.lock` files. Apply the result with `job_apply_files` (`POST /api/workspaces/apply`
+   with `expected_revision`). A failed lookup or update is a `failed` check, never an empty
+   success. Limits: only direct crates.io dependencies are candidates (path/git dependencies are
+   skipped); constraint rewrites do not write code migrations, so incompatible API changes must
+   be fixed in code and will be caught by the check/test jobs; Python has no `latest` mode.
+4. **Surface and fix newer-clippy lints**: run `run_check`, `run_lint` or `run_test` (the Rust
+   plan is `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, doctests
+   and nextest). Fix lints through the bounded `command` job (`job_submit` with
+   `kind: "command"`, `input.command {argv, mutates: true}` or the generated
+   `coding_action_job_command`) and apply the changed files with `job_apply_files`. The command
+   allowlist accepts `cargo update` (including `--workspace`, `-p`, `--precise`),
+   `cargo clippy --fix --allow-dirty --all-targets -- -D warnings` and
+   `cargo fix --allow-dirty --all-targets`; shells, `--git` and `--config` remain refused.
+   **Toolchain limit:** job Pods compile with the runner image's pinned toolchain
+   (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`, built from this repository's `rust-toolchain.toml`),
+   not the workspace's `rust-toolchain.toml`; a workspace pinned newer than the deployed runner
+   image does not make the Pod download it, so newer-clippy lints surface only once the runner
+   base image carries that toolchain.
+5. **Deliver** the workspace as a branch and PR with `deliver` (`kind: github_op`).
 
 ### Delivery and repository creation
 

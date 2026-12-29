@@ -700,6 +700,7 @@ pub async fn upgrade_in_range(
         upgrade: Some(UpgradeSpec {
             apply: req.apply,
             packages: req.packages.clone(),
+            ..UpgradeSpec::default()
         }),
         ..JobInput::default()
     };

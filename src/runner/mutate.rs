@@ -24,13 +24,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::domain::{JobOptions, PathOptions, ResultFiles};
+use crate::domain::{JobOptions, PathOptions, ResultFiles, UpgradeMode};
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
-use crate::runner::result::{ChangedFile, Check, CheckStatus, FilesArtifact, Status};
+use crate::runner::result::{ChangedFile, Check, CheckStatus, FilesArtifact, Findings, Status};
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
-use crate::runner::upgrade::Ecosystem as UpgradeEcosystem;
+use crate::runner::upgrade::{Ecosystem as UpgradeEcosystem, OutdatedCrate, RustOutdated};
 use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
 /// The check name a `format` or `lock` job reports.
@@ -556,7 +556,10 @@ fn upgrade_plan<'a>(
 
 /// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
 /// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
-/// through the same gzip+base64 channel as `format`/`lock`.
+/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest` on a Rust tree,
+/// every outdated direct dependency is moved to its newest stable release: manifest version
+/// constraints are rewritten, the lockfile is refreshed, and the outdated list is reported as
+/// check findings beside the changed files.
 // reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
@@ -565,6 +568,7 @@ pub async fn run_upgrade(
     dir: &Path,
     source: Option<&str>,
     packages: &[String],
+    mode: UpgradeMode,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
@@ -600,6 +604,19 @@ pub async fn run_upgrade(
             ));
         }
     };
+    if mode == UpgradeMode::Latest {
+        if upgrade_ecosystem != UpgradeEcosystem::Rust {
+            return Outcome::Unsupported(
+                "dependency_upgrade mode latest is implemented for Rust (Cargo.lock) workspaces \
+                 only; use mode in_range for Python"
+                    .to_owned(),
+            );
+        }
+        return run_latest_rust_upgrade(
+            tools, dir, source, packages, root, options, target_dir, deadline, cancel,
+        )
+        .await;
+    }
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -692,6 +709,159 @@ pub async fn run_upgrade(
             duration_ms: elapsed_millis(started),
             output_tail: None,
             findings: None,
+            reason: None,
+        }],
+        files,
+        summary,
+        status: Status::Succeeded,
+    }
+}
+
+/// Apply `dependency_upgrade` in `latest` mode for a Rust workspace: look up every outdated
+/// direct crates.io dependency, rewrite each manifest constraint to its newest stable release,
+/// run `cargo update` (or `cargo update -p <crate>` for a named subset), and return the outdated
+/// list as findings plus the changed files (manifests and lockfile).
+// reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+async fn run_latest_rust_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
+    };
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let entries = match crate::runner::upgrade::rust_outdated(
+        tools, dir, target_dir, deadline, cancel, packages,
+    )
+    .await
+    {
+        RustOutdated::Completed(entries) => entries,
+        RustOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
+        RustOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
+        RustOutdated::Failed { reason, tail } => {
+            return Outcome::Changed {
+                checks: vec![failed(source, "upgrade", reason, &tail, started)],
+                files: Vec::new(),
+                summary: "the upgrade lookup failed".to_owned(),
+                status: Status::Failed,
+            };
+        }
+    };
+    if !entries.is_empty() {
+        if let Err(reason) = crate::runner::upgrade::rewrite_manifests_for_latest(dir, &entries) {
+            return failed_outcome(source, "upgrade", reason, started);
+        }
+        let steps: Vec<Vec<&str>> = if packages.is_empty() {
+            vec![vec!["update"]]
+        } else {
+            entries
+                .iter()
+                .map(|entry| vec!["update", "-p", entry.name.as_str()])
+                .collect()
+        };
+        for args in &steps {
+            let outcome = match run_child(
+                Mode::Capture,
+                tools.cargo,
+                args,
+                &ChildCtx {
+                    dir,
+                    target_dir,
+                    env: &[],
+                    no_cache: false,
+                },
+                deadline,
+                cancel,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    return failed_outcome(
+                        source,
+                        "upgrade",
+                        format!(
+                            "`{} {}` could not start: {err}",
+                            tools.cargo,
+                            args.join(" ")
+                        ),
+                        started,
+                    );
+                }
+            };
+            match outcome.stop {
+                Stop::TimedOut => {
+                    return Outcome::TimedOut(
+                        "the job deadline was reached during the dependency upgrade".to_owned(),
+                    );
+                }
+                Stop::Cancelled => {
+                    return Outcome::Cancelled(
+                        "the job was cancelled during the dependency upgrade".to_owned(),
+                    );
+                }
+                Stop::Exited { .. } => {}
+            }
+            if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+                return Outcome::Changed {
+                    checks: vec![failed(
+                        source,
+                        "upgrade",
+                        format!(
+                            "`{} {}` exited {}: {}",
+                            tools.cargo,
+                            args.join(" "),
+                            exit_text(outcome.stop),
+                            first_line(&outcome.stderr)
+                        ),
+                        &outcome.stderr,
+                        started,
+                    )],
+                    files: Vec::new(),
+                    summary: "the upgrade command failed".to_owned(),
+                    status: Status::Failed,
+                };
+            }
+        }
+    }
+    let after = snapshot(dir);
+    let files = match collect_changed(dir, &before, &after, root, &selection) {
+        Ok(files) => files,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+    };
+    let count = files.len();
+    let outdated_count = entries.len();
+    let findings = entries.iter().map(OutdatedCrate::finding).collect();
+    let summary = match source {
+        Some(name) => format!(
+            "{count} file(s) changed by upgrade in source {name:?}; {outdated_count} outdated \
+             dependencies"
+        ),
+        None => {
+            format!("{count} file(s) changed by upgrade; {outdated_count} outdated dependencies")
+        }
+    };
+    Outcome::Changed {
+        checks: vec![Check {
+            source: source.map(str::to_owned),
+            name: "upgrade".to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: elapsed_millis(started),
+            output_tail: None,
+            findings: Some(Findings::bounded(findings)),
             reason: None,
         }],
         files,

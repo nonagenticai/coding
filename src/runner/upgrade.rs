@@ -33,12 +33,32 @@ use crate::runner::security::Tools;
 
 /// The check name every `dependency_upgrade` result carries.
 const CHECK: &str = "outdated";
-/// The crates.io sparse index. One GET per direct dependency.
-const INDEX: &str = "https://index.crates.io";
 /// How long one sparse-index GET may take before it is a lookup failure.
 const INDEX_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most stderr text a failed check carries.
 const MAX_TAIL: usize = 2048;
+/// Bounds on the manifest scan a `latest` bump performs: at most this many `Cargo.toml` files
+/// and visited directory entries, each manifest at most this many bytes.
+const MAX_CARGO_MANIFESTS: usize = 256;
+const MAX_MANIFEST_ENTRIES: usize = 20_000;
+const MAX_CARGO_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// Directories never scanned for workspace `Cargo.toml` manifests (build output, vendored trees,
+/// VCS metadata and environments).
+const MANIFEST_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".worktrees",
+    "target",
+    "node_modules",
+    "vendor",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".coding-build",
+    "__pycache__",
+    ".gradle",
+    "obj",
+];
 
 /// The dependency ecosystem a tree declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +162,58 @@ struct Outdated {
     dev: bool,
     /// The finding reported for it.
     finding: Finding,
+}
+
+/// One outdated direct crate dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutdatedCrate {
+    /// Published crate name (the name in `Cargo.lock` and the crates.io index).
+    pub name: String,
+    /// Version `Cargo.lock` currently resolves.
+    pub current: String,
+    /// Newest non-yanked, non-prerelease release in the sparse index.
+    pub latest: String,
+    /// Dependency keys that declare this crate in `Cargo.toml` manifests (the crate name, or
+    /// the local alias when the dependency is renamed).
+    pub keys: Vec<String>,
+}
+
+impl OutdatedCrate {
+    /// The result finding reported for this crate.
+    #[must_use]
+    pub fn finding(&self) -> Finding {
+        Finding {
+            id: self.name.clone(),
+            title: format!("{} -> {}", self.current, self.latest),
+            severity: None,
+            path: None,
+            line: None,
+            package: Some(self.name.clone()),
+            version: Some(self.current.clone()),
+            latest_version: Some(self.latest.clone()),
+            fixed_version: None,
+        }
+    }
+}
+
+/// One direct crates.io dependency as `cargo metadata` and `Cargo.lock` describe it.
+#[derive(Debug, Clone)]
+struct DirectCrate {
+    name: String,
+    current: String,
+    keys: Vec<String>,
+}
+
+/// What the Rust outdated lookup produced for one tree.
+pub enum RustOutdated {
+    /// The lookup completed; `entries` is empty when every direct dependency is current.
+    Completed(Vec<OutdatedCrate>),
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+    /// The lookup could not complete; `reason` names the cause and `tail` carries tool output.
+    Failed { reason: String, tail: String },
 }
 
 /// Run the outdated lookup for one materialised tree.
@@ -249,8 +321,6 @@ async fn python(
 }
 
 /// `cargo metadata` plus the crates.io sparse index for a Rust tree.
-// reason: the measured sequence (metadata → lock → one GET per direct dependency) reads as one flow.
-#[allow(clippy::too_many_lines)]
 async fn rust(
     tools: &Tools,
     dir: &Path,
@@ -260,6 +330,41 @@ async fn rust(
     cancel: &mut Cancellation,
 ) -> Verdict {
     let started = Instant::now();
+    match rust_outdated(tools, dir, target_dir, deadline, cancel, &[]).await {
+        RustOutdated::Completed(entries) => {
+            let items = entries.iter().map(OutdatedCrate::finding).collect();
+            Verdict::Checks(vec![passed(source, items, started)])
+        }
+        RustOutdated::TimedOut(reason) => Verdict::TimedOut(reason),
+        RustOutdated::Cancelled(reason) => Verdict::Cancelled(reason),
+        RustOutdated::Failed { reason, tail } => {
+            Verdict::Checks(vec![failed(source, reason, &tail, started)])
+        }
+    }
+}
+
+/// Look up every outdated direct crates.io dependency of a Rust workspace.
+///
+/// `packages` restricts the lookup to those direct dependency names (published crate name or a
+/// `Cargo.toml` alias); empty means every direct dependency. A requested name that is not a
+/// direct crates.io dependency is a `Failed` outcome, never a silent empty result. Only the
+/// selected dependencies are queried from the sparse index.
+///
+/// # Errors / Failures
+///
+/// Every failure is returned as [`RustOutdated::Failed`] with the tool's own words; a timeout,
+/// cancellation or unreachable index is never reported as "everything is current".
+// reason: metadata → lock parse → selection → one index GET per direct dependency is one flow.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub async fn rust_outdated(
+    tools: &Tools,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+    packages: &[String],
+) -> RustOutdated {
     let lock = dir.join("Cargo.lock");
     let before = sha256_of(&lock);
     let outcome = run_child(
@@ -279,61 +384,67 @@ async fn rust(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
-            return Verdict::Checks(vec![failed(
-                source,
-                format!("`cargo metadata` could not start: {err}"),
-                "",
-                started,
-            )]);
+            return RustOutdated::Failed {
+                reason: format!("`cargo metadata` could not start: {err}"),
+                tail: String::new(),
+            };
         }
     };
     match outcome.stop {
         Stop::TimedOut => {
-            return Verdict::TimedOut(
+            return RustOutdated::TimedOut(
                 "the job deadline was reached during the dependency lookup".to_owned(),
             );
         }
         Stop::Cancelled => {
-            return Verdict::Cancelled(
+            return RustOutdated::Cancelled(
                 "the job was cancelled during the dependency lookup".to_owned(),
             );
         }
         Stop::Exited { .. } => {}
     }
     if sha256_of(&lock) != before {
-        return Verdict::Checks(vec![failed(
-            source,
-            "the lookup mutated the lockfile".to_owned(),
-            "",
-            started,
-        )]);
+        return RustOutdated::Failed {
+            reason: "the lookup mutated the lockfile".to_owned(),
+            tail: String::new(),
+        };
     }
     if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
-        return Verdict::Checks(vec![failed(
-            source,
-            format!(
+        return RustOutdated::Failed {
+            reason: format!(
                 "`cargo metadata` exited {}: {}",
                 exit_text(outcome.stop),
                 first_line(&outcome.stderr)
             ),
-            &outcome.stderr,
-            started,
-        )]);
+            tail: outcome.stderr,
+        };
     }
     let lock_text = match std::fs::read_to_string(&lock) {
         Ok(text) => text,
         Err(err) => {
-            return Verdict::Checks(vec![failed(
-                source,
-                format!("Cargo.lock could not be read: {err}"),
-                "",
-                started,
-            )]);
+            return RustOutdated::Failed {
+                reason: format!("Cargo.lock could not be read: {err}"),
+                tail: String::new(),
+            };
         }
     };
-    let direct = match direct_dependencies(&outcome.stdout, &lock_text) {
+    let direct = match direct_dependencies_with_keys(&outcome.stdout, &lock_text) {
         Ok(direct) => direct,
-        Err(reason) => return Verdict::Checks(vec![failed(source, reason, "", started)]),
+        Err(reason) => {
+            return RustOutdated::Failed {
+                reason,
+                tail: String::new(),
+            };
+        }
+    };
+    let selected = match select_direct(direct, packages) {
+        Ok(selected) => selected,
+        Err(reason) => {
+            return RustOutdated::Failed {
+                reason,
+                tail: String::new(),
+            };
+        }
     };
     let client = match reqwest::Client::builder()
         .timeout(INDEX_TIMEOUT)
@@ -342,50 +453,85 @@ async fn rust(
     {
         Ok(client) => client,
         Err(err) => {
-            return Verdict::Checks(vec![failed(
-                source,
-                format!("the crates.io client could not be built: {err}"),
-                "",
-                started,
-            )]);
+            return RustOutdated::Failed {
+                reason: format!("the crates.io client could not be built: {err}"),
+                tail: String::new(),
+            };
         }
     };
-    let mut items = Vec::new();
-    for (name, current) in direct {
+    let mut entries = Vec::new();
+    for dependency in selected {
         if Instant::now() >= deadline {
-            return Verdict::TimedOut(
+            return RustOutdated::TimedOut(
                 "the job deadline was reached during the dependency lookup".to_owned(),
             );
         }
         if cancel.received().await {
-            return Verdict::Cancelled(
+            return RustOutdated::Cancelled(
                 "the job was cancelled during the dependency lookup".to_owned(),
             );
         }
-        match lookup(&client, &name, &current, deadline).await {
-            Lookup::Latest(Some(latest)) => items.push(Finding {
-                id: name.clone(),
-                title: format!("{current} -> {latest}"),
-                severity: None,
-                path: None,
-                line: None,
-                package: Some(name),
-                version: Some(current),
-                latest_version: Some(latest),
-                fixed_version: None,
+        match lookup(
+            &client,
+            tools.crates_index,
+            &dependency.name,
+            &dependency.current,
+            deadline,
+        )
+        .await
+        {
+            Lookup::Latest(Some(latest)) => entries.push(OutdatedCrate {
+                name: dependency.name,
+                current: dependency.current,
+                latest,
+                keys: dependency.keys,
             }),
             Lookup::Latest(None) => {}
             Lookup::Deadline => {
-                return Verdict::TimedOut(
+                return RustOutdated::TimedOut(
                     "the job deadline was reached during the dependency lookup".to_owned(),
                 );
             }
             Lookup::Failed(reason) => {
-                return Verdict::Checks(vec![failed(source, reason, "", started)]);
+                return RustOutdated::Failed {
+                    reason,
+                    tail: String::new(),
+                };
             }
         }
     }
-    Verdict::Checks(vec![passed(source, items, started)])
+    RustOutdated::Completed(entries)
+}
+
+/// Restrict direct dependencies to the named packages, refusing an unknown name.
+fn select_direct(
+    direct: Vec<DirectCrate>,
+    packages: &[String],
+) -> Result<Vec<DirectCrate>, String> {
+    if packages.is_empty() {
+        return Ok(direct);
+    }
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    for requested in packages {
+        if !seen.insert(requested.as_str()) {
+            continue;
+        }
+        let Some(found) = direct.iter().find(|dependency| {
+            dependency.name.as_str() == requested.as_str()
+                || dependency
+                    .keys
+                    .iter()
+                    .any(|key| key.as_str() == requested.as_str())
+        }) else {
+            return Err(format!(
+                "`{requested}` is not a direct crates.io dependency of this workspace"
+            ));
+        };
+        selected.push(found.clone());
+    }
+    selected.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(selected)
 }
 
 /// One package's answer from the sparse index.
@@ -398,9 +544,17 @@ enum Lookup {
     Failed(String),
 }
 
-/// Ask the sparse index for one package's newest non-yanked, non-prerelease release.
-async fn lookup(client: &reqwest::Client, name: &str, current: &str, deadline: Instant) -> Lookup {
-    let url = format!("{INDEX}/{}", index_path(name));
+/// Ask the sparse index at `index_base` for one package's newest non-yanked, non-prerelease
+/// release.
+async fn lookup(
+    client: &reqwest::Client,
+    index_base: &str,
+    name: &str,
+    current: &str,
+    deadline: Instant,
+) -> Lookup {
+    let base = index_base.trim_end_matches('/');
+    let url = format!("{base}/{}", index_path(name));
     let response = match tokio::time::timeout_at(deadline, client.get(url.as_str()).send()).await {
         Err(_) => return Lookup::Deadline,
         Ok(Err(err)) => {
@@ -518,7 +672,18 @@ fn latest_annotation(line: &str) -> Option<&str> {
 }
 
 /// The workspace's direct dependencies and the versions `Cargo.lock` resolved for them.
+#[cfg(test)]
 fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(direct_dependencies_with_keys(metadata, lock)?
+        .into_iter()
+        .map(|dependency| (dependency.name, dependency.current))
+        .collect())
+}
+
+/// The workspace's direct crates.io dependencies, the versions `Cargo.lock` resolved for them,
+/// and every dependency key that declares each one in `Cargo.toml` (the published name, or the
+/// local alias when the dependency is renamed).
+fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<DirectCrate>, String> {
     let value: Value = serde_json::from_str(metadata)
         .map_err(|err| format!("`cargo metadata` did not return JSON: {err}"))?;
     let packages = value
@@ -542,7 +707,7 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
             .map(str::to_owned)
             .collect();
     }
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut keys_by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for package in packages {
         for dependency in package
             .get("dependencies")
@@ -551,7 +716,8 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
             .flatten()
         {
             // `name` is the rename in Cargo.toml; `package` is the published crate name. The
-            // lockfile and the crates.io index know the published name only.
+            // lockfile and the crates.io index know the published name only, while a manifest
+            // rewrite must target the key Cargo.toml actually writes.
             let Some(name) = dependency
                 .get("package")
                 .and_then(Value::as_str)
@@ -559,14 +725,22 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
             else {
                 continue;
             };
-            if !members.contains(name) {
-                names.insert(name.to_owned());
+            if members.contains(name) {
+                continue;
             }
+            let key = dependency
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(name);
+            keys_by_crate
+                .entry(name.to_owned())
+                .or_default()
+                .insert(key.to_owned());
         }
     }
     let locked = locked_versions(lock)?;
-    let mut direct = Vec::with_capacity(names.len());
-    for name in names {
+    let mut direct = Vec::with_capacity(keys_by_crate.len());
+    for (name, keys) in keys_by_crate {
         let Some(resolved) = locked.get(&name) else {
             return Err(format!("Cargo.lock has no resolved version for `{name}`"));
         };
@@ -575,9 +749,186 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
         if !resolved.crates_io {
             continue;
         }
-        direct.push((name, resolved.version.clone()));
+        direct.push(DirectCrate {
+            name,
+            current: resolved.version.clone(),
+            keys: keys.into_iter().collect(),
+        });
     }
     Ok(direct)
+}
+
+/// Every `Cargo.toml` under `dir` (relative path, absolute path), bounded by file count, visited
+/// entries and each file's size. Symlinks are never followed.
+fn cargo_manifests(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        manifests: &mut Vec<(String, std::path::PathBuf)>,
+        entries: &mut usize,
+    ) -> Result<(), String> {
+        let mut children: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|err| format!("could not read {}: {err}", dir.display()))?
+            .flatten()
+            .collect();
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in children {
+            if *entries >= MAX_MANIFEST_ENTRIES {
+                return Err(format!(
+                    "the workspace has more than {MAX_MANIFEST_ENTRIES} entries; refusing a partial \
+                     Cargo.toml scan"
+                ));
+            }
+            *entries += 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if MANIFEST_SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                    continue;
+                }
+                walk(root, &path, manifests, entries)?;
+            } else if kind.is_file() && entry.file_name().to_str() == Some("Cargo.toml") {
+                if manifests.len() >= MAX_CARGO_MANIFESTS {
+                    return Err(format!(
+                        "the workspace has more than {MAX_CARGO_MANIFESTS} Cargo.toml manifests; \
+                         refusing a partial manifest rewrite"
+                    ));
+                }
+                let relative = path
+                    .strip_prefix(root)
+                    .map_err(|_| format!("could not relativise {}", path.display()))?;
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                manifests.push((relative, path));
+            }
+        }
+        Ok(())
+    }
+    let mut manifests = Vec::new();
+    let mut entries = 0usize;
+    walk(dir, dir, &mut manifests, &mut entries)?;
+    Ok(manifests)
+}
+
+/// Dependency keys in one `Cargo.toml` that carry a version constraint (a string value, an
+/// inline table with a `version` key, or a `[dependencies.<name>]` subtable). Dependencies that
+/// only reference a path, a git source or `workspace = true` carry no version here.
+fn manifest_constraint_keys(text: &str) -> BTreeSet<String> {
+    fn collect(table: &toml::map::Map<String, toml::Value>, keys: &mut BTreeSet<String>) {
+        for (key, spec) in table {
+            let has_version = match spec {
+                toml::Value::String(_) => true,
+                other => {
+                    other.get("version").and_then(toml::Value::as_str).is_some()
+                        && other.get("path").is_none()
+                        && other.get("git").is_none()
+                }
+            };
+            if has_version {
+                keys.insert(key.clone());
+            }
+        }
+    }
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return BTreeSet::new();
+    };
+    let mut keys = BTreeSet::new();
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(table) = value.get(section).and_then(toml::Value::as_table) {
+            collect(table, &mut keys);
+        }
+    }
+    if let Some(table) = value
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        collect(table, &mut keys);
+    }
+    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = target.get(section).and_then(toml::Value::as_table) {
+                    collect(table, &mut keys);
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Rewrite every `Cargo.toml` under `dir` so the outdated crates' version constraints permit
+/// their `latest` version, preserving the rest of the file layout. All edits are computed and
+/// validated before any file is written; the changed manifest paths (relative to `dir`) are
+/// returned. Fails when any outdated crate has no version constraint in any scanned manifest,
+/// so a bump can never silently skip a dependency.
+///
+/// # Errors
+///
+/// A manifest scan cap, unreadable or invalid TOML, a missing constraint, or a write failure.
+pub fn rewrite_manifests_for_latest(
+    dir: &Path,
+    outdated: &[OutdatedCrate],
+) -> Result<Vec<String>, String> {
+    if outdated.is_empty() {
+        return Ok(Vec::new());
+    }
+    let manifests = cargo_manifests(dir)?;
+    let mut planned: Vec<(String, std::path::PathBuf, String)> = Vec::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    for (relative, path) in manifests {
+        let size = std::fs::metadata(&path)
+            .map_err(|err| format!("Cargo.toml {relative:?} could not be inspected: {err}"))?
+            .len();
+        if usize::try_from(size).unwrap_or(usize::MAX) > MAX_CARGO_MANIFEST_BYTES {
+            return Err(format!(
+                "Cargo.toml {relative:?} is over the {MAX_CARGO_MANIFEST_BYTES}-byte manifest cap"
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("Cargo.toml {relative:?} could not be read: {err}"))?;
+        let declared = manifest_constraint_keys(&text);
+        if declared.is_empty() {
+            continue;
+        }
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for entry in outdated {
+            for key in &entry.keys {
+                if declared.contains(key) {
+                    updates.push((key.clone(), entry.latest.clone()));
+                    matched.insert(entry.name.clone());
+                }
+            }
+        }
+        if updates.is_empty() {
+            continue;
+        }
+        let (updated, _matched, _missing) =
+            crate::packages::manifest::cargo_update_constraints(&relative, &text, &updates)?;
+        if let Some(new_text) = updated
+            && new_text != text
+        {
+            planned.push((relative, path, new_text));
+        }
+    }
+    for entry in outdated {
+        if !matched.contains(&entry.name) {
+            return Err(format!(
+                "could not find a Cargo.toml version constraint for `{}` (manifest keys: {})",
+                entry.name,
+                entry.keys.join(", ")
+            ));
+        }
+    }
+    let mut changed = Vec::with_capacity(planned.len());
+    for (relative, path, text) in planned {
+        std::fs::write(&path, text)
+            .map_err(|err| format!("could not write {relative:?}: {err}"))?;
+        changed.push(relative);
+    }
+    Ok(changed)
 }
 
 /// The package name out of a `cargo metadata` package id (`path+file:///…#name@version`).
@@ -875,6 +1226,105 @@ mod tests {
         );
         let direct = direct_dependencies(metadata, lock).expect("parses");
         assert_eq!(direct, vec![("real-crate".to_owned(), "1.2.3".to_owned())]);
+        let keyed = direct_dependencies_with_keys(metadata, lock).expect("parses");
+        assert_eq!(keyed[0].keys, vec!["alias".to_owned()]);
+    }
+
+    #[test]
+    fn latest_rewrite_updates_workspace_and_member_constraints() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-latest-rewrite-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/a")).expect("mkdir");
+        let root = concat!(
+            "[workspace]\nmembers = [\"crates/a\"]\n\n",
+            "[workspace.dependencies]\n",
+            "serde = \"1.0\"\n",
+            "tokio = { version = \"1.2\", features = [\"full\"] }\n",
+        );
+        let member = concat!(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n",
+            "[dependencies]\n",
+            "serde = { workspace = true }\n",
+            "alias = { package = \"real-crate\", version = \"0.9\" }\n",
+            "tokio = { version = \"1.2\", features = [\"full\"] }\n\n",
+            "[target.'cfg(unix)'.dependencies]\n",
+            "libc = \"0.2\"\n",
+        );
+        std::fs::write(dir.join("Cargo.toml"), root).expect("root");
+        std::fs::write(dir.join("crates/a/Cargo.toml"), member).expect("member");
+        let outdated = vec![
+            OutdatedCrate {
+                name: "serde".to_owned(),
+                current: "1.0.100".to_owned(),
+                latest: "2.0.1".to_owned(),
+                keys: vec!["serde".to_owned()],
+            },
+            OutdatedCrate {
+                name: "tokio".to_owned(),
+                current: "1.2.0".to_owned(),
+                latest: "1.40.0".to_owned(),
+                keys: vec!["tokio".to_owned()],
+            },
+            OutdatedCrate {
+                name: "real-crate".to_owned(),
+                current: "0.9.0".to_owned(),
+                latest: "1.0.0".to_owned(),
+                keys: vec!["alias".to_owned()],
+            },
+            OutdatedCrate {
+                name: "libc".to_owned(),
+                current: "0.2.0".to_owned(),
+                latest: "0.3.0".to_owned(),
+                keys: vec!["libc".to_owned()],
+            },
+        ];
+        let changed = rewrite_manifests_for_latest(&dir, &outdated).expect("rewrites");
+        assert_eq!(
+            changed,
+            vec!["Cargo.toml".to_owned(), "crates/a/Cargo.toml".to_owned()]
+        );
+        let root_after = std::fs::read_to_string(dir.join("Cargo.toml")).expect("root");
+        assert!(root_after.contains("serde = \"2.0.1\""), "{root_after}");
+        assert!(
+            root_after.contains("tokio = { version = \"1.40.0\", features = [\"full\"] }"),
+            "{root_after}"
+        );
+        let member_after =
+            std::fs::read_to_string(dir.join("crates/a/Cargo.toml")).expect("member");
+        assert!(
+            member_after.contains("serde = { workspace = true }"),
+            "a workspace-inherited dependency keeps its member entry: {member_after}"
+        );
+        assert!(
+            member_after.contains("alias = { package = \"real-crate\", version = \"1.0.0\" }"),
+            "{member_after}"
+        );
+        assert!(
+            member_after.contains("tokio = { version = \"1.40.0\", features = [\"full\"] }"),
+            "{member_after}"
+        );
+        assert!(member_after.contains("libc = \"0.3.0\""), "{member_after}");
+        toml::from_str::<toml::Value>(&root_after).expect("root is valid TOML");
+        toml::from_str::<toml::Value>(&member_after).expect("member is valid TOML");
+
+        // A crate with no version constraint in any manifest is an error, not a silent skip.
+        let missing = vec![OutdatedCrate {
+            name: "absent".to_owned(),
+            current: "1.0.0".to_owned(),
+            latest: "2.0.0".to_owned(),
+            keys: vec!["absent".to_owned()],
+        }];
+        let error = rewrite_manifests_for_latest(&dir, &missing).expect_err("missing must fail");
+        assert!(error.contains("absent"), "{error}");
+        assert_eq!(
+            rewrite_manifests_for_latest(&dir, &[]).expect("empty"),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

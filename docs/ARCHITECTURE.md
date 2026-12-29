@@ -366,8 +366,13 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   `failed`, never an empty "everything is current". With `input.upgrade.apply: true` it instead
   runs `cargo update` (optionally `-p <package>`) or `uv lock --upgrade[-package <package>]`
   within the manifest's constraints and returns the changed files gzip+base64 in `result.files`
-  (gated on `CODING_RUNNER_MUTATE`); crossing a manifest constraint is done by editing the
-  manifest and running a `lock` job.
+  (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode: "latest"}` (aliases
+  `all`/`major`) on a Rust tree it bumps every outdated direct crates.io dependency to its newest
+  stable release: it rewrites `Cargo.toml` version constraints to that release (renames,
+  workspace dependencies and target-specific sections included), runs `cargo update`
+  (or `cargo update -p <crate>` for a named subset), and returns the outdated list as check
+  findings beside the changed manifests and `Cargo.lock`; Python answers `unsupported` for
+  `latest`.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
 - `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
   `unsupported`, an unparseable report or nonzero exit is `failed`, never green.

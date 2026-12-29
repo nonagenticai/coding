@@ -2746,6 +2746,40 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     assert_eq!(built["path"], "/api/workspaces/status");
     assert_eq!(built["body"]["id"], "ws-1");
 
+    // The job catalog exposes the dependency-upgrade mode; latest is the incompatible bump.
+    let response = app(state())
+        .oneshot(build(
+            "job.dependency_upgrade",
+            serde_json::json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "apply": true,
+                "mode": "latest"
+            }),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let built = body_json(response).await;
+    assert_eq!(built["path"], "/api/jobs");
+    assert_eq!(built["body"]["kind"], "dependency_upgrade");
+    assert_eq!(built["body"]["input"]["upgrade"]["apply"], true);
+    assert_eq!(built["body"]["input"]["upgrade"]["mode"], "latest");
+    let response = app(state())
+        .oneshot(build(
+            "job.dependency_upgrade",
+            serde_json::json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "mode": "publish"
+            }),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["error"]["code"],
+        "invalid_action_fields"
+    );
+
     let response = app(state())
         .oneshot(build("job.nope", serde_json::json!({})))
         .await

@@ -936,16 +936,17 @@ pub async fn run_in_with(
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
             let outcome = if upgrade_apply {
-                let packages: &[String] = spec
-                    .input
-                    .upgrade
-                    .as_ref()
-                    .map_or(&[], |upgrade| upgrade.packages.as_slice());
+                let upgrade = spec.input.upgrade.as_ref();
+                let packages: &[String] =
+                    upgrade.map_or(&[], |upgrade| upgrade.packages.as_slice());
+                let mode =
+                    upgrade.map_or(crate::domain::UpgradeMode::InRange, |upgrade| upgrade.mode);
                 crate::runner::mutate::run_upgrade(
                     tools,
                     &plan_dir,
                     unit.name,
                     packages,
+                    mode,
                     unit.root,
                     &spec.input.options,
                     &target_dir,

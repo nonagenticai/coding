@@ -84,6 +84,7 @@ const CARGO_SAFE: &[&str] = &[
     "test",
     "build",
     "clippy",
+    "fix",
     "metadata",
     "tree",
     "fetch",
