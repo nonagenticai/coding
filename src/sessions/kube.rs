@@ -1025,7 +1025,7 @@ impl SessionKube {
     }
 }
 
-/// Per-container resources for a session Pod: inside the `coding-runs` `LimitRange` (6 CPU / 12Gi).
+/// Per-container resources for a session Pod: inside the `coding-runs` `LimitRange` (6 CPU / 16Gi).
 #[must_use]
 pub fn session_resources() -> Value {
     json!({
