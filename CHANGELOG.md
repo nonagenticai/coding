@@ -42,6 +42,8 @@ All notable changes to this project are documented here. The format follows
   limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable
   `workspace_git_unavailable` that passes GitHub's `Retry-After` on (header and
   `details.retry_after_seconds`); a refused access is `403 github_permission_denied`.
+  An outage at the GitHub App token request is reported the same way, and a branch name with `#`
+  or `%` is encoded in the lookup instead of asking GitHub about another ref.
 - Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with
   `tree_load_failed` on a workspace whose files include two identical files. Workspace blobs
   are content-addressed, so two files with the same content share one `sha256`; the revision

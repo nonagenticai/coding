@@ -23,6 +23,7 @@ pub mod error;
 pub mod github;
 pub mod github_app;
 pub mod github_gateway;
+mod github_refusal;
 pub mod hunt;
 pub mod intelligence;
 pub mod intelligence_jobs;

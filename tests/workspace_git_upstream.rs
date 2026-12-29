@@ -122,7 +122,7 @@ fn refused(error: AppError) -> Refused {
     };
     assert!(!message.contains(TOKEN), "token in {message}");
     assert!(!message.contains(BODY_MARKER), "GitHub body in {message}");
-    let details_text = details.as_ref().map(Value::to_string).unwrap_or_default();
+    let details_text = details.as_ref().map_or_default(Value::to_string);
     assert!(!details_text.contains(BODY_MARKER), "{details_text}");
     Refused {
         status: status.as_u16(),
@@ -245,6 +245,106 @@ async fn a_github_5xx_is_retryable() {
     let error =
         commit_answers(Answer::new(503, "Service Unavailable").header("retry-after", "7")).await;
     assert_eq!(error.retry_after, Some(7), "{error:?}");
+}
+
+/// Import while the installation token request answers `answer`.
+async fn token_answers(answer: Answer) -> Refused {
+    async fn refuse(State(answer): State<Answer>) -> Response {
+        answer.respond()
+    }
+    let base = serve(
+        Router::new()
+            .route("/app/installations/{id}/access_tokens", post(refuse))
+            .with_state(answer),
+    )
+    .await;
+    import_from(&base).await
+}
+
+#[tokio::test]
+async fn an_outage_at_the_token_request_is_the_same_retryable_error() {
+    for (answer, status, retry_after) in [
+        (Answer::new(503, "Unavailable"), 502, None),
+        (
+            Answer::new(429, "Slow down").header("retry-after", "42"),
+            429,
+            Some(42),
+        ),
+        (
+            Answer::new(403, "Forbidden").header("x-ratelimit-remaining", "0"),
+            503,
+            None,
+        ),
+    ] {
+        let error = token_answers(answer).await;
+        assert_eq!(error.status, status, "{error:?}");
+        assert_eq!(error.code, "workspace_git_unavailable", "{error:?}");
+        assert!(error.retryable, "{error:?}");
+        assert_eq!(error.retry_after, retry_after, "{error:?}");
+    }
+    // Nothing listens here: the token request itself cannot be sent.
+    let error = import_from("http://127.0.0.1:1").await;
+    assert_eq!(error.status, 502, "{error:?}");
+    assert_eq!(error.code, "workspace_git_unavailable", "{error:?}");
+    assert!(error.retryable, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_refused_app_is_not_retryable() {
+    for status in [401, 403, 404] {
+        let error = token_answers(Answer::new(status, "Not for you")).await;
+        assert_eq!(error.status, 502, "{error:?}");
+        assert_eq!(error.code, "github_app_error", "{error:?}");
+        assert!(!error.retryable, "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_error_keeps_the_token_outage_retryable() {
+    async fn throttled() -> Response {
+        Answer::new(429, "Slow down")
+            .header("retry-after", "42")
+            .respond()
+    }
+    let base =
+        serve(Router::new().route("/app/installations/{id}/access_tokens", post(throttled))).await;
+    let app = GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256]));
+    let error = app.token_and_api_for(REPO).await.expect_err("no token");
+    let error = coding::domain::JobError::from(error);
+    assert_eq!(error.code, "github_app_error");
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(error.details, Some(json!({"retry_after_seconds": 42})));
+    assert!(!error.message.contains(BODY_MARKER), "{error:?}");
+}
+
+/// The stub records the raw request path: a decoded one would hide a missing encoding.
+#[tokio::test]
+async fn the_ref_is_encoded_in_the_commit_lookup() {
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+    async fn missing(State(seen): State<Seen>, uri: axum::http::Uri) -> Response {
+        seen.lock().expect("lock").push(uri.to_string());
+        Answer::new(404, "Not Found").respond()
+    }
+    let seen = Seen::default();
+    let base = serve(
+        Router::new()
+            .route("/app/installations/{id}/access_tokens", post(token))
+            .fallback(missing)
+            .with_state(Arc::clone(&seen)),
+    )
+    .await;
+    let app = GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256]));
+    for git_ref in ["feature/plain", "fix/#12-50%-off"] {
+        let result = fetch_tree(Some(&app), &[REPO.to_owned()], REPO, git_ref).await;
+        assert!(result.is_err(), "the stub knows no ref");
+    }
+    assert_eq!(
+        *seen.lock().expect("lock"),
+        [
+            "/repos/fixture/repo/commits/feature/plain",
+            "/repos/fixture/repo/commits/fix/%2312-50%25-off",
+        ]
+    );
 }
 
 #[tokio::test]

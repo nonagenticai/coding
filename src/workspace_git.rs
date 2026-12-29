@@ -31,7 +31,8 @@ use tokio::sync::mpsc;
 
 use crate::dev_container::git_checkout::{HistoryObject, object_sha_hex};
 use crate::error::AppError;
-use crate::github_app::GitHubApp;
+use crate::github_app::{GitHubApp, TokenError};
+use crate::github_refusal::{Outage, Refusal};
 use crate::limits;
 use crate::source_archive::{self, REASON_UNSAFE_SYMLINK, SkippedEntry};
 use crate::workspace::{Tree, TreeFile, validate_path};
@@ -136,10 +137,7 @@ pub async fn fetch_history(
             "the GitHub App is not configured, so base history cannot be fetched",
         )
     })?;
-    let (token, api) = app
-        .token_and_api_for(repo)
-        .await
-        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
     let client = streaming_client()?;
     let want = match commit
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -190,9 +188,10 @@ pub async fn fetch_history(
     })?
     .map_err(|err| git_unavailable(format!("could not fetch base history for {repo}: {err}")))?;
     if !response.status().is_success() {
-        return Err(Refusal::read(response)
-            .await
-            .into_error(&format!("the history pack of {repo}")));
+        return Err(refused(
+            &Refusal::read(response).await,
+            &format!("the history pack of {repo}"),
+        ));
     }
     let mut raw: Vec<u8> = Vec::new();
     let mut response = response;
@@ -682,114 +681,49 @@ fn git_unavailable(message: impl Into<String>) -> AppError {
     )
 }
 
-/// Most of an error body read to classify a refusal. The body itself never reaches a caller.
-const MAX_REFUSAL_BODY_BYTES: usize = 16 * 1024;
-/// How long reading that body may take; past it the refusal is classified by status and headers.
-const REFUSAL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A non-success answer from GitHub, reduced to what decides its meaning.
-struct Refusal {
-    status: HttpStatus,
-    /// `Retry-After` in seconds, when GitHub sent one.
-    retry_after: Option<u64>,
-    /// GitHub is throttling: a 429, or a 403 its headers or message name as a rate limit.
-    rate_limited: bool,
-    body: Value,
+/// The typed error for a refused GitHub request. `what` names the thing asked for; GitHub's own
+/// text is never quoted.
+fn refused(refusal: &Refusal, what: &str) -> AppError {
+    let status = refusal.status;
+    if let Some(outage) = refusal.outage() {
+        return outage_error(
+            outage,
+            format!("GitHub is unavailable or rate limiting: it answered {status} for {what}"),
+        );
+    }
+    if matches!(status, HttpStatus::UNAUTHORIZED | HttpStatus::FORBIDDEN) {
+        return git_error(
+            "github_permission_denied",
+            StatusCode::FORBIDDEN,
+            format!(
+                "GitHub refused access to {what} (GitHub answered {status}); the GitHub App \
+                 installation needs Contents: read on the repository"
+            ),
+        );
+    }
+    git_error(
+        "workspace_git_unavailable",
+        StatusCode::BAD_GATEWAY,
+        format!("GitHub answered {status} for {what}"),
+    )
 }
 
-impl Refusal {
-    async fn read(mut response: reqwest::Response) -> Self {
-        let status = response.status();
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.trim().to_owned())
-        };
-        let retry_after = header("retry-after");
-        let exhausted = header("x-ratelimit-remaining").as_deref() == Some("0");
-        let mut raw: Vec<u8> = Vec::new();
-        // A body that cannot be read leaves the status and headers to decide.
-        let _ = tokio::time::timeout(REFUSAL_BODY_TIMEOUT, async {
-            while raw.len() < MAX_REFUSAL_BODY_BYTES {
-                let Ok(Some(chunk)) = response.chunk().await else {
-                    break;
-                };
-                let take = chunk.len().min(MAX_REFUSAL_BODY_BYTES - raw.len());
-                raw.extend_from_slice(&chunk[..take]);
-            }
-        })
-        .await;
-        let body = serde_json::from_slice(&raw)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
-        let rate_limited = status == HttpStatus::TOO_MANY_REQUESTS
-            || (status == HttpStatus::FORBIDDEN
-                && (exhausted
-                    || retry_after.is_some()
-                    || crate::github_gateway::indicates_rate_limit(&body)));
-        Self {
-            status,
-            retry_after: retry_after.and_then(|value| value.parse().ok()),
-            rate_limited,
-            body,
-        }
-    }
-
-    /// Whether a commit lookup's answer says the repository or ref does not exist. GitHub answers
-    /// 404 for an unknown repository and 422 `No commit found for SHA: <ref>` for an unknown ref;
-    /// it also uses 422 for a request it refused as spam, which says nothing about the ref.
-    fn names_a_missing_ref(&self) -> bool {
-        self.status == HttpStatus::NOT_FOUND
-            || (self.status == HttpStatus::UNPROCESSABLE_ENTITY && no_commit_found(&self.body))
-    }
-
-    /// The typed error for this refusal. `what` names the thing asked for; GitHub's own text is
-    /// never quoted.
-    fn into_error(self, what: &str) -> AppError {
-        let status = self.status;
-        let error = if self.rate_limited {
-            // The same split as the GitHub gateway: a 429 stays a 429, a throttling 403 is a 503.
-            let answer = if status == HttpStatus::TOO_MANY_REQUESTS {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            AppError::coded_retryable(
-                answer,
-                "workspace_git_unavailable",
-                format!("GitHub rate limited the request for {what} (GitHub answered {status})"),
-            )
-        } else if status.is_server_error() {
-            git_unavailable(format!("GitHub answered {status} for {what}"))
-        } else if matches!(status, HttpStatus::UNAUTHORIZED | HttpStatus::FORBIDDEN) {
-            return git_error(
-                "github_permission_denied",
-                StatusCode::FORBIDDEN,
-                format!(
-                    "GitHub refused access to {what} (GitHub answered {status}); the GitHub App \
-                     installation needs Contents: read on the repository"
-                ),
-            );
-        } else {
-            return git_error(
-                "workspace_git_unavailable",
-                StatusCode::BAD_GATEWAY,
-                format!("GitHub answered {status} for {what}"),
-            );
-        };
-        match self.retry_after {
-            Some(seconds) => error.with_retry_after(seconds),
-            None => error,
-        }
+/// The one retryable shape of a GitHub outage, whichever request of an import met it.
+fn outage_error(outage: Outage, message: String) -> AppError {
+    let error = AppError::coded_retryable(outage.status, "workspace_git_unavailable", message);
+    match outage.retry_after {
+        Some(seconds) => error.with_retry_after(seconds),
+        None => error,
     }
 }
 
-/// Whether a GitHub 422 body is its "unknown ref" answer to a commit lookup.
-pub(crate) fn no_commit_found(body: &Value) -> bool {
-    body["message"]
-        .as_str()
-        .is_some_and(|message| message.starts_with("No commit found"))
+/// A failed installation token: an outage is the same retryable error as for any other request;
+/// a refused or misconfigured App stays `github_app_error`.
+fn token_error(error: TokenError) -> AppError {
+    match error.outage {
+        Some(outage) => outage_error(outage, error.message),
+        None => git_error("github_app_error", StatusCode::BAD_GATEWAY, error.message),
+    }
 }
 
 /// Build the GitHub client for a request whose response body is streamed (the repository
@@ -882,10 +816,7 @@ pub async fn fetch_tree(
             "the GitHub App is not configured, so a repository cannot be imported",
         )
     })?;
-    let (token, api) = app
-        .token_and_api_for(repo)
-        .await
-        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
     let client = streaming_client()?;
 
     let commit = api_deadline(
@@ -992,10 +923,7 @@ pub async fn stream_tarball(
             "the GitHub App is not configured, so a repository cannot be imported",
         )
     })?;
-    let (token, api) = app
-        .token_and_api_for(repo)
-        .await
-        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
     let client = streaming_client()?;
     let commit = api_deadline(
         resolve_commit(&client, &api, &token, repo, git_ref),
@@ -1113,10 +1041,7 @@ pub async fn fetch_tree_with_paths(
             "the GitHub App is not configured, so a repository cannot be imported",
         )
     })?;
-    let (token, api) = app
-        .token_and_api_for(repo)
-        .await
-        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
@@ -1138,9 +1063,10 @@ pub async fn fetch_tree_with_paths(
             ))
         })?;
     if !response.status().is_success() {
-        return Err(Refusal::read(response)
-            .await
-            .into_error(&format!("the tree of {repo}@{commit}")));
+        return Err(refused(
+            &Refusal::read(response).await,
+            &format!("the tree of {repo}@{commit}"),
+        ));
     }
     let body: Value = response.json().await.map_err(|err| {
         git_unavailable(format!(
@@ -1280,9 +1206,10 @@ async fn fetch_blob(
         .await
         .map_err(|err| git_unavailable(format!("could not read blob {sha} of {repo}: {err}")))?;
     if !response.status().is_success() {
-        return Err(Refusal::read(response)
-            .await
-            .into_error(&format!("blob {sha} of {repo}")));
+        return Err(refused(
+            &Refusal::read(response).await,
+            &format!("blob {sha} of {repo}"),
+        ));
     }
     let body: Value = response.json().await.map_err(|err| {
         git_unavailable(format!(
@@ -1331,7 +1258,11 @@ async fn resolve_commit(
     repo: &str,
     git_ref: &str,
 ) -> Result<String, AppError> {
-    let url = format!("{api}/repos/{repo}/commits/{git_ref}");
+    // A branch name may carry `#` or `%`; unencoded they would ask GitHub about another ref.
+    let url = format!(
+        "{api}/repos/{repo}/commits/{}",
+        crate::read::encode_path(git_ref)
+    );
     let response = client
         .get(&url)
         .bearer_auth(token)
@@ -1352,7 +1283,10 @@ async fn resolve_commit(
                 ),
             ));
         }
-        return Err(refusal.into_error(&format!("the commit of {repo}@{git_ref}")));
+        return Err(refused(
+            &refusal,
+            &format!("the commit of {repo}@{git_ref}"),
+        ));
     }
     let body: Value = response.json().await.map_err(|err| {
         git_unavailable(format!(
@@ -1456,9 +1390,10 @@ async fn open_tarball(
         response
     };
     if !response.status().is_success() {
-        return Err(Refusal::read(response)
-            .await
-            .into_error(&format!("the tarball of {repo}@{commit}")));
+        return Err(refused(
+            &Refusal::read(response).await,
+            &format!("the tarball of {repo}@{commit}"),
+        ));
     }
     Ok(response)
 }

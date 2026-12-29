@@ -57,12 +57,7 @@ pub async fn execute_with_allowlist(
     let (token, api) = app
         .token_and_api_for(&read.repo)
         .await
-        .map_err(|err| JobError {
-            code: "github_app_error".to_owned(),
-            message: err,
-            details: None,
-            retryable: false,
-        })?;
+        .map_err(JobError::from)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -252,7 +247,7 @@ fn expect_ok(response: &Github, path: &str, repo: &str) -> Result<Value, JobErro
     }
     if response.status == StatusCode::NOT_FOUND
         || (response.status == StatusCode::UNPROCESSABLE_ENTITY
-            && crate::workspace_git::no_commit_found(&response.body))
+            && crate::github_refusal::no_commit_found(&response.body))
     {
         return Err(JobError {
             code: "read_not_found".to_owned(),
@@ -297,7 +292,7 @@ fn contents_path(repo: &str, file_path: &str, commit: &str) -> String {
 }
 
 /// Percent-encode a `/`-separated path for a URL, leaving each segment's unreserved bytes.
-fn encode_path(path: &str) -> String {
+pub(crate) fn encode_path(path: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {

@@ -91,10 +91,7 @@ pub async fn fetch_with_allowlist(
             "the GitHub App is not configured, so a closure snapshot cannot be captured",
         )
     })?;
-    let (token, api) = app
-        .token_and_api_for(repo)
-        .await
-        .map_err(|message| error("github_app_error", &message))?;
+    let (token, api) = app.token_and_api_for(repo).await.map_err(JobError::from)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
