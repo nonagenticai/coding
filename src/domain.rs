@@ -5962,6 +5962,7 @@ mod tests {
             root: None,
             prune: false,
             mark_ready: false,
+            allow_moved_base: false,
         }
     }
 

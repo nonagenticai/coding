@@ -313,6 +313,7 @@ fn build_github_op(values: &Map<String, Value>) -> Result<ActionRequest, ActionE
             root: build::string(values, "root"),
             prune: build::boolean(values, "prune").unwrap_or(false),
             mark_ready: build::boolean(values, "mark_ready").unwrap_or(false),
+            allow_moved_base: false,
         };
         input.output = Some(output);
         Ok(())

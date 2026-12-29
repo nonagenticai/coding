@@ -1784,10 +1784,9 @@ async fn poll_pod(
                         retryable: true,
                     });
                 }
-                return Ok(attach_log_evidence(
-                    sandbox, pool, claim, namespace, pod, &log, result,
-                )
-                .await);
+                return Ok(
+                    attach_log_evidence(sandbox, pool, claim, namespace, pod, &log, result).await,
+                );
             }
             Ok(PodState::Failed { failure }) => {
                 let failure = *failure;

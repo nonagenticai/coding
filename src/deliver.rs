@@ -512,8 +512,7 @@ async fn deliver_one(
                 .as_str()
                 .ok_or_else(|| invalid(format!("base commit {recorded_commit} has no tree")))?
                 .to_owned();
-            let recorded_tree_path =
-                format!("/repos/{repo}/git/trees/{recorded_tree}?recursive=1");
+            let recorded_tree_path = format!("/repos/{repo}/git/trees/{recorded_tree}?recursive=1");
             ensure_time(context.deadline)?;
             let recorded_tree_response = github(
                 context.client,
@@ -546,9 +545,7 @@ async fn deliver_one(
             let mut recorded_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
             if let Some(items) = recorded_tree_response.body["tree"].as_array() {
                 for item in items {
-                    if let (Some(path), Some(sha)) =
-                        (item["path"].as_str(), item["sha"].as_str())
-                    {
+                    if let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) {
                         let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
                         let kind = item["type"].as_str().unwrap_or("blob").to_owned();
                         if kind == "blob" || kind == "commit" {
