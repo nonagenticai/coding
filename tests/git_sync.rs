@@ -11,6 +11,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
 
 #[path = "support/git_bench.rs"]
 mod git_bench;

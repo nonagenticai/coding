@@ -3056,19 +3056,16 @@ fn validate_repo_shape(field: &str, repo: &str) -> Result<(), InputError> {
 }
 
 fn validate_output_ref(field: &str, value: &str) -> Result<(), InputError> {
-    let valid = !value.is_empty()
-        && value.len() <= MAX_OUTPUT_REF_BYTES
-        && !value.starts_with('/')
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.starts_with('-')
+    let valid = value.len() <= MAX_OUTPUT_REF_BYTES
+        && crate::ref_name::problem(value).is_none()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
     if !valid {
         return Err(InputError::new(format!(
             "{field} must be a git ref: 1..={MAX_OUTPUT_REF_BYTES} characters of [A-Za-z0-9._/-], \
-             no leading '-' or '/', no trailing '/', no '..'"
+             no leading '-', no '..', and no part between slashes that is empty, starts with '.' \
+             or ends with '.lock'"
         )));
     }
     Ok(())
@@ -5024,6 +5021,11 @@ fn validate_source(source: &Source) -> Result<(), InputError> {
                     "git ref has characters outside [A-Za-z0-9._/-]",
                 ));
             }
+            if let Some(problem) = crate::ref_name::problem(git_ref) {
+                return Err(InputError::new(format!(
+                    "git ref {git_ref:?} is not a valid git ref: {problem}"
+                )));
+            }
             if !(1..=1000).contains(depth) {
                 return Err(InputError::new("git depth must be between 1 and 1000"));
             }
@@ -6295,6 +6297,8 @@ mod tests {
             "main~1",
             "main^",
             "main space",
+            "./main",
+            "main/",
         ] {
             let error = reject(&git("https://host/repo", bad), JobKind::Test);
             assert_eq!(error.code, "invalid_job_input", "ref {bad:?}");

@@ -471,7 +471,15 @@ tools. To keep a branch in sync with GitHub:
 
 `git.branch` `switch` checks a branch out: the workspace gets that branch's files, and
 uncommitted edits block it (`workspace_git_dirty`) unless both branches have the same files. Merge
-and rebase work on the checked-out branch only (`branch_not_checked_out`).
+and rebase work on the checked-out branch only (`branch_not_checked_out`). During a merge or rebase
+no restore is possible, with or without `paths` (`operation_in_progress`).
+
+GitHub has no compare-and-swap for refs. A push or delivery reads the branch head and then asks for a
+fast-forward, so a new commit by someone else in between is refused. A reset or deletion of the
+branch in that short time cannot be noticed.
+
+Ref names follow `git check-ref-format`: names such as `./main` or `a.lock/b`, and names with a
+percent-encoded character, are refused.
 
 These refusals protect work that the workspace does not have. Nothing is written when one occurs:
 
@@ -479,7 +487,9 @@ These refusals protect work that the workspace does not have. Nothing is written
 |---|---|
 | `operation_in_progress` | a merge or rebase is unfinished: `git.continue` or `git.abort` first |
 | `commit_undoes_upstream` | the files are older than the branch, for example after a restore: switch to the branch or restore its head revision |
-| `remote_branch_rewound`, `output_branch_rewound` | somebody removed commits from the remote branch that this workspace still has: find out why before publishing again |
+| `conflict_files_replaced` | the files no longer continue the conflicted ones: `git.abort`, then start the merge or rebase again |
+| `unresolved_conflict` | the files or revision come from a merge or rebase that was not finished: use a revision from before it |
+| `remote_branch_rewound`, `output_branch_rewound` | somebody removed commits from the remote branch, or deleted it, and this workspace still has them: find out why before publishing again |
 | `branch_moved` | another request changed the branch at the same time: read `git.status` and repeat |
 | `workspace_import_incomplete` | GitHub's archive did not hold the exact files of the commit (submodules, `export-ignore`, `export-subst`, skipped files): change this repository from a git clone |
 | `workspace_import_unverified` | the import could not be compared with GitHub yet: try again, or open a new workspace |
@@ -699,6 +709,8 @@ A Rust toolchain and dependency bump, end to end:
   conflicting file takes the workspace's version.
   An upload or inline source has no base to compare with. It may change files of an existing branch
   only while the branch head is the last delivery from this service, or with `expected_head`.
+  A delivery is refused with `output_branch_rewound` when the branch lost commits, or was deleted,
+  after the workspace saw them there. A branch deleted after its commits reached `base` is fine.
   A protected or default branch is never delivered to (`output_branch_protected`).
   `allow_moved_base` (default `false`) delivers although the base branch moved past the workspace
   base, as long as no file changed on both sides; otherwise `workspace_base_stale`. A base commit

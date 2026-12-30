@@ -8,6 +8,9 @@
 
 use std::collections::BTreeSet;
 
+use axum::http::StatusCode;
+use serde_json::json;
+
 use crate::error::AppError;
 use crate::workspace_store;
 
@@ -63,6 +66,45 @@ pub(crate) async fn took_in(
     Ok(())
 }
 
+/// A merge or rebase wrote conflict markers into the files of `revision`.
+pub(crate) async fn conflicted(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO workspace_git_conflicts (tenant_id, workspace_id, revision) \
+         VALUES ($1, $2::uuid, $3) ON CONFLICT (workspace_id, revision) DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The merge or rebase in progress was finished with the files of `revision`. An older, aborted
+/// one is marked too; that changes nothing, because its files do not descend from `revision`.
+pub(crate) async fn settled(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE workspace_git_conflicts SET settled = $3 \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND settled IS NULL AND revision <= $3",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// One recorded deviation: revision, the revision it follows, the commit it took in.
 type Step = (i64, Option<i64>, Option<String>);
 
@@ -101,6 +143,8 @@ pub(crate) struct Descent {
     /// Every commit fetched from GitHub, and the graph they are in.
     upstream: BTreeSet<String>,
     history: History,
+    /// The conflict that the files descend from, unless the merge or rebase was finished in them.
+    unresolved: Option<i64>,
 }
 
 impl Descent {
@@ -112,6 +156,28 @@ impl Descent {
     /// Whether the files took in `commit`.
     pub(crate) fn holds_commit(&self, commit: &str) -> bool {
         self.commits.contains(commit)
+    }
+
+    /// Refuse files that come from a merge or rebase that stopped at a conflict and was not
+    /// finished in them: they hold conflict markers or only part of the work.
+    ///
+    /// # Errors
+    ///
+    /// `unresolved_conflict` (409).
+    pub(crate) fn ensure_resolved(&self) -> Result<(), AppError> {
+        let Some(revision) = self.unresolved else {
+            return Ok(());
+        };
+        Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "unresolved_conflict",
+            format!(
+                "these files come from revision {revision}, where a merge or rebase stopped at a \
+                 conflict and was not finished, so they are not published or committed. Use a \
+                 revision from before it, and run the merge or rebase again"
+            ),
+        )
+        .with_details(json!({"conflict_revision": revision})))
     }
 
     /// The fetched commits below `head` that the files never took in, or lost in a restore.
@@ -146,6 +212,22 @@ impl Descent {
         .fetch_all(pool)
         .await?;
         let spans = spans(&steps, at);
+        let conflicts: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT revision, settled FROM workspace_git_conflicts \
+             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision <= $3 \
+             ORDER BY revision DESC",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(at)
+        .fetch_all(pool)
+        .await?;
+        let unresolved = conflicts
+            .into_iter()
+            .find(|(revision, settled)| {
+                within(&spans, *revision) && !settled.is_some_and(|end| within(&spans, end))
+            })
+            .map(|(revision, _)| revision);
         let commits = load_commits(pool, tenant, workspace_id).await?;
         let history = History::load(pool, tenant, workspace_id, &commits).await?;
         // A commit whose tree is in the files brings its whole history with it.
@@ -189,6 +271,7 @@ impl Descent {
             commits: held,
             upstream,
             history,
+            unresolved,
         })
     }
 }

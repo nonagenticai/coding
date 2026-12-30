@@ -710,16 +710,10 @@ pub async fn fetch(
         checkout_head,
         switch: switched && !is_current,
     };
+    let heads = remote_heads::branches_of(&upstream, &req.git_ref, &fetched.sha).await?;
     let recorded = record(pool, tenant, &upstream, &plan, expected).await?;
     let imported = import_check::after_import(pool, tenant, &meta.id, &upstream).await?;
-    // A branch that was rewound keeps its old record: the push has to notice.
-    let remote = req.git_ref.trim_start_matches("refs/heads/");
-    if !is_commit_sha(remote) {
-        let seen = remote_heads::seen(pool, tenant, &meta.id, &req.repo, remote).await?;
-        if seen.is_none_or(|seen| history.is_ancestor(&seen, &fetched.sha)) {
-            remote_heads::saw(pool, tenant, &meta.id, &req.repo, remote, &fetched.sha).await?;
-        }
-    }
+    remote_heads::saw_import(pool, tenant, &meta.id, &upstream, &heads, &fetched.sha).await?;
 
     let after = workspace_store::get(pool, tenant, &meta.id).await?;
     let status_value = state::status(

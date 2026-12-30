@@ -779,17 +779,7 @@ pub async fn push(
              its head",
         ));
     }
-    let recorded_branch = branch.base_ref.as_deref() == Some(remote_branch.as_str());
-    let seen = remote_heads::seen(pool, tenant, &meta.id, &req.repo, &remote_branch)
-        .await?
-        .or_else(|| {
-            // Pushed or fetched before the heads were recorded.
-            branch
-                .pushed_commit
-                .clone()
-                .filter(|_| branch_name == remote_branch)
-                .or_else(|| recorded_base.filter(|_| recorded_branch).map(str::to_owned))
-        });
+    let seen = remote_heads::last_seen(pool, tenant, &meta.id, &req.repo, &remote_branch).await?;
     if let Some(seen) = seen.as_deref() {
         refuse_rewound(
             &rest,

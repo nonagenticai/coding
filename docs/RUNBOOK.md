@@ -281,7 +281,9 @@ run.
   `allow_moved_base` is set and no file changed on both sides. `output_branch_conflict` and
   `output_branch_moved` mean the delivery branch has commits the workspace does not know: fetch and
   merge the branch, or deliver with `expected_head` set to the head you have reviewed.
-  `output_branch_rewound` means commits were removed from the branch that the workspace still has.
+  `output_branch_rewound` means commits were removed from the branch, or the branch was deleted,
+  and the workspace still has them. `unresolved_conflict` means the workspace files come from a
+  merge or rebase that was never finished.
   `workspace_import_incomplete` names files the workspace does not hold as the commit does; such a
   repository is changed from a git clone. `workspace_import_unverified` is retried, or solved with
   a new workspace.

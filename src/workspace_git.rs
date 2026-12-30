@@ -144,11 +144,11 @@ pub async fn fetch_history(
             ),
         ));
     }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+    if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
+            "input.from.ref must be a valid git ref of 1..=255 bytes",
         ));
     }
     let app = github_app.ok_or_else(|| {
@@ -855,11 +855,11 @@ impl UpstreamRepo {
                 ),
             ));
         }
-        if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+        if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
             return Err(AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "workspace_invalid",
-                "input.from.ref must be 1..=255 non-whitespace characters",
+                "input.from.ref must be a valid git ref of 1..=255 bytes",
             ));
         }
         let app = github_app.ok_or_else(|| {
@@ -920,6 +920,24 @@ impl UpstreamRepo {
             what,
         )
         .await
+    }
+
+    /// The branches whose head is `commit`.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn branches_at(&self, commit: &str) -> Result<Vec<String>, AppError> {
+        let what = format!("the branches at {commit} of {}", self.repo);
+        let body = self
+            .read_json(&format!("commits/{commit}/branches-where-head"), &what)
+            .await?;
+        body.as_array()
+            .and_then(|branches| {
+                let names = branches.iter().map(|branch| branch["name"].as_str());
+                names.map(|name| name.map(str::to_owned)).collect()
+            })
+            .ok_or_else(|| git_unavailable(format!("GitHub returned an unreadable {what}")))
     }
 
     /// The tree id of one commit.
@@ -1247,11 +1265,11 @@ pub async fn fetch_tree_with_paths(
             ),
         ));
     }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+    if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
+            "input.from.ref must be a valid git ref of 1..=255 bytes",
         ));
     }
     let app = github_app.ok_or_else(|| {

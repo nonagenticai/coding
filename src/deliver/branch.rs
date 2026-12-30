@@ -403,33 +403,46 @@ pub(super) async fn reference(
 }
 
 /// Refuse a branch that no longer contains the head this workspace last saw on it: somebody
-/// removed commits, and the workspace still has their changes.
+/// removed commits, and the workspace still has their changes. `head` is `None` when the branch is
+/// gone; that is fine once its commits are on the base, from which it would be created again.
 pub(super) async fn refuse_rewound(
     context: &DeliveryContext<'_>,
     repo: &str,
     branch: &str,
-    head: &str,
+    head: Option<&str>,
+    base: &str,
 ) -> Result<(), JobError> {
     let Some(workspace_id) = context.workspace_id else {
         return Ok(());
     };
     let tenant = &context.claim.tenant_id;
-    let seen = remote_heads::seen(context.pool, tenant, workspace_id, repo, branch)
+    let seen = remote_heads::last_seen(context.pool, tenant, workspace_id, repo, branch)
         .await
         .map_err(deliver_app_error)?;
     let Some(seen) = seen else {
         return Ok(());
     };
-    if contains(context, repo, head, &seen).await? {
+    if contains(context, repo, head.unwrap_or(base), &seen).await? {
         return Ok(());
     }
+    let (what, way_out) = match head {
+        Some(head) => (
+            format!("no longer contains {seen}, the head this workspace last saw there"),
+            format!("set expected_head to {head} to deliver on top of the branch as it is"),
+        ),
+        None => (
+            format!("was deleted after this workspace last saw it at {seen}"),
+            "create the branch again at the commit it should start from (github_call \
+             branches_create) and set expected_head to that commit"
+                .to_owned(),
+        ),
+    };
     Err(JobError {
         code: "output_branch_rewound".to_owned(),
         message: format!(
-            "branch {branch} of {repo} no longer contains {seen}, the head this workspace last \
-             saw there: commits were removed, and this delivery could bring their changes back. \
-             Nothing was written. Check why, take the removed changes out of the workspace, and \
-             set expected_head to {head} to deliver on top of the branch as it is"
+            "branch {branch} of {repo} {what}: commits were removed, and this delivery could bring \
+             their changes back. Nothing was written. Check why, take the removed changes out of \
+             the workspace, and {way_out}"
         ),
         details: Some(json!({
             "repo": repo,

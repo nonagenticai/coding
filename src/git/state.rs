@@ -484,6 +484,13 @@ impl OperationState {
         }
     }
 
+    fn conflict_revision(&self) -> i64 {
+        match self {
+            Self::Merge(state) => state.conflict_revision,
+            Self::Rebase(state) => state.conflict_revision,
+        }
+    }
+
     fn report_json(&self) -> Value {
         match self {
             Self::Merge(state) => conflict_report_json(
@@ -651,11 +658,11 @@ async fn set_head_tx(
 }
 
 pub(crate) async fn ensure_no_operation(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     tenant: &str,
     workspace_id: &str,
 ) -> Result<(), AppError> {
-    if let Some(state) = load_operation(pool, tenant, workspace_id).await? {
+    if let Some(state) = load_operation(executor, tenant, workspace_id).await? {
         return Err(operation_in_progress(&state));
     }
     Ok(())
@@ -686,6 +693,7 @@ async fn save_operation_tx(
     .bind(value)
     .execute(&mut **tx)
     .await?;
+    lineage::conflicted(tx, tenant, workspace_id, state.conflict_revision()).await?;
     Ok(())
 }
 
@@ -703,6 +711,17 @@ async fn clear_operation_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The merge or rebase in progress ends with the files of `revision`.
+async fn finish_operation_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<(), AppError> {
+    lineage::settled(tx, tenant, workspace_id, revision).await?;
+    clear_operation_tx(tx, tenant, workspace_id).await
 }
 
 async fn operation_status(
@@ -873,31 +892,14 @@ pub(crate) async fn set_commit_label_tx(
 ///
 /// # Errors
 ///
-/// `git_invalid` (400) for an empty/oversized name, whitespace/control characters, path
-/// traversal, `..`, `//`, a leading `-`, a trailing `.`/`.lock`, or `@{`/git-special characters.
+/// `git_invalid` (400) for an oversized name or one that git does not accept as a ref.
 pub fn validate_branch_name(name: &str) -> Result<(), AppError> {
-    let trimmed = name.trim();
-    let invalid = trimmed.is_empty()
-        || trimmed != name
-        || name.len() > MAX_BRANCH_BYTES
-        || name.starts_with('-')
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.ends_with('.')
-        || (name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".lock"))
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-        || name.contains('\\')
-        || name.bytes().any(|byte| {
-            byte < 0x20
-                || byte == 0x7f
-                || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
-        });
-    if invalid {
+    let problem = crate::ref_name::problem(name)
+        .or((name.len() > MAX_BRANCH_BYTES).then_some("it is too long"));
+    if let Some(problem) = problem {
         return Err(git_invalid(format!(
-            "branch name {name:?} is not a valid git branch name (1..={MAX_BRANCH_BYTES} bytes, no \
-             whitespace, '..', leading '-' or git-special characters)"
+            "branch name {name:?} is not a valid git branch name (1..={MAX_BRANCH_BYTES} bytes): \
+             {problem}"
         )));
     }
     Ok(())
@@ -1067,17 +1069,14 @@ pub fn validate_repo(repo: &str) -> Result<(), AppError> {
 ///
 /// # Errors
 ///
-/// `git_invalid` (400) for an empty/oversized ref or one containing whitespace/control characters.
+/// `git_invalid` (400) for an oversized ref or one that git does not accept.
 pub fn validate_ref_name(git_ref: &str) -> Result<(), AppError> {
-    if git_ref.is_empty()
-        || git_ref.len() > 255
-        || git_ref
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(git_invalid(
-            "ref must be 1..=255 characters with no whitespace or control characters",
-        ));
+    let problem = crate::ref_name::problem(git_ref)
+        .or((git_ref.len() > 255).then_some("it is over 255 bytes"));
+    if let Some(problem) = problem {
+        return Err(git_invalid(format!(
+            "ref {git_ref:?} is not a valid git ref: {problem}"
+        )));
     }
     Ok(())
 }
@@ -2342,10 +2341,10 @@ pub async fn commit(
     if exists.is_none() {
         return Err(revision_not_found(&meta.id, revision));
     }
+    let descent = Descent::load(pool, tenant, &meta.id, revision).await?;
+    descent.ensure_resolved()?;
     if let Some(head) = branch.head_commit.as_deref() {
-        let undone = Descent::load(pool, tenant, &meta.id, revision)
-            .await?
-            .missing_upstream(head);
+        let undone = descent.missing_upstream(head);
         if !undone.is_empty() {
             return Err(commit_undoes_upstream(&branch_name, revision, &undone));
         }
@@ -3687,6 +3686,23 @@ pub async fn continue_operation(
             "no merge or rebase is in progress in this workspace",
         ));
     };
+    // Files that do not continue the conflicted ones never had the other side in them.
+    let conflict_revision = state.conflict_revision();
+    let descent = Descent::load(pool, tenant, &meta.id, meta.revision).await?;
+    if !descent.holds_revision(conflict_revision) {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "conflict_files_replaced",
+            format!(
+                "the files no longer continue revision {conflict_revision}, where the {} on \
+                 branch {:?} stopped, so finishing it would undo the other side's changes; call \
+                 /api/git/abort and start it again",
+                state.kind(),
+                state.branch()
+            ),
+        )
+        .with_details(json!({"conflict_revision": conflict_revision})));
+    }
     let stored = state.clone();
     match state {
         OperationState::Merge(merge_state) => {
@@ -3787,7 +3803,7 @@ pub async fn continue_operation(
                 &commit_id,
             )
             .await?;
-            clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+            finish_operation_tx(&mut tx, tenant, &meta.id, revision).await?;
             adopt_base_tx(&mut tx, tenant, &meta.id, source.as_ref()).await?;
             tx.commit().await?;
             let status_out = status_value(pool, tenant, &meta.id, &merge_state.branch).await?;
@@ -3860,7 +3876,7 @@ pub async fn continue_operation(
                     &rebase_state.current_head,
                 )
                 .await?;
-                clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                finish_operation_tx(&mut tx, tenant, &meta.id, meta.revision).await?;
                 let onto = &rebase_state.onto_commit;
                 lineage::took_in(&mut tx, tenant, &meta.id, meta.revision, onto).await?;
                 tx.commit().await?;
@@ -3964,7 +3980,7 @@ pub async fn continue_operation(
                     &commit_id,
                 )
                 .await?;
-                clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                finish_operation_tx(&mut tx, tenant, &meta.id, revision).await?;
                 let onto_id = &rebase_state.onto_commit;
                 lineage::took_in(&mut tx, tenant, &meta.id, revision, onto_id).await?;
                 adopt_base_tx(&mut tx, tenant, &meta.id, onto.as_ref()).await?;
@@ -4026,7 +4042,7 @@ pub async fn continue_operation(
                         &new_head,
                     )
                     .await?;
-                    clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                    finish_operation_tx(&mut tx, tenant, &meta.id, final_revision).await?;
                     let onto_id = &rebase_state.onto_commit;
                     lineage::took_in(&mut tx, tenant, &meta.id, final_revision, onto_id).await?;
                     adopt_base_tx(&mut tx, tenant, &meta.id, onto.as_ref()).await?;
@@ -4172,6 +4188,9 @@ mod tests {
             "a?b",
             "a*b",
             "a\\b",
+            "./main",
+            "a/.b",
+            "a.lock/b",
         ] {
             assert!(
                 validate_branch_name(bad).is_err(),
@@ -4258,6 +4277,7 @@ mod tests {
         assert!(validate_ref_name("refs/heads/main").is_ok());
         assert!(validate_ref_name("").is_err());
         assert!(validate_ref_name("a b").is_err());
+        assert!(validate_ref_name("./main").is_err());
     }
 
     #[test]

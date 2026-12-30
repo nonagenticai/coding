@@ -644,6 +644,11 @@ impl PushRemote {
             .insert(branch.to_owned(), sha.to_owned());
     }
 
+    /// Delete a remote branch.
+    pub fn delete_ref(&self, branch: &str) {
+        self.refs.lock().expect("refs").remove(branch);
+    }
+
     /// Make `branch` the repository's default branch.
     pub fn set_default_branch(&self, branch: &str) {
         branch.clone_into(&mut self.default_branch.lock().expect("default"));
@@ -724,6 +729,19 @@ async fn push_remote_api(
     if method == Method::GET && path == repo_prefix {
         let default_branch = state.default_branch.lock().expect("default").clone();
         return Json(json!({"private": false, "default_branch": default_branch})).into_response();
+    }
+    if method == Method::GET
+        && let Some(sha) = path
+            .strip_prefix(&format!("{repo_prefix}/commits/"))
+            .and_then(|rest| rest.strip_suffix("/branches-where-head"))
+    {
+        let refs = state.refs.lock().expect("refs");
+        let at: Vec<Value> = refs
+            .iter()
+            .filter(|(_, head)| *head == sha)
+            .map(|(name, head)| json!({"name": name, "commit": {"sha": head}}))
+            .collect();
+        return Json(json!(at)).into_response();
     }
     if method == Method::GET
         && let Some(reference) = path.strip_prefix(&format!("{repo_prefix}/commits/"))

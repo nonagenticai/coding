@@ -38,6 +38,7 @@ pub mod parity_schema;
 pub mod project_store;
 pub mod projects;
 pub mod read;
+mod ref_name;
 pub mod repo_create;
 pub mod routes;
 pub mod runner;

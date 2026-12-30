@@ -1356,6 +1356,8 @@ pub async fn restore(
         )
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
+    // The older files would be committed as the result of the merge or rebase in progress.
+    crate::workspace_git::state::ensure_no_operation(&mut *tx, tenant, id).await?;
 
     let current_rows: Vec<FileMeta> = sqlx::query_as(
         r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
@@ -2664,6 +2666,9 @@ pub async fn import_from_stream(
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
 
+    if replace {
+        crate::workspace_git::state::ensure_no_operation(&mut *tx, tenant, id).await?;
+    }
     let existing_roots = roots_in_tx(&mut tx, tenant, id).await?;
     let existing: Vec<(String, i64)> = sqlx::query_as(
         "SELECT path, size FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",

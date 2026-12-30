@@ -126,8 +126,14 @@ All notable changes to this project are documented here. The format follows
 - Commit, push and delivery are refused during an unfinished merge or rebase
   (`operation_in_progress`), and a merge or rebase on a branch that is not checked out is refused
   (`branch_not_checked_out`).
+- A restore is refused during a merge or rebase, `git.continue` refuses files that do not continue
+  the conflicted ones (`conflict_files_replaced`), and files of an unfinished merge or rebase are not
+  committed or delivered after an abort (`unresolved_conflict`).
 - Commits that were removed from a remote branch are not brought back by the next push or delivery
-  (`remote_branch_rewound`, `output_branch_rewound`).
+  (`remote_branch_rewound`, `output_branch_rewound`), also when the workspace only opened or fetched
+  them, and when the branch was deleted.
+- Ref names must be valid for git everywhere. `./main` passed the protected-branch check and reached
+  the default branch, because a URL turns it into `main`.
 - A merge, rebase, switch or fetch that overlaps with another change of the workspace is refused
   instead of dropping it (`branch_moved`, `revision_conflict`).
 - An import is compared with its commit's tree. When files are missing or rewritten (submodules,

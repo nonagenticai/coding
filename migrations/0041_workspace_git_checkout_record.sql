@@ -72,3 +72,17 @@ CREATE TABLE delivered_branch_heads (
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, repo, branch)
 );
+
+-- The revisions that a merge or rebase wrote conflict markers into. `settled` is the revision whose
+-- commit finished that operation; NULL = still open, or aborted. Files that descend from the first
+-- and not from the second are half-merged and must not be committed or delivered.
+CREATE TABLE workspace_git_conflicts (
+    tenant_id    text NOT NULL,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    revision     bigint NOT NULL,
+    settled      bigint CHECK (settled >= revision),
+    PRIMARY KEY (workspace_id, revision)
+);
+
+CREATE INDEX workspace_git_conflicts_tenant_idx
+    ON workspace_git_conflicts (tenant_id, workspace_id);

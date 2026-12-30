@@ -1550,11 +1550,12 @@ pub fn authorize_owner(owner: &str, lists: &GithubAllowlists<'_>) -> Result<(), 
 }
 
 /// Whether `branch` is a protected target: the repository default branch, `main` or `master`
-/// (normalised across `refs/heads/`, `heads/`, trailing/leading slashes and case).
+/// (normalised across `refs/heads/`, `heads/`, a leading slash and case). A name that is not a valid
+/// ref counts as protected, because a URL could turn it into one.
 #[must_use]
 pub fn is_protected_branch(branch: &str, default_branch: Option<&str>) -> bool {
     let normalized = normalize_branch(branch).to_ascii_lowercase();
-    if normalized.is_empty() {
+    if crate::ref_name::problem(&normalized).is_some() {
         return true;
     }
     if normalized == "main" || normalized == "master" {
@@ -5626,12 +5627,14 @@ fn reject_all_state(state: Option<GithubState>) -> Result<(), AppError> {
 }
 
 fn validate_ref(field: &str, value: &str, allow_colon: bool) -> Result<(), AppError> {
-    let valid = !value.is_empty()
+    // `owner:branch` names a branch of a fork; both halves follow the same rule.
+    let well_formed = |name: &str| crate::ref_name::problem(name).is_none();
+    let named = match value.split_once(':') {
+        Some((owner, branch)) if allow_colon => well_formed(owner) && well_formed(branch),
+        _ => well_formed(value),
+    };
+    let valid = named
         && value.len() <= MAX_REF_BYTES
-        && !value.starts_with('-')
-        && !value.starts_with('/')
-        && !value.ends_with('/')
-        && !value.contains("..")
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'.' | b'_' | b'-' | b'/')
@@ -5640,7 +5643,8 @@ fn validate_ref(field: &str, value: &str, allow_colon: bool) -> Result<(), AppEr
     if !valid {
         return Err(bad(format!(
             "{field} must be a git ref: 1..={MAX_REF_BYTES} characters of [A-Za-z0-9._/-], no \
-             leading '-' or '/', no trailing '/', no '..'"
+             leading '-', no '..', and no part between slashes that is empty, starts with '.' or \
+             ends with '.lock'"
         )));
     }
     Ok(())
@@ -6321,6 +6325,11 @@ mod tests {
         assert!(is_protected_branch("refs/heads/trunk", Some("trunk")));
         assert!(!is_protected_branch("feature/x", Some("trunk")));
         assert!(is_protected_branch("", Some("trunk")), "empty fails closed");
+        assert!(is_protected_branch("./trunk", Some("trunk")));
+        for (value, colon) in [("./main", false), ("main/.", false), ("me:./main", true)] {
+            assert!(validate_ref("branch", value, colon).is_err(), "{value}");
+        }
+        assert!(validate_ref("head", "me:lane/unit", true).is_ok());
         assert_eq!(normalize_branch("refs/heads/feature/x"), "feature/x");
         assert_eq!(normalize_branch("owner:refs/heads/main"), "main");
     }

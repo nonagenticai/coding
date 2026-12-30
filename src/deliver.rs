@@ -138,11 +138,11 @@ pub async fn execute_with_allowlist(
                 .await
                 .map_err(deliver_app_error)?;
             refuse_unfinished_operation(pool, &claim.tenant_id, id, meta.revision).await?;
-            descent = Some(
-                Descent::load(pool, &claim.tenant_id, id, meta.revision)
-                    .await
-                    .map_err(deliver_app_error)?,
-            );
+            let files = Descent::load(pool, &claim.tenant_id, id, meta.revision)
+                .await
+                .map_err(deliver_app_error)?;
+            files.ensure_resolved().map_err(deliver_app_error)?;
+            descent = Some(files);
             if let Some(expected) = *revision
                 && expected != meta.revision
             {
@@ -519,10 +519,9 @@ async fn deliver_one(
     // tree is what the entries overlay.
     let existing = branch::head(context, &repo, &branch_name).await?;
     let must_have_landed = branch::check_expected_head(output, &branch_name, existing.as_ref())?;
-    if let Some(head) = &existing
-        && output.expected_head.is_none()
-    {
-        branch::refuse_rewound(context, &repo, &branch_name, &head.sha).await?;
+    if output.expected_head.is_none() {
+        let head = existing.as_ref().map(|head| head.sha.as_str());
+        branch::refuse_rewound(context, &repo, &branch_name, head, &base_sha).await?;
     }
     let target_tree = existing
         .as_ref()

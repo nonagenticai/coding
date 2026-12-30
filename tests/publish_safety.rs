@@ -375,6 +375,230 @@ async fn nothing_is_published_during_a_merge() {
     bench.finish().await;
 }
 
+/// Merge or rebase `upstream`, which must stop at a conflict. Returns the conflicted revision.
+async fn stop_at_conflict(bench: &Bench, workspace: &str, path: &str) -> i64 {
+    let source = if path.ends_with("merge") {
+        "from"
+    } else {
+        "onto"
+    };
+    let mut request = json!({"workspace_id": workspace});
+    request[source] = json!("upstream");
+    let (status, conflict) = bench.post(path, request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{path}: {conflict}");
+    revision(bench, workspace).await
+}
+
+async fn revision(bench: &Bench, workspace: &str) -> i64 {
+    bench.status(workspace).await["revision"]
+        .as_i64()
+        .expect("revision")
+}
+
+/// Our commit and another session's both changed `b.txt`; theirs is fetched as `upstream`.
+async fn conflicting_lane(bench: &Bench) -> (String, String) {
+    let (_, marker) = claimed_lane(bench);
+    let workspace = bench.open(LANE).await;
+    bench.write(&workspace, "b.txt", "ours\n").await;
+    bench.commit(&workspace, "ours").await;
+    let other = other_session(bench, &marker);
+    bench.fetch(&workspace, LANE, Some("upstream")).await;
+    (workspace, other)
+}
+
+async fn resolve(bench: &Bench, workspace: &str) {
+    bench.write(workspace, "b.txt", "both\n").await;
+    bench
+        .ok("/api/git/continue", json!({"workspace_id": workspace}))
+        .await;
+}
+
+/// Commit, conflict, restore the files from before it, continue, push: the push would publish our
+/// old files as the merge of theirs.
+#[tokio::test]
+async fn a_restore_does_not_replace_the_files_of_a_merge_in_progress() {
+    for path in ["/api/git/merge", "/api/git/rebase"] {
+        let bench = Bench::new().await;
+        let (workspace, other) = conflicting_lane(&bench).await;
+        let before = revision(&bench, &workspace).await;
+        stop_at_conflict(&bench, &workspace, path).await;
+
+        let git = json!({"workspace_id": workspace, "revision": before});
+        let all = json!({"id": workspace, "revision": before});
+        let some = json!({"id": workspace, "revision": before, "paths": ["b.txt"]});
+        for (route, request) in [
+            ("/api/git/restore", git.clone()),
+            ("/api/workspaces/restore", all),
+            ("/api/workspaces/restore", some),
+        ] {
+            let (status, refused) = bench.post(route, request).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{route}: {refused}");
+            assert_eq!(code(&refused), "operation_in_progress", "{route}");
+        }
+
+        // Were the files replaced all the same, the merge does not finish with them.
+        for step in [
+            "CREATE TABLE aside AS SELECT * FROM workspace_git_operations",
+            "DELETE FROM workspace_git_operations",
+        ] {
+            sqlx::query(step)
+                .execute(&bench.state.pool)
+                .await
+                .expect("set the operation aside");
+        }
+        bench.ok("/api/git/restore", git).await;
+        sqlx::query("INSERT INTO workspace_git_operations SELECT * FROM aside")
+            .execute(&bench.state.pool)
+            .await
+            .expect("put the operation back");
+        let same = json!({"workspace_id": workspace});
+        let (status, refused) = bench.post("/api/git/continue", same.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {refused}");
+        assert_eq!(code(&refused), "conflict_files_replaced", "{path}");
+        let (status, refused) = bench.push(&workspace, LANE).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {refused}");
+        assert_eq!(bench.remote.head(LANE).as_deref(), Some(other.as_str()));
+
+        // The way out works.
+        bench.ok("/api/git/abort", same).await;
+        stop_at_conflict(&bench, &workspace, path).await;
+        resolve(&bench, &workspace).await;
+        push_ok(&bench, &workspace).await;
+        assert_remote(&bench, LANE, "b.txt", Some("both\n"));
+        assert_remote(&bench, LANE, "theirs.txt", Some("new\n"));
+        bench.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn conflict_markers_are_not_committed_after_an_abort() {
+    let bench = Bench::new().await;
+    let (workspace, other) = conflicting_lane(&bench).await;
+    let before = revision(&bench, &workspace).await;
+    let conflicted = stop_at_conflict(&bench, &workspace, "/api/git/merge").await;
+    bench
+        .ok("/api/git/abort", json!({"workspace_id": workspace}))
+        .await;
+
+    let at =
+        |revision: i64| json!({"workspace_id": workspace, "revision": revision, "message": "m"});
+    let (status, refused) = bench.post("/api/git/commit", at(conflicted)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "unresolved_conflict");
+
+    // The same files, brought back by a restore.
+    let restore = |revision: i64| json!({"id": workspace, "revision": revision});
+    bench
+        .ok("/api/workspaces/restore", restore(conflicted))
+        .await;
+    let commit = json!({"workspace_id": workspace, "message": "m"});
+    let (status, refused) = bench.post("/api/git/commit", commit).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "unresolved_conflict");
+    let refused = bench
+        .deliver(workspace_source(&workspace), "lane/other", json!({}))
+        .await
+        .expect_err("conflict markers must not be delivered");
+    assert_eq!(refused.code, "unresolved_conflict");
+    assert_eq!(bench.remote.head(LANE).as_deref(), Some(other.as_str()));
+
+    // After a finished merge, work goes on; the revision with the markers stays refused.
+    bench.ok("/api/workspaces/restore", restore(before)).await;
+    let conflicted = stop_at_conflict(&bench, &workspace, "/api/git/merge").await;
+    resolve(&bench, &workspace).await;
+    let (status, refused) = bench.post("/api/git/commit", at(conflicted)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "unresolved_conflict");
+    bench.write(&workspace, "a.txt", "ours\n").await;
+    bench.commit(&workspace, "next").await;
+    push_ok(&bench, &workspace).await;
+    deliver_ok(&bench, &workspace).await;
+    assert_remote(&bench, LANE, "b.txt", Some("both\n"));
+    bench.finish().await;
+}
+
+/// The workspace only opened or fetched the lane head; it never pushed there.
+#[tokio::test]
+async fn a_delivery_does_not_bring_back_commits_it_was_opened_on() {
+    for way in ["open", "open by id", "fetch by id"] {
+        let bench = Bench::new().await;
+        let (_, marker) = claimed_lane(&bench);
+        let leaked = other_session(&bench, &marker);
+        let workspace = match way {
+            "open" => bench.open(LANE).await,
+            "open by id" => bench.open(&leaked).await,
+            _ => {
+                let workspace = bench.open("main").await;
+                bench.fetch(&workspace, &leaked, Some("upstream")).await;
+                let (status, merged) = merge(&bench, &workspace, "upstream").await;
+                assert_eq!(status, StatusCode::OK, "{merged}");
+                workspace
+            }
+        };
+        bench.write(&workspace, "a.txt", "ours\n").await;
+
+        bench.remote.set_ref(LANE, &marker);
+        let refused = bench
+            .deliver(workspace_source(&workspace), LANE, json!({}))
+            .await
+            .expect_err("the files still hold the removed commit");
+        assert_eq!(refused.code, "output_branch_rewound", "{way}");
+        assert_eq!(bench.remote.head(LANE).as_deref(), Some(marker.as_str()));
+
+        bench.remote.delete_ref(LANE);
+        let refused = bench
+            .deliver(workspace_source(&workspace), LANE, json!({}))
+            .await
+            .expect_err("the branch was deleted");
+        assert_eq!(refused.code, "output_branch_rewound", "{way}");
+        assert_eq!(bench.remote.head(LANE), None, "{way}");
+        bench.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_branch_is_not_recreated_with_its_old_content() {
+    let bench = Bench::new().await;
+    let (base, _) = claimed_lane(&bench);
+    let workspace = bench.open(LANE).await;
+    bench.write(&workspace, "a.txt", "ours\n").await;
+    let pushed = bench.commit(&workspace, "ours").await;
+    push_ok(&bench, &workspace).await;
+    bench.remote.delete_ref(LANE);
+    bench.write(&workspace, "c.txt", "c\n").await;
+    let source = workspace_source(&workspace);
+    let refused = bench
+        .deliver(source.clone(), LANE, json!({}))
+        .await
+        .expect_err("the branch was deleted");
+    assert_eq!(refused.code, "output_branch_rewound");
+    assert!(
+        refused.message.contains("branches_create") && refused.message.contains("expected_head"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(bench.remote.head(LANE), None);
+
+    // Deleted after its commits were merged: nothing removed can come back.
+    bench.remote.set_ref("main", &pushed);
+    deliver_ok(&bench, &workspace).await;
+    assert_remote(&bench, LANE, "c.txt", Some("c\n"));
+
+    // Deleted again, and started anew by the caller as the refusal says.
+    bench.remote.delete_ref(LANE);
+    let refused = bench
+        .deliver(source.clone(), LANE, json!({}))
+        .await
+        .expect_err("the delivered commit was removed");
+    assert_eq!(refused.code, "output_branch_rewound");
+    bench.remote.set_ref(LANE, &base);
+    bench
+        .deliver(source, LANE, json!({"expected_head": base}))
+        .await
+        .expect("the caller chose the start of the branch");
+    bench.finish().await;
+}
+
 #[tokio::test]
 async fn removed_remote_commits_do_not_come_back() {
     let bench = Bench::new().await;
@@ -573,6 +797,40 @@ async fn a_delivery_never_writes_the_default_branch() {
         .expect_err("a protected branch takes no delivery");
     assert_eq!(bench.remote.head(LANE).as_deref(), Some(marker.as_str()));
     assert_eq!(bench.remote.head("main"), main);
+    bench.finish().await;
+}
+
+/// A URL turns `./main` into `main`, so such a name must not get past the protected-branch check.
+#[tokio::test]
+async fn a_dotted_name_does_not_reach_the_default_branch() {
+    let bench = Bench::new().await;
+    claimed_lane(&bench);
+    let main = bench.remote.head("main").expect("main");
+    let workspace = bench.open(LANE).await;
+    bench.write(&workspace, "a.txt", "ours\n").await;
+    bench.commit(&workspace, "ours").await;
+
+    for (branch, prefix) in [
+        ("./main", "."),
+        ("lane/../main", "lane"),
+        ("lane/./x", "lane"),
+    ] {
+        let options = json!({"branch_prefix": prefix, "expected_head": main});
+        let refused = bench
+            .deliver(workspace_source(&workspace), branch, options)
+            .await
+            .expect_err("not a valid branch name");
+        assert!(refused.message.contains("output.branch"), "{refused:?}");
+    }
+    for branch in ["./main", "refs/heads/./main", "%2e/main"] {
+        let (status, refused) = bench.push(&workspace, branch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{branch}: {refused}");
+        assert_eq!(code(&refused), "git_invalid", "{branch}");
+        let delete = json!({"op": "branches_delete", "repo": REPO, "branch": branch});
+        let (status, refused) = bench.post("/api/github", delete).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{branch}: {refused}");
+    }
+    assert_eq!(bench.remote.head("main"), Some(main));
     bench.finish().await;
 }
 
