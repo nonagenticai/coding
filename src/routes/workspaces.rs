@@ -314,6 +314,7 @@ pub async fn create_workspace(
         let request_value = request_value(&req)?;
         let run_state = state.clone();
         let run_tenant = tenant.clone();
+        let run_key = idempotency_key(&headers)?;
         idempotent(
             &state,
             &tenant,
@@ -322,7 +323,9 @@ pub async fn create_workspace(
             &request_value,
             StatusCode::CREATED,
             async move {
-                let created = create_workspace_inner(&run_state, &run_tenant, req).await?;
+                let created =
+                    create_workspace_inner(&run_state, &run_tenant, req, run_key.as_deref())
+                        .await?;
                 serde_json::to_value(created).map_err(|_| {
                     AppError::Unavailable("workspace metadata could not be serialised".to_owned())
                 })
@@ -515,6 +518,7 @@ async fn create_workspace_inner(
     state: &AppState,
     tenant: &TenantId,
     req: CreateWorkspaceRequest,
+    idempotency_key: Option<&str>,
 ) -> Result<WorkspaceCreated, AppError> {
     if let Some(name) = &req.name
         && (name.trim().is_empty() || name.len() > 200)
@@ -593,15 +597,18 @@ async fn create_workspace_inner(
                 tenant.as_str(),
                 req.name.as_deref(),
                 &source,
+                idempotency_key,
             )
             .await?;
             let meta =
                 workspace_store::get(&state.pool, tenant.as_str(), &accepted.workspace_id).await?;
-            spawn_ingest(
-                state.clone(),
-                tenant.as_str().to_owned(),
-                accepted.ingest_id,
-            );
+            if accepted.created {
+                spawn_ingest(
+                    state.clone(),
+                    tenant.as_str().to_owned(),
+                    accepted.ingest_id,
+                );
+            }
             Ok(WorkspaceCreated {
                 meta,
                 skipped: Vec::new(),
@@ -1817,6 +1824,7 @@ pub async fn workspace_import(
     let value = request_value(&req)?;
     let run_state = state.clone();
     let run_tenant = tenant.clone();
+    let run_key = idempotency_key(&headers)?;
     idempotent(
         &state,
         &tenant,
@@ -1881,7 +1889,6 @@ pub async fn workspace_import(
                     })
                 }
                 ImportSource::Git { repo, git_ref } => {
-                    workspace_store::ensure_ready(&run_state.pool, tenant_id, &req.id).await?;
                     let commit = resolve_git_commit_for_tenant(
                         &run_state,
                         tenant_id,
@@ -1901,29 +1908,32 @@ pub async fn workspace_import(
                         replace: req.replace,
                         expected_revision: req.expected_revision,
                     };
-                    let (ingest_id, revision, files, bytes) = workspace_store::accept_git_import(
+                    let accepted = workspace_store::accept_git_import(
                         &run_state.pool,
                         tenant_id,
                         &req.id,
                         &source,
+                        run_key.as_deref(),
                     )
                     .await?;
                     let response = serde_json::to_value(ImportResponse {
                         id: req.id.clone(),
-                        revision,
+                        revision: accepted.revision,
                         imported: 0,
                         replaced: 0,
                         existing_skipped: 0,
                         skipped: Vec::new(),
                         import_check: None,
-                        files,
-                        bytes,
-                        state: Some("creating".to_owned()),
+                        files: accepted.files,
+                        bytes: accepted.bytes,
+                        state: Some(accepted.state.clone()),
                     })
                     .map_err(|_| {
                         AppError::Unavailable("import response could not be serialised".to_owned())
                     })?;
-                    spawn_ingest(run_state.clone(), tenant_id.to_owned(), ingest_id);
+                    if accepted.created {
+                        spawn_ingest(run_state.clone(), tenant_id.to_owned(), accepted.ingest_id);
+                    }
                     Ok(response)
                 }
             }

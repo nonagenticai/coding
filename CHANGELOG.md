@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Workspace readiness is now enforced on every boundary of the async create/import state
+  machine (#325): synchronous upload import and restore check `state` inside their transaction;
+  testing execution jobs (`tests/run`, `coverage/run`, `tests/list`, `tests/batch`,
+  `suites/execute`) refuse a non-ready workspace without storing a job; pinned-revision reads
+  (annotations bundle, analyze base snapshot) and dev-container sync answer
+  `409 workspace_not_ready`. Git create/import accepted under an `Idempotency-Key` record the
+  key on `workspace_ingests` (migration `0043_workspace_ingest_idempotency.sql`) so a retry after
+  a crash between acceptance and response storage returns the same workspace/ingest instead of
+  creating a second one, and the orphan sweeper restores a creating import to `ready` (old tree
+  intact) while failing a creating create.
 - Async workspace create and import for git sources (migration
   `0042_workspace_async_ingest.sql`): `POST /api/workspaces` and `POST /api/workspaces/import`
   from a git repository resolve the ref and answer immediately with 201/200 and

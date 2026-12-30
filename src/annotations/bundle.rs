@@ -565,9 +565,9 @@ pub(crate) fn scope_from_view(view: &EvidenceScopeView) -> Scope {
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `revision_not_found` (404), `AppError::BadRequest` for a
-/// malformed id and `409 workspace_blob_missing` (deterministic, non-retryable) when a
-/// referenced blob is missing.
+/// `workspace_not_found` (404), `workspace_not_ready` (409), `revision_not_found` (404),
+/// `AppError::BadRequest` for a malformed id and `409 workspace_blob_missing` (deterministic,
+/// non-retryable) when a referenced blob is missing.
 pub(crate) async fn load_revision_tree(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -582,6 +582,7 @@ pub(crate) async fn load_revision_tree(
         let current = meta.revision;
         return Ok((meta, current, tree));
     };
+    workspace_store::ensure_ready(pool, tenant, &workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &workspace_id).await?;
     let exists: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspace_revisions \

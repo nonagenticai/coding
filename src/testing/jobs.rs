@@ -29,7 +29,8 @@ pub(crate) const EXECUTION_KINDS: [JobKind; 4] =
 ///
 /// `invalid_job_input` (400) for an invalid timeout, kind, input or context, `AppError::NotFound`
 /// for a foreign or missing upload source, `workspace_not_found` (404) for a foreign or missing
-/// workspace, and `AppError::Database` when persistence fails.
+/// workspace, `workspace_not_ready` (409) for a workspace that is not `ready`, and
+/// `AppError::Database` when persistence fails.
 pub(crate) async fn create_execution_job(
     state: &AppState,
     tenant: &TenantId,
@@ -67,12 +68,16 @@ pub(crate) async fn create_execution_job(
         }
     }
     for id in req.input.workspace_source_ids() {
-        if !workspace_store::exists(&state.pool, tenant.as_str(), id).await? {
-            return Err(AppError::coded(
-                axum::http::StatusCode::NOT_FOUND,
-                "workspace_not_found",
-                format!("workspace {id}"),
-            ));
+        match workspace_store::state(&state.pool, tenant.as_str(), id).await? {
+            Some(state) if state == "ready" => {}
+            Some(state) => return Err(workspace_store::workspace_not_ready(id, &state)),
+            None => {
+                return Err(AppError::coded(
+                    axum::http::StatusCode::NOT_FOUND,
+                    "workspace_not_found",
+                    format!("workspace {id}"),
+                ));
+            }
         }
     }
     // The same rows-only tenant GitHub resolver every job-create path uses: an unallowlisted

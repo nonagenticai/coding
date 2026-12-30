@@ -867,7 +867,8 @@ fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
 /// (`base_revision` is a non-negative integer) the worker loads that revision's tree from the
 /// workspace store and uploads it as the server-prepared `analyze.base_snapshot`, so the
 /// documentation and data-architecture families can diff against it without `.git`. A git ref
-/// (non-integer) or a non-workspace source is left to the runner's own handling.
+/// (non-integer) or a non-workspace source is left to the runner's own handling. A workspace
+/// that is not `ready` is refused with `workspace_not_ready`.
 async fn prepare_analyze_base_snapshot(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -897,6 +898,9 @@ async fn prepare_analyze_base_snapshot(
     if revision < 0 {
         return Ok(());
     }
+    workspace_store::ensure_ready(pool, &claim.tenant_id, &id)
+        .await
+        .map_err(app_to_job)?;
     let files = workspace_store::list_revision_files(pool, &claim.tenant_id, &id, revision)
         .await
         .map_err(app_to_job)?;
