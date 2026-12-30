@@ -563,8 +563,10 @@ what became of it:
   directive, did not move although a newer release is allowed, or could not be confirmed.
 
 One failed package fails the job and no files are returned; the checks of the other packages are
-then `unavailable`, or `no_change`. Without `packages`, `latest` fails when a package it rewrote did
-not move, and `in_range` with nothing to change succeeds with no files.
+then `unavailable`, or `no_change`. This covers the whole job: with several sources, one failed
+source means no files from any source, although the checks of the other sources keep their own
+result. Without `packages`, `latest` fails when a package it rewrote did not move, and `in_range`
+with nothing to change succeeds with no files.
 
 Details and limits per language:
 
