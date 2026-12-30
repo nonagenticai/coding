@@ -393,6 +393,49 @@ impl FixtureRepo {
 struct RemoteObjects {
     trees: BTreeMap<String, TreeEntries>,
     commits: BTreeMap<String, String>,
+    parents: BTreeMap<String, Vec<String>>,
+    messages: BTreeMap<String, String>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    /// Behave like GitHub: refuse unknown blobs, a ref that exists and a non-fast-forward update.
+    /// Set by [`PushRemote::seed_commit`]; the other fixtures only record what they are sent.
+    strict: bool,
+}
+
+impl RemoteObjects {
+    /// Every known commit reachable from `start`, `start` included, newest first.
+    fn reachable(&self, start: &str) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut queue = std::collections::VecDeque::from([start.to_owned()]);
+        while let Some(sha) = queue.pop_front() {
+            if seen.contains(&sha) {
+                continue;
+            }
+            queue.extend(self.parents.get(&sha).into_iter().flatten().cloned());
+            seen.push(sha);
+        }
+        seen
+    }
+}
+
+fn refusal(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"message": message}))).into_response()
+}
+
+/// The gzipped tarball GitHub serves for a commit: one root directory, then the files.
+fn tarball(root: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (path, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(data.len()).expect("size"));
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("{root}/{path}"), data.as_slice())
+            .expect("append tar entry");
+    }
+    let encoder = builder.into_inner().expect("finish tar");
+    encoder.finish().expect("finish gzip")
 }
 
 #[derive(Clone)]
@@ -403,7 +446,13 @@ struct PushRemoteState {
     refs: Arc<Mutex<BTreeMap<String, String>>>,
     patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    /// Whether the one pull request was opened.
+    pull_open: Arc<Mutex<bool>>,
+    race: Race,
 }
+
+/// A commit someone else pushes to a branch just before the next ref update.
+type Race = Arc<Mutex<Option<(String, String)>>>;
 
 /// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
 #[derive(Clone)]
@@ -417,6 +466,7 @@ pub struct PushRemote {
     /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
     pub patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    race: Race,
 }
 
 impl PushRemote {
@@ -456,6 +506,7 @@ impl PushRemote {
         let refs = Arc::new(Mutex::new(refs));
         let patch_status = Arc::new(Mutex::new(None));
         let objects = Arc::new(Mutex::new(objects));
+        let race = Race::default();
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
@@ -463,6 +514,8 @@ impl PushRemote {
             refs: Arc::clone(&refs),
             patch_status: Arc::clone(&patch_status),
             objects: Arc::clone(&objects),
+            pull_open: Arc::new(Mutex::new(false)),
+            race: Arc::clone(&race),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -479,9 +532,84 @@ impl PushRemote {
                 refs,
                 patch_status,
                 objects,
+                race,
             },
             format!("http://{address}"),
         )
+    }
+
+    /// Add a commit to the repository's history and return its canonical SHA. From here on the
+    /// fake enforces what GitHub enforces.
+    pub fn seed_commit(&self, message: &str, files: &[(&str, &str)], parents: &[&str]) -> String {
+        let entries: Vec<(String, String, String)> = files
+            .iter()
+            .map(|(path, text)| {
+                (
+                    (*path).to_owned(),
+                    "100644".to_owned(),
+                    blob_sha(text.as_bytes()),
+                )
+            })
+            .collect();
+        let (root, graph) = build_tree_graph(&entries);
+        let parents: Vec<String> = parents.iter().map(|sha| (*sha).to_owned()).collect();
+        let (sha, _) = commit_sha_at(
+            message,
+            &root,
+            &parents,
+            "Upstream Author",
+            "upstream@example.com",
+            1_700_000_000,
+        );
+        let mut objects = self.objects.lock().expect("objects");
+        objects.strict = true;
+        for (_, text) in files {
+            objects
+                .blobs
+                .insert(blob_sha(text.as_bytes()), text.as_bytes().to_vec());
+        }
+        for tree in graph {
+            objects.trees.insert(tree.sha, tree.entries);
+        }
+        objects.commits.insert(sha.clone(), root);
+        objects.parents.insert(sha.clone(), parents);
+        objects.messages.insert(sha.clone(), message.to_owned());
+        sha
+    }
+
+    /// Point a remote branch at a commit.
+    pub fn set_ref(&self, branch: &str, sha: &str) {
+        self.refs
+            .lock()
+            .expect("refs")
+            .insert(branch.to_owned(), sha.to_owned());
+    }
+
+    /// Let someone else move `branch` to `sha` just before the next ref update arrives.
+    pub fn race(&self, branch: &str, sha: &str) {
+        *self.race.lock().expect("race") = Some((branch.to_owned(), sha.to_owned()));
+    }
+
+    /// The commit a remote branch points at.
+    #[must_use]
+    pub fn head(&self, branch: &str) -> Option<String> {
+        self.refs.lock().expect("refs").get(branch).cloned()
+    }
+
+    /// The history of a commit, itself included.
+    #[must_use]
+    pub fn history(&self, sha: &str) -> Vec<String> {
+        self.objects.lock().expect("objects").reachable(sha)
+    }
+
+    /// Whether any request asked GitHub to force a ref.
+    #[must_use]
+    pub fn forced(&self) -> bool {
+        self.bodies
+            .lock()
+            .expect("bodies")
+            .iter()
+            .any(|body| body["force"] == true)
     }
 
     /// Snapshot of a stored tree's relative `path -> (mode, type, sha)` entries.
@@ -533,6 +661,83 @@ async fn push_remote_api(
         return Json(json!({"private": false, "default_branch": "main"})).into_response();
     }
     if method == Method::GET
+        && let Some(reference) = path.strip_prefix(&format!("{repo_prefix}/commits/"))
+    {
+        let sha = state.refs.lock().expect("refs").get(reference).cloned();
+        let sha = sha.unwrap_or_else(|| reference.to_owned());
+        let objects = state.objects.lock().expect("objects");
+        let Some(tree) = objects.commits.get(&sha) else {
+            return refusal(StatusCode::NOT_FOUND, "No commit found for SHA");
+        };
+        let parents: Vec<Value> = objects
+            .parents
+            .get(&sha)
+            .into_iter()
+            .flatten()
+            .map(|parent| json!({"sha": parent}))
+            .collect();
+        let person = json!({
+            "name": "Upstream Author",
+            "email": "upstream@example.com",
+            "date": "2023-11-14T22:13:20Z",
+        });
+        return Json(json!({
+            "sha": sha,
+            "parents": parents,
+            "commit": {
+                "message": objects.messages.get(&sha),
+                "author": person,
+                "committer": person,
+                "tree": {"sha": tree},
+            },
+        }))
+        .into_response();
+    }
+    if method == Method::GET
+        && let Some(sha) = path.strip_prefix(&format!("{repo_prefix}/tarball/"))
+    {
+        let objects = state.objects.lock().expect("objects");
+        let Some(entries) = objects
+            .commits
+            .get(sha)
+            .and_then(|tree| objects.trees.get(tree))
+        else {
+            return refusal(StatusCode::NOT_FOUND, "Not Found");
+        };
+        let files: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .map(|(path, (_, _, blob))| {
+                let data = objects.blobs.get(blob).cloned().expect("seeded blob");
+                (path.clone(), data)
+            })
+            .collect();
+        return (
+            StatusCode::OK,
+            [("content-type", "application/gzip")],
+            tarball(&format!("repo-{sha}"), &files),
+        )
+            .into_response();
+    }
+    if method == Method::GET
+        && let Some((left, right)) = path
+            .strip_prefix(&format!("{repo_prefix}/compare/"))
+            .and_then(|range| range.split_once("..."))
+    {
+        let objects = state.objects.lock().expect("objects");
+        if !objects.commits.contains_key(left) || !objects.commits.contains_key(right) {
+            return refusal(StatusCode::NOT_FOUND, "Not Found");
+        }
+        let below_right = objects.reachable(right);
+        let base = objects
+            .reachable(left)
+            .into_iter()
+            .find(|sha| below_right.contains(sha));
+        return match base {
+            Some(sha) => Json(json!({"merge_base_commit": {"sha": sha}})).into_response(),
+            None => refusal(StatusCode::NOT_FOUND, "No common ancestor"),
+        };
+    }
+    if method == Method::GET
         && let Some(branch) = path.strip_prefix(&format!("{repo_prefix}/git/ref/heads/"))
     {
         let refs = state.refs.lock().expect("refs");
@@ -547,7 +752,16 @@ async fn push_remote_api(
         let sha = rest.split('?').next().unwrap_or(rest);
         let objects = state.objects.lock().expect("objects");
         return match objects.commits.get(sha) {
-            Some(tree) => Json(json!({"sha": sha, "tree": {"sha": tree}})).into_response(),
+            Some(tree) => {
+                let parents: Vec<Value> = objects
+                    .parents
+                    .get(sha)
+                    .into_iter()
+                    .flatten()
+                    .map(|parent| json!({"sha": parent}))
+                    .collect();
+                Json(json!({"sha": sha, "tree": {"sha": tree}, "parents": parents})).into_response()
+            }
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
@@ -574,6 +788,18 @@ async fn push_remote_api(
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
+    if path == format!("{repo_prefix}/pulls") {
+        let pull = json!({"number": 7, "html_url": "https://example.test/pull/7", "draft": false});
+        if method == Method::POST {
+            *state.pull_open.lock().expect("pull") = true;
+            return (StatusCode::CREATED, Json(pull)).into_response();
+        }
+        let open = *state.pull_open.lock().expect("pull");
+        return Json(if open { json!([pull]) } else { json!([]) }).into_response();
+    }
+    if method == Method::PATCH && path == format!("{repo_prefix}/pulls/7") {
+        return Json(json!({"number": 7})).into_response();
+    }
     if method == Method::POST && path == format!("{repo_prefix}/git/blobs") {
         let content = body_value
             .as_ref()
@@ -581,7 +807,14 @@ async fn push_remote_api(
             .unwrap_or_default();
         let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
         let data = coding::workspace::base64_decode(&cleaned).unwrap_or_default();
-        return Json(json!({"sha": blob_sha(&data)})).into_response();
+        let sha = blob_sha(&data);
+        state
+            .objects
+            .lock()
+            .expect("objects")
+            .blobs
+            .insert(sha.clone(), data);
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/trees") {
         let body = body_value.as_ref();
@@ -645,6 +878,12 @@ async fn push_remote_api(
                     merged.insert(format!("{entry_path}/{sub_path}"), entry);
                 }
             } else {
+                if objects.strict && !objects.blobs.contains_key(entry_sha) {
+                    return refusal(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("tree.sha {entry_sha} is not a valid blob"),
+                    );
+                }
                 merged.insert(entry_path.to_owned(), (mode, kind, entry_sha.to_owned()));
             }
         }
@@ -696,19 +935,27 @@ async fn push_remote_api(
             committer_email,
             committer_date,
         );
-        state
-            .objects
-            .lock()
-            .expect("objects")
-            .commits
-            .insert(sha.clone(), tree.to_owned());
+        let mut objects = state.objects.lock().expect("objects");
+        objects.commits.insert(sha.clone(), tree.to_owned());
+        objects.parents.insert(sha.clone(), parents);
+        objects.messages.insert(sha.clone(), message.to_owned());
         return Json(json!({"sha": sha})).into_response();
+    }
+    if path.starts_with(&format!("{repo_prefix}/git/refs"))
+        && let Some((branch, sha)) = state.race.lock().expect("race").take()
+    {
+        state.refs.lock().expect("refs").insert(branch, sha);
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/refs") {
         if let Some(body) = body_value.as_ref()
             && let (Some(reference), Some(sha)) = (body["ref"].as_str(), body["sha"].as_str())
             && let Some(branch) = reference.strip_prefix("refs/heads/")
         {
+            if state.objects.lock().expect("objects").strict
+                && state.refs.lock().expect("refs").contains_key(branch)
+            {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Reference already exists");
+            }
             state
                 .refs
                 .lock()
@@ -732,6 +979,18 @@ async fn push_remote_api(
         if let Some(body) = body_value.as_ref()
             && let Some(sha) = body["sha"].as_str()
         {
+            let head = state.refs.lock().expect("refs").get(branch).cloned();
+            let objects = state.objects.lock().expect("objects");
+            if objects.strict
+                && body["force"] != true
+                && head.is_some_and(|head| !objects.reachable(sha).contains(&head))
+            {
+                return refusal(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Update is not a fast forward",
+                );
+            }
+            drop(objects);
             state
                 .refs
                 .lock()

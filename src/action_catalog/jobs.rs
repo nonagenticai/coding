@@ -322,7 +322,8 @@ fn build_github_op(values: &Map<String, Value>) -> Result<ActionRequest, ActionE
             root: build::string(values, "root"),
             prune: build::boolean(values, "prune").unwrap_or(false),
             mark_ready: build::boolean(values, "mark_ready").unwrap_or(false),
-            allow_moved_base: false,
+            allow_moved_base: build::boolean(values, "allow_moved_base").unwrap_or(false),
+            expected_head: build::string(values, "expected_head"),
         };
         input.output = Some(output);
         Ok(())
@@ -771,7 +772,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             JobKind::GithubOp,
             "Deliver branch and PR",
-            "Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).",
+            "Deliver a bounded tree as a branch and a pull request (worker-side; no Pod). An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.",
             vec![
                 source(),
                 FieldDescriptor::repo("repo", "Target repository", "owner/name on github.com.").required(),
@@ -779,7 +780,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::string("branch_prefix", "Branch prefix", "Created branch is <prefix>/<job id>.").default_value(json!("coding/deliver")),
                 FieldDescriptor::string("title", "PR title", "Required PR title.").required(),
                 FieldDescriptor::text("body", "PR body", "Pull request body."),
-                FieldDescriptor::new("branch", "Branch", "Explicit branch name; must start with <branch_prefix>/.", FieldKind::Ref),
+                FieldDescriptor::new("branch", "Branch", "Explicit branch name, new or existing; must start with <branch_prefix>/.", FieldKind::Ref),
                 FieldDescriptor::text("commit_message", "Commit message", "Defaults to title and body."),
                 FieldDescriptor::boolean("draft", "Draft", "Open the PR as a draft."),
                 FieldDescriptor::list("include", "Include globs", "Deliver only paths matching these globs."),
@@ -787,6 +788,8 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::path("root", "Root", "Workspace subtree whose contents become the repository root."),
                 FieldDescriptor::boolean("prune", "Prune", "Delete imported paths absent from the delivered subtree."),
                 FieldDescriptor::boolean("mark_ready", "Mark ready", "Mark a draft PR ready for review after creating it."),
+                FieldDescriptor::boolean("allow_moved_base", "Allow moved base", "Deliver although the base branch moved past the workspace base, as long as no path changed on both sides. Default false: refuse with workspace_base_stale."),
+                FieldDescriptor::string("expected_head", "Expected branch head", "Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version. Omitted: the commit goes on top of the current head."),
                 timeout_seconds(),
                 idempotency_key(),
             ],

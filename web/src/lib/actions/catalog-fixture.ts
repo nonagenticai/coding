@@ -6,7 +6,7 @@
 // The contract test parses this fixture with `parseActionCatalog` and drives the typed form model
 // and widgets over every entry and every field kind.
 //
-// Generated from `coding::action_catalog::catalog()` at the U8 integration, and extended with the later gateway operations (321 actions).
+// Generated from `coding::action_catalog::catalog()` at the U8 integration, and extended with the later gateway and git operations (325 actions).
 
 export const FIXTURE_VERSION = '1';
 
@@ -1183,7 +1183,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'job.github_op',
 			group: 'execution',
 			title: 'Deliver branch and PR',
-			description: 'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).',
+			description:
+				'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod). An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.',
 			target: 'job',
 			binding: {
 				surface: 'job',
@@ -1245,7 +1246,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'branch',
 					title: 'Branch',
-					description: 'Explicit branch name; must start with <branch_prefix>/.',
+					description: 'Explicit branch name, new or existing; must start with <branch_prefix>/.',
 					kind: 'ref',
 					required: false,
 				},
@@ -1298,6 +1299,22 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					title: 'Mark ready',
 					description: 'Mark a draft PR ready for review after creating it.',
 					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'allow_moved_base',
+					title: 'Allow moved base',
+					description:
+						'Deliver although the base branch moved past the workspace base, as long as no path changed on both sides. Default false: refuse with workspace_base_stale.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'expected_head',
+					title: 'Expected branch head',
+					description:
+						'Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version. Omitted: the commit goes on top of the current head.',
+					kind: 'string',
 					required: false,
 				},
 				{
@@ -13243,12 +13260,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'author',
 					title: 'Author',
-					description: 'Optional author label.',
+					description: 'Commit author, `Name <email>`.',
 					kind: 'string',
 					required: false,
 					limits: {
 						max_length: 200,
 					},
+				},
+				{
+					name: 'committer',
+					title: 'Committer',
+					description: 'Committer, `Name <email>`; default the author.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'trailers',
+					title: 'Trailers',
+					description:
+						'`Key: value` lines added at the end of the message, at most 32. Sign off with `Signed-off-by: Name <email>`.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
 				},
 				{
 					name: 'branch',
@@ -13521,7 +13557,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Fetch GitHub ref',
 			description:
-				'Fetches an allowlisted source repository ref into the workspace and records the remote base metadata; never writes to GitHub.',
+				'Fetches a ref of an allowlisted source repository with its real commit SHA and parents; never writes to GitHub. A branch only moves forward: if it has commits of its own the response has relation=diverged and merge_required=true, and git.merge or git.rebase brings fetched_commit in. To sync with main, fetch it into a branch such as origin-main, then merge from origin-main.',
 			target: 'workspace',
 			binding: {
 				surface: 'route',
@@ -13584,6 +13620,284 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					description: 'Make the fetched branch current.',
 					kind: 'boolean',
 					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.merge',
+			group: 'github',
+			title: 'Merge into workspace branch',
+			description:
+				'Merges a workspace branch or a fetched commit: a fast-forward, or a merge commit with both sides as parents. Conflicts are listed and written into the files with markers; edit those files, then call git.continue, or git.abort to go back.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/merge',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/merge',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'from',
+					title: 'From',
+					description: 'Branch name or commit id to merge in.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Message',
+					description: 'Merge commit message; default names the two sides.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 10000,
+					},
+				},
+				{
+					name: 'author',
+					title: 'Author',
+					description: 'Merge commit author, `Name <email>`.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'committer',
+					title: 'Committer',
+					description: 'Merge committer, `Name <email>`; default the author.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'trailers',
+					title: 'Trailers',
+					description:
+						'`Key: value` lines added at the end of the message, at most 32. Sign off with `Signed-off-by: Name <email>`.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.rebase',
+			group: 'github',
+			title: 'Rebase workspace branch',
+			description:
+				"Replays the branch's own commits onto another branch or fetched commit. The commits get new ids, so a branch that was already pushed should merge instead: a push never forces. Conflicts are handled as in git.merge.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/rebase',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/rebase',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'onto',
+					title: 'Onto',
+					description: 'Branch name or commit id to rebase onto.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.continue',
+			group: 'github',
+			title: 'Continue merge or rebase',
+			description:
+				'Completes a merge or rebase after its conflicts were resolved in the workspace files; refused while a listed file still has conflict markers.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/continue',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/continue',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.abort',
+			group: 'github',
+			title: 'Abort merge or rebase',
+			description: 'Drops a merge or rebase in progress and restores the branch and files from before it.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/abort',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/abort',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
 				},
 				{
 					name: 'expected_revision',

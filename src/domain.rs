@@ -2908,6 +2908,12 @@ pub struct OutputSpec {
     /// default false (refuse `workspace_base_stale`).
     #[serde(default)]
     pub allow_moved_base: bool,
+    /// The commit the delivery branch must be at. A branch that is elsewhere, or does not exist,
+    /// is refused (`output_branch_moved`). It also states that the caller has seen that commit,
+    /// so a path both sides changed takes the workspace's version instead of
+    /// `output_branch_conflict`. Omitted: the delivery goes on top of whatever head it finds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
 }
 
 fn default_base() -> String {
@@ -2958,6 +2964,18 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
                 "output.branch {branch:?} must start with {expected_prefix:?} followed by a name"
             )));
         }
+        if *branch == output.base {
+            return Err(InputError::new(format!(
+                "output.branch {branch:?} is the base branch; a delivery needs a branch of its own"
+            )));
+        }
+    }
+    if let Some(head) = &output.expected_head
+        && !(head.len() == 40 && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err(InputError::new(
+            "output.expected_head must be a full lowercase 40-character commit SHA",
+        ));
     }
     if let Some(message) = &output.commit_message
         && (message.trim().is_empty() || message.len() > MAX_OUTPUT_MESSAGE_BYTES)
@@ -6360,6 +6378,7 @@ mod tests {
             prune: false,
             mark_ready: false,
             allow_moved_base: false,
+            expected_head: None,
         }
     }
 

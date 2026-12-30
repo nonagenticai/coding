@@ -798,11 +798,11 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "push: {pushed}");
-    let fetched_head = fetched["status"]["head"]["commit_id"]
-        .as_str()
-        .expect("fetched head commit")
-        .to_owned();
-    assert_eq!(pushed["commit"], fetched_head.as_str());
+    // The branch head is the real upstream commit; the other repository does not hold it, so the
+    // push recreates its tree there under a new id.
+    assert_eq!(fetched["status"]["head"]["commit_id"], FETCHED_COMMIT);
+    let pushed_head = pushed["commit"].as_str().expect("pushed head").to_owned();
+    assert_ne!(pushed_head, FETCHED_COMMIT);
     assert_eq!(pushed["pushed_revision"], revision);
     assert_eq!(pushed["unchanged"], false);
     assert_eq!(pushed["branch_created"], true);
@@ -829,7 +829,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     .await;
     assert_eq!(status, StatusCode::OK, "status: {after}");
     assert_eq!(after["branch"]["pushed"], true);
-    assert_eq!(after["branch"]["pushed_commit"], fetched_head.as_str());
+    assert_eq!(after["branch"]["pushed_commit"], pushed_head.as_str());
     assert_eq!(after["branch"]["pushed_revision"], revision);
     assert_eq!(after["branch"]["needs_push"], false);
 

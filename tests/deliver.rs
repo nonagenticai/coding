@@ -4,6 +4,7 @@
 //! `TEST_DATABASE_URL` is REQUIRED, exactly as in `tests/worker.rs`: these tests fail, never skip.
 //! Each test gets its own schema so the suite can run in parallel against one database.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -112,8 +113,16 @@ struct StubInner {
     /// Refuse the first blob with a 503 and `Retry-After: 0`, once.
     fail_first_blob: bool,
     failed_once: bool,
-    /// Whether the job's branch already exists (a retried attempt).
+    /// Whether a delivery created a branch.
     ref_exists: bool,
+    /// Head commit by `owner/name/branch`.
+    heads: BTreeMap<String, String>,
+    /// Tree and parents of every created commit.
+    commits: BTreeMap<String, (String, Vec<Value>)>,
+    /// Full listing of every created tree.
+    trees: BTreeMap<String, Vec<Value>>,
+    /// The git id of the content behind each `blob-<n>`.
+    blob_ids: BTreeMap<String, String>,
     ref_updates: usize,
     pull_number: Option<u64>,
     pull_gets: usize,
@@ -193,6 +202,11 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     }
     if method == Method::GET && path.starts_with(&format!("{base}/git/commits/")) {
         let sha = path.rsplit('/').next().unwrap_or("base-sha");
+        if let Some((tree, parents)) = stub.inner.lock().expect("stub lock").commits.get(sha) {
+            let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
+            return Json(json!({"sha": sha, "tree": {"sha": tree}, "parents": parents}))
+                .into_response();
+        }
         let tree = if sha == "base-sha" {
             "base-tree-sha".to_owned()
         } else {
@@ -206,7 +220,9 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     if method == Method::GET && path.starts_with(&format!("{base}/git/trees/")) {
         let inner = stub.inner.lock().expect("stub lock");
         let tree_sha = path.rsplit('/').next().unwrap_or("base-tree-sha");
-        let tree = if tree_sha == "base-tree-sha" {
+        let tree = if let Some(listing) = inner.trees.get(tree_sha) {
+            listing
+        } else if tree_sha == "base-tree-sha" {
             &inner.base_tree_listing
         } else {
             &inner.moved_tree_listing
@@ -225,40 +241,56 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let mut inner = stub.inner.lock().expect("stub lock");
         inner.tree_requests.push((repo.clone(), body.clone()));
+        let sha = overlay(&mut inner, &body);
         inner.tree_bodies.push(body);
-        return Json(json!({"sha": "tree-sha"})).into_response();
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/commits") {
         let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
             .await
             .unwrap_or_default();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        stub.inner
-            .lock()
-            .expect("stub lock")
-            .commit_bodies
-            .push(body);
-        return Json(json!({"sha": "head-sha"})).into_response();
+        let mut inner = stub.inner.lock().expect("stub lock");
+        let tree = body["tree"].as_str().unwrap_or_default().to_owned();
+        let parents = body["parents"].as_array().cloned().unwrap_or_default();
+        inner.commit_bodies.push(body);
+        let sha = format!("head-sha-{}", inner.commit_bodies.len());
+        inner.commits.insert(sha.clone(), (tree, parents));
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/refs") {
+        let body = json_body(request).await;
+        let branch = body["ref"].as_str().unwrap_or_default();
+        let branch = branch.trim_start_matches("refs/heads/");
+        let head = body["sha"].as_str().unwrap_or_default().to_owned();
         let mut inner = stub.inner.lock().expect("stub lock");
-        if inner.ref_exists {
+        let key = format!("{repo}/{branch}");
+        if inner.heads.contains_key(&key) {
             return (StatusCode::UNPROCESSABLE_ENTITY, "reference already exists").into_response();
         }
+        inner.heads.insert(key, head);
         inner.ref_exists = true;
         return (StatusCode::CREATED, Json(json!({"ref": "refs/heads/…"}))).into_response();
     }
-    if method == Method::GET && path.starts_with(&format!("{base}/git/ref/heads/")) {
+    if method == Method::GET
+        && let Some(branch) = path.strip_prefix(&format!("{base}/git/ref/heads/"))
+    {
         let inner = stub.inner.lock().expect("stub lock");
-        return if inner.ref_exists {
-            Json(json!({"object": {"sha": "head-sha"}})).into_response()
-        } else {
-            StatusCode::NOT_FOUND.into_response()
+        return match inner.heads.get(&format!("{repo}/{branch}")) {
+            Some(sha) => Json(json!({"object": {"sha": sha}})).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    if method == Method::PATCH && path.starts_with(&format!("{base}/git/refs/heads/")) {
-        stub.inner.lock().expect("stub lock").ref_updates += 1;
-        return Json(json!({"object": {"sha": "head-sha"}})).into_response();
+    if method == Method::PATCH
+        && let Some(branch) = path.strip_prefix(&format!("{base}/git/refs/heads/"))
+    {
+        let body = json_body(request).await;
+        assert_eq!(body["force"], false, "a delivery must never force a ref");
+        let head = body["sha"].as_str().unwrap_or_default().to_owned();
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.ref_updates += 1;
+        inner.heads.insert(format!("{repo}/{branch}"), head.clone());
+        return Json(json!({"object": {"sha": head}})).into_response();
     }
     if path == format!("{base}/pulls") {
         let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
@@ -308,6 +340,46 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response()
 }
 
+async fn json_body(request: Request) -> Value {
+    let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// Put a tree POST's entries over its `base_tree` and keep the listing. The id depends only on
+/// the content, as in git.
+fn overlay(inner: &mut StubInner, body: &Value) -> String {
+    let base = body["base_tree"].as_str().unwrap_or_default();
+    let listing = match inner.trees.get(base) {
+        Some(listing) => listing,
+        None if base == "base-tree-sha" => &inner.base_tree_listing,
+        None => &inner.moved_tree_listing,
+    };
+    let mut files: BTreeMap<String, Value> = listing
+        .iter()
+        .map(|entry| {
+            let path = entry["path"].as_str().unwrap_or_default();
+            (path.to_owned(), entry.clone())
+        })
+        .collect();
+    for entry in body["tree"].as_array().into_iter().flatten() {
+        let path = entry["path"].as_str().unwrap_or_default().to_owned();
+        let Some(blob) = entry["sha"].as_str() else {
+            files.remove(&path);
+            continue;
+        };
+        let mut entry = entry.clone();
+        entry["sha"] = json!(inner.blob_ids.get(blob).map_or(blob, String::as_str));
+        files.insert(path, entry);
+    }
+    let listing: Vec<Value> = files.into_values().collect();
+    let id = coding::deliver::git_blob_sha1(json!(listing).to_string().as_bytes());
+    let sha = format!("tree-{id}");
+    inner.trees.insert(sha.clone(), listing);
+    sha
+}
+
 fn pr_url(number: u64) -> String {
     format!("https://example.test/{REPO}/pull/{number}")
 }
@@ -320,7 +392,11 @@ async fn blob(stub: &Stub, request: Request) -> Response {
     let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap_or_default();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let content = body["content"].as_str().unwrap_or_default();
+    let id = coding::deliver::git_blob_sha1(
+        &coding::workspace::base64_decode(content).unwrap_or_default(),
+    );
     stub.inner.lock().expect("stub lock").blob_bodies.push(body);
     let step = {
         let mut inner = stub.inner.lock().expect("stub lock");
@@ -350,7 +426,9 @@ async fn blob(stub: &Stub, request: Request) -> Response {
             let mut inner = stub.inner.lock().expect("stub lock");
             inner.blobs_in_flight -= 1;
             inner.blob_successes += 1;
-            Json(json!({"sha": format!("blob-{number}")})).into_response()
+            let sha = format!("blob-{number}");
+            inner.blob_ids.insert(sha.clone(), id);
+            Json(json!({"sha": sha})).into_response()
         }
     }
 }
@@ -450,8 +528,8 @@ async fn delivery_is_concurrent_retried_and_idempotent() {
     );
     assert_eq!(after_first.3, 1);
 
-    // The same claim again is a lease retry: the branch exists, so it is moved to the new
-    // commit and the open PR is reused instead of opening a twin.
+    // The same claim again is a lease retry: the branch already carries this content, so it stays
+    // where it is and the open PR is reused instead of opening a twin.
     let second = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
         .await
         .expect("the retried delivery reuses the branch and PR");
@@ -461,7 +539,9 @@ async fn delivery_is_concurrent_retried_and_idempotent() {
         let inner = stub.inner.lock().expect("stub lock");
         (inner.ref_updates, inner.pull_posts, inner.pull_gets)
     };
-    assert_eq!(after_second.0, 1, "the existing branch was moved once");
+    assert_eq!(second["head_sha"], first["head_sha"]);
+    assert_eq!(second["branch_updated"], false);
+    assert_eq!(after_second.0, 0, "the branch already has this content");
     assert_eq!(after_second.1, 1, "a retry must not open a second PR");
     assert_eq!(after_second.2, 2, "each attempt looked first");
 
@@ -710,6 +790,11 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     {
         let inner = stub.inner.lock().expect("stub lock");
         assert_eq!(inner.ref_updates, 1, "the existing branch was moved");
+        assert_eq!(
+            inner.commit_bodies[1]["parents"],
+            json!([first["head_sha"]]),
+            "the second delivery builds on the first"
+        );
         assert_eq!(inner.pull_posts, 1, "no second PR was opened");
         assert_eq!(inner.tree_bodies.len(), 2);
     }

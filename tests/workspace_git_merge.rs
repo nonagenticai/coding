@@ -264,6 +264,8 @@ fn tarball(files: &[(&str, &str)]) -> Vec<u8> {
 #[derive(Clone)]
 struct FetchStub {
     requests: Arc<Mutex<Vec<String>>>,
+    /// The real parents GitHub reports for the fetched commit.
+    parents: Arc<Mutex<Vec<String>>>,
     tarball: Vec<u8>,
 }
 
@@ -278,7 +280,14 @@ async fn fetch_stub_api(AxumState(stub): AxumState<FetchStub>, request: Request<
         return Json(json!({"token": "ghs_fetch_stub"})).into_response();
     }
     if method == Method::GET && path == "/repos/read/repo/commits/main" {
-        return Json(json!({"sha": FETCHED_COMMIT})).into_response();
+        let parents: Vec<Value> = stub
+            .parents
+            .lock()
+            .expect("parents")
+            .iter()
+            .map(|sha| json!({"sha": sha}))
+            .collect();
+        return Json(json!({"sha": FETCHED_COMMIT, "parents": parents})).into_response();
     }
     if method == Method::GET && path == format!("/repos/read/repo/tarball/{FETCHED_COMMIT}") {
         return (
@@ -296,12 +305,21 @@ async fn fetch_stub_api(AxumState(stub): AxumState<FetchStub>, request: Request<
 }
 
 async fn serve_fetch_stub(files: &[(&str, &str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+    let (api, requests, _parents) = serve_fetch_history(files).await;
+    (api, requests)
+}
+
+/// [`serve_fetch_stub`] with a handle on the parents of the fetched commit, for a commit that was
+/// built on workspace history.
+async fn serve_fetch_history(files: &[(&str, &str)]) -> (String, Requests, Requests) {
+    let parents = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let tarball = tarball(files);
     let router = Router::new()
         .fallback(fetch_stub_api)
         .with_state(FetchStub {
             requests: Arc::clone(&requests),
+            parents: Arc::clone(&parents),
             tarball,
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -311,7 +329,7 @@ async fn serve_fetch_stub(files: &[(&str, &str)]) -> (String, Arc<Mutex<Vec<Stri
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (format!("http://{address}"), requests)
+    (format!("http://{address}"), requests, parents)
 }
 
 async fn serve_push_remote(base_files: &[(&str, &str)]) -> (git_fake::PushRemote, String) {
@@ -397,7 +415,7 @@ async fn merge_base_fast_forward_and_merge_commit() {
         ("src/a.txt", "a\n"),
         ("src/b.txt", "b-from-remote\n"),
     ];
-    let (api, requests) = serve_fetch_stub(&fetch_files).await;
+    let (api, requests, upstream_parents) = serve_fetch_history(&fetch_files).await;
     let mut state = state_for(&pool);
     let root =
         tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &["read/repo"], &[], None, &[]).await;
@@ -407,6 +425,8 @@ async fn merge_base_fast_forward_and_merge_commit() {
     // Branch at commit A: main is the workspace branch with commit A.
     let revision = apply_write(&state, &workspace_id, 1, "src/a.txt", "a\n").await;
     let commit_ours = commit_branch(&state, &workspace_id, "main", "add a", revision).await;
+    // B was built on A upstream.
+    *upstream_parents.lock().expect("parents") = vec![commit_ours.clone()];
     let (status, created) = post_json_at(
         &state,
         TENANT,
@@ -814,7 +834,7 @@ async fn rebase_and_non_fast_forward_recovery() {
     let db = TestDb::new().await;
     let pool = db.pool.clone();
     let workspace_id = seed_workspace(&pool, TENANT, &[("src/lib.rs", "base\n")]).await;
-    let (fetch_api, _fetch_requests) = serve_fetch_stub(&[
+    let (fetch_api, _fetch_requests, upstream_parents) = serve_fetch_history(&[
         ("src/lib.rs", "base\n"),
         ("src/base.txt", "base\n"),
         ("src/upstream.txt", "upstream\n"),
@@ -844,6 +864,8 @@ async fn rebase_and_non_fast_forward_recovery() {
     let revision = apply_write(&fetch_state, &workspace_id, 1, "src/base.txt", "base\n").await;
     let commit_base =
         commit_branch(&fetch_state, &workspace_id, "main", "base commit", revision).await;
+    // Upstream B was built on C.
+    *upstream_parents.lock().expect("parents") = vec![commit_base.clone()];
 
     // feature: C -> A (one unique commit).
     let (status, created) = post_json_at(
@@ -967,7 +989,9 @@ async fn rebase_and_non_fast_forward_recovery() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "push: {pushed}");
-    assert_eq!(pushed["commit"], rebased_head.as_str());
+    // `write/repo` does not hold B, so B is recreated there and R gets another id on top of it.
+    let pushed_head = pushed["commit"].as_str().expect("pushed head").to_owned();
+    assert_ne!(pushed_head, rebased_head);
     assert_eq!(pushed["branch_created"], true);
     {
         let requests = push_requests.lock().expect("requests");
@@ -1032,7 +1056,7 @@ async fn rebase_and_non_fast_forward_recovery() {
     let details = &refused["error"]["details"];
     assert_eq!(details["reason"], "non_fast_forward");
     assert_eq!(details["remote_head"], moved);
-    assert_eq!(details["recorded_base"], rebased_head.as_str());
+    assert_eq!(details["recorded_base"], pushed_head.as_str());
     let recovery = details["recovery"].as_array().expect("recovery");
     for step in ["fetch", "merge", "rebase", "push"] {
         assert!(

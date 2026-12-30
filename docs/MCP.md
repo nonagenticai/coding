@@ -87,18 +87,18 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 373 tools: 52 fixed + 321 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 377 tools: 52 fixed + 325 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
 
-`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 373 definitions (52 fixed +
-321 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 377 definitions (52 fixed +
+325 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
 anything), so a client that only needs the fixed workspace/edit/job tools sets
 `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
 about 9k tokens). The recommended Claude Code set is
-`fixed,github,workspace,execution,sessions,dev_env`: 251 tools (~257 KB, about 64k tokens) —
-the 52 fixed tools plus 199 generated tools: 187 `git.*`/`github.gateway.*`/`workspace.*`/
+`fixed,github,workspace,execution,sessions,dev_env`: 255 tools (~257 KB, about 64k tokens) —
+the 52 fixed tools plus 203 generated tools: 191 `git.*`/`github.gateway.*`/`workspace.*`/
 `job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
 `job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
 (3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
@@ -449,6 +449,24 @@ workspace's current revision fetched once from `/api/workspaces/status`. The suc
 response revision is recorded. Each mutation also gets
 a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in the journal.
 
+### Workspace git
+
+The workspace git routes are catalog actions (`git.status` … `git.push`), also exposed as generated
+tools. To keep a branch in sync with GitHub:
+
+1. `git.fetch` `{repo, ref: "main", branch: "origin-main"}` stores the real commit in a branch of
+   its own. The branch being worked on does not change.
+2. `git.merge` `{from: "origin-main"}` brings it in. The merge commit has the upstream commit as a
+   parent. `git.rebase` `{onto: "origin-main"}` replays the branch's commits instead; use it only
+   for commits that were never pushed.
+3. On `409 merge_conflict`, `details.conflicts` lists the files. Edit them with the normal file
+   tools, then call `git.continue`, or `git.abort` to go back.
+4. `git.push`. It is refused with `non_fast_forward` when the remote branch has commits this branch
+   does not contain: fetch that branch and merge it the same way. A push never forces.
+
+`git.commit` accepts `committer` and `trailers`; sign off with
+`trailers: ["Signed-off-by: Name <email>"]`. `git.diff` accepts `paths`.
+
 ### Jobs
 
 | tool | coding route |
@@ -620,13 +638,22 @@ A Rust toolchain and dependency bump, end to end:
 
 - `deliver` submits `kind: github_op` with the workspace as `source` and an `output` spec
   (`repo`, `title`, optional `body`, `base`, `branch`, `branch_prefix`, `commit_message`,
-  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`), then waits bounded to 45 s.
+  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`, `allow_moved_base`,
+  `expected_head`), then waits bounded to 45 s.
   `root` is a validated workspace-relative directory whose contents become the repository root;
   files outside it are not delivered and the path is refused if it escapes the workspace.
   `prune` (default `false`) deletes paths that were imported from the repository base and are
   absent from the delivered subtree — it is limited to base-recorded paths and requires a
   recorded workspace base (`workspace_base_missing` otherwise); without it delivery is
   overlay-only (add/modify, no deletions).
+  A `branch` that exists keeps its commits: the delivery adds one commit on top of its head and
+  applies only what the workspace changed. A repeat with nothing new leaves the branch alone
+  (`branch_updated: false`). A file changed both in the workspace and on the branch is refused with
+  `output_branch_conflict`, and a branch that moves during the delivery with
+  `output_branch_moved`. `expected_head` pins the head SHA the branch must have; with it, a
+  conflicting file takes the workspace's version.
+  `allow_moved_base` (default `false`) delivers although the base branch moved past the workspace
+  base, as long as no file changed on both sides; otherwise `workspace_base_stale`.
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
 
@@ -829,14 +856,14 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
 - `headers.Authorization` is the coding licence bearer — never commit or print it.
 - `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
   `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
-  `fixed,github,workspace,execution,sessions,dev_env` — 251 tools (~257 KB, ~64k tokens): the 52
-  fixed tools plus 199 generated tools — 187 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `fixed,github,workspace,execution,sessions,dev_env` — 255 tools (~257 KB, ~64k tokens): the 52
+  fixed tools plus 203 generated tools — 191 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
   `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
   `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
   13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
   `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
-  the server lists the full 373 tools (~395 KB, ~99k tokens).
+  the server lists the full 377 tools (~395 KB, ~99k tokens).
 - Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
   stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded
   source instead.
