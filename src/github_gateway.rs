@@ -6768,6 +6768,32 @@ mod tests {
         body: Option<Value>,
     }
 
+    impl ClaimStubState {
+        /// Answer a commit creation with the next author and a sha that tells the unsigned
+        /// identity probe from the signed marker.
+        fn created_commit(&self, body: Option<&Value>) -> Response {
+            let mut authors = self.authors.lock().expect("stub mutex");
+            let author = if authors.len() > 1 {
+                authors.remove(0)
+            } else {
+                authors.first().cloned().unwrap_or(Value::Null)
+            };
+            let signed = body
+                .and_then(|value| value["message"].as_str())
+                .is_some_and(|message| message.contains("Signed-off-by: "));
+            let sha = if signed {
+                self.marker_sha.as_str()
+            } else {
+                CLAIM_PROBE_SHA
+            };
+            (
+                StatusCode::CREATED,
+                Json(json!({"sha": sha, "author": author})),
+            )
+                .into_response()
+        }
+    }
+
     async fn claim_stub_handler(State(stub): State<ClaimStubState>, request: Request) -> Response {
         let method = request.method().as_str().to_owned();
         let path = request.uri().path().to_owned();
@@ -6844,26 +6870,7 @@ mod tests {
                 .into_response();
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/commits" {
-            let mut authors = stub.authors.lock().expect("stub mutex");
-            let author = if authors.len() > 1 {
-                authors.remove(0)
-            } else {
-                authors.first().cloned().unwrap_or(Value::Null)
-            };
-            let signed = body
-                .as_ref()
-                .and_then(|value| value["message"].as_str())
-                .is_some_and(|message| message.contains("Signed-off-by: "));
-            let sha = if signed {
-                stub.marker_sha.as_str()
-            } else {
-                CLAIM_PROBE_SHA
-            };
-            return (
-                StatusCode::CREATED,
-                Json(json!({"sha": sha, "author": author})),
-            )
-                .into_response();
+            return stub.created_commit(body.as_ref());
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/refs" {
             let ref_name = body.as_ref().and_then(|value| value.get("ref")).cloned();
