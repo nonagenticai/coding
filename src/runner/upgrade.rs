@@ -1506,7 +1506,13 @@ pub async fn package_results(
         let moved = if ecosystem == Ecosystem::Rust {
             old.is_empty() || !old.is_subset(new)
         } else {
-            old != new
+            // A copy that appears or goes away is not a version that moved.
+            let known = |versions: &BTreeSet<String>| -> BTreeSet<String> {
+                let mut versions = versions.clone();
+                versions.remove(UNKNOWN_VERSION);
+                versions
+            };
+            known(old) != known(new)
         };
         if new.is_empty() {
             results.push(PackageResult::failed(
@@ -2621,8 +2627,13 @@ fn js_constraints(
     Ok(constraints)
 }
 
+/// Stands beside the versions of a package when the lockfile has no copy for a member that declares
+/// it.
+const UNKNOWN_VERSION: &str = "unknown";
+
 /// The versions of `name` that the root and the workspace members which declare it use in an npm
 /// lockfile. Any other copy is transitive, also one that npm put in a member's own `node_modules`.
+/// [`UNKNOWN_VERSION`] is added when only some of the members have a copy.
 fn npm_direct_versions(lock: &Value, name: &str) -> BTreeSet<String> {
     let version = |body: &Value| {
         body.get("version")
@@ -2630,28 +2641,42 @@ fn npm_direct_versions(lock: &Value, name: &str) -> BTreeSet<String> {
             .map(str::to_owned)
     };
     if let Some(packages) = lock.get("packages").and_then(Value::as_object) {
-        return packages
-            .iter()
-            .filter(|(path, body)| {
-                !path.split('/').any(|part| part == "node_modules")
-                    && JS_SECTIONS.iter().any(|section| {
-                        body.get(section)
-                            .and_then(|table| table.get(name))
-                            .is_some()
-                    })
+        let mut versions = BTreeSet::new();
+        let mut unknown = false;
+        for (member, body) in packages {
+            let declared = JS_SECTIONS.iter().any(|section| {
+                body.get(section)
+                    .and_then(|table| table.get(name))
+                    .is_some()
+            });
+            if !declared || member.split('/').any(|part| part == "node_modules") {
+                continue;
+            }
+            // The copy node resolves: the nearest `node_modules` at or above the member.
+            let copy = std::iter::successors(Some(member.as_str()), |dir| {
+                (!dir.is_empty()).then(|| dir.rsplit_once('/').map_or("", |(above, _)| above))
             })
-            .filter_map(|(member, _)| {
-                // The copy node resolves: the nearest `node_modules` at or above the member.
-                std::iter::successors(Some(member.as_str()), |dir| {
-                    (!dir.is_empty()).then(|| dir.rsplit_once('/').map_or("", |(above, _)| above))
-                })
-                .find_map(|dir| {
-                    let separator = if dir.is_empty() { "" } else { "/" };
-                    packages.get(&format!("{dir}{separator}node_modules/{name}"))
-                })
-            })
-            .filter_map(version)
-            .collect();
+            .find_map(|dir| {
+                let separator = if dir.is_empty() { "" } else { "/" };
+                packages.get(&format!("{dir}{separator}node_modules/{name}"))
+            });
+            let is_true = |value: Option<&Value>| value.and_then(Value::as_bool) == Some(true);
+            if let Some(found) = copy.and_then(version) {
+                versions.insert(found);
+            } else if !is_true(copy.and_then(|copy| copy.get("link")))
+                && !is_true(
+                    body.get("peerDependenciesMeta")
+                        .and_then(|meta| meta.get(name)?.get("optional")),
+                )
+            {
+                // Neither a link to another member nor a peer that may be absent.
+                unknown = true;
+            }
+        }
+        if unknown && !versions.is_empty() {
+            versions.insert(UNKNOWN_VERSION.to_owned());
+        }
+        return versions;
     }
     lock.get("dependencies")
         .and_then(|table| table.get(name))
@@ -2999,6 +3024,7 @@ fn parse_js_outdated_json(
         let lock: Value = serde_json::from_str(npm_lock).ok()?;
         npm_direct_versions(&lock, name)
             .into_iter()
+            .filter(|version| version != UNKNOWN_VERSION)
             .reduce(|oldest, version| {
                 if newer_available(&version, &oldest) {
                     version
@@ -4156,6 +4182,30 @@ mod tests {
         .expect("up to date");
         assert!(current.is_empty(), "{current:?}");
         assert!(parse("error: missing lockfile, nothing outdated").is_err());
+    }
+
+    #[test]
+    fn npm_reports_a_member_without_a_locked_copy_as_unknown() {
+        let lock = serde_json::json!({"lockfileVersion": 3, "packages": {
+            "": {"workspaces": ["packages/*"]},
+            "packages/a": {"dependencies": {"semver": "^7.0.0", "ms": "2.0.0", "ui": "1.0.0"}},
+            "packages/a/node_modules/semver": {"version": "7.0.0"},
+            "packages/b": {
+                "dependencies": {"semver": "^6.0.0", "lost": "^1.0.0", "ui": "1.0.0"},
+                "peerDependencies": {"ms": "2.0.0"},
+                "peerDependenciesMeta": {"ms": {"optional": true}}
+            },
+            "packages/a/node_modules/ms": {"version": "2.0.0"},
+            "packages/a/node_modules/ui": {"version": "1.0.0"},
+            "node_modules/ui": {"resolved": "packages/ui", "link": true}
+        }});
+        assert_eq!(
+            npm_direct_versions(&lock, "semver"),
+            declared(&["7.0.0", UNKNOWN_VERSION])
+        );
+        assert_eq!(npm_direct_versions(&lock, "ms"), declared(&["2.0.0"]));
+        assert_eq!(npm_direct_versions(&lock, "ui"), declared(&["1.0.0"]));
+        assert!(npm_direct_versions(&lock, "lost").is_empty());
     }
 
     /// The lockfiles are captured before and after each manager updated `semver`.
