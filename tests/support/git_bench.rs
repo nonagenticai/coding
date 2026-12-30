@@ -143,21 +143,21 @@ impl Bench {
         self.post(request.path, request.body).await
     }
 
-    /// Poll a workspace's status until it is ready (bounded), panicking on failure.
+    /// Poll a workspace's status until it is ready or failed (bounded).
     pub async fn wait_ready(&self, workspace: &str) -> Value {
         for _ in 0..400 {
             let status = self
                 .ok("/api/workspaces/status", json!({"id": workspace}))
                 .await;
             match status["state"].as_str() {
-                Some("ready") => return status,
+                Some("ready" | "failed") => return status,
                 Some("creating") => {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 other => panic!("workspace {workspace} is {other:?}: {status}"),
             }
         }
-        panic!("workspace {workspace} did not become ready in time");
+        panic!("workspace {workspace} did not settle in time");
     }
 
     /// Open a workspace on a branch of the repository and wait until its ingest finishes.

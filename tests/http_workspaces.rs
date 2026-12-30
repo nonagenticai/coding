@@ -216,19 +216,26 @@ async fn post_upload_archive(state: &AppState, tenant: &str, archive: Vec<u8>) -
         .unwrap()
 }
 
-/// Poll a workspace's status until it is ready (bounded).
-async fn wait_workspace_ready(state: &AppState, id: &str) -> Value {
+/// Poll a workspace's status until it is ready or failed (bounded).
+async fn wait_workspace_settled(state: &AppState, id: &str) -> Value {
     for _ in 0..400 {
         let resp = post_json(state, TENANT, "/api/workspaces/status", json!({"id": id})).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let status = body_json(resp).await;
         match status["state"].as_str() {
-            Some("ready") => return status,
+            Some("ready" | "failed") => return status,
             Some("creating") => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
             other => panic!("workspace {id} is {other:?}: {status}"),
         }
     }
-    panic!("workspace {id} did not become ready in time");
+    panic!("workspace {id} did not settle in time");
+}
+
+/// Poll a workspace's status until it is ready (bounded).
+async fn wait_workspace_ready(state: &AppState, id: &str) -> Value {
+    let status = wait_workspace_settled(state, id).await;
+    assert_eq!(status["state"], "ready", "{status}");
+    status
 }
 
 async fn create_empty(state: &AppState) -> String {
@@ -1719,15 +1726,11 @@ async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker(
     )
     .await;
     let status = resp.status();
-    let body = body_json(resp).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["imported"], 2, "{body}");
-    let skipped = body["skipped"].as_array().expect("skipped");
-    assert_eq!(skipped.len(), 2, "{body}");
-    assert_eq!(skipped[0]["path"], "escape");
-    assert_eq!(skipped[0]["reason"], "unsafe_symlink");
-    assert_eq!(skipped[1]["path"], "hard");
-    assert_eq!(skipped[1]["reason"], "unsupported_type");
+    let accepted = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["state"], "creating", "{accepted}");
+    let ready = wait_workspace_ready(&state, &id).await;
+    assert_eq!(ready["files"], 2, "{ready}");
 
     let resp = post_json(
         &state,
@@ -1763,9 +1766,23 @@ async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker(
         json!({"id": id, "from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let status = post_json(&state, TENANT, "/api/workspaces/status", json!({"id": id})).await;
-    assert_eq!(body_json(status).await["revision"], 2);
+    let status = resp.status();
+    let accepted = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["state"], "creating", "{accepted}");
+    let settled = wait_workspace_settled(&state, &id).await;
+    assert_eq!(settled["state"], "ready", "{settled}");
+    assert_eq!(settled["ingest"]["state"], "failed", "{settled}");
+    assert_eq!(settled["revision"], 2, "{settled}");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "ok.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["files"][0]["text"], "ok\n");
     db.finish().await;
 }
 
@@ -1855,9 +1872,11 @@ async fn git_import_streams_a_multi_file_tree_and_rolls_back_a_broken_one() {
     let status = resp.status();
     let created = body_json(resp).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["files"], 700, "{created}");
-    assert_eq!(created["bytes"], expected_bytes, "{created}");
+    assert_eq!(created["state"], "creating", "{created}");
     let id = created["id"].as_str().expect("workspace id").to_owned();
+    let ready = wait_workspace_ready(&state, &id).await;
+    assert_eq!(ready["files"], 700, "{ready}");
+    assert_eq!(ready["bytes"], expected_bytes, "{ready}");
 
     // Contents arrive intact across the streamed blob batches.
     let resp = post_json(
@@ -1890,9 +1909,8 @@ async fn git_import_streams_a_multi_file_tree_and_rolls_back_a_broken_one() {
     .expect("file count");
     assert_eq!(rows.0, 700);
 
-    // A tarball valid until a repeated path fails the whole import after a blob batch (512
-    // files) was already inserted into the transaction: no workspace row and no blob row from
-    // the failed attempt survives the rollback.
+    // A tarball valid until a repeated path fails the whole ingest after a blob batch (512
+    // files) was already staged: the workspace ends failed and exposes no partial tree.
     *stub.tarball.lock().unwrap() = duplicate_path_tarball(600);
     let resp = post_json(
         &state,
@@ -1901,20 +1919,31 @@ async fn git_import_streams_a_multi_file_tree_and_rolls_back_a_broken_one() {
         json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(resp).await["error"]["code"], "workspace_invalid");
-    let workspaces: (i64,) = sqlx::query_as("SELECT count(*) FROM workspaces WHERE tenant_id = $1")
-        .bind(TENANT)
-        .fetch_one(&db.pool)
-        .await
-        .expect("workspace count");
-    assert_eq!(workspaces.0, 1, "the failed import must leave no workspace");
-    let blobs: (i64,) = sqlx::query_as("SELECT count(*) FROM workspace_blobs WHERE tenant_id = $1")
-        .bind(TENANT)
-        .fetch_one(&db.pool)
-        .await
-        .expect("blob count after rollback");
-    assert_eq!(blobs.0, 700, "the failed import must leave no blobs");
+    let status = resp.status();
+    let failed = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{failed}");
+    assert_eq!(failed["state"], "creating", "{failed}");
+    let failed_id = failed["id"].as_str().expect("workspace id").to_owned();
+    let settled = wait_workspace_settled(&state, &failed_id).await;
+    assert_eq!(settled["state"], "failed", "{settled}");
+    assert_eq!(settled["error_code"], "workspace_invalid", "{settled}");
+    let failed_rows: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&failed_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("failed file count");
+    assert_eq!(failed_rows.0, 0, "the failed ingest must expose no files");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": failed_id, "path": "dir0/file0.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
     db.finish().await;
 }
 

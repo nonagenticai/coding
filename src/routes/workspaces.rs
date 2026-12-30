@@ -1020,13 +1020,13 @@ pub async fn workspace_tree(
     payload: Result<Json<TreeRequest>, JsonRejection>,
 ) -> Result<Json<TreeResponse>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let limit = req.limit.unwrap_or(DEFAULT_TREE_LIMIT);
     if limit == 0 || limit > MAX_TREE_LIMIT {
         return Err(AppError::BadRequest(format!(
             "limit must be 1..={MAX_TREE_LIMIT}"
         )));
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let filter = PathFilter::new(req.prefix.as_deref(), &req.include, &req.exclude)
         .map_err(|error| ws_error(&error))?;
@@ -1161,7 +1161,6 @@ pub async fn workspace_read(
     payload: Result<Json<ReadRequest>, JsonRejection>,
 ) -> Result<Json<ReadResponse>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let has_path = req.path.is_some();
     let has_paths = !req.paths.is_empty();
     if has_path == has_paths {
@@ -1190,6 +1189,7 @@ pub async fn workspace_read(
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
     validate_requested_revision(req.revision)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let all_meta =
         workspace_view::files_at(&state.pool, tenant.as_str(), &req.id, req.revision, &wanted)
@@ -1361,7 +1361,6 @@ pub async fn workspace_blob(
     payload: Result<Json<BlobRequest>, JsonRejection>,
 ) -> Result<Json<BlobResponse>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     validate_path(&req.path).map_err(|error| ws_error(&error))?;
     let path = req.path.as_str();
     let offset = req.offset.unwrap_or(0);
@@ -1377,6 +1376,7 @@ pub async fn workspace_blob(
         ));
     }
     validate_requested_revision(req.revision)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let metas = workspace_view::files_at(
         &state.pool,
@@ -1778,7 +1778,6 @@ pub async fn workspace_import(
         &value,
         StatusCode::OK,
         async move {
-            workspace_store::ensure_ready(&run_state.pool, run_tenant.as_str(), &req.id).await?;
             let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
@@ -1794,6 +1793,7 @@ pub async fn workspace_import(
             match &req.from {
                 ImportSource::Upload { id } => {
                     let (tree, skipped) = upload_tree(&run_state, &run_tenant, id).await?;
+                    workspace_store::ensure_ready(&run_state.pool, tenant_id, &req.id).await?;
                     let (stream, forward) =
                         upload_stream(tree, skipped, &filter, prefix.as_deref())?;
                     let root_meta = workspace_store::ImportRoot {
@@ -1834,6 +1834,7 @@ pub async fn workspace_import(
                     })
                 }
                 ImportSource::Git { repo, git_ref } => {
+                    workspace_store::ensure_ready(&run_state.pool, tenant_id, &req.id).await?;
                     let commit = resolve_git_commit_for_tenant(
                         &run_state,
                         tenant_id,
@@ -2186,7 +2187,6 @@ pub async fn workspace_revisions(
     payload: Result<Json<RevisionsRequest>, JsonRejection>,
 ) -> Result<Json<WorkspaceRevisionsPage>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
     if limit == 0 || limit > MAX_LIST_LIMIT {
         return Err(AppError::coded(
@@ -2204,6 +2204,7 @@ pub async fn workspace_revisions(
             "after must be >= 0".to_owned(),
         ));
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let mut revisions = workspace_store::list_revisions(
         &state.pool,
         tenant.as_str(),
@@ -2279,8 +2280,6 @@ pub async fn workspace_checkpoint(
             &value,
             StatusCode::OK,
             async move {
-                workspace_store::ensure_ready(&run_state.pool, run_tenant.as_str(), &req.id)
-                    .await?;
                 let label = req.label.as_deref().ok_or_else(|| {
                     AppError::coded(
                         StatusCode::BAD_REQUEST,
@@ -2288,6 +2287,8 @@ pub async fn workspace_checkpoint(
                         "checkpoint requires a label (or name)".to_owned(),
                     )
                 })?;
+                workspace_store::ensure_ready(&run_state.pool, run_tenant.as_str(), &req.id)
+                    .await?;
                 let entry = workspace_store::checkpoint(
                     &run_state.pool,
                     run_tenant.as_str(),
@@ -2352,7 +2353,6 @@ pub async fn workspace_diff(
     payload: Result<Json<DiffRequest>, JsonRejection>,
 ) -> Result<Json<DiffSummary>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     for path in &req.paths {
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
@@ -2361,6 +2361,7 @@ pub async fn workspace_diff(
     } else {
         Some(req.paths.iter().cloned().collect())
     };
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let current = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let base = workspace_store::list_base_files(&state.pool, tenant.as_str(), &req.id).await?;
@@ -2478,7 +2479,6 @@ pub async fn workspace_symbols(
     payload: Result<Json<SymbolsRequest>, JsonRejection>,
 ) -> Result<Json<Outline>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let has_path = req.path.is_some();
     let has_paths = !req.paths.is_empty();
     if has_path && has_paths {
@@ -2492,6 +2492,7 @@ pub async fn workspace_symbols(
     for path in &req.paths {
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let by_path: BTreeMap<&str, &FileMeta> = metas
@@ -2736,7 +2737,6 @@ pub async fn workspace_graph(
     payload: Result<Json<GraphRequest>, JsonRejection>,
 ) -> Result<Json<GraphResponse>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = intelligence_scope(
         req.path_prefix.as_deref(),
         &req.include,
@@ -2752,6 +2752,7 @@ pub async fn workspace_graph(
         };
         kinds.push(kind);
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document =
         crate::intelligence::graph_document(&tree, &scope, &kinds).map_err(AppError::BadRequest)?;
@@ -2781,13 +2782,13 @@ pub async fn workspace_architecture(
     payload: Result<Json<ArchitectureRequest>, JsonRejection>,
 ) -> Result<Json<ArchitectureBundle>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = intelligence_scope(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let bundle =
         crate::intelligence::architecture_document(&tree, &scope).map_err(AppError::BadRequest)?;
@@ -2817,7 +2818,6 @@ pub async fn workspace_diagrams(
     payload: Result<Json<DiagramsRequest>, JsonRejection>,
 ) -> Result<Json<DiagramDocument>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     if req.diagrams.is_empty() {
         return Err(AppError::BadRequest(
             "diagrams must name at least one diagram".to_owned(),
@@ -2853,6 +2853,7 @@ pub async fn workspace_diagrams(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document = crate::intelligence::diagram_document(&tree, &scope, &requests)
         .map_err(AppError::BadRequest)?;
@@ -2882,13 +2883,13 @@ pub async fn workspace_traceability(
     payload: Result<Json<TraceabilityRequest>, JsonRejection>,
 ) -> Result<Json<TraceabilityReport>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = intelligence_scope(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = crate::intelligence::traceability_document(&tree, &scope, &req.anchors)
         .map_err(AppError::BadRequest)?;
@@ -2918,7 +2919,6 @@ pub async fn workspace_impact(
     payload: Result<Json<ImpactRequest>, JsonRejection>,
 ) -> Result<Json<ImpactReport>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     for path in &req.paths {
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
@@ -2928,6 +2928,7 @@ pub async fn workspace_impact(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let mut changed: BTreeSet<String> = req.paths.iter().cloned().collect();
     if req.include_workspace_diff {
@@ -2980,13 +2981,13 @@ pub async fn workspace_redundancy(
     payload: Result<Json<RedundancyRequest>, JsonRejection>,
 ) -> Result<Json<RedundancyReport>, AppError> {
     let req = parse_body(payload)?;
-    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let scope = intelligence_scope(
         req.path_prefix.as_deref(),
         &req.include,
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report =
         crate::intelligence::redundancy_document(&tree, &scope).map_err(AppError::BadRequest)?;

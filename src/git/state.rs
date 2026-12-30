@@ -2061,6 +2061,7 @@ pub async fn status(
     tenant: &str,
     req: &GitStatusRequest,
 ) -> Result<Value, AppError> {
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     let branch_name = match req.branch.as_deref() {
@@ -2211,6 +2212,7 @@ pub async fn diff(
     } else {
         Some(req.paths.iter().cloned().collect())
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     let branch_name = match req.branch.as_deref() {
@@ -2298,6 +2300,7 @@ pub async fn commit(
     {
         return Err(git_invalid("revision must be >= 0"));
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -2483,6 +2486,7 @@ pub async fn restore(
     if req.revision < 0 {
         return Err(git_invalid("revision must be >= 0"));
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let outcome = workspace_store::restore(
@@ -2526,6 +2530,7 @@ pub async fn branch(
     tenant: &str,
     req: &GitBranchRequest,
 ) -> Result<Value, AppError> {
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     match req.operation.as_str() {
@@ -2863,6 +2868,7 @@ pub async fn merge(
             "merge requires from (a source branch name or local commit id)",
         ));
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -3376,6 +3382,7 @@ pub async fn rebase(
             "rebase requires onto (a base branch name or local commit id)",
         ));
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -3686,6 +3693,7 @@ pub async fn continue_operation(
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let Some(state) = load_operation(pool, tenant, &meta.id).await? else {
@@ -4096,6 +4104,7 @@ pub async fn abort_operation(
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let Some(state) = load_operation(pool, tenant, &meta.id).await? else {

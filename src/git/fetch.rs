@@ -558,6 +558,7 @@ pub async fn fetch(
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;

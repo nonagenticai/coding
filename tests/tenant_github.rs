@@ -622,6 +622,23 @@ async fn tenant_app_imports_private_repo() {
     assert!(!created.to_string().contains(token), "{created}");
     let workspace_id = created["id"].as_str().expect("workspace id").to_owned();
     let revision = created["revision"].as_i64().expect("revision");
+    let mut ready = created;
+    for _ in 0..400 {
+        if ready["state"] == "ready" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let resp = post_json(
+            &state,
+            Some(TENANT_A),
+            "/api/workspaces/status",
+            json!({"id": workspace_id}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        ready = body_json(resp).await;
+    }
+    assert_eq!(ready["state"], "ready", "{ready}");
 
     // Commit a branch head to push.
     let resp = post_json(
