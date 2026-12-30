@@ -166,7 +166,7 @@ impl AdapterError {
         let retryable = match class {
             ErrorClass::InfraTransient => true,
             ErrorClass::Limit => status == 429,
-            _ => code == "idempotency_in_flight",
+            _ => matches!(code, "idempotency_in_flight" | "workspace_not_ready"),
         };
         let mut error = Self::new(class, message).with_retryable(retryable);
         if !code.is_empty() {
@@ -205,6 +205,7 @@ fn classify(status: u16, code: &str) -> ErrorClass {
             | "patch_conflict"
             | "idempotency_conflict"
             | "idempotency_in_flight"
+            | "workspace_not_ready"
             | "conflict"
     ) {
         return ErrorClass::ConflictContent;
@@ -322,5 +323,21 @@ mod tests {
         assert_eq!(error.class, ErrorClass::ConflictContent);
         assert!(!error.retryable);
         assert_eq!(error.server_code.as_deref(), Some("workspace_blob_missing"));
+    }
+
+    #[test]
+    fn workspace_not_ready_is_a_retryable_conflict() {
+        let error = AdapterError::from_http(
+            409,
+            &json!({"error": {
+                "code": "workspace_not_ready",
+                "message": "workspace w is creating; wait until it is ready",
+                "retryable": true
+            }}),
+            "",
+        );
+        assert_eq!(error.class, ErrorClass::ConflictContent);
+        assert!(error.retryable);
+        assert_eq!(error.server_code.as_deref(), Some("workspace_not_ready"));
     }
 }

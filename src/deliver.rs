@@ -134,6 +134,9 @@ pub async fn execute_with_allowlist(
             materialize_inline(&dir, files)?;
         }
         Some(Source::Workspace { id, revision }) => {
+            workspace_store::ensure_ready(pool, &claim.tenant_id, id)
+                .await
+                .map_err(deliver_app_error)?;
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
                 .await
                 .map_err(deliver_app_error)?;

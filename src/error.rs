@@ -99,7 +99,9 @@ impl AppError {
 }
 
 impl AppError {
-    fn code(&self) -> &'static str {
+    /// The stable wire code of this error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Unauthorized(_) => "unauthorized",
             Self::BadRequest(_) => "invalid_request",

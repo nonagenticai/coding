@@ -41,12 +41,36 @@ pub struct WorkspaceMeta {
     pub revision: i64,
     pub files: i64,
     pub bytes: i64,
+    /// `creating`, `ready` or `failed`.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    /// Progress of the workspace's latest git ingest, if it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestProgress>,
     pub created_at: String,
     pub updated_at: String,
     /// The workspace's roots with their origin and protection; populated by
     /// [`get`], empty on list pages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<WorkspaceRoot>,
+}
+
+/// Progress of one git-sourced workspace ingest.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct IngestProgress {
+    /// `create` or `import`.
+    pub kind: String,
+    /// `queued`, `running`, `done` or `failed`.
+    pub state: String,
+    pub files_done: i64,
+    pub bytes_done: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 /// One root of a workspace: its prefix, where its tree came from, and whether it is read-only.
@@ -221,24 +245,67 @@ struct MetaRow {
     revision: i64,
     files: i64,
     bytes: i64,
+    state: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    ingest_kind: Option<String>,
+    ingest_state: Option<String>,
+    ingest_files_done: Option<i64>,
+    ingest_bytes_done: Option<i64>,
+    ingest_error_code: Option<String>,
+    ingest_error_message: Option<String>,
     created_at: String,
     updated_at: String,
 }
 
 impl From<MetaRow> for WorkspaceMeta {
     fn from(row: MetaRow) -> Self {
+        let MetaRow {
+            id,
+            name,
+            base_kind,
+            base_repo,
+            base_ref,
+            base_commit,
+            revision,
+            files,
+            bytes,
+            state,
+            error_code,
+            error_message,
+            ingest_kind,
+            ingest_state,
+            ingest_files_done,
+            ingest_bytes_done,
+            ingest_error_code,
+            ingest_error_message,
+            created_at,
+            updated_at,
+        } = row;
+        let ingest = ingest_state.map(|state| IngestProgress {
+            kind: ingest_kind.unwrap_or_default(),
+            state,
+            files_done: ingest_files_done.unwrap_or(0),
+            bytes_done: ingest_bytes_done.unwrap_or(0),
+            error_code: ingest_error_code,
+            error_message: ingest_error_message,
+        });
         Self {
-            id: row.id,
-            name: row.name,
-            base_kind: row.base_kind,
-            base_repo: row.base_repo,
-            base_ref: row.base_ref,
-            base_commit: row.base_commit,
-            revision: row.revision,
-            files: row.files,
-            bytes: row.bytes,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
+            id,
+            name,
+            base_kind,
+            base_repo,
+            base_ref,
+            base_commit,
+            revision,
+            files,
+            bytes,
+            state,
+            error_code,
+            error_message,
+            ingest,
+            created_at,
+            updated_at,
             roots: Vec::new(),
         }
     }
@@ -527,6 +594,12 @@ async fn delete_candidate_blobs(
           AND NOT EXISTS (
               SELECT 1 FROM workspace_revision_files f
               WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_ingest_blobs ib
+              JOIN workspace_ingests i ON i.id = ib.ingest_id
+              WHERE ib.tenant_id = b.tenant_id AND ib.sha256 = b.sha256
+                AND i.state IN ('queued', 'running')
           )
         ",
     )
@@ -1268,9 +1341,26 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<WorkspaceMeta,
                          WHERE f.workspace_id = w.id), 0)::bigint AS files,
                COALESCE((SELECT sum(f.size) FROM workspace_files f
                          WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+               w.state,
+               w.error_code,
+               w.error_message,
+               i.kind AS ingest_kind,
+               i.state AS ingest_state,
+               i.files_done AS ingest_files_done,
+               i.bytes_done AS ingest_bytes_done,
+               i.error_code AS ingest_error_code,
+               i.error_message AS ingest_error_message,
                to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM workspaces w
+        LEFT JOIN LATERAL (
+            SELECT x.kind, x.state, x.files_done, x.bytes_done,
+                   x.error_code, x.error_message
+            FROM workspace_ingests x
+            WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
+            ORDER BY x.created_at DESC, x.id DESC
+            LIMIT 1
+        ) i ON true
         WHERE w.id = $2::uuid AND w.tenant_id = $1
     "#;
     let row: Option<MetaRow> = sqlx::query_as(sql)
@@ -1309,9 +1399,26 @@ pub async fn list(
                          WHERE f.workspace_id = w.id), 0)::bigint AS files,
                COALESCE((SELECT sum(f.size) FROM workspace_files f
                          WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+               w.state,
+               w.error_code,
+               w.error_message,
+               i.kind AS ingest_kind,
+               i.state AS ingest_state,
+               i.files_done AS ingest_files_done,
+               i.bytes_done AS ingest_bytes_done,
+               i.error_code AS ingest_error_code,
+               i.error_message AS ingest_error_message,
                to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM workspaces w
+        LEFT JOIN LATERAL (
+            SELECT x.kind, x.state, x.files_done, x.bytes_done,
+                   x.error_code, x.error_message
+            FROM workspace_ingests x
+            WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
+            ORDER BY x.created_at DESC, x.id DESC
+            LIMIT 1
+        ) i ON true
         WHERE w.tenant_id = $1
           AND ($3::uuid IS NULL OR w.id > $3::uuid)
         ORDER BY w.id ASC
@@ -3165,4 +3272,815 @@ pub async fn idempotency_touch(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Async workspace ingest
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How many times an ingest is claimed before it is abandoned as failed.
+pub const MAX_INGEST_ATTEMPTS: i32 = 5;
+/// The most bytes one staging batch carries.
+pub const INGEST_BATCH_BYTES: usize = BLOB_BATCH_BYTES;
+/// The most files one staging batch carries.
+pub const INGEST_BATCH_FILES: usize = BLOB_BATCH_FILES;
+
+/// Where an async ingest gets its source tree.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IngestSource {
+    pub repo: String,
+    #[serde(alias = "ref")]
+    pub git_ref: String,
+    pub commit: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub replace: bool,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+}
+
+/// One claimed ingest row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct IngestRow {
+    pub id: String,
+    pub tenant_id: String,
+    pub workspace_id: String,
+    pub kind: String,
+    pub source: String,
+    pub state: String,
+    pub attempts: i32,
+}
+
+/// One file of a staging batch.
+pub struct IngestFile {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub executable: bool,
+    pub symlink: bool,
+}
+
+/// A workspace whose accept-then-ingest has been recorded.
+pub struct AcceptedIngest {
+    pub workspace_id: String,
+    pub ingest_id: String,
+}
+
+/// Refuse an operation on a workspace that is not `ready`.
+#[must_use]
+pub fn workspace_not_ready(workspace_id: &str, state: &str) -> AppError {
+    AppError::coded_retryable(
+        StatusCode::CONFLICT,
+        "workspace_not_ready",
+        format!("workspace {workspace_id} is {state}; wait until it is ready"),
+    )
+}
+
+/// Ensure the workspace exists and is `ready`.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `workspace_not_ready` (409), `AppError::Database`.
+pub async fn ensure_ready(pool: &PgPool, tenant: &str, id: &str) -> Result<(), AppError> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    match row {
+        None => Err(workspace_not_found(id)),
+        Some((state,)) if state == "ready" => Ok(()),
+        Some((state,)) => Err(workspace_not_ready(id, &state)),
+    }
+}
+
+/// Record a git-sourced workspace create and its queued ingest in one transaction.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+pub async fn accept_git_create(
+    pool: &PgPool,
+    tenant: &str,
+    name: Option<&str>,
+    source: &IngestSource,
+) -> Result<AcceptedIngest, AppError> {
+    let source_text = serde_json::to_string(source)
+        .map_err(|error| AppError::BadRequest(format!("invalid ingest source: {error}")))?;
+    let mut tx = pool.begin().await?;
+    let (workspace_id,): (String,) = sqlx::query_as(
+        r"
+        INSERT INTO workspaces (tenant_id, name, base_kind, base_repo, base_ref, base_commit, state)
+        VALUES ($1, $2, 'git', $3, $4, $5, 'creating')
+        RETURNING id::text
+        ",
+    )
+    .bind(tenant)
+    .bind(name)
+    .bind(&source.repo)
+    .bind(&source.git_ref)
+    .bind(&source.commit)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (ingest_id,): (String,) = sqlx::query_as(
+        r"
+        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source)
+        VALUES ($1, $2::uuid, 'create', $3::text::jsonb)
+        RETURNING id::text
+        ",
+    )
+    .bind(tenant)
+    .bind(&workspace_id)
+    .bind(&source_text)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(AcceptedIngest {
+        workspace_id,
+        ingest_id,
+    })
+}
+
+/// Record a git-sourced import of a ready workspace and its queued ingest in one transaction.
+/// Returns the ingest id, the workspace revision, and its file and byte counts at acceptance.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `workspace_not_ready` (409), `revision_conflict` (409).
+pub async fn accept_git_import(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    source: &IngestSource,
+) -> Result<(String, i64, i64, i64), AppError> {
+    let source_text = serde_json::to_string(source)
+        .map_err(|error| AppError::BadRequest(format!("invalid ingest source: {error}")))?;
+    let mut tx = pool.begin().await?;
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT revision, state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    let Some((revision, state)) = locked else {
+        return Err(workspace_not_found(workspace_id));
+    };
+    if state != "ready" {
+        return Err(workspace_not_ready(workspace_id, &state));
+    }
+    if let Some(expected) = source.expected_revision
+        && expected != revision
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!(
+                "workspace {workspace_id} is at revision {revision}, not the expected {expected}"
+            ),
+        )
+        .with_details(serde_json::json!({"current_revision": revision})));
+    }
+    let (files, bytes): (i64, i64) = sqlx::query_as(
+        r"
+        SELECT count(*), COALESCE(sum(size), 0)::bigint
+        FROM workspace_files
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (ingest_id,): (String,) = sqlx::query_as(
+        r"
+        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source)
+        VALUES ($1, $2::uuid, 'import', $3::text::jsonb)
+        RETURNING id::text
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(&source_text)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        r"
+        UPDATE workspaces
+        SET state = 'creating', error_code = NULL, error_message = NULL, updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2
+        ",
+    )
+    .bind(workspace_id)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((ingest_id, revision, files, bytes))
+}
+
+/// Claim a queued or lease-expired ingest row for this worker.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed id and `AppError::Database` when the update fails.
+pub async fn claim_ingest(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+) -> Result<Option<IngestRow>, AppError> {
+    sqlx::query_as(
+        r"
+        UPDATE workspace_ingests
+        SET state = 'running', attempts = attempts + 1,
+            lease_until = now() + interval '20 minutes', updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2
+          AND state IN ('queued', 'running')
+          AND (lease_until IS NULL OR lease_until < now())
+          AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = workspace_ingests.workspace_id)
+        RETURNING id::text AS id, tenant_id, workspace_id::text AS workspace_id, kind,
+                  source::text AS source, state, attempts
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, "ingest", ingest_id))
+}
+
+/// Stage one bounded batch of files: store missing blobs and upsert the staging rows in one short
+/// transaction, updating progress and renewing the lease. Returns `false` when the ingest is no
+/// longer active (the workspace or ingest row is gone).
+///
+/// # Errors
+///
+/// `workspace_too_large`/`path_invalid` for a file over a cap or an invalid path, and
+/// `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_lines)] // reason: one staging transaction over blobs, files and progress.
+pub async fn stage_files(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+    files: Vec<IngestFile>,
+) -> Result<bool, AppError> {
+    if files.is_empty() {
+        return Ok(true);
+    }
+    let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::with_capacity(files.len());
+    for file in &files {
+        validate_path(&file.path).map_err(|error| ws_err(&error))?;
+        let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+        if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
+            let error = WorkspaceError::TooLarge(format!(
+                "{}: {size} bytes is over the {}-byte file cap",
+                file.path,
+                crate::workspace::MAX_WORKSPACE_FILE_BYTES
+            ));
+            return Err(ws_err(&error));
+        }
+        rows.push((
+            file.path.clone(),
+            sha256_hex(&file.data),
+            i64::try_from(size).unwrap_or(i64::MAX),
+            mode_of(file.executable, file.symlink),
+            binary_of(&file.data, file.symlink),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
+    let mut batch = BlobBatch::new();
+    for (file, row) in files.iter().zip(rows.iter()) {
+        if !batch.seen.contains(&row.1) {
+            batch
+                .push(&mut tx, tenant, row.1.clone(), file.data.clone())
+                .await?;
+        }
+    }
+    batch.flush(&mut tx, tenant).await?;
+    let paths: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+    let shas: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    let sizes: Vec<i64> = rows.iter().map(|row| row.2).collect();
+    let modes: Vec<i32> = rows.iter().map(|row| row.3).collect();
+    let binaries: Vec<bool> = rows.iter().map(|row| row.4).collect();
+    sqlx::query(
+        r"
+        INSERT INTO workspace_ingest_files (ingest_id, tenant_id, path, sha256, size, mode, is_binary)
+        SELECT $1::uuid, $2, t.path, t.sha256, t.size, t.mode, t.is_binary
+        FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+             AS t(path, sha256, size, mode, is_binary)
+        ON CONFLICT (ingest_id, path) DO UPDATE SET
+            sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+            is_binary = EXCLUDED.is_binary
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .bind(&paths)
+    .bind(&shas)
+    .bind(&sizes)
+    .bind(&modes)
+    .bind(&binaries)
+    .execute(&mut *tx)
+    .await?;
+    let unique_shas: Vec<String> = shas
+        .iter()
+        .map(|sha| (*sha).to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    sqlx::query(
+        r"
+        INSERT INTO workspace_ingest_blobs (ingest_id, tenant_id, sha256)
+        SELECT $1::uuid, $2, s.sha
+        FROM unnest($3::text[]) AS s(sha)
+        ON CONFLICT (ingest_id, sha256) DO NOTHING
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .bind(&unique_shas)
+    .execute(&mut *tx)
+    .await?;
+    let active = sqlx::query(
+        r"
+        UPDATE workspace_ingests i
+        SET files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
+            bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
+            lease_until = now() + interval '20 minutes',
+            updated_at = now()
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = i.workspace_id)
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(active > 0)
+}
+
+async fn mark_ingest_done(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    ingest_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        UPDATE workspace_ingests i
+        SET state = 'done', finished_at = now(), updated_at = now(),
+            error_code = NULL, error_message = NULL,
+            files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
+            bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id)
+        WHERE i.id = $1::uuid AND i.tenant_id = $2
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn clear_staging(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ingest_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM workspace_ingest_files WHERE ingest_id = $1::uuid")
+        .bind(ingest_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM workspace_ingest_blobs WHERE ingest_id = $1::uuid")
+        .bind(ingest_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Finalize a git create: copy the staged tree into `workspace_files` and `workspace_base_files`,
+/// record the base and revisions, mark the workspace ready and the ingest done, and clear staging.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_lines)] // reason: one finalize transaction; order is load-bearing.
+pub async fn finalize_create(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+    workspace_id: &str,
+    source: &IngestSource,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    let Some((revision,)) = locked else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    let entries: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM workspace_ingest_files WHERE ingest_id = $1::uuid ORDER BY path",
+    )
+    .bind(ingest_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for target in ["workspace_files", "workspace_base_files"] {
+        let sql = format!(
+            r"
+            INSERT INTO {target} (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT tenant_id, $3::uuid, path, sha256, size, mode, is_binary
+            FROM workspace_ingest_files
+            WHERE ingest_id = $1::uuid AND tenant_id = $2
+            ON CONFLICT (workspace_id, path) DO UPDATE SET
+                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+                is_binary = EXCLUDED.is_binary
+            "
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(ingest_id)
+            .bind(tenant)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let stored = ImportBase {
+        repo: &source.repo,
+        git_ref: Some(&source.git_ref),
+        commit: &source.commit,
+        root: "",
+        entries: &entries,
+    };
+    insert_base(&mut tx, tenant, workspace_id, &stored, 0).await?;
+    upsert_root(
+        &mut tx,
+        tenant,
+        workspace_id,
+        "",
+        "git",
+        Some(&source.repo),
+        Some(&source.git_ref),
+        Some(&source.commit),
+        source.read_only,
+    )
+    .await?;
+    record_revision(&mut tx, tenant, workspace_id, 0, "base").await?;
+    record_revision(&mut tx, tenant, workspace_id, revision, "create").await?;
+    sqlx::query(
+        r"
+        UPDATE workspaces
+        SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2
+        ",
+    )
+    .bind(workspace_id)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    mark_ingest_done(&mut tx, tenant, ingest_id).await?;
+    clear_staging(&mut tx, ingest_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn source_entry(path: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return path.to_owned();
+    }
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// Finalize a git import: apply the staged rows to `workspace_files` with the existing import
+/// semantics, record the root and revision, mark the workspace ready and the ingest done, and clear
+/// staging.
+///
+/// # Errors
+///
+/// `revision_conflict` (409), `path_protected` (409), `workspace_too_large` (413),
+/// `workspace_invalid` (400) and `AppError::Database`.
+#[allow(clippy::too_many_lines)] // reason: one finalize transaction; order is load-bearing.
+pub async fn finalize_import(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+    workspace_id: &str,
+    source: &IngestSource,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    let Some((current_revision,)) = locked else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    if let Some(expected) = source.expected_revision
+        && expected != current_revision
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!(
+                "workspace {workspace_id} is at revision {current_revision}, not the expected {expected}"
+            ),
+        )
+        .with_details(serde_json::json!({"current_revision": current_revision})));
+    }
+    if source.replace {
+        crate::workspace_git::state::ensure_no_operation(&mut *tx, tenant, workspace_id).await?;
+    }
+    let existing_roots = roots_in_tx(&mut tx, tenant, workspace_id).await?;
+    let staged: Vec<(String, String, i64, i32, bool)> = sqlx::query_as(
+        r"
+        SELECT path, sha256, size, mode, is_binary
+        FROM workspace_ingest_files
+        WHERE ingest_id = $1::uuid AND tenant_id = $2
+        ORDER BY path
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (path, ..) in &staged {
+        check_writable(&existing_roots, path).map_err(|error| ws_err(&error))?;
+    }
+    let existing: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT path, size FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let existing_by_path: HashMap<&str, i64> = existing
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    let existing_files = i64::try_from(existing.len()).unwrap_or(i64::MAX);
+    let existing_bytes: i64 = existing.iter().map(|(_, size)| *size).sum();
+    let mut writes: Vec<&(String, String, i64, i32, bool)> = Vec::new();
+    let mut files_delta: i64 = 0;
+    let mut bytes_delta: i64 = 0;
+    for row in &staged {
+        match existing_by_path.get(row.0.as_str()) {
+            None => {
+                files_delta += 1;
+                bytes_delta = bytes_delta.saturating_add(row.2);
+                writes.push(row);
+            }
+            Some(old_size) if source.replace => {
+                bytes_delta = bytes_delta.saturating_add(row.2.saturating_sub(*old_size));
+                writes.push(row);
+            }
+            Some(_) => {}
+        }
+    }
+    let final_files = existing_files.saturating_add(files_delta);
+    let final_bytes = existing_bytes.saturating_add(bytes_delta);
+    let final_files_usize = usize::try_from(final_files).unwrap_or(usize::MAX);
+    if final_files_usize > crate::workspace::MAX_WORKSPACE_FILES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_files} files, over the {}-file cap",
+            crate::workspace::MAX_WORKSPACE_FILES
+        ));
+        return Err(ws_err(&error));
+    }
+    let final_bytes_u64 = u64::try_from(final_bytes).unwrap_or(u64::MAX);
+    if final_bytes < 0 || final_bytes_u64 > crate::workspace::MAX_WORKSPACE_BYTES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_bytes} bytes, over the {}-byte cap",
+            crate::workspace::MAX_WORKSPACE_BYTES
+        ));
+        return Err(ws_err(&error));
+    }
+    let revision = if writes.is_empty() {
+        current_revision
+    } else {
+        let paths: Vec<&str> = writes.iter().map(|row| row.0.as_str()).collect();
+        let shas: Vec<&str> = writes.iter().map(|row| row.1.as_str()).collect();
+        let sizes: Vec<i64> = writes.iter().map(|row| row.2).collect();
+        let modes: Vec<i32> = writes.iter().map(|row| row.3).collect();
+        let binaries: Vec<bool> = writes.iter().map(|row| row.4).collect();
+        sqlx::query(
+            r"
+            INSERT INTO workspace_files
+                (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            ON CONFLICT (workspace_id, path) DO UPDATE SET
+                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+                is_binary = EXCLUDED.is_binary, updated_at = now()
+            ",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(&paths)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&modes)
+        .bind(&binaries)
+        .execute(&mut *tx)
+        .await?;
+        let (revision,): (i64,) = sqlx::query_as(
+            r"
+            UPDATE workspaces SET revision = revision + 1, updated_at = now()
+            WHERE id = $1::uuid AND tenant_id = $2
+            RETURNING revision
+            ",
+        )
+        .bind(workspace_id)
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        record_revision(&mut tx, tenant, workspace_id, revision, "import").await?;
+        revision
+    };
+    if !writes.is_empty() {
+        let entries: Vec<String> = staged
+            .iter()
+            .map(|row| source_entry(&row.0, &source.prefix))
+            .collect();
+        let stored = ImportBase {
+            repo: &source.repo,
+            git_ref: Some(&source.git_ref),
+            commit: &source.commit,
+            root: &source.prefix,
+            entries: &entries,
+        };
+        insert_base(&mut tx, tenant, workspace_id, &stored, revision).await?;
+    }
+    upsert_root(
+        &mut tx,
+        tenant,
+        workspace_id,
+        &source.prefix,
+        "git",
+        Some(&source.repo),
+        Some(&source.git_ref),
+        Some(&source.commit),
+        source.read_only,
+    )
+    .await?;
+    sqlx::query(
+        r"
+        UPDATE workspaces
+        SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2
+        ",
+    )
+    .bind(workspace_id)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    mark_ingest_done(&mut tx, tenant, ingest_id).await?;
+    clear_staging(&mut tx, ingest_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Record a failed ingest: mark the ingest failed, fail a create workspace or restore an import
+/// workspace to ready (its old tree untouched), and clear staging.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+pub async fn fail_ingest(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+    kind: &str,
+    workspace_id: &str,
+    error: &AppError,
+) -> Result<(), AppError> {
+    let code = error.code();
+    let message = error.to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r"
+        UPDATE workspace_ingests
+        SET state = 'failed', error_code = $3, error_message = $4,
+            updated_at = now(), finished_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2 AND state IN ('queued', 'running')
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .bind(code)
+    .bind(&message)
+    .execute(&mut *tx)
+    .await?;
+    if kind == "create" {
+        sqlx::query(
+            r"
+            UPDATE workspaces
+            SET state = 'failed', error_code = $3, error_message = $4, updated_at = now()
+            WHERE id = $1::uuid AND tenant_id = $2
+            ",
+        )
+        .bind(workspace_id)
+        .bind(tenant)
+        .bind(code)
+        .bind(&message)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r"
+            UPDATE workspaces
+            SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+            WHERE id = $1::uuid AND tenant_id = $2
+            ",
+        )
+        .bind(workspace_id)
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+    }
+    clear_staging(&mut tx, ingest_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// One ingest row the recovery sweeper should re-drive.
+#[derive(Debug, Clone)]
+pub struct DueIngest {
+    pub id: String,
+    pub tenant_id: String,
+}
+
+/// Ingest rows that are queued or whose running lease expired.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub async fn due_ingests(pool: &PgPool) -> Result<Vec<DueIngest>, AppError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r"
+        SELECT id::text, tenant_id
+        FROM workspace_ingests
+        WHERE state = 'queued'
+           OR (state = 'running' AND (lease_until IS NULL OR lease_until < now()))
+        ORDER BY created_at, id
+        ",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, tenant_id)| DueIngest { id, tenant_id })
+        .collect())
+}
+
+/// Fail workspaces stuck in `creating` with no queued or running ingest row.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn fail_orphaned_creating_workspaces(pool: &PgPool) -> Result<u64, AppError> {
+    let updated = sqlx::query(
+        r"
+        UPDATE workspaces w
+        SET state = 'failed',
+            error_code = 'workspace_ingest_lost',
+            error_message = 'the workspace ingest record is missing; create the workspace again',
+            updated_at = now()
+        WHERE w.state = 'creating'
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_ingests i
+              WHERE i.workspace_id = w.id AND i.state IN ('queued', 'running')
+          )
+        ",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated)
 }

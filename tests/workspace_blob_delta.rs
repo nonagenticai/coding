@@ -122,7 +122,7 @@ async fn only_missing_contents_are_sent() {
         &[&base],
     );
     bench.remote.set_ref("main", &next);
-    bench
+    let imported = bench
         .ok(
             "/api/workspaces/import",
             json!({
@@ -132,6 +132,8 @@ async fn only_missing_contents_are_sent() {
             }),
         )
         .await;
+    assert_eq!(imported["state"], "creating", "{imported}");
+    bench.wait_ready(&workspace).await;
     assert_eq!(blob_offers::take(pool).await, ["b2\n", "e\n"]);
     for (path, text) in [
         ("a.txt", "a\n"),

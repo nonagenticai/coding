@@ -72,6 +72,7 @@ pub async fn git_status(
     payload: Result<Json<GitStatusRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::status(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -102,6 +103,7 @@ pub async fn git_diff(
     payload: Result<Json<GitDiffRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::diff(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -134,6 +136,7 @@ pub async fn git_commit(
     payload: Result<Json<GitCommitRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::commit(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -165,6 +168,7 @@ pub async fn git_restore(
     payload: Result<Json<GitRestoreRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::restore(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -197,6 +201,7 @@ pub async fn git_branch(
     payload: Result<Json<GitBranchRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::branch(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -230,6 +235,7 @@ pub async fn git_merge(
     payload: Result<Json<GitMergeRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::merge(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -263,6 +269,7 @@ pub async fn git_rebase(
     payload: Result<Json<GitRebaseRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::rebase(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -295,6 +302,7 @@ pub async fn git_continue(
     payload: Result<Json<GitOperationRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::continue_operation(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -326,6 +334,7 @@ pub async fn git_abort(
     payload: Result<Json<GitOperationRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     Ok(Json(
         git_state::abort_operation(&state.pool, tenant.as_str(), &req).await?,
     ))
@@ -362,6 +371,7 @@ pub async fn git_push(
     payload: Result<Json<GitPushRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
     let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
     if let Err(error) = resolved.require_output_repo(&req.repo) {
@@ -445,6 +455,7 @@ pub async fn git_fetch(
     payload: Result<Json<GitFetchRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
     let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
     if let Err(error) = resolved.require_source_repo(&req.repo) {
@@ -521,6 +532,7 @@ pub async fn pr_validation(
     payload: Result<Json<PrValidationRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     let base_revision = req.base_revision.unwrap_or(0);
     if base_revision < 0 {
         return Err(git_state::git_invalid("base_revision must be >= 0"));

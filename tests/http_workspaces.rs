@@ -216,6 +216,21 @@ async fn post_upload_archive(state: &AppState, tenant: &str, archive: Vec<u8>) -
         .unwrap()
 }
 
+/// Poll a workspace's status until it is ready (bounded).
+async fn wait_workspace_ready(state: &AppState, id: &str) -> Value {
+    for _ in 0..400 {
+        let resp = post_json(state, TENANT, "/api/workspaces/status", json!({"id": id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let status = body_json(resp).await;
+        match status["state"].as_str() {
+            Some("ready") => return status,
+            Some("creating") => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            other => panic!("workspace {id} is {other:?}: {status}"),
+        }
+    }
+    panic!("workspace {id} did not become ready in time");
+}
+
 async fn create_empty(state: &AppState) -> String {
     let resp = post_json(
         state,
@@ -637,14 +652,18 @@ async fn git_import_snapshots_an_allowlisted_repository() {
     let status = resp.status();
     let created = body_json(resp).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "creating", "{created}");
     assert_eq!(created["base_kind"], "git");
     assert_eq!(created["base_repo"], "fixture/repo");
     assert_eq!(
         created["base_commit"],
         "0123456789abcdef0123456789abcdef01234567"
     );
-    assert_eq!(created["files"], 2);
+    assert_eq!(created["files"], 0);
     let id = created["id"].as_str().unwrap().to_owned();
+    let ready = wait_workspace_ready(&state, &id).await;
+    assert_eq!(ready["files"], 2, "{ready}");
+    assert_eq!(ready["revision"], 1, "{ready}");
 
     let resp = post_json(
         &state,
@@ -699,6 +718,9 @@ async fn git_import_under_a_github_rate_limit_is_retryable_not_not_found() {
     let status = resp.status();
     let body = body_json(resp).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().expect("workspace id").to_owned();
+    let ready = wait_workspace_ready(&state, &id).await;
+    assert_eq!(ready["files"], 2, "{ready}");
 
     db.finish().await;
 }
