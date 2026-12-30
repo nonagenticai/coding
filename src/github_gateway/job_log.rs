@@ -513,8 +513,8 @@ mod tests {
                 "authorization: basic [redacted]".to_owned(),
             ),
             (
-                "postgres://user:hunter2@db.internal/app".to_owned(),
-                "postgres://user:[redacted]@db.internal/app".to_owned(),
+                "postgres://user:hunter2@db.example.com/app".to_owned(),
+                "postgres://user:[redacted]@db.example.com/app".to_owned(),
             ),
             (
                 "x own-installation-token y".to_owned(),
