@@ -366,3 +366,60 @@ async fn an_unexpected_or_moving_head_is_refused() {
     assert_eq!(bench.files()["b.txt"], blob_sha(b"rival\n"));
     bench.finish().await;
 }
+
+/// The deliver action offers `allow_moved_base`, off by default. With it, a file only upstream
+/// changed stays at the upstream version instead of blocking the delivery.
+#[tokio::test]
+async fn the_deliver_action_can_allow_a_moved_base() {
+    let build = |extra: Value| {
+        let mut values = json!({
+            "source": {"kind": "workspace", "id": JOB_ID},
+            "repo": REPO,
+            "title": "Deliver",
+        });
+        for (key, value) in extra.as_object().expect("options") {
+            values[key] = value.clone();
+        }
+        let entry = coding::action_catalog::find("job.github_op").expect("deliver action");
+        let request = entry
+            .build_request(values.as_object().expect("values"))
+            .expect("build the deliver request");
+        request.body["input"]["output"].clone()
+    };
+    assert_eq!(build(json!({}))["allow_moved_base"], false);
+    assert_eq!(
+        build(json!({"allow_moved_base": true}))["allow_moved_base"],
+        true
+    );
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(build(json!({"expected_head": head}))["expected_head"], head);
+
+    let bench = Bench::new().await;
+    let workspace = bench.workspace().await;
+    bench.write(&workspace, "a.txt", "ours\n").await;
+    let tip = bench.remote.seed_commit(
+        "upstream",
+        &[("a.txt", "a\n"), ("b.txt", "upstream\n"), ("c.txt", "c\n")],
+        &[&bench.base],
+    );
+    bench.remote.set_ref("main", &tip);
+    let stale = bench
+        .deliver(&workspace, json!({}))
+        .await
+        .expect_err("the default refuses a moved base");
+    assert_eq!(stale.code, "workspace_base_stale");
+    bench
+        .deliver(&workspace, json!({"allow_moved_base": true}))
+        .await
+        .expect("no path changed on both sides");
+    assert_eq!(
+        bench.files(),
+        files(&[
+            ("a.txt", "ours\n"),
+            ("b.txt", "upstream\n"),
+            ("c.txt", "c\n")
+        ])
+    );
+    assert!(bench.remote.history(&bench.lane()).contains(&tip));
+    bench.finish().await;
+}

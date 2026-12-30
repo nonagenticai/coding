@@ -314,7 +314,7 @@ fn build_github_op(values: &Map<String, Value>) -> Result<ActionRequest, ActionE
             root: build::string(values, "root"),
             prune: build::boolean(values, "prune").unwrap_or(false),
             mark_ready: build::boolean(values, "mark_ready").unwrap_or(false),
-            allow_moved_base: false,
+            allow_moved_base: build::boolean(values, "allow_moved_base").unwrap_or(false),
             expected_head: build::string(values, "expected_head"),
         };
         input.output = Some(output);
@@ -772,6 +772,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::path("root", "Root", "Workspace subtree whose contents become the repository root."),
                 FieldDescriptor::boolean("prune", "Prune", "Delete imported paths absent from the delivered subtree."),
                 FieldDescriptor::boolean("mark_ready", "Mark ready", "Mark a draft PR ready for review after creating it."),
+                FieldDescriptor::boolean("allow_moved_base", "Allow moved base", "Deliver although the base branch moved past the workspace base, as long as no path changed on both sides. Default false: refuse with workspace_base_stale."),
                 FieldDescriptor::string("expected_head", "Expected branch head", "Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version. Omitted: the commit goes on top of the current head."),
                 timeout_seconds(),
                 idempotency_key(),

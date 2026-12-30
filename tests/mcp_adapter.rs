@@ -1472,6 +1472,7 @@ async fn deliver_create_repo_and_error_classes() {
                 "root": "src",
                 "prune": true,
                 "mark_ready": true,
+                "allow_moved_base": true,
                 "expected_head": "0123456789abcdef0123456789abcdef01234567"
             }),
         )
@@ -1497,6 +1498,7 @@ async fn deliver_create_repo_and_error_classes() {
     );
     assert_eq!(submits[0].body["input"]["output"]["root"], "src");
     assert_eq!(submits[0].body["input"]["output"]["prune"], true);
+    assert_eq!(submits[0].body["input"]["output"]["allow_moved_base"], true);
     assert_eq!(
         submits[0].body["input"]["output"]["expected_head"],
         "0123456789abcdef0123456789abcdef01234567"
