@@ -1254,12 +1254,11 @@ impl Sandbox {
     /// without re-packing and re-publishing its workspace archive.
     ///
     /// Returns the Pod name when an earlier attempt left a Pod that is this job's own, is not
-    /// terminating, has started its container and does not carry a different spec fingerprint —
-    /// the same `Adopt` decision a `409 AlreadyExists` takes in [`Self::create_run`]. A `Pending`
-    /// Pod has not fetched its source archive yet, so it is not reported here and the caller still
-    /// publishes the archive for it. Returns `None` for an absent, terminating, `Pending`,
-    /// mismatched or foreign Pod (the create path makes the authoritative decision after the
-    /// ordinary publish).
+    /// terminating, has finished and does not carry a different spec fingerprint — the same
+    /// `Adopt` decision a `409 AlreadyExists` takes in [`Self::create_run`]. A `Pending` or
+    /// `Running` Pod may not have fetched its source archive yet, so it is not reported here: the
+    /// caller publishes the archive again and `create_run` adopts the Pod. Returns `None` for an
+    /// absent, terminating, unfinished, mismatched or foreign Pod.
     ///
     /// # Errors
     ///
@@ -1282,7 +1281,7 @@ impl Sandbox {
             Err(error) => return Err(error),
         };
         match Self::reattach_decision(job_id, &name, &fingerprint, image, &pod) {
-            Ok(Reattach::Adopt(adopted)) if pod_started(&pod) => {
+            Ok(Reattach::Adopt(adopted)) if pod_finished(&pod) => {
                 log_adoption(job_id, &name, image, &adopted);
                 Ok(Some(name))
             }
@@ -2155,6 +2154,15 @@ fn pod_started(pod: &Value) -> bool {
     )
 }
 
+/// Whether a Pod reached a terminal phase. A `Running` Pod may still have to fetch its source, so
+/// only a finished one needs no archive.
+fn pod_finished(pod: &Value) -> bool {
+    matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Succeeded" | "Failed")
+    )
+}
+
 /// The per-kind resource table. Test and build legs compile things and get the larger tier;
 /// analysis and scan (and every kind that does not run in the sandbox yet) get the smaller one.
 ///
@@ -2664,10 +2672,13 @@ fn bounded_log_cap(body: &[u8], truncated: bool, byte_cap: usize) -> String {
         return text;
     }
     let keep = byte_cap.saturating_sub(LOG_TRUNCATION_MARKER.len());
-    let mut start = text.len().saturating_sub(keep);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = text.len().saturating_sub(keep);
+    // Drop the line the cut went through: without its beginning, `NAME=` for example, the
+    // redaction does not recognise a secret in the rest of it.
+    let start = text.as_bytes()[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(text.len(), |newline| start + newline + 1);
     let mut out = String::with_capacity(LOG_TRUNCATION_MARKER.len() + text.len() - start);
     out.push_str(LOG_TRUNCATION_MARKER);
     out.push_str(&text[start..]);
@@ -2910,6 +2921,35 @@ mod tests {
             "the verdict line survives: …{}",
             &bounded[bounded.len().saturating_sub(120)..]
         );
+    }
+
+    #[test]
+    fn a_cut_log_starts_with_a_whole_line() {
+        let text = format!("API_TOKEN={}\nnext line\n", "s3cr3t".repeat(20));
+        let bounded = bounded_log_cap(text.as_bytes(), false, 100);
+        assert_eq!(bounded, format!("{LOG_TRUNCATION_MARKER}next line\n"));
+        let bounded = bounded_log_cap(b"cr3t\nnext line\n", true, 100);
+        assert_eq!(bounded, format!("{LOG_TRUNCATION_MARKER}next line\n"));
+    }
+
+    /// The bytes are cut before the redaction, so a cut anywhere in a token must not leave a part
+    /// of it behind.
+    #[test]
+    fn no_cut_leaves_a_part_of_an_installation_token() {
+        let parts = ["hEad-1".repeat(6), "pAy_2".repeat(20), "sIg-3".repeat(12)];
+        let token = format!("ghs_12345_eyJ{}.{}.{}", parts[0], parts[1], parts[2]);
+        let text = format!("before\nuse {token} now\nafter\n");
+        for cap in LOG_TRUNCATION_MARKER.len()..=text.len() {
+            // The body as it is collected from response chunks of any size.
+            let mut body = Vec::new();
+            for chunk in text.as_bytes().chunks(cap % 7 + 1) {
+                body.extend_from_slice(chunk);
+            }
+            let log = crate::log_text::redact(&bounded_log_cap(&body, false, cap));
+            for part in ["ghs_", "hEad", "pAy", "sIg"] {
+                assert!(!log.contains(part), "cap {cap}: {log}");
+            }
+        }
     }
 
     #[test]

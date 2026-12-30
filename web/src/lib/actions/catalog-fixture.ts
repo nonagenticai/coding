@@ -159,6 +159,35 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'boolean',
 					required: false,
 				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
+				{
+					name: 'partition',
+					title: 'Partition',
+					description:
+						'Rust test only: run one shard, count:M/N or hash:M/N (N <= 64). Doctests run in shard 1.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 16,
+					},
+				},
 			],
 		},
 		{
@@ -450,6 +479,24 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'boolean',
 					required: false,
 				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
 			],
 		},
 		{
@@ -622,7 +669,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'argv',
 					title: 'argv',
-					description: 'Program and arguments; argv[0] and its subcommand are allowlisted.',
+					description:
+						'Program and arguments; argv[0] and its subcommand are allowlisted. A repository script runs as ["bash", "<relative path>", args...]; bash -c is refused.',
 					kind: 'list',
 					required: true,
 					item_kind: 'string',
@@ -1342,7 +1390,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'job.dependency_upgrade',
 			group: 'execution',
 			title: 'Upgrade dependencies',
-			description: 'Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.',
+			description:
+				'Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest) when apply is set; supported for Rust, Python (uv), JavaScript/TypeScript (npm/pnpm/bun) and Go, with C/C++, Java and C# answering unsupported. Changed files are returned with the outdated list as findings.',
 			target: 'job',
 			binding: {
 				surface: 'job',
@@ -1395,7 +1444,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'apply',
 					title: 'Apply',
-					description: 'Rewrite the lockfile and return changed files.',
+					description: 'Rewrite manifests/lockfile as needed and return changed files.',
 					kind: 'boolean',
 					required: false,
 				},
@@ -1406,6 +1455,25 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description:
+						'in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go).',
+					kind: 'enum',
+					enum_values: ['in_range', 'latest', 'all', 'major'],
+					required: false,
+					default: 'in_range',
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description:
+						'Look up or upgrade only this ecosystem; unsupported when its files are not at the project root. Omitted: one ecosystem is detected from the root.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript', 'go'],
+					required: false,
 				},
 			],
 		},
@@ -16207,6 +16275,35 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					required: false,
 					item_kind: 'string',
 				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
+				{
+					name: 'partition',
+					title: 'Partition',
+					description:
+						'Rust test only: run one shard, count:M/N or hash:M/N (N <= 64). Doctests run in shard 1.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 16,
+					},
+				},
 			],
 		},
 		{
@@ -16299,6 +16396,24 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
+				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
 				},
 			],
 		},

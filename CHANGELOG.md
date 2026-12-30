@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The content of a `runner_log` artifact is deleted after 30 days
+  (`CODING_RUNNER_LOG_RETENTION_SECONDS`); reading it then answers `410 artifact_expired`. Results
+  and every other artifact are kept.
+- The result of a partitioned test job names its shard in `result.partition` and in its summary.
+- `job_apply_files`, and `POST /api/workspaces/apply` with `job`, apply a change set that is stored as
+  an artifact: verified against the job's result, all or none, up to 2,000 files and 64 MiB.
+- A mutating `command` job may delete files. They are reported in `result.deleted_files` and applied
+  in the same step as the changed files.
+- `result.ignored_changes` counts and names the changes a mutating job made under skipped
+  directories (`dist`, `build`, `bin`, `obj`, `target`, …), which are not returned or applied.
 - GitHub gateway `issues_comments_list`: the conversation comments of an issue or pull request, by
   page.
 - Actions `git.merge`, `git.rebase`, `git.continue` and `git.abort`, so an agent with only MCP tools
@@ -87,6 +97,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A retry that adopts a Pod which is still running publishes the source archive again. The Pod could
+  not fetch its source from the dead worker, and the job ended in `source_unavailable`.
+- Every attempt of a job runs on the workspace revision of its first attempt, so a verdict is no
+  longer reported for a revision the Pod did not see.
+- `bash +c "<shell>"` is refused as a `command` job, like `bash -c`.
+- Output of a background process can no longer break the result line of a finished job.
+- A GitHub installation token of the form `ghs_<app id>_<JWT>` is removed from runner logs. Runner and
+  Actions logs now share one list of token shapes.
+- A log that is cut loses its first partial line and the rest of an open private key block, which
+  the redaction could not recognise. `truncated` is `null` when a log does not show its beginning.
+- A mutating `command` job that changed more than 64 files or 96 KiB failed, because the worker gave
+  it no artifact upload.
 - GitHub gateway issue operations no longer reach another repository through a link. A transferred
   issue was followed to its new repository, for reads and writes; it is now `github_not_found`.
   Issue documents leave out a parent in another repository and GitHub's sub-issue totals.

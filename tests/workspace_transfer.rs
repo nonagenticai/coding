@@ -143,7 +143,7 @@ fn shas(pinned: &PinnedRevision) -> Vec<String> {
 
 /// Read every blob of the current revision; returns `(from the cache, from Postgres)`.
 async fn read_all(transfer: &Transfer, pool: &PgPool, tenant: &str, id: &str) -> (usize, usize) {
-    let mut pinned = transfer.open(pool, tenant, id).await.expect("open");
+    let mut pinned = transfer.open(pool, tenant, id, None).await.expect("open");
     let wanted = shas(&pinned);
     let blobs = pinned.load_blobs(&wanted).await.expect("load");
     for sha in &wanted {
@@ -167,7 +167,7 @@ async fn a_small_edit_fetches_only_the_changed_blob() {
     assert_eq!(read_all(&transfer, &db.pool, TENANT, &id).await, (2, 1));
 
     let (revision, tree) = transfer
-        .load_tree(&db.pool, TENANT, &id)
+        .load_tree(&db.pool, TENANT, &id, None)
         .await
         .expect("load tree");
     let (meta, expected) = workspace_store::load_snapshot(&db.pool, TENANT, &id)
@@ -191,7 +191,7 @@ async fn a_tenant_reaches_neither_the_cache_nor_the_workspace_of_another() {
     assert_eq!(read_all(&transfer, &db.pool, TENANT, &id).await, (0, 1));
 
     let error = transfer
-        .open(&db.pool, "other", &id)
+        .open(&db.pool, "other", &id, None)
         .await
         .err()
         .expect("a foreign workspace is refused");
@@ -200,7 +200,7 @@ async fn a_tenant_reaches_neither_the_cache_nor_the_workspace_of_another() {
     // The hash is cached and stored, but this tenant's revision does not list it.
     let own = workspace(&db.pool, "other", &[("own.txt", "own")]).await;
     let mut pinned = transfer
-        .open(&db.pool, "other", &own)
+        .open(&db.pool, "other", &own, None)
         .await
         .expect("open own workspace");
     let foreign = vec![sha256_hex(b"secret")];
@@ -219,7 +219,7 @@ async fn a_pinned_revision_blocks_no_edit_and_holds_no_advisory_lock() {
     let db = TestDb::new().await;
     let id = workspace(&db.pool, TENANT, &[("a.txt", "one")]).await;
     let mut pinned = Transfer::default()
-        .open(&db.pool, TENANT, &id)
+        .open(&db.pool, TENANT, &id, None)
         .await
         .expect("open");
 
@@ -253,7 +253,7 @@ async fn a_delete_waits_until_the_pinned_revision_is_read() {
     let db = TestDb::new().await;
     let id = workspace(&db.pool, TENANT, &[("a.txt", "one"), ("b.txt", "two")]).await;
     let mut pinned = Transfer::default()
-        .open(&db.pool, TENANT, &id)
+        .open(&db.pool, TENANT, &id, None)
         .await
         .expect("open");
 
@@ -272,7 +272,7 @@ async fn a_delete_waits_until_the_pinned_revision_is_read() {
         .expect("delete");
     assert!(deleted);
     let error = Transfer::default()
-        .open(&db.pool, TENANT, &id)
+        .open(&db.pool, TENANT, &id, None)
         .await
         .err()
         .expect("the workspace is gone");

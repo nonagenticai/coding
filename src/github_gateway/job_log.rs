@@ -319,19 +319,15 @@ static KEY_BEGIN: LazyLock<Regex> =
 static KEY_END: LazyLock<Regex> = LazyLock::new(|| static_regex(r"-----END [A-Z0-9 ]*PRIVATE KEY"));
 /// Group 1, when present, is the label that stays readable.
 static CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
-    static_regex(concat!(
-        r"(?i:(authorization['\x22]?\s*[:=]\s*['\x22]?(?:basic|bearer|token)\s+))[^\s'\x22]+",
-        r"|(?i:(bearer\s+))[A-Za-z0-9._~+/-]{20,}=*",
-        // An installation token can be `ghs_<app id>_<JWT>`, with dots and dashes.
-        r"|\bgh[pousr]_[A-Za-z0-9_.-]{15,}[A-Za-z0-9_-]",
-        r"|\bgithub_pat_[A-Za-z0-9_]{20,}",
-        r"|\bnpm_[A-Za-z0-9]{30,}",
-        r"|\bsk-[A-Za-z0-9_-]{20,}",
-        r"|\bxox[abprs]-[A-Za-z0-9-]{10,}",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-        r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+",
-        r"|(://[^/\s:@]*:)[^/\s@]+@",
-    ))
+    static_regex(
+        &[
+            r"(?i:(authorization['\x22]?\s*[:=]\s*['\x22]?(?:basic|bearer|token)\s+))[^\s'\x22]+",
+            r"(?i:(bearer\s+))[A-Za-z0-9._~+/-]{20,}=*",
+            crate::log_text::PROVIDER_TOKENS,
+            r"(://[^/\s:@]*:)[^/\s@]+@",
+        ]
+        .join("|"),
+    )
 });
 
 fn static_regex(pattern: &str) -> Regex {
