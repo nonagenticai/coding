@@ -450,6 +450,94 @@ async fn a_rebase_onto_the_fetched_tip_builds_on_the_real_commit() {
     bench.finish().await;
 }
 
+fn conflict_paths(body: &Value) -> Vec<&str> {
+    body["error"]["details"]["conflicts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no conflicts in {body}"))
+        .iter()
+        .filter_map(|conflict| conflict["path"].as_str())
+        .collect()
+}
+
+/// The whole loop with catalog actions only: fetch, merge, resolve, continue, push.
+#[tokio::test]
+async fn actions_resolve_a_conflicting_merge_and_push_it() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    bench.write(&workspace, "a.txt", "ours\n").await;
+    let ours = bench.commit(&workspace, "ours").await;
+    let tip = remote.seed_commit("theirs", &[("a.txt", "theirs\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let (status, fetched) = bench
+        .act(
+            "git.fetch",
+            json!({"workspace_id": workspace, "repo": REPO, "ref": "main", "branch": "origin-main"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    let merge = json!({"workspace_id": workspace, "from": "origin-main"});
+    let (status, conflict) = bench.act("git.merge", merge.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict_paths(&conflict), ["a.txt"]);
+
+    // Abort restores the files and the branch.
+    let operation = json!({"workspace_id": workspace});
+    let (status, aborted) = bench.act("git.abort", operation.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{aborted}");
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("ours\n")
+    );
+
+    let (status, _) = bench.act("git.merge", merge).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, unresolved) = bench.act("git.continue", operation.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{unresolved}");
+    bench.write(&workspace, "a.txt", "both\n").await;
+    let (status, done) = bench.act("git.continue", operation).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["parents"], json!([ours, tip]), "{done}");
+
+    let (status, pushed) = bench
+        .act(
+            "git.push",
+            json!({"workspace_id": workspace, "repo": REPO, "remote_branch": "feature"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pushed}");
+    let head = remote.head("feature").expect("pushed branch");
+    assert!(remote.history(&head).contains(&tip));
+    assert!(!remote.forced());
+    bench.finish().await;
+}
+
+#[tokio::test]
+async fn an_action_rebases_onto_the_fetched_branch() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    bench.write(&workspace, "ours.txt", "ours\n").await;
+    bench.commit(&workspace, "ours").await;
+    let tip = remote.seed_commit("two", &[("a.txt", "a2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+    bench.fetch(&workspace, "main", Some("origin-main")).await;
+    let (status, rebased) = bench
+        .act(
+            "git.rebase",
+            json!({"workspace_id": workspace, "onto": "origin-main"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rebased}");
+    assert_eq!(rebased["parents"], json!([tip]));
+    bench.finish().await;
+}
+
 #[tokio::test]
 async fn the_commit_action_signs_off_and_names_the_committer() {
     let bench = Bench::new().await;

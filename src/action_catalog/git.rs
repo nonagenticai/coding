@@ -48,6 +48,22 @@ const GIT_FETCH_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
     path: "/api/git/fetch",
 };
+const GIT_MERGE_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/git/merge",
+};
+const GIT_REBASE_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/git/rebase",
+};
+const GIT_CONTINUE_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/git/continue",
+};
+const GIT_ABORT_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/git/abort",
+};
 const PR_VALIDATION_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
     path: "/api/validation/pr",
@@ -507,6 +523,57 @@ fn insert_trailers(map: &mut Map<String, Value>, values: &Map<String, Value>) {
     }
 }
 
+/// The body of a merge, rebase, continue or abort: the workspace, the named optional strings and
+/// the expected revision.
+fn history_body(
+    values: &Map<String, Value>,
+    optional: &[&str],
+) -> Result<Map<String, Value>, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "workspace_id".to_owned(),
+        json!(build::required_string(values, "workspace_id")?),
+    );
+    for key in optional {
+        if let Some(value) = build::string(values, key) {
+            map.insert((*key).to_owned(), json!(value));
+        }
+    }
+    if let Some(expected) = build::i64_field(values, "expected_revision")? {
+        map.insert("expected_revision".to_owned(), json!(expected));
+    }
+    Ok(map)
+}
+
+fn build_git_merge(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let mut map = history_body(values, &["branch", "message", "author", "committer"])?;
+    map.insert(
+        "from".to_owned(),
+        json!(build::required_string(values, "from")?),
+    );
+    insert_trailers(&mut map, values);
+    route_request(GIT_MERGE_ENDPOINT, values, Value::Object(map))
+}
+
+fn build_git_rebase(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let mut map = history_body(values, &["branch"])?;
+    map.insert(
+        "onto".to_owned(),
+        json!(build::required_string(values, "onto")?),
+    );
+    route_request(GIT_REBASE_ENDPOINT, values, Value::Object(map))
+}
+
+fn build_git_continue(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let map = history_body(values, &["branch"])?;
+    route_request(GIT_CONTINUE_ENDPOINT, values, Value::Object(map))
+}
+
+fn build_git_abort(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let map = history_body(values, &["branch"])?;
+    route_request(GIT_ABORT_ENDPOINT, values, Value::Object(map))
+}
+
 fn build_git_restore(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut map = Map::new();
     map.insert(
@@ -814,8 +881,11 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "git.fetch",
             "Fetch GitHub ref",
-            "Fetches an allowlisted source repository ref into the workspace and records the remote \
-             base metadata; never writes to GitHub.",
+            "Fetches a ref of an allowlisted source repository with its real commit SHA and \
+             parents; never writes to GitHub. A branch only moves forward: if it has commits of \
+             its own the response has relation=diverged and merge_required=true, and git.merge \
+             or git.rebase brings fetched_commit in. To sync with main, fetch it into a branch \
+             such as origin-main, then merge from origin-main.",
             GIT_FETCH_ENDPOINT,
             vec![
                 workspace_id(),
@@ -828,6 +898,66 @@ pub fn entries() -> Vec<ActionEntry> {
                 expected_revision(),
             ],
             build_git_fetch,
+            true,
+            true,
+        ),
+        route_entry(
+            "git.merge",
+            "Merge into workspace branch",
+            "Merges a workspace branch or a fetched commit: a fast-forward, or a merge commit with \
+             both sides as parents. Conflicts are listed and written into the files with markers; \
+             edit those files, then call git.continue, or git.abort to go back.",
+            GIT_MERGE_ENDPOINT,
+            vec![
+                workspace_id(),
+                optional_ref("from", "From", "Branch name or commit id to merge in.").required(),
+                optional_branch(),
+                FieldDescriptor::text("message", "Message", "Merge commit message; default names the two sides.")
+                    .limits(build::string_limits(10_000)),
+                person("author", "Author", "Merge commit author, `Name <email>`."),
+                person("committer", "Committer", "Merge committer, `Name <email>`; default the author."),
+                trailers(),
+                expected_revision(),
+            ],
+            build_git_merge,
+            true,
+            true,
+        ),
+        route_entry(
+            "git.rebase",
+            "Rebase workspace branch",
+            "Replays the branch's own commits onto another branch or fetched commit. The commits \
+             get new ids, so a branch that was already pushed should merge instead: a push never \
+             forces. Conflicts are handled as in git.merge.",
+            GIT_REBASE_ENDPOINT,
+            vec![
+                workspace_id(),
+                optional_ref("onto", "Onto", "Branch name or commit id to rebase onto.").required(),
+                optional_branch(),
+                expected_revision(),
+            ],
+            build_git_rebase,
+            true,
+            true,
+        ),
+        route_entry(
+            "git.continue",
+            "Continue merge or rebase",
+            "Completes a merge or rebase after its conflicts were resolved in the workspace files; \
+             refused while a listed file still has conflict markers.",
+            GIT_CONTINUE_ENDPOINT,
+            vec![workspace_id(), optional_branch(), expected_revision()],
+            build_git_continue,
+            true,
+            true,
+        ),
+        route_entry(
+            "git.abort",
+            "Abort merge or rebase",
+            "Drops a merge or rebase in progress and restores the branch and files from before it.",
+            GIT_ABORT_ENDPOINT,
+            vec![workspace_id(), optional_branch(), expected_revision()],
+            build_git_abort,
             true,
             true,
         ),
