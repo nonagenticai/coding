@@ -2298,6 +2298,10 @@ pub struct RunnerResult {
     pub status: Status,
     /// One line a human can read without parsing.
     pub summary: String,
+    /// The shard a partitioned `test` job ran (`count:2/4`). Such a result is not a verdict about
+    /// the whole suite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
     /// Every step that ran, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<Check>,
@@ -2375,10 +2379,6 @@ pub struct RunnerResult {
     /// fit the inline result line (or were requested as an artifact).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_artifact: Option<FilesArtifact>,
-    /// Bounded stdout of a `command` job; absent for every other kind.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stdout: Option<String>,
-    /// Bounded stderr of a `command` job; absent for every other kind.
     /// Files a mutating `command` job removed. They are applied together with the changed files,
     /// which are then always stored through the artifact transport.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2387,6 +2387,10 @@ pub struct RunnerResult {
     /// and changed links. They are **not** in `files` and are never applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_changes: Option<IgnoredChanges>,
+    /// Bounded stdout of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Bounded stderr of a `command` job; absent for every other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
     /// Whether the captured stdout hit [`crate::runner::command::MAX_STDOUT_BYTES`].
@@ -2411,6 +2415,7 @@ impl RunnerResult {
         Self {
             status,
             summary: summary.into(),
+            partition: None,
             checks: Vec::new(),
             source: None,
             sources: Vec::new(),
@@ -2431,13 +2436,13 @@ impl RunnerResult {
             list_tests: None,
             files: Vec::new(),
             files_artifact: None,
+            deleted_files: Vec::new(),
+            ignored_changes: None,
             stdout: None,
             stderr: None,
             stdout_truncated: false,
             stderr_truncated: false,
             log: LogInfo { truncated: false },
-            deleted_files: Vec::new(),
-            ignored_changes: None,
         }
     }
 
@@ -2576,12 +2581,16 @@ impl RunnerResult {
 /// should exit non-zero: no result line means the worker has nothing to read.
 #[must_use]
 pub fn emit(result: &RunnerResult) -> bool {
-    // A child that exited without a trailing newline must not fuse with our JSON line.
-    println!();
     match bounded_line(result) {
         Some(line) => {
-            println!("{line}");
-            std::io::stdout().flush().is_ok()
+            // One write for the newline and the line: a background child can still be printing,
+            // and a partial line of it must not fuse with the JSON. `println!` would write the
+            // newline on its own.
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(format!("\n{line}\n").as_bytes())
+                .and_then(|()| stdout.flush())
+                .is_ok()
         }
         None => false,
     }

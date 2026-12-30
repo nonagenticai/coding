@@ -260,7 +260,7 @@ const BASH: &str = "bash";
 /// Validate `bash <relative script path> [literal args]`.
 ///
 /// The script is a file of the source tree, so this runs repository code exactly as `make` or
-/// `npm run` do. The first argument must be a path: an option there (`-c`, `-s`, `-i`,
+/// `npm run` do. The first argument must be a path: an option there (`-c`, `+c`, `-s`, `-i`,
 /// `--rcfile`) or `-` would make bash read its program from somewhere else. Everything after the
 /// path is the script's own argument list, passed as literal argv.
 fn validate_script_argv(argv: &[String]) -> Result<(), String> {
@@ -268,7 +268,7 @@ fn validate_script_argv(argv: &[String]) -> Result<(), String> {
     let Some(script) = argv.get(1) else {
         return Err("bash: expected a script path relative to command.cwd".to_owned());
     };
-    if script.starts_with('-') {
+    if script.starts_with(['-', '+']) {
         return Err(format!(
             "bash: option {script:?} is not allowed; only `bash <script path> [args]` runs"
         ));
@@ -936,7 +936,12 @@ pub async fn run_unit(
     }
     let before = spec.mutates.then(|| mutate::snapshot(dir));
     let program = spec.argv[0].as_str();
-    let args: Vec<&str> = spec.argv[1..].iter().map(String::as_str).collect();
+    // `--` ends bash's own options, so the script path can never be read as one.
+    let args: Vec<&str> = (program == BASH)
+        .then_some("--")
+        .into_iter()
+        .chain(spec.argv[1..].iter().map(String::as_str))
+        .collect();
     // The worker reads the job's current phase from this line.
     println!(
         "{}{}",
@@ -1025,12 +1030,12 @@ pub async fn run_unit(
                                     ),
                                     check: Some(check),
                                     files: Vec::new(),
+                                    deleted: Vec::new(),
                                     stdout,
                                     stderr,
                                     stdout_truncated,
                                     stderr_truncated,
                                     error: Some(reason),
-                                    deleted: Vec::new(),
                                 };
                             }
                         }
@@ -1074,12 +1079,12 @@ pub async fn run_unit(
                 summary,
                 check: Some(check),
                 files,
+                deleted,
                 stdout,
                 stderr,
                 stdout_truncated,
                 stderr_truncated,
                 error: None,
-                deleted,
             }
         }
     }

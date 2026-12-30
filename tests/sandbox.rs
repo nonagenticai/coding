@@ -562,7 +562,7 @@ async fn conflict_reattaches_only_to_our_own_pod() {
 }
 
 #[tokio::test]
-async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
+async fn adoptable_pod_probe_accepts_only_a_finished_matching_pod_of_this_job() {
     let spec = json!({ "kind": "test" });
     let fingerprint = spec_fingerprint(JobKind::Test, &spec);
     let pod = |job: &str, phase: Option<&str>, fp: &str, terminating: bool| {
@@ -581,9 +581,9 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
         pod
     };
 
-    // A Running or Succeeded Pod of this job with the same fingerprint is adoptable: the retry
-    // needs no re-published archive.
-    for phase in ["Running", "Succeeded", "Failed"] {
+    // A finished Pod of this job with the same fingerprint is adoptable: the retry needs no
+    // re-published archive.
+    for phase in ["Succeeded", "Failed"] {
         let started = stub(StubInner {
             pod: Some(pod("job-1", Some(phase), &fingerprint, false)),
             ..Default::default()
@@ -599,9 +599,9 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
         );
     }
 
-    // A Pending Pod (or one with no status yet) has not fetched its archive: not reported, so
-    // the caller publishes the archive for it as before.
-    for phase in [Some("Pending"), None] {
+    // A Running Pod may still have to fetch its archive, and a Pending one (or one with no status
+    // yet) surely has: not reported, so the caller publishes the archive for it.
+    for phase in [Some("Running"), Some("Pending"), None] {
         let not_started = stub(StubInner {
             pod: Some(pod("job-1", phase, &fingerprint, false)),
             ..Default::default()
@@ -622,15 +622,15 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
     for (case, fixture) in [
         (
             "mismatch",
-            pod("job-1", Some("Running"), "0000000000000000", false),
+            pod("job-1", Some("Succeeded"), "0000000000000000", false),
         ),
         (
             "terminating",
-            pod("job-1", Some("Running"), &fingerprint, true),
+            pod("job-1", Some("Succeeded"), &fingerprint, true),
         ),
         (
             "foreign",
-            pod("someone-else", Some("Running"), &fingerprint, false),
+            pod("someone-else", Some("Succeeded"), &fingerprint, false),
         ),
     ] {
         let probe_stub = stub(StubInner {
@@ -742,8 +742,8 @@ async fn an_existing_pod_is_kept_or_replaced_by_what_it_carries() {
             .expect("probe");
         assert_eq!(
             probed.is_some(),
-            kept && phase != "Pending",
-            "{case}: only a kept Pod that has started needs no new archive"
+            kept && matches!(phase, "Succeeded" | "Failed"),
+            "{case}: only a kept Pod that has finished needs no new archive"
         );
 
         let name = sandbox
@@ -1052,7 +1052,8 @@ async fn failed_reports_the_reason_and_the_log_tail() {
     assert_eq!(error.message, "Error (exit 101)");
     let details = error.details.expect("failed pod details");
     assert_eq!(details["log_tail"], "boom\n");
-    assert_eq!(details["log_truncated"].as_bool(), Some(false));
+    // The log does not show the runner's start line, so nobody can say it is complete.
+    assert_eq!(details["log_truncated"], Value::Null);
     let status = &details["pod_status"];
     assert_eq!(status["reason"], "Error (exit 101)");
     assert_eq!(status["exit_code"], 101);

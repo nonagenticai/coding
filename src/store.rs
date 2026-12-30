@@ -1659,6 +1659,87 @@ pub async fn upsert_job_artifact(
     Ok(())
 }
 
+/// Drop the content of at most `limit` `runner_log` artifacts older than `retention_seconds`,
+/// oldest first. The rows stay with empty data, so a read can say that the log expired; no other
+/// artifact kind is touched.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn expire_runner_logs(
+    pool: &PgPool,
+    retention_seconds: i64,
+    limit: i64,
+) -> Result<u64, AppError> {
+    let result = sqlx::query(
+        r"
+        UPDATE job_artifacts SET data = '', compressed_bytes = 0
+        WHERE (job_id, kind, source_key) IN (
+            SELECT job_id, kind, source_key FROM job_artifacts
+            WHERE kind = 'runner_log' AND data <> ''
+              AND created_at < now() - make_interval(secs => $1)
+            ORDER BY created_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        ",
+    )
+    .bind(retention_seconds)
+    .bind(limit)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// The revision of `workspace_id` that the first attempt of a job ran on.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the read fails.
+pub async fn job_workspace_revision(
+    pool: &PgPool,
+    job_id: &str,
+    workspace_id: &str,
+) -> Result<Option<i64>, AppError> {
+    let revision: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT (workspace_revisions ->> $2::text)::bigint FROM jobs WHERE id = $1::uuid",
+    )
+    .bind(job_id)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok(revision.flatten())
+}
+
+/// Record the revision of `workspace_id` a job runs on, unless an earlier attempt already did.
+/// Returns the recorded one, or `None` when the job does not exist.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the write fails.
+pub async fn keep_job_workspace_revision(
+    pool: &PgPool,
+    job_id: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<Option<i64>, AppError> {
+    sqlx::query_scalar(
+        r"
+        UPDATE jobs
+        SET workspace_revisions = jsonb_build_object($2::text, $3::bigint) || workspace_revisions
+        WHERE id = $1::uuid
+        RETURNING (workspace_revisions ->> $2::text)::bigint
+        ",
+    )
+    .bind(job_id)
+    .bind(workspace_id)
+    .bind(revision)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))
+}
+
 /// Fetch one stored complete report artifact for a tenant-owned job.
 ///
 /// # Errors

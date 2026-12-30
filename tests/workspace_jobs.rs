@@ -648,12 +648,39 @@ fn pod_in(phase: &str, job_id: &str) -> Value {
 
 #[tokio::test]
 async fn a_pod_that_is_still_starting_survives_a_worker_restart() {
+    old_pod_fetches_from_the_new_worker("Pending").await;
+}
+
+/// `Running` only says that the container started: its runner may not have fetched the source yet.
+#[tokio::test]
+async fn a_running_pod_that_has_not_fetched_its_source_survives_a_worker_restart() {
+    old_pod_fetches_from_the_new_worker("Running").await;
+}
+
+/// Edit the workspace, which makes a new revision with another archive.
+async fn edit_workspace(pool: &PgPool, id: &str) -> i64 {
+    let ops = [EditOp::Write {
+        path: "added.txt".to_owned(),
+        text: Some("later\n".to_owned()),
+        base64: None,
+        encoding: None,
+        executable: None,
+    }];
+    workspace_store::apply(pool, TENANT, id, None, &ops)
+        .await
+        .expect("edit the workspace")
+        .0
+}
+
+/// The worker dies before the Pod in `phase` fetched its source, and the workspace is edited
+/// meanwhile. The Pod must still get the archive it was created for, from the next worker.
+async fn old_pod_fetches_from_the_new_worker(phase: &str) {
     let db = TestDb::new().await;
     let (api, workspace) = served_workspace(&db).await;
     let input = json!({"source": {"kind": "workspace", "id": workspace}});
     let id = enqueue(&db.pool, JobKind::Check, input).await;
     let stub = stub(StubInner {
-        pod_on_create: Some(pod_in("Pending", &id)),
+        pod_on_create: Some(pod_in(phase, &id)),
         ..Default::default()
     });
 
@@ -664,6 +691,7 @@ async fn a_pod_that_is_still_starting_survives_a_worker_restart() {
     let _ = first.await;
     drop(relay);
     assert_eq!(fetch(&source).await.status(), 503);
+    assert_eq!(edit_workspace(&db.pool, &workspace).await, 2);
     sqlx::query("UPDATE jobs SET lease_expires_at = now() - interval '1 second'")
         .execute(&db.pool)
         .await
@@ -697,6 +725,7 @@ async fn a_pod_that_is_still_starting_survives_a_worker_restart() {
     }
     let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
     assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(result.expect("result")["workspaces"][0]["revision"], 1);
     assert_eq!(
         stub.inner.lock().expect("stub lock").created.len(),
         1,
@@ -799,6 +828,59 @@ async fn a_retry_adopts_a_started_pod_without_republishing_the_archive() {
     db.finish().await;
 }
 
+/// The Pod of attempt 1 checked revision 1. A retry that adopts it after an edit must report that
+/// revision, not the one the workspace has by then.
+#[tokio::test]
+async fn a_retry_reports_the_revision_its_pod_really_checked() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        ..Default::default()
+    });
+    let executor = || async {
+        worker::sandbox_executor(
+            sandbox_for(&stub).await,
+            db.pool.clone(),
+            Some(api.clone()),
+            None,
+        )
+    };
+    let (first, _stop) = spawn_worker(&db.pool, executor().await);
+    let _source = wait_for_pod(&stub).await;
+    first.abort();
+    let _ = first.await;
+    assert_eq!(edit_workspace(&db.pool, &workspace).await, 2);
+    requeue_after_worker_death(&db.pool).await;
+    finish_pod(&stub);
+
+    let (second, stop) = spawn_worker(&db.pool, executor().await);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(result.expect("result")["workspaces"][0]["revision"], 1);
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").created.len(),
+        1,
+        "the Pod is adopted: its spec did not change with the edit"
+    );
+
+    // The first recorded revision stays, and other jobs are not affected.
+    let kept = store::keep_job_workspace_revision(&db.pool, &id, &workspace, 2)
+        .await
+        .expect("keep");
+    assert_eq!(kept, Some(1));
+    let other = enqueue(&db.pool, JobKind::Check, json!({})).await;
+    let none = store::job_workspace_revision(&db.pool, &other, &workspace)
+        .await
+        .expect("read");
+    assert_eq!(none, None);
+    db.finish().await;
+}
+
 /// The stored `runner_log` of a job, decoded.
 async fn stored_log(pool: &PgPool, id: &str) -> Option<Value> {
     use std::io::Read as _;
@@ -882,9 +964,12 @@ async fn a_running_job_reports_its_phase_and_a_passing_job_keeps_its_log() {
     let _ = stop.send(());
     handle.await.expect("worker").expect("loop");
     assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["log"]["artifact"]["kind"], "runner_log");
     assert_eq!(
-        result.expect("result")["log"]["artifact"]["kind"],
-        "runner_log"
+        result["log"]["truncated"],
+        Value::Null,
+        "the log lacks its start line, as after a rotation: not provably complete"
     );
     let log = stored_log(&db.pool, &id)
         .await
@@ -975,8 +1060,8 @@ async fn progress_is_bounded_and_only_the_owner_of_a_running_job_writes_it() {
 }
 
 /// What a rollout does to a long job: the worker is replaced twice while the Pod runs, first by one
-/// whose Pods carried no fingerprint, then by one with another runner image. The Pod keeps running,
-/// nothing is published again, and the job ends once.
+/// whose Pods carried no fingerprint, then by one with another runner image. The Pod keeps running
+/// and the job ends once.
 #[tokio::test]
 async fn a_running_pod_survives_worker_rollouts_and_is_reported_once() {
     let db = TestDb::new().await;
@@ -1060,7 +1145,11 @@ async fn a_running_pod_survives_worker_rollouts_and_is_reported_once() {
         1,
         "the first Pod did the whole job"
     );
-    assert_eq!(source_count(&db.pool).await, 1, "one archive was published");
+    assert_eq!(
+        source_count(&db.pool).await,
+        2,
+        "published again while the Pod could still need it, not once it had finished"
+    );
     let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM jobs WHERE id = $1::uuid")
         .bind(&id)
         .fetch_one(&db.pool)
@@ -2543,5 +2632,138 @@ async fn toolchain_bump_through_workspace_edits_is_checked_by_jobs() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     assert_eq!(rejected["error"]["code"], "invalid_job_input");
 
+    db.finish().await;
+}
+
+/// Run one job whose Pod printed `log` before its result line, and return the job's result.
+async fn result_with_log(log: impl Fn(&str) -> String) -> Value {
+    let db = TestDb::new().await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(json!({ "status": { "phase": "Running" } })),
+        ..Default::default()
+    });
+    let (id, handle, stop) = running_job(&db, &stub).await;
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.log = format!(
+            "{}{{\"coding_result\": {{\"status\": \"succeeded\", \"summary\": \"ok\"}}}}\n",
+            log(&id)
+        );
+        inner.pod.as_mut().expect("pod")["status"] = json!({ "phase": "Succeeded" });
+    }
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    db.finish().await;
+    result.expect("result")
+}
+
+#[tokio::test]
+async fn a_log_is_called_complete_only_when_it_shows_its_beginning() {
+    let whole = result_with_log(|id| format!("== coding job {id}\nPASS a::b\n")).await;
+    assert_eq!(whole["log"]["truncated"], false, "{whole}");
+    let rotated = result_with_log(|_| "PASS a::b\n".to_owned()).await;
+    assert_eq!(rotated["log"]["truncated"], Value::Null, "{rotated}");
+    let cut =
+        result_with_log(|id| format!("== coding job {id}\n{}", "PASS a::b\n".repeat(2 << 20)))
+            .await;
+    assert_eq!(cut["log"]["truncated"], true, "the log is over every cap");
+}
+
+/// The upload capability in the Pod spec of a `command` job.
+async fn command_files_upload(mutates: bool) -> Value {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({
+        "source": {"kind": "workspace", "id": workspace},
+        "command": {"argv": ["bash", "gen.sh"], "mutates": mutates},
+    });
+    enqueue(&db.pool, JobKind::Command, input).await;
+    let stub = succeeded_stub();
+    let executor =
+        worker::sandbox_executor(sandbox_for(&stub).await, db.pool.clone(), Some(api), None);
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let _source = wait_for_pod(&stub).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    let upload = first_pod_spec(&stub)["files_upload"].clone();
+    db.finish().await;
+    upload
+}
+
+#[tokio::test]
+async fn a_mutating_command_job_can_upload_a_large_change_set() {
+    assert!(command_files_upload(true).await.is_object());
+    assert!(command_files_upload(false).await.is_null());
+}
+
+#[tokio::test]
+async fn only_old_runner_logs_expire_and_a_read_says_so() {
+    let db = TestDb::new().await;
+    let artifact = |kind: &str| store::NewJobArtifact {
+        kind: kind.to_owned(),
+        source_key: String::new(),
+        format: "coding.log/1".to_owned(),
+        encoding: "gzip+base64".to_owned(),
+        sha256: "0".repeat(64),
+        bytes: 3,
+        compressed_bytes: 3,
+        data: "eHl6".to_owned(),
+    };
+    let mut jobs = Vec::new();
+    for age_days in [40, 35, 31, 1] {
+        let id = enqueue(&db.pool, JobKind::Check, json!({})).await;
+        for kind in ["runner_log", "duplication_report"] {
+            store::upsert_job_artifact(&db.pool, &id, TENANT, &artifact(kind))
+                .await
+                .expect("store artifact");
+        }
+        sqlx::query(
+            "UPDATE job_artifacts SET created_at = now() - make_interval(days => $2)
+             WHERE job_id = $1::uuid",
+        )
+        .bind(&id)
+        .bind(age_days)
+        .execute(&db.pool)
+        .await
+        .expect("age the artifacts");
+        jobs.push(id);
+    }
+    let data = |id: String, kind: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            store::get_job_artifact(&pool, TENANT, &id, kind, "")
+                .await
+                .expect("read")
+                .expect("the row stays")
+                .data
+        }
+    };
+    let month = 30 * 24 * 60 * 60;
+    // Oldest first and bounded, then the rest, then nothing.
+    for expected in [2, 1, 0] {
+        let expired = store::expire_runner_logs(&db.pool, month, 2)
+            .await
+            .expect("expire");
+        assert_eq!(expired, expected);
+        if expected == 2 {
+            assert_eq!(data(jobs[2].clone(), "runner_log").await, "eHl6");
+        }
+    }
+    for (index, id) in jobs.iter().enumerate() {
+        let log = data(id.clone(), "runner_log").await;
+        assert_eq!(log.is_empty(), index < 3, "job {index}");
+        assert_eq!(data(id.clone(), "duplication_report").await, "eHl6");
+    }
+
+    let (status, body) = post_route(
+        &app_state(&db.pool),
+        "/api/jobs/artifacts",
+        json!({"id": jobs[0], "kind": "runner_log"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert!(body.to_string().contains("artifact_expired"), "{body}");
     db.finish().await;
 }
