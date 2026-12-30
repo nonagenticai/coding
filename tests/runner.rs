@@ -5822,6 +5822,78 @@ async fn multi_source_unsupported_merges_earlier_results() {
     );
 }
 
+/// One failed source fails the whole upgrade: the files of the source that succeeded are neither
+/// returned nor uploaded, whichever source runs first.
+#[tokio::test]
+async fn multi_source_upgrade_returns_nothing_when_one_source_fails() {
+    use coding::domain::{ResultFiles, UpgradeMode, UpgradeSpec};
+    let declares = inline_source(&[
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    let without_semver = JS_PACKAGE_JSON.replace("\"semver\"", "\"left-pad\"");
+    let lacks = inline_source(&[
+        ("package.json", without_semver.as_str()),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    for (name, first, second, transport) in [
+        ("inline", &declares, &lacks, ResultFiles::Inline),
+        ("artifact", &declares, &lacks, ResultFiles::Artifact),
+        ("failed-first", &lacks, &declares, ResultFiles::Artifact),
+    ] {
+        let (url, stub) = start_upload_stub().await;
+        let work = WorkDir::new(&format!("multi-upgrade-failed-{name}"));
+        let log = work.source().join("npm-lines");
+        let tools = npm_latest_tool(work.source(), &log);
+        let mut request = sources_spec(
+            JobKind::DependencyUpgrade,
+            &[
+                ("one", Profile::Js, first.clone()),
+                ("two", Profile::Js, second.clone()),
+            ],
+        );
+        request.input.upgrade = Some(UpgradeSpec {
+            apply: true,
+            packages: vec!["semver".to_owned()],
+            mode: UpgradeMode::InRange,
+            ecosystem: None,
+        });
+        request.input.options.result_files = Some(transport);
+        request.files_upload = Some(coding::runner::spec::FilesUpload {
+            url,
+            token: "ab".repeat(16),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        // Boxed: the future is over clippy's size limit once a caller holds it.
+        let result = Box::pin(exec::run_in_with(
+            &tools,
+            &request,
+            &mut cancel,
+            work.source(),
+        ))
+        .await;
+        assert_eq!(result.status, Status::Failed, "{name}: {result:?}");
+        // The other source really was upgraded, so there were files to drop.
+        let invocations = std::fs::read_to_string(&log).expect("npm invocations");
+        assert_eq!(invocations.trim(), "update -- semver", "{name}");
+        package_reason(
+            &result,
+            "semver",
+            if name == "failed-first" {
+                coding::runner::result::CheckStatus::Failed
+            } else {
+                coding::runner::result::CheckStatus::Passed
+            },
+        );
+        assert!(result.files.is_empty(), "{name}: {result:?}");
+        assert!(result.files_artifact.is_none(), "{name}: {result:?}");
+        assert!(
+            stub.requests.lock().expect("stub lock").is_empty(),
+            "{name}: files were uploaded"
+        );
+    }
+}
+
 #[tokio::test]
 async fn trivy_findings_carry_the_target_path() {
     let work = WorkDir::new("trivy-target-path");

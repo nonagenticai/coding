@@ -1034,6 +1034,11 @@ pub async fn run_in_with(
             Status::Succeeded
         };
         result.summary = summaries.join("; ");
+        // A failed upgrade returns no files, so one failed source also drops the files of the
+        // sources that succeeded.
+        if upgrade_apply && any_failed {
+            collected_files.clear();
+        }
         crate::runner::mutate::note_ignored(&mut result, ignored);
         match crate::runner::mutate::finalize_files(
             collected_files,
