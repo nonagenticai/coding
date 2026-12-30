@@ -40,7 +40,8 @@ pub struct ConflictEntry {
     pub binary: bool,
     /// Hash of the materialised (marker) content; unchanged content is still unresolved.
     pub materialized_sha256: String,
-    /// Bounded hunks (empty for paths beyond the reported bound).
+    /// Bounded hunks. Empty only for a `binary` conflict and for paths beyond the reported bound,
+    /// which set `truncated`.
     #[serde(default)]
     pub hunks: Vec<ConflictHunk>,
 }
@@ -149,14 +150,17 @@ fn parse_conflict_hunks(
     (hunks, truncated)
 }
 
-/// Whether bytes contain conflict marker lines.
+/// Whether bytes contain a conflict block: an opening, a separator and a closing marker line, in
+/// that order. A single `=======` is ordinary text, such as a heading underline.
 #[must_use]
 pub fn has_conflict_markers(data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(data) else {
         return false;
     };
-    text.lines()
-        .any(|line| line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>") || line == "=======")
+    let mut lines = text.lines();
+    lines.any(|line| line.starts_with("<<<<<<<"))
+        && lines.any(|line| line == "=======")
+        && lines.any(|line| line.starts_with(">>>>>>>"))
 }
 
 fn text_of(file: Option<&TreeFile>) -> Option<&str> {
@@ -198,20 +202,15 @@ fn merge_path(
         return Ok(());
     }
     let index = conflicts.len();
-    if index >= MAX_STORED_CONFLICT_PATHS {
-        return Err(TooManyConflicts { count: index + 1 });
-    }
     let report_hunks = index < MAX_REPORTED_CONFLICT_PATHS;
-    if !report_hunks {
-        *truncated = true;
-    }
 
     let (materialized, binary, hunks, hunk_truncated) = match (ours, theirs) {
         (Some(ours_file), Some(theirs_file)) => {
-            let executable = if base.is_some_and(|file| file.executable == ours_file.executable) {
-                theirs_file.executable
-            } else {
-                ours_file.executable
+            let executable = match base {
+                Some(base) if base.executable == ours_file.executable => theirs_file.executable,
+                Some(_) => ours_file.executable,
+                // Both sides added the file.
+                None => ours_file.executable || theirs_file.executable,
             };
             let base_text = text_of(base);
             let ours_text = text_of(Some(ours_file));
@@ -236,12 +235,10 @@ fn merge_path(
                             hunk_truncated,
                         )
                     } else {
-                        (
-                            TreeFile::regular(rendered.into_bytes(), executable),
-                            false,
-                            Vec::new(),
-                            false,
-                        )
+                        // Both sides changed the file in different places.
+                        let merged = TreeFile::regular(rendered.into_bytes(), executable);
+                        tree.insert(path.to_owned(), merged);
+                        return Ok(());
                     }
                 }
                 _ => (
@@ -284,7 +281,10 @@ fn merge_path(
             }
         }
     };
-    if hunk_truncated {
+    if index >= MAX_STORED_CONFLICT_PATHS {
+        return Err(TooManyConflicts { count: index + 1 });
+    }
+    if hunk_truncated || !report_hunks {
         *truncated = true;
     }
     let entry = ConflictEntry {
@@ -380,5 +380,63 @@ mod tests {
         assert!(text.contains("TWO THEIRS"));
         assert!(text.contains(">>>>>>> main"));
         assert!(has_conflict_markers(&outcome.tree["a.txt"].data));
+    }
+
+    #[test]
+    fn changes_to_other_lines_of_one_file_are_no_conflict() {
+        let base = tree(&[("a.txt", "1\n2\n3\n4\n5\n")]);
+        let ours = tree(&[("a.txt", "one\n2\n3\n4\n5\n")]);
+        let mut theirs = tree(&[("a.txt", "1\n2\n3\n4\nfive\n")]);
+        theirs.get_mut("a.txt").expect("file").executable = true;
+        let outcome = merge_trees(&base, &ours, &theirs, "main").expect("merge");
+        assert_eq!(outcome.conflicts.len(), 0);
+        assert!(!outcome.truncated);
+        let merged = &outcome.tree["a.txt"];
+        assert_eq!(merged.data, b"one\n2\n3\n4\nfive\n");
+        assert!(merged.executable);
+    }
+
+    #[test]
+    fn every_conflict_names_its_lines_or_is_binary() {
+        let base = tree(&[("both", "0\n"), ("deleted", "0\n"), ("raw", "0\n")]);
+        let mut ours = tree(&[("added", "1\n"), ("both", "1\n"), ("raw", "1\n")]);
+        ours.get_mut("raw").expect("file").data = vec![0, 1];
+        let theirs = tree(&[
+            ("added", "2\n"),
+            ("both", "2\n"),
+            ("deleted", "2\n"),
+            ("raw", "2\n"),
+        ]);
+        let outcome = merge_trees(&base, &ours, &theirs, "main").expect("merge");
+        let found: Vec<(&str, bool)> = outcome
+            .conflicts
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.binary))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("added", false),
+                ("both", false),
+                ("deleted", false),
+                ("raw", true)
+            ]
+        );
+        for entry in &outcome.conflicts {
+            assert_eq!(entry.hunks.is_empty(), entry.binary, "{}", entry.path);
+        }
+    }
+
+    #[test]
+    fn only_a_whole_block_is_a_conflict() {
+        let block = b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> main\n";
+        assert!(has_conflict_markers(block));
+        for text in [
+            "Title\n=======\n\nbody\n",
+            "<<<<<<< an example\ntext\n",
+            ">>>>>>> main\n=======\n<<<<<<< HEAD\n",
+        ] {
+            assert!(!has_conflict_markers(text.as_bytes()), "{text}");
+        }
     }
 }

@@ -19,9 +19,10 @@ use utoipa::ToSchema;
 use crate::error::AppError;
 use crate::source_archive::SkippedEntry;
 use crate::workspace::{
-    EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_ops, is_binary, op_paths,
-    path_under_root, sha256_hex, validate_path,
+    EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_bounded_ops, apply_ops, is_binary,
+    op_paths, path_under_root, sha256_hex, validate_path,
 };
+use crate::workspace_git::lineage;
 
 /// Metadata of one workspace as the API returns it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -607,6 +608,8 @@ pub struct WorkspaceBase {
     pub root: String,
     pub git_ref: Option<String>,
     pub commit: String,
+    /// The workspace revision that took the commit in (`None` = recorded before this was kept).
+    pub revision: Option<i64>,
 }
 
 /// Insert (or refresh) the base record for one repository/root pair.
@@ -615,13 +618,15 @@ async fn insert_base(
     tenant: &str,
     workspace_id: &str,
     base: &ImportBase<'_>,
+    revision: i64,
 ) -> Result<(), AppError> {
     sqlx::query(
         r"
-        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit)
-        VALUES ($1, $2::uuid, $3, $4, $5, $6)
+        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit, revision)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
         ON CONFLICT (workspace_id, repo, root) DO UPDATE
-          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now()
+          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now(),
+              revision = EXCLUDED.revision
         ",
     )
     .bind(tenant)
@@ -630,6 +635,7 @@ async fn insert_base(
     .bind(base.root)
     .bind(base.git_ref)
     .bind(base.commit)
+    .bind(revision)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
@@ -678,7 +684,7 @@ pub async fn base_for(
 ) -> Result<Option<WorkspaceBase>, AppError> {
     sqlx::query_as(
         r"
-        SELECT repo, root, git_ref, commit FROM workspace_bases
+        SELECT repo, root, git_ref, commit, revision FROM workspace_bases
         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = $4
         ",
     )
@@ -930,7 +936,7 @@ pub async fn create_with_read_only(
             root: "",
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, &id, &stored).await?;
+        insert_base(&mut tx, tenant, &id, &stored, 0).await?;
     }
     upsert_root(
         &mut tx,
@@ -1009,7 +1015,7 @@ pub async fn create_from_stream(
     base: NewWorkspaceBase<'_>,
     read_only: bool,
     mut stream: mpsc::Receiver<Result<StreamItem, AppError>>,
-) -> Result<WorkspaceMeta, AppError> {
+) -> Result<(WorkspaceMeta, Vec<SkippedEntry>), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
     let (id, initial_revision): (String, i64) = sqlx::query_as(
@@ -1030,6 +1036,7 @@ pub async fn create_from_stream(
     let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::new();
     let mut total_bytes: u64 = 0;
     let mut batch = BlobBatch::new();
+    let mut skipped: Vec<SkippedEntry> = Vec::new();
     let mut finished = false;
     while let Some(item) = stream.recv().await {
         match item? {
@@ -1061,7 +1068,10 @@ pub async fn create_from_stream(
                     binary,
                 ));
             }
-            StreamItem::Finished { .. } => {
+            StreamItem::Finished {
+                skipped: streamed, ..
+            } => {
+                skipped = streamed;
                 finished = true;
                 break;
             }
@@ -1097,7 +1107,7 @@ pub async fn create_from_stream(
             root: "",
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, &id, &stored).await?;
+        insert_base(&mut tx, tenant, &id, &stored, 0).await?;
     }
     upsert_root(
         &mut tx,
@@ -1141,7 +1151,7 @@ pub async fn create_from_stream(
     record_revision(&mut tx, tenant, &id, 0, "base").await?;
     record_revision(&mut tx, tenant, &id, initial_revision, "create").await?;
     tx.commit().await?;
-    get(pool, tenant, &id).await
+    Ok((get(pool, tenant, &id).await?, skipped))
 }
 
 /// Insert one immutable revision manifest from the workspace's current `workspace_files`, inside
@@ -1346,6 +1356,8 @@ pub async fn restore(
         )
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
+    // The older files would be committed as the result of the merge or rebase in progress.
+    crate::workspace_git::state::ensure_no_operation(&mut *tx, tenant, id).await?;
 
     let current_rows: Vec<FileMeta> = sqlx::query_as(
         r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
@@ -1496,6 +1508,12 @@ pub async fn restore(
     .fetch_one(&mut *tx)
     .await?;
     record_revision(&mut tx, tenant, id, revision, "restore").await?;
+    if filter.is_none() {
+        // The files are those of an older revision again: what later revisions took in from Git
+        // is gone from them, whatever the branch and the recorded base say.
+        let follows = Some(target_revision.unwrap_or(0));
+        lineage::jump(&mut tx, tenant, id, revision, follows, None).await?;
+    }
     tx.commit().await?;
     Ok(RestoreResult {
         revision,
@@ -2045,13 +2063,79 @@ pub async fn load_snapshot(
 /// `workspace_not_found`, `revision_conflict` (409, with `details.current_revision`),
 /// `edit_conflict`/`patch_invalid`/`path_invalid`/`workspace_too_large` from the engine, and
 /// `AppError::Database` when Postgres fails.
-#[allow(clippy::too_many_lines)] // reason: one transaction; every step must stay in this order.
 pub async fn apply(
     pool: &PgPool,
     tenant: &str,
     id: &str,
     expected_revision: Option<i64>,
     ops: &[EditOp],
+) -> Result<(i64, Vec<OpOutcome>), AppError> {
+    apply_batch(pool, tenant, id, expected_revision, ops, false).await
+}
+
+/// Apply the whole change set of a job in one transaction, at exactly `expected_revision`.
+///
+/// The files come from the job artifact transport and are checked against the job's result line
+/// first ([`crate::change_set`]); any difference refuses the set and nothing is written.
+///
+/// # Errors
+///
+/// `AppError::NotFound` when the tenant has no such job, `edit_conflict` when the job did not
+/// succeed or ran on another snapshot, the refusals of [`crate::change_set::Manifest`], and those
+/// of [`apply`].
+pub async fn apply_job_files(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: i64,
+    job_id: &str,
+) -> Result<(i64, Vec<OpOutcome>), AppError> {
+    let job = crate::store::get_job(pool, tenant, job_id).await?;
+    let result = job.result.unwrap_or_default();
+    if job.status != crate::domain::JobStatus::Succeeded
+        || result.get("status").and_then(serde_json::Value::as_str) != Some("succeeded")
+    {
+        return Err(ws_err(&WorkspaceError::EditConflict(format!(
+            "job {job_id} did not succeed, so its files are not applied"
+        ))));
+    }
+    let manifest = crate::change_set::Manifest::from_result(&result, id, expected_revision)
+        .map_err(|error| ws_err(&error))?;
+    let limit = u32::try_from(crate::change_set::MAX_FILES).unwrap_or(u32::MAX);
+    let (rows, more, _) = crate::store::job_files_page(pool, tenant, job_id, 0, limit).await?;
+    if more {
+        return Err(ws_err(&WorkspaceError::Invalid(format!(
+            "job {job_id} stored more files than its result reports"
+        ))));
+    }
+    let files = rows
+        .into_iter()
+        .map(
+            |(_, path, sha256, size, _, data)| crate::change_set::StoredFile {
+                path,
+                sha256,
+                size: u64::try_from(size).unwrap_or(0),
+                data,
+            },
+        )
+        .collect();
+    let ops = tokio::task::spawn_blocking(move || manifest.verified_ops(files))
+        .await
+        .map_err(|_| AppError::Unavailable("the job's files could not be verified".to_owned()))?
+        .map_err(|error| ws_err(&error))?;
+    apply_batch(pool, tenant, id, Some(expected_revision), &ops, true).await
+}
+
+/// `job_files`: the batch is a job's change set, bounded by its own caps, and every path in it
+/// names a file, never a directory.
+#[allow(clippy::too_many_lines)] // reason: one transaction; every step must stay in this order.
+async fn apply_batch(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+    ops: &[EditOp],
+    job_files: bool,
 ) -> Result<(i64, Vec<OpOutcome>), AppError> {
     let mut referenced: BTreeSet<String> = BTreeSet::new();
     for op in ops {
@@ -2094,24 +2178,42 @@ pub async fn apply(
         }
     }
 
+    if job_files {
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(path) = crate::change_set::collision(&existing.into_iter().collect(), ops) {
+            return Err(ws_err(&WorkspaceError::EditConflict(format!(
+                "{path:?} would be both a file and a directory: the job replaced something its \
+                 result does not report"
+            ))));
+        }
+    }
+
     let paths: Vec<String> = referenced.into_iter().collect();
     let metas: Vec<FileMeta> = if paths.is_empty() {
         Vec::new()
     } else {
         // A directory delete or move names only the directory path in the op; the engine needs
         // every existing file beneath each referenced path to apply it over the real tree.
+        let directories: &[String] = if job_files { &[] } else { &paths };
         sqlx::query_as(
             r#"
             SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
             WHERE tenant_id = $1 AND workspace_id = $2::uuid
               AND (path = ANY($3)
-                   OR EXISTS (SELECT 1 FROM unnest($3::text[]) AS p
+                   OR EXISTS (SELECT 1 FROM unnest($4::text[]) AS p
                               WHERE starts_with(path, p || '/')))
             "#,
         )
         .bind(tenant)
         .bind(id)
         .bind(&paths)
+        .bind(directories)
         .fetch_all(&mut *tx)
         .await?
     };
@@ -2156,8 +2258,12 @@ pub async fn apply(
     .fetch_one(&mut *tx)
     .await?;
 
-    let outcome =
-        apply_ops(&initial, base_files, base_bytes, ops).map_err(|error| ws_err(&error))?;
+    let outcome = if job_files {
+        apply_bounded_ops(&initial, base_files, base_bytes, ops)
+    } else {
+        apply_ops(&initial, base_files, base_bytes, ops)
+    }
+    .map_err(|error| ws_err(&error))?;
     if outcome.writes.is_empty() && outcome.deletes.is_empty() {
         tx.rollback().await?;
         return Ok((current_revision, outcome.outcomes));
@@ -2485,7 +2591,7 @@ pub async fn import_with_root(
     if let Some(base) = base
         && !paths.is_empty()
     {
-        insert_base(&mut tx, tenant, id, base).await?;
+        insert_base(&mut tx, tenant, id, base, revision).await?;
     }
     if let Some(root) = root_meta {
         upsert_root(
@@ -2560,6 +2666,9 @@ pub async fn import_from_stream(
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
 
+    if replace {
+        crate::workspace_git::state::ensure_no_operation(&mut *tx, tenant, id).await?;
+    }
     let existing_roots = roots_in_tx(&mut tx, tenant, id).await?;
     let existing: Vec<(String, i64)> = sqlx::query_as(
         "SELECT path, size FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
@@ -2713,7 +2822,7 @@ pub async fn import_from_stream(
             root: base.root,
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, id, &stored).await?;
+        insert_base(&mut tx, tenant, id, &stored, revision).await?;
     }
     if let Some(root) = root_meta {
         upsert_root(

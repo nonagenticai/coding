@@ -16,11 +16,15 @@ use utoipa::ToSchema;
 use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::workspace::{
-    DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, is_binary, sha256_hex, validate_path,
+    DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, merge_diff, sha256_hex, validate_path,
 };
-use crate::workspace_store::{self, WorkspaceMeta, WorkspaceRoot};
+use crate::workspace_store::{self, WorkspaceMeta};
 
+use super::ancestry::History;
+use super::lineage::{self, Descent};
 use super::merge::{self, ConflictEntry};
+use super::switch;
+use super::tree_rows::{self, MergeError, RowTree};
 
 /// Default branch created for a workspace that has no git state yet.
 pub const DEFAULT_BRANCH: &str = "main";
@@ -48,8 +52,6 @@ const MAX_REPORT_LINES: usize = 2_000;
 const MAX_LISTED_PATHS: usize = 500;
 /// Largest number of branches listed at once.
 const MAX_BRANCHES_LISTED: usize = 200;
-/// Blob GC advisory lock key shared with `workspace_store`.
-const BLOB_GC_LOCK: i64 = 4_204_171_001;
 
 /// `POST /api/git/status` request.
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
@@ -285,6 +287,10 @@ pub(crate) struct CommitRow {
     pub(crate) created_at: String,
     /// Commit creation time as Unix seconds (the timestamp baked into the git commit object).
     pub(crate) created_at_epoch: i64,
+    /// The repository an upstream commit was fetched from; `None` for a commit made here.
+    pub(crate) upstream_repo: Option<String>,
+    /// The ref an upstream commit was fetched from.
+    pub(crate) upstream_ref: Option<String>,
 }
 
 /// The parents of one commit row (the `parents` array, falling back to `parent_commit`).
@@ -304,7 +310,8 @@ pub(crate) fn commit_trailers(row: &CommitRow) -> Vec<String> {
 const COMMIT_COLUMNS: &str = "commit_id, branch, parent_commit, parents, revision, message, \
     author, committer, trailers, pushed_commit, \
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
-    floor(extract(epoch from created_at))::bigint AS created_at_epoch";
+    floor(extract(epoch from created_at))::bigint AS created_at_epoch, \
+    upstream_repo, upstream_ref";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct FileMetaRow {
@@ -370,7 +377,7 @@ pub(crate) fn branch_not_found(name: &str) -> AppError {
     )
 }
 
-fn revision_not_found(workspace_id: &str, revision: i64) -> AppError {
+pub(crate) fn revision_not_found(workspace_id: &str, revision: i64) -> AppError {
     AppError::coded(
         StatusCode::NOT_FOUND,
         "revision_not_found",
@@ -387,7 +394,7 @@ pub(crate) fn revision_conflict(workspace_id: &str, current: i64, expected: i64)
     .with_details(json!({"current_revision": current}))
 }
 
-fn workspace_not_found(workspace_id: &str) -> AppError {
+pub(crate) fn workspace_not_found(workspace_id: &str) -> AppError {
     AppError::coded(
         StatusCode::NOT_FOUND,
         "workspace_not_found",
@@ -395,11 +402,11 @@ fn workspace_not_found(workspace_id: &str) -> AppError {
     )
 }
 
-fn ws_error(error: &WorkspaceError) -> AppError {
+pub(crate) fn ws_error(error: &WorkspaceError) -> AppError {
     AppError::coded(error.status(), error.code(), error.to_string())
 }
 
-fn commit_not_found(commit_id: &str) -> AppError {
+pub(crate) fn commit_not_found(commit_id: &str) -> AppError {
     AppError::coded(
         StatusCode::NOT_FOUND,
         "commit_not_found",
@@ -414,13 +421,13 @@ fn short_commit(commit_id: &str) -> String {
 /// Recorded state of one in-progress merge or rebase.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum OperationState {
+pub(crate) enum OperationState {
     Merge(MergeState),
     Rebase(RebaseState),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MergeState {
+pub(crate) struct MergeState {
     branch: String,
     source_ref: Option<String>,
     source_commit: String,
@@ -436,7 +443,7 @@ struct MergeState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RebaseState {
+pub(crate) struct RebaseState {
     branch: String,
     onto_ref: Option<String>,
     onto_commit: String,
@@ -452,7 +459,7 @@ struct RebaseState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReplayCommitState {
+pub(crate) struct ReplayCommitState {
     commit_id: String,
     revision: i64,
     message: String,
@@ -474,6 +481,13 @@ impl OperationState {
         match self {
             Self::Merge(_) => "merge",
             Self::Rebase(_) => "rebase",
+        }
+    }
+
+    fn conflict_revision(&self) -> i64 {
+        match self {
+            Self::Merge(state) => state.conflict_revision,
+            Self::Rebase(state) => state.conflict_revision,
         }
     }
 
@@ -500,7 +514,7 @@ impl OperationState {
 }
 
 async fn load_operation(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     tenant: &str,
     workspace_id: &str,
 ) -> Result<Option<OperationState>, AppError> {
@@ -510,7 +524,7 @@ async fn load_operation(
     )
     .bind(tenant)
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     let Some((_kind, value)) = row else {
         return Ok(None);
@@ -521,27 +535,135 @@ async fn load_operation(
     Ok(Some(state))
 }
 
-async fn ensure_no_operation(
-    pool: &sqlx::PgPool,
+fn operation_in_progress(state: &OperationState) -> AppError {
+    AppError::coded(
+        StatusCode::CONFLICT,
+        "operation_in_progress",
+        format!(
+            "a git {} is in progress on branch {:?}; resolve conflicts and call \
+             /api/git/continue, or call /api/git/abort",
+            state.kind(),
+            state.branch()
+        ),
+    )
+    .with_details(json!({
+        "kind": state.kind(),
+        "branch": state.branch(),
+        "report": state.report_json(),
+    }))
+}
+
+/// Something this request read before it took its locks has changed since.
+pub(crate) fn branch_moved(branch: &str) -> AppError {
+    AppError::coded_retryable(
+        StatusCode::CONFLICT,
+        "branch_moved",
+        format!(
+            "branch {branch:?} or the checkout changed while this request ran; nothing was \
+             changed by it. Read git status and repeat it"
+        ),
+    )
+}
+
+/// Lock the workspace and refuse unless it is still as the request read it: at `revision`, on
+/// branch `current`, and with exactly `operation` in progress.
+pub(crate) async fn lock_checkout_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: Option<i64>,
+    current: &str,
+    operation: Option<&OperationState>,
+) -> Result<i64, AppError> {
+    // Blob lock first, as everywhere: a materialise takes blobs after the workspace row.
+    tree_rows::lock_blobs_tx(tx).await?;
+    let locked = tree_rows::lock_workspace_tx(tx, tenant, workspace_id, revision).await?;
+    let stored = load_operation(&mut **tx, tenant, workspace_id).await?;
+    match (&stored, operation) {
+        (None, None) => {}
+        (Some(found), None) => return Err(operation_in_progress(found)),
+        (found, Some(expected)) => {
+            let unchanged = found
+                .as_ref()
+                .is_some_and(|found| json!(found) == json!(expected));
+            if !unchanged {
+                return Err(branch_moved(current));
+            }
+        }
+    }
+    let checked_out: Option<String> = sqlx::query_scalar(
+        "SELECT current_branch FROM workspace_git_state \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if checked_out.as_deref() != Some(current) {
+        return Err(branch_moved(current));
+    }
+    Ok(locked)
+}
+
+/// Lock `branch` and refuse unless its head is still `seen`.
+pub(crate) async fn lock_branch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    branch: &str,
+    seen: Option<&str>,
+) -> Result<(), AppError> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT head_commit FROM workspace_git_branches \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(branch)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match row {
+        Some((head,)) if head.as_deref() == seen => Ok(()),
+        _ => Err(branch_moved(branch)),
+    }
+}
+
+/// Move `branch` from the head this request saw to `commit`; a head that moved in between keeps
+/// its commits.
+async fn set_head_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    branch: &str,
+    seen: Option<&str>,
+    commit: &str,
+) -> Result<(), AppError> {
+    let moved = sqlx::query(
+        "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3 \
+           AND head_commit IS NOT DISTINCT FROM $5",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(branch)
+    .bind(commit)
+    .bind(seen)
+    .execute(&mut **tx)
+    .await?;
+    if moved.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(branch_moved(branch))
+    }
+}
+
+pub(crate) async fn ensure_no_operation(
+    executor: impl sqlx::PgExecutor<'_>,
     tenant: &str,
     workspace_id: &str,
 ) -> Result<(), AppError> {
-    if let Some(state) = load_operation(pool, tenant, workspace_id).await? {
-        return Err(AppError::coded(
-            StatusCode::CONFLICT,
-            "operation_in_progress",
-            format!(
-                "a git {} is in progress on branch {:?}; resolve conflicts and call \
-                 /api/git/continue, or call /api/git/abort",
-                state.kind(),
-                state.branch()
-            ),
-        )
-        .with_details(json!({
-            "kind": state.kind(),
-            "branch": state.branch(),
-            "report": state.report_json(),
-        })));
+    if let Some(state) = load_operation(executor, tenant, workspace_id).await? {
+        return Err(operation_in_progress(&state));
     }
     Ok(())
 }
@@ -571,6 +693,7 @@ async fn save_operation_tx(
     .bind(value)
     .execute(&mut **tx)
     .await?;
+    lineage::conflicted(tx, tenant, workspace_id, state.conflict_revision()).await?;
     Ok(())
 }
 
@@ -588,6 +711,17 @@ async fn clear_operation_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The merge or rebase in progress ends with the files of `revision`.
+async fn finish_operation_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<(), AppError> {
+    lineage::settled(tx, tenant, workspace_id, revision).await?;
+    clear_operation_tx(tx, tenant, workspace_id).await
 }
 
 async fn operation_status(
@@ -660,7 +794,6 @@ fn conflict_error(code: &'static str, report: Value) -> AppError {
     .with_details(report)
 }
 
-#[allow(clippy::needless_pass_by_value)] // reason: passed as a `map_err` handler.
 fn too_many_conflicts(error: merge::TooManyConflicts) -> AppError {
     AppError::coded(
         StatusCode::CONFLICT,
@@ -673,18 +806,11 @@ fn too_many_conflicts(error: merge::TooManyConflicts) -> AppError {
     )
 }
 
-fn tree_file_mode(file: &TreeFile) -> i32 {
-    if file.symlink {
-        crate::workspace::SYMLINK_MODE
-    } else if file.executable {
-        493
-    } else {
-        420
+fn merge_failed(error: MergeError) -> AppError {
+    match error {
+        MergeError::TooManyConflicts(count) => too_many_conflicts(count),
+        MergeError::Load(error) => error,
     }
-}
-
-fn tree_file_binary(file: &TreeFile) -> bool {
-    !file.symlink && is_binary(&file.data)
 }
 
 /// One commit row to insert inside a caller's transaction.
@@ -734,7 +860,7 @@ pub(crate) async fn insert_commit_tx(
     Ok(())
 }
 
-async fn set_commit_label_tx(
+pub(crate) async fn set_commit_label_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
     workspace_id: &str,
@@ -766,31 +892,14 @@ async fn set_commit_label_tx(
 ///
 /// # Errors
 ///
-/// `git_invalid` (400) for an empty/oversized name, whitespace/control characters, path
-/// traversal, `..`, `//`, a leading `-`, a trailing `.`/`.lock`, or `@{`/git-special characters.
+/// `git_invalid` (400) for an oversized name or one that git does not accept as a ref.
 pub fn validate_branch_name(name: &str) -> Result<(), AppError> {
-    let trimmed = name.trim();
-    let invalid = trimmed.is_empty()
-        || trimmed != name
-        || name.len() > MAX_BRANCH_BYTES
-        || name.starts_with('-')
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.ends_with('.')
-        || (name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".lock"))
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-        || name.contains('\\')
-        || name.bytes().any(|byte| {
-            byte < 0x20
-                || byte == 0x7f
-                || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
-        });
-    if invalid {
+    let problem = crate::ref_name::problem(name)
+        .or((name.len() > MAX_BRANCH_BYTES).then_some("it is too long"));
+    if let Some(problem) = problem {
         return Err(git_invalid(format!(
-            "branch name {name:?} is not a valid git branch name (1..={MAX_BRANCH_BYTES} bytes, no \
-             whitespace, '..', leading '-' or git-special characters)"
+            "branch name {name:?} is not a valid git branch name (1..={MAX_BRANCH_BYTES} bytes): \
+             {problem}"
         )));
     }
     Ok(())
@@ -960,22 +1069,19 @@ pub fn validate_repo(repo: &str) -> Result<(), AppError> {
 ///
 /// # Errors
 ///
-/// `git_invalid` (400) for an empty/oversized ref or one containing whitespace/control characters.
+/// `git_invalid` (400) for an oversized ref or one that git does not accept.
 pub fn validate_ref_name(git_ref: &str) -> Result<(), AppError> {
-    if git_ref.is_empty()
-        || git_ref.len() > 255
-        || git_ref
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(git_invalid(
-            "ref must be 1..=255 characters with no whitespace or control characters",
-        ));
+    let problem = crate::ref_name::problem(git_ref)
+        .or((git_ref.len() > 255).then_some("it is over 255 bytes"));
+    if let Some(problem) = problem {
+        return Err(git_invalid(format!(
+            "ref {git_ref:?} is not a valid git ref: {problem}"
+        )));
     }
     Ok(())
 }
 
-fn clip_chars(text: &str, max: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
@@ -1147,6 +1253,23 @@ pub(crate) async fn get_commit(
     Ok(row)
 }
 
+/// The revision that holds the tree of `commit_id`, when the files described by `descent` took
+/// that commit in. The branch pointer is no evidence of that: see [`super::lineage`].
+pub(crate) async fn merged_revision(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    commit_id: &str,
+    descent: &Descent,
+) -> Result<Option<i64>, AppError> {
+    if !descent.holds_commit(commit_id) {
+        return Ok(None);
+    }
+    Ok(get_commit(pool, tenant, workspace_id, commit_id)
+        .await?
+        .map(|commit| commit.revision))
+}
+
 pub(crate) async fn list_branch_names(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -1167,7 +1290,7 @@ pub(crate) async fn list_branch_names(
     Ok(rows.into_iter().map(|(name,)| name).collect())
 }
 
-async fn list_branches(
+pub(crate) async fn list_branches(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
@@ -1255,6 +1378,8 @@ pub(crate) fn commit_json(row: &CommitRow) -> Value {
         "trailers": commit_trailers(row),
         "pushed_commit": row.pushed_commit,
         "created_at": row.created_at,
+        "upstream_repo": row.upstream_repo,
+        "upstream_ref": row.upstream_ref,
     })
 }
 
@@ -1590,7 +1715,8 @@ pub(crate) async fn checkout_commits(
         return Ok(Vec::new());
     };
     let commits = load_commits(pool, tenant, &meta.id).await?;
-    let ordered = commit_chain(&commits, &head, MAX_CHECKOUT_COMMITS);
+    let ordered = commit_chain(&commits, &head, MAX_CHECKOUT_COMMITS, &BTreeSet::new());
+    let included: BTreeSet<String> = ordered.iter().map(|row| row.commit_id.clone()).collect();
     let mut trees: BTreeMap<i64, Tree> = BTreeMap::new();
     let mut out = Vec::with_capacity(ordered.len());
     for row in ordered {
@@ -1602,10 +1728,15 @@ pub(crate) async fn checkout_commits(
             trees.insert(row.revision, loaded.clone());
             loaded
         };
+        let mut parents = commit_parents(&row);
+        if row.upstream_repo.is_some() {
+            // The checkout does not hold the upstream history below a fetched commit.
+            parents.retain(|parent| included.contains(parent));
+        }
         out.push(crate::dev_container::git_checkout::CheckoutCommit {
             commit_id: row.commit_id.clone(),
             tree,
-            parents: commit_parents(&row),
+            parents,
             message: row.message.clone(),
             author: row.author.clone(),
             committer: row.committer.clone(),
@@ -1615,14 +1746,16 @@ pub(crate) async fn checkout_commits(
     Ok(out)
 }
 
-/// Commits reachable from `head` through parents, parents-first, bounded by `limit`.
+/// Commits reachable from `head` through parents, parents-first, bounded by `limit`. The walk
+/// does not enter the commits in `stop`.
 pub(crate) fn commit_chain(
     commits: &BTreeMap<String, CommitRow>,
     head: &str,
     limit: usize,
+    stop: &BTreeSet<String>,
 ) -> Vec<CommitRow> {
     let mut ordered: Vec<CommitRow> = Vec::new();
-    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<String> = stop.clone();
     collect_commit_postorder(commits, head, limit, &mut visited, &mut ordered);
     ordered
 }
@@ -1648,414 +1781,124 @@ fn collect_commit_postorder(
     ordered.push(row.clone());
 }
 
-async fn lock_blobs_shared_tx(
+/// Remember `commit` as the base that a delivery of this working tree compares with. Only call it
+/// when the working tree contains `commit`: a base ahead of the tree would make a delivery revert
+/// the upstream change. A base recorded for another ref of the repository is left alone.
+pub(crate) async fn advance_base_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    repo: &str,
+    git_ref: &str,
+    commit: &str,
 ) -> Result<(), AppError> {
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(BLOB_GC_LOCK)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-async fn roots_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: &str,
-    workspace_id: &str,
-) -> Result<Vec<WorkspaceRoot>, AppError> {
-    let rows: Vec<WorkspaceRoot> = sqlx::query_as(
-        "SELECT root, origin_kind, origin_repo, origin_ref, origin_commit, read_only \
-         FROM workspace_roots \
-         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY root",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(rows)
-}
-
-fn validate_tree_for_write(tree: &Tree, roots: &[WorkspaceRoot]) -> Result<(), AppError> {
-    if tree.len() > crate::workspace::MAX_WORKSPACE_FILES {
-        return Err(AppError::coded(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "workspace_too_large",
-            format!(
-                "the merged tree carries {} files, over the {}-file cap",
-                tree.len(),
-                crate::workspace::MAX_WORKSPACE_FILES
-            ),
-        ));
-    }
-    let mut total: u64 = 0;
-    for (path, file) in tree {
-        validate_path(path).map_err(|error| ws_error(&error))?;
-        workspace_store::check_writable(roots, path).map_err(|error| ws_error(&error))?;
-        let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
-        if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
-            return Err(AppError::coded(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "workspace_too_large",
-                format!(
-                    "{path}: {size} bytes is over the {}-byte file cap",
-                    crate::workspace::MAX_WORKSPACE_FILE_BYTES
-                ),
-            ));
-        }
-        total = total.saturating_add(size);
-    }
-    if total > crate::workspace::MAX_WORKSPACE_BYTES {
-        return Err(AppError::coded(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "workspace_too_large",
-            format!(
-                "the merged tree carries {total} bytes, over the {}-byte cap",
-                crate::workspace::MAX_WORKSPACE_BYTES
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Replace the workspace working tree with `tree`, record a new immutable revision and advance
-/// the workspace revision. Returns `(new_revision, previous_revision)`.
-#[allow(clippy::too_many_lines)] // reason: one transaction replacing the tree and recording its manifest.
-async fn materialize_tree_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: &str,
-    workspace_id: &str,
-    tree: &Tree,
-    cause: &str,
-    expected_revision: Option<i64>,
-) -> Result<(i64, i64), AppError> {
-    let roots = roots_tx(tx, tenant, workspace_id).await?;
-    validate_tree_for_write(tree, &roots)?;
-    lock_blobs_shared_tx(tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some((previous_revision,)) = locked else {
-        return Err(workspace_not_found(workspace_id));
-    };
-    if let Some(expected) = expected_revision
-        && expected != previous_revision
-    {
-        return Err(revision_conflict(workspace_id, previous_revision, expected));
-    }
-    let current: Vec<FileMetaRow> = sqlx::query_as(
-        "SELECT path, sha256, mode FROM workspace_files \
-         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let current_by_path: BTreeMap<&str, (&str, i32)> = current
-        .iter()
-        .map(|row| (row.path.as_str(), (row.sha256.as_str(), row.mode)))
-        .collect();
-    let mut deletes: Vec<String> = current
-        .iter()
-        .filter(|row| !tree.contains_key(&row.path))
-        .map(|row| row.path.clone())
-        .collect();
-    deletes.sort();
-
-    let mut blob_shas: Vec<String> = Vec::new();
-    let mut blob_bytes: Vec<Vec<u8>> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    let mut shas: Vec<String> = Vec::new();
-    let mut sizes: Vec<i64> = Vec::new();
-    let mut modes: Vec<i32> = Vec::new();
-    let mut binaries: Vec<bool> = Vec::new();
-    for (path, file) in tree {
-        let sha = sha256_hex(&file.data);
-        let mode = tree_file_mode(file);
-        if let Some((old_sha, old_mode)) = current_by_path.get(path.as_str())
-            && *old_sha == sha.as_str()
-            && *old_mode == mode
-        {
-            continue;
-        }
-        if !blob_shas.iter().any(|known| known == &sha) {
-            blob_shas.push(sha.clone());
-            blob_bytes.push(file.data.clone());
-        }
-        paths.push(path.clone());
-        shas.push(sha);
-        sizes.push(i64::try_from(file.data.len()).unwrap_or(i64::MAX));
-        modes.push(mode);
-        binaries.push(tree_file_binary(file));
-    }
-    if !blob_shas.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&blob_shas)
-        .bind(&blob_bytes)
-        .execute(&mut **tx)
-        .await?;
-    }
-    if !deletes.is_empty() {
-        sqlx::query(
-            "DELETE FROM workspace_files \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = ANY($3)",
-        )
-        .bind(tenant)
-        .bind(workspace_id)
-        .bind(&deletes)
-        .execute(&mut **tx)
-        .await?;
-    }
-    if !paths.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_files
-                (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
-            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
-            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
-                 AS t(path, sha256, size, mode, is_binary)
-            ON CONFLICT (workspace_id, path) DO UPDATE SET
-                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
-                is_binary = EXCLUDED.is_binary, updated_at = now()
-            ",
-        )
-        .bind(tenant)
-        .bind(workspace_id)
-        .bind(&paths)
-        .bind(&shas)
-        .bind(&sizes)
-        .bind(&modes)
-        .bind(&binaries)
-        .execute(&mut **tx)
-        .await?;
-    }
-    let (revision,): (i64,) = sqlx::query_as(
-        "UPDATE workspaces SET revision = revision + 1, updated_at = now() \
-         WHERE id = $2::uuid AND tenant_id = $1 RETURNING revision",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO workspace_revisions (tenant_id, workspace_id, revision, cause) \
-         VALUES ($1, $2::uuid, $3, $4)",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(revision)
-    .bind(cause)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
+    let recorded = sqlx::query(
         r"
-        INSERT INTO workspace_revision_files
-            (tenant_id, workspace_id, revision, path, sha256, size, mode, is_binary)
-        SELECT tenant_id, workspace_id, $3, path, sha256, size, mode, is_binary
-        FROM workspace_files
-        WHERE tenant_id = $1 AND workspace_id = $2::uuid
-        ",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(revision)
-    .execute(&mut **tx)
-    .await?;
-    Ok((revision, previous_revision))
-}
-
-/// Base metadata recorded when a fetched tree is snapshotted without moving the working tree.
-pub(crate) struct SnapshotBase<'a> {
-    pub(crate) repo: &'a str,
-    pub(crate) git_ref: Option<&'a str>,
-    pub(crate) commit: &'a str,
-    pub(crate) entries: &'a [String],
-}
-
-/// Snapshot a fetched tree as an immutable revision without touching the working tree.
-///
-/// The returned revision holds the fetched tree; the workspace's current revision is advanced to
-/// a second snapshot of the unchanged working tree, preserving the invariant that the current
-/// workspace revision matches `workspace_files`.
-#[allow(clippy::too_many_lines)] // reason: one transaction allocating two revisions and the base record.
-pub(crate) async fn snapshot_tree(
-    pool: &sqlx::PgPool,
-    tenant: &str,
-    workspace_id: &str,
-    expected_revision: Option<i64>,
-    tree: &Tree,
-    base: SnapshotBase<'_>,
-) -> Result<i64, AppError> {
-    let mut tx = pool.begin().await?;
-    let roots = roots_tx(&mut tx, tenant, workspace_id).await?;
-    validate_tree_for_write(tree, &roots)?;
-    lock_blobs_shared_tx(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((current_revision,)) = locked else {
-        return Err(workspace_not_found(workspace_id));
-    };
-    if let Some(expected) = expected_revision
-        && expected != current_revision
-    {
-        return Err(revision_conflict(workspace_id, current_revision, expected));
-    }
-    let mut blob_shas: Vec<String> = Vec::new();
-    let mut blob_bytes: Vec<Vec<u8>> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    let mut shas: Vec<String> = Vec::new();
-    let mut sizes: Vec<i64> = Vec::new();
-    let mut modes: Vec<i32> = Vec::new();
-    let mut binaries: Vec<bool> = Vec::new();
-    for (path, file) in tree {
-        let sha = sha256_hex(&file.data);
-        if !blob_shas.iter().any(|known| known == &sha) {
-            blob_shas.push(sha.clone());
-            blob_bytes.push(file.data.clone());
-        }
-        paths.push(path.clone());
-        shas.push(sha);
-        sizes.push(i64::try_from(file.data.len()).unwrap_or(i64::MAX));
-        modes.push(tree_file_mode(file));
-        binaries.push(tree_file_binary(file));
-    }
-    if !blob_shas.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&blob_shas)
-        .bind(&blob_bytes)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let tree_revision = current_revision + 1;
-    sqlx::query(
-        "INSERT INTO workspace_revisions (tenant_id, workspace_id, revision, cause) \
-         VALUES ($1, $2::uuid, $3, 'snapshot')",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(tree_revision)
-    .execute(&mut *tx)
-    .await?;
-    if !paths.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_revision_files
-                (tenant_id, workspace_id, revision, path, sha256, size, mode, is_binary)
-            SELECT $1, $2::uuid, $3::bigint, t.path, t.sha256, t.size, t.mode, t.is_binary
-            FROM unnest($4::text[], $5::text[], $6::bigint[], $7::integer[], $8::boolean[])
-                 AS t(path, sha256, size, mode, is_binary)
-            ",
-        )
-        .bind(tenant)
-        .bind(workspace_id)
-        .bind(tree_revision)
-        .bind(&paths)
-        .bind(&shas)
-        .bind(&sizes)
-        .bind(&modes)
-        .bind(&binaries)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let working_revision = tree_revision + 1;
-    sqlx::query(
-        "INSERT INTO workspace_revisions (tenant_id, workspace_id, revision, cause) \
-         VALUES ($1, $2::uuid, $3, 'snapshot')",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(working_revision)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        r"
-        INSERT INTO workspace_revision_files
-            (tenant_id, workspace_id, revision, path, sha256, size, mode, is_binary)
-        SELECT tenant_id, workspace_id, $3, path, sha256, size, mode, is_binary
-        FROM workspace_files
-        WHERE tenant_id = $1 AND workspace_id = $2::uuid
-        ",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(working_revision)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE workspaces SET revision = $3, updated_at = now() \
-         WHERE id = $2::uuid AND tenant_id = $1",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(working_revision)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        r"
-        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit)
-        VALUES ($1, $2::uuid, $3, '', $4, $5)
+        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit, revision)
+        SELECT $1, w.id, $3, '', $4, $5, w.revision FROM workspaces w
+        WHERE w.tenant_id = $1 AND w.id = $2::uuid
         ON CONFLICT (workspace_id, repo, root) DO UPDATE
-          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now()
+          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now(),
+              revision = EXCLUDED.revision
+          WHERE workspace_bases.git_ref IS NULL OR workspace_bases.git_ref = EXCLUDED.git_ref
         ",
     )
     .bind(tenant)
     .bind(workspace_id)
-    .bind(base.repo)
-    .bind(base.git_ref)
-    .bind(base.commit)
-    .execute(&mut *tx)
+    .bind(repo)
+    .bind(git_ref)
+    .bind(commit)
+    .execute(&mut **tx)
     .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(());
+    }
     sqlx::query(
         "DELETE FROM workspace_base_entries \
          WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = ''",
     )
     .bind(tenant)
     .bind(workspace_id)
-    .bind(base.repo)
-    .execute(&mut *tx)
+    .bind(repo)
+    .execute(&mut **tx)
     .await?;
-    if !base.entries.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path)
-            SELECT $1, $2::uuid, $3, '', p
-            FROM unnest($4::text[]) AS p
-            ON CONFLICT (workspace_id, repo, root, path) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(workspace_id)
-        .bind(base.repo)
-        .bind(base.entries)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        r"
+        INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path)
+        SELECT f.tenant_id, f.workspace_id, $3, '', f.path
+        FROM workspace_git_commits c
+        JOIN workspace_revision_files f
+          ON f.tenant_id = c.tenant_id AND f.workspace_id = c.workspace_id
+         AND f.revision = c.revision
+        WHERE c.tenant_id = $1 AND c.workspace_id = $2::uuid AND c.commit_id = $4
+        ON CONFLICT (workspace_id, repo, root, path) DO NOTHING
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(repo)
+    .bind(commit)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// [`advance_base_tx`] for a commit the branch just took in, when it came from upstream.
+async fn adopt_base_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    source: Option<&CommitRow>,
+) -> Result<(), AppError> {
+    if let Some(row) = source
+        && let (Some(repo), Some(git_ref)) = (&row.upstream_repo, &row.upstream_ref)
+    {
+        advance_base_tx(tx, tenant, workspace_id, repo, git_ref, &row.commit_id).await?;
     }
-    tx.commit().await?;
-    Ok(tree_revision)
+    Ok(())
+}
+
+/// The GitHub commit a workspace was created from; its tree is revision 0.
+pub(crate) fn creation_base(meta: &WorkspaceMeta) -> Option<&str> {
+    meta.base_commit
+        .as_deref()
+        .filter(|sha| meta.base_kind == "git" && crate::workspace_git::is_commit_sha(sha))
+}
+
+/// The commit a branch stands on: its head or, before its first commit, the commit the workspace
+/// was created from.
+fn branch_position(meta: &WorkspaceMeta, branch: &BranchRow) -> Option<String> {
+    branch.head_commit.clone().or_else(|| {
+        creation_base(meta)
+            .filter(|base| branch.base_commit.as_deref() == Some(*base))
+            .map(str::to_owned)
+    })
+}
+
+/// The revision that holds the tree of merge base `base`.
+fn merge_base_revision(
+    meta: &WorkspaceMeta,
+    commits: &BTreeMap<String, CommitRow>,
+    base: Option<&str>,
+) -> Result<i64, AppError> {
+    let Some(base) = base else {
+        // No shared history: compare both sides with the tree the workspace started from.
+        return Ok(0);
+    };
+    if let Some(row) = commits.get(base) {
+        return Ok(row.revision);
+    }
+    if creation_base(meta) == Some(base) {
+        return Ok(0);
+    }
+    Err(AppError::coded(
+        StatusCode::CONFLICT,
+        "merge_base_unavailable",
+        format!(
+            "the workspace does not hold the tree of the common ancestor {base}; switch to the \
+             branch, fetch the upstream ref again and retry"
+        ),
+    ))
 }
 
 /// The bounded working-tree delta between two file-meta sets.
@@ -2251,9 +2094,11 @@ pub async fn status(
         .cloned()
         .unwrap_or(Value::Bool(false));
     let operation = operation_status(pool, tenant, &meta.id).await?;
+    let import_check = super::import_check::status(pool, tenant, &meta.id).await?;
     Ok(json!({
         "workspace_id": meta.id,
         "revision": meta.revision,
+        "import_check": import_check,
         "current_branch": current_branch,
         "branch": branch_info,
         "branches": branches,
@@ -2265,6 +2110,62 @@ pub async fn status(
         "operation": operation,
         "commits": commits.iter().map(commit_json).collect::<Vec<_>>(),
     }))
+}
+
+/// Bytes of file content one batch of a diff loads.
+const DIFF_BATCH_BYTES: i64 = 16 * 1024 * 1024;
+
+/// Diff two stored trees. Files are compared by content hash, so only changed files are loaded,
+/// in batches of about [`DIFF_BATCH_BYTES`].
+async fn diff_rows(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    (from, to): (TreeSource, TreeSource),
+    filter: Option<&BTreeSet<String>>,
+) -> Result<DiffSummary, AppError> {
+    let base = tree_rows::load_rows(&mut *conn, tenant, workspace_id, from).await?;
+    let head = tree_rows::load_rows(&mut *conn, tenant, workspace_id, to).await?;
+    let mut summary = diff_trees(&BTreeMap::new(), &BTreeMap::new(), None);
+    let mut batch: BTreeSet<String> = BTreeSet::new();
+    let mut batch_bytes = 0i64;
+    let paths: BTreeSet<&String> = base.keys().chain(head.keys()).collect();
+    for path in paths {
+        let (old, new) = (base.get(path), head.get(path));
+        if filter.is_some_and(|filter| !filter.contains(path))
+            || old.map(|file| &file.sha256) == new.map(|file| &file.sha256)
+        {
+            continue;
+        }
+        batch.insert(path.clone());
+        batch_bytes += old.map_or(0, |file| file.size) + new.map_or(0, |file| file.size);
+        if batch_bytes >= DIFF_BATCH_BYTES {
+            let piece = diff_batch(&mut *conn, tenant, workspace_id, (&base, &head), &batch);
+            merge_diff(&mut summary, piece.await?);
+            batch.clear();
+            batch_bytes = 0;
+        }
+    }
+    let piece = diff_batch(&mut *conn, tenant, workspace_id, (&base, &head), &batch);
+    merge_diff(&mut summary, piece.await?);
+    Ok(summary)
+}
+
+async fn diff_batch(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    (base, head): (&RowTree, &RowTree),
+    paths: &BTreeSet<String>,
+) -> Result<DiffSummary, AppError> {
+    let bytes = |tree: Tree| -> BTreeMap<String, Vec<u8>> {
+        tree.into_iter()
+            .map(|(path, file)| (path, file.data))
+            .collect()
+    };
+    let old = tree_rows::load_files(&mut *conn, tenant, workspace_id, base, paths).await?;
+    let new = tree_rows::load_files(&mut *conn, tenant, workspace_id, head, paths).await?;
+    Ok(diff_trees(&bytes(old), &bytes(new), None))
 }
 
 /// `POST /api/git/diff`: compare branch/revisions/working tree.
@@ -2303,27 +2204,19 @@ pub async fn diff(
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let head = branch_head(pool, tenant, &meta.id, &branch).await?;
     let mode = req.mode.as_deref().unwrap_or("working");
-    let (from_revision, to_revision, base_tree, head_tree) = match mode {
-        "working" => {
-            let from = head.as_ref().map_or(0, |commit| commit.revision);
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(from)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
-            (Some(from), Some(meta.revision), base_tree, head_tree)
-        }
-        "base" => {
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(0)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
-            (Some(0), Some(meta.revision), base_tree, head_tree)
-        }
+    let (from, to) = match mode {
+        "working" => (
+            head.as_ref().map_or(0, |commit| commit.revision),
+            TreeSource::Working,
+        ),
+        "base" => (0, TreeSource::Working),
         "revisions" => {
             let from = req.from_revision.unwrap_or(0);
             let to = req.to_revision.unwrap_or(meta.revision);
             if from < 0 || to < 0 {
                 return Err(git_invalid("revision numbers must be >= 0"));
             }
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(from)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(to)).await?;
-            (Some(from), Some(to), base_tree, head_tree)
+            (from, TreeSource::Revision(to))
         }
         other => {
             return Err(git_invalid(format!(
@@ -2331,22 +2224,27 @@ pub async fn diff(
             )));
         }
     };
-    let base_bytes: BTreeMap<String, Vec<u8>> = base_tree
-        .iter()
-        .map(|(path, file)| (path.clone(), file.data.clone()))
-        .collect();
-    let head_bytes: BTreeMap<String, Vec<u8>> = head_tree
-        .iter()
-        .map(|(path, file)| (path.clone(), file.data.clone()))
-        .collect();
-    let summary: DiffSummary = diff_trees(&base_bytes, &head_bytes, filter.as_ref());
+    let to_revision = match to {
+        TreeSource::Working => meta.revision,
+        TreeSource::Revision(revision) => revision,
+    };
+    let mut conn = pool.acquire().await?;
+    let summary = diff_rows(
+        &mut conn,
+        tenant,
+        &meta.id,
+        (TreeSource::Revision(from), to),
+        filter.as_ref(),
+    )
+    .await?;
+    drop(conn);
     let summary = serde_json::to_value(&summary)
         .map_err(|_| AppError::Unavailable("diff summary could not be serialised".to_owned()))?;
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
         "mode": mode,
-        "from_revision": from_revision,
+        "from_revision": from,
         "to_revision": to_revision,
         "head_commit": head.as_ref().map(commit_json),
         "base_repo": branch.base_repo,
@@ -2407,6 +2305,9 @@ pub async fn commit(
         },
         req.expected_revision,
     )?;
+    if let Some(state) = load_operation(&mut *tx, tenant, &meta.id).await? {
+        return Err(operation_in_progress(&state));
+    }
     let branch: Option<BranchRow> = sqlx::query_as(
         r#"
         SELECT name, head_commit, base_repo, base_ref, base_commit, pushed_commit,
@@ -2439,6 +2340,14 @@ pub async fn commit(
     .await?;
     if exists.is_none() {
         return Err(revision_not_found(&meta.id, revision));
+    }
+    let descent = Descent::load(pool, tenant, &meta.id, revision).await?;
+    descent.ensure_resolved()?;
+    if let Some(head) = branch.head_commit.as_deref() {
+        let undone = descent.missing_upstream(head);
+        if !undone.is_empty() {
+            return Err(commit_undoes_upstream(&branch_name, revision, &undone));
+        }
     }
     let mut parents: Vec<String> = branch.head_commit.clone().into_iter().collect();
     if parents.is_empty()
@@ -2488,15 +2397,14 @@ pub async fn commit(
         },
     )
     .await?;
-    sqlx::query(
-        "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+    set_head_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        &branch_name,
+        branch.head_commit.as_deref(),
+        &commit_id,
     )
-    .bind(tenant)
-    .bind(&meta.id)
-    .bind(&branch_name)
-    .bind(&commit_id)
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
@@ -2519,6 +2427,28 @@ pub async fn commit(
         "revision": revision,
         "status": status_value,
         "pushed": false,
+    }))
+}
+
+/// The files never took these upstream commits in, or a restore removed them again: a commit of
+/// the files on top of the branch would undo them.
+fn commit_undoes_upstream(branch: &str, revision: i64, commits: &[String]) -> AppError {
+    AppError::coded(
+        StatusCode::CONFLICT,
+        "commit_undoes_upstream",
+        format!(
+            "branch {branch:?} contains upstream commit(s) {} that the files of revision \
+             {revision} do not have, so this commit would undo them",
+            commits.join(", ")
+        ),
+    )
+    .with_details(json!({
+        "branch": branch,
+        "revision": revision,
+        "commits": commits,
+        "hint": "Nothing was committed. Switch to the branch (POST /api/git/branch) or restore \
+                 its head revision and make the change there. To undo upstream work on purpose, \
+                 edit the single files.",
     }))
 }
 
@@ -2754,21 +2684,11 @@ pub async fn branch(
                 return Err(git_invalid("branch switch requires name"));
             };
             validate_branch_name(name)?;
-            ensure_no_operation(pool, tenant, &meta.id).await?;
             let branch = get_branch(pool, tenant, &meta.id, name)
                 .await?
                 .ok_or_else(|| branch_not_found(name))?;
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                "UPDATE workspace_git_state SET current_branch = $3, updated_at = now() \
-                 WHERE tenant_id = $1 AND workspace_id = $2::uuid",
-            )
-            .bind(tenant)
-            .bind(&meta.id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            let revision =
+                switch::switch_branch(pool, tenant, &meta, &current_branch, &branch).await?;
             let head = branch_head(pool, tenant, &meta.id, &branch).await?;
             let working = working_meta(pool, tenant, &meta.id).await?;
             let dirty = dirty_for_branch(pool, tenant, &meta.id, &branch, &working).await?;
@@ -2776,6 +2696,8 @@ pub async fn branch(
                 "workspace_id": meta.id,
                 "operation": "switch",
                 "current_branch": name,
+                "revision": revision,
+                "files_changed": revision != meta.revision,
                 "branch": branch_json(&branch, head.as_ref(), dirty),
             }))
         }
@@ -2833,18 +2755,6 @@ pub async fn branch(
     }
 }
 
-async fn load_tree_optional(
-    pool: &sqlx::PgPool,
-    tenant: &str,
-    workspace_id: &str,
-    revision: i64,
-) -> Result<Tree, AppError> {
-    if revision == 0 && !revision_exists(pool, tenant, workspace_id, 0).await? {
-        return Ok(Tree::new());
-    }
-    load_tree(pool, tenant, workspace_id, TreeSource::Revision(revision)).await
-}
-
 async fn resolve_ref(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -2869,88 +2779,6 @@ async fn resolve_ref(
     Err(branch_not_found(spec))
 }
 
-fn commit_ancestors(commits: &BTreeMap<String, CommitRow>, start: &str) -> BTreeSet<String> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut stack: Vec<String> = vec![start.to_owned()];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Some(row) = commits.get(&id) {
-            for parent in commit_parents(row) {
-                stack.push(parent);
-            }
-        }
-    }
-    seen
-}
-
-fn is_ancestor(commits: &BTreeMap<String, CommitRow>, ancestor: &str, descendant: &str) -> bool {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut stack: Vec<String> = vec![descendant.to_owned()];
-    while let Some(id) = stack.pop() {
-        if id == ancestor {
-            return true;
-        }
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Some(row) = commits.get(&id) {
-            for parent in commit_parents(row) {
-                stack.push(parent);
-            }
-        }
-    }
-    false
-}
-
-fn commit_depth(
-    commits: &BTreeMap<String, CommitRow>,
-    id: &str,
-    visiting: &mut BTreeSet<String>,
-    memo: &mut BTreeMap<String, usize>,
-) -> usize {
-    if let Some(&depth) = memo.get(id) {
-        return depth;
-    }
-    if !visiting.insert(id.to_owned()) {
-        return 0;
-    }
-    let depth = match commits.get(id) {
-        Some(row) => commit_parents(row)
-            .into_iter()
-            .map(|parent| commit_depth(commits, &parent, visiting, memo))
-            .max()
-            .map_or(0, |maximum| maximum + 1),
-        None => 0,
-    };
-    visiting.remove(id);
-    memo.insert(id.to_owned(), depth);
-    depth
-}
-
-fn merge_base_commit(commits: &BTreeMap<String, CommitRow>, a: &str, b: &str) -> Option<String> {
-    let left_anc = commit_ancestors(commits, a);
-    let right_anc = commit_ancestors(commits, b);
-    let mut visiting: BTreeSet<String> = BTreeSet::new();
-    let mut memo: BTreeMap<String, usize> = BTreeMap::new();
-    let mut best: Option<(usize, String)> = None;
-    for id in left_anc.intersection(&right_anc) {
-        let id = id.as_str();
-        let depth = commit_depth(commits, id, &mut visiting, &mut memo);
-        let replace = match &best {
-            None => true,
-            Some((best_depth, best_id)) => {
-                depth > *best_depth || (depth == *best_depth && id < best_id.as_str())
-            }
-        };
-        if replace {
-            best = Some((depth, id.to_owned()));
-        }
-    }
-    best.map(|(_, id)| id)
-}
-
 async fn working_tree_clean(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -2967,7 +2795,7 @@ async fn working_tree_clean(
     Ok(meta_delta(&reference, &working).total == 0)
 }
 
-fn workspace_git_dirty(workspace_id: &str, action: &str) -> AppError {
+pub(crate) fn workspace_git_dirty(workspace_id: &str, action: &str) -> AppError {
     AppError::coded(
         StatusCode::CONFLICT,
         "workspace_git_dirty",
@@ -3029,8 +2857,9 @@ pub async fn merge(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     validate_branch_name(&branch_name)?;
+    ensure_checked_out(&branch_name, &current_branch)?;
     ensure_no_operation(pool, tenant, &meta.id).await?;
     let branch = get_branch(pool, tenant, &meta.id, &branch_name)
         .await?
@@ -3041,10 +2870,20 @@ pub async fn merge(
     let source_commit = commits
         .get(&source_commit_id)
         .ok_or_else(|| commit_not_found(&source_commit_id))?;
-    if branch.head_commit.as_deref() == Some(source_commit_id.as_str()) {
-        let head = get_commit(pool, tenant, &meta.id, &source_commit_id)
-            .await?
-            .map(|row| commit_json(&row));
+    let history = History::load(pool, tenant, &meta.id, &commits).await?;
+    let position = branch_position(&meta, &branch);
+    // A branch without a commit of its own still has to take over the commit it stands on.
+    let adopts_position =
+        branch.head_commit.is_none() && position.as_deref() == Some(source_commit_id.as_str());
+    if !adopts_position
+        && position
+            .as_deref()
+            .is_some_and(|head| history.is_ancestor(&source_commit_id, head))
+    {
+        let head = match branch.head_commit.as_deref() {
+            Some(commit_id) => get_commit(pool, tenant, &meta.id, commit_id).await?,
+            None => None,
+        };
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         return Ok(json!({
             "workspace_id": meta.id,
@@ -3052,8 +2891,8 @@ pub async fn merge(
             "operation": "merge",
             "strategy": "up_to_date",
             "source": source_label,
-            "commit": head,
-            "parents": commit_parents(source_commit),
+            "commit": head.as_ref().map(commit_json),
+            "parents": head.as_ref().map_or_default(commit_parents),
             "revision": meta.revision,
             "conflicts": [],
             "status": status_out,
@@ -3070,32 +2909,39 @@ pub async fn merge(
     if !working_tree_clean(pool, tenant, &meta.id, head_commit.as_ref()).await? {
         return Err(workspace_git_dirty(&meta.id, "merging"));
     }
-    let source_tree = load_tree(
-        pool,
+    let ours_revision = head_commit.as_ref().map_or(0, |commit| commit.revision);
+    let mut conn = pool.acquire().await?;
+    let source_tree = tree_rows::load_rows(
+        &mut conn,
         tenant,
         &meta.id,
         TreeSource::Revision(source_commit.revision),
     )
     .await?;
-    let ours_tree = match &head_commit {
-        Some(commit) => {
-            load_tree(
-                pool,
-                tenant,
-                &meta.id,
-                TreeSource::Revision(commit.revision),
-            )
-            .await?
-        }
-        None => load_tree_optional(pool, tenant, &meta.id, 0).await?,
-    };
-    let fast_forward = match branch.head_commit.as_deref() {
-        None => true,
-        Some(head_id) => is_ancestor(&commits, head_id, &source_commit_id),
-    };
+    let fast_forward = position
+        .as_deref()
+        .is_none_or(|head| history.is_ancestor(head, &source_commit_id));
     if fast_forward {
+        drop(conn);
         let mut tx = pool.begin().await?;
-        let (revision, _previous) = materialize_tree_tx(
+        lock_checkout_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            Some(meta.revision),
+            &branch_name,
+            None,
+        )
+        .await?;
+        lock_branch_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            &branch_name,
+            branch.head_commit.as_deref(),
+        )
+        .await?;
+        let (revision, _previous) = tree_rows::materialize_tx(
             &mut tx,
             tenant,
             &meta.id,
@@ -3104,16 +2950,17 @@ pub async fn merge(
             req.expected_revision,
         )
         .await?;
-        sqlx::query(
-            "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+        set_head_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            &branch_name,
+            branch.head_commit.as_deref(),
+            &source_commit_id,
         )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&branch_name)
-        .bind(&source_commit_id)
-        .execute(&mut *tx)
         .await?;
+        lineage::took_in(&mut tx, tenant, &meta.id, revision, &source_commit_id).await?;
+        adopt_base_tx(&mut tx, tenant, &meta.id, Some(source_commit)).await?;
         tx.commit().await?;
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &source_commit_id)
@@ -3132,21 +2979,22 @@ pub async fn merge(
             "status": status_out,
         }));
     }
-    let base_tree = match merge_base_commit(
-        &commits,
-        branch.head_commit.as_deref().unwrap_or_default(),
-        &source_commit_id,
-    ) {
-        Some(base_id) => match commits.get(&base_id) {
-            Some(row) => {
-                load_tree(pool, tenant, &meta.id, TreeSource::Revision(row.revision)).await?
-            }
-            None => load_tree_optional(pool, tenant, &meta.id, 0).await?,
-        },
-        None => load_tree_optional(pool, tenant, &meta.id, 0).await?,
-    };
-    let outcome = merge::merge_trees(&base_tree, &ours_tree, &source_tree, &source_label)
-        .map_err(too_many_conflicts)?;
+    let merge_base = history.merge_base(position.as_deref().unwrap_or_default(), &source_commit_id);
+    let base_revision = merge_base_revision(&meta, &commits, merge_base.as_deref())?;
+    let base_tree = tree_rows::load_revision(&mut conn, tenant, &meta.id, base_revision).await?;
+    let ours_tree = tree_rows::load_revision(&mut conn, tenant, &meta.id, ours_revision).await?;
+    let outcome = tree_rows::merge_rows(
+        &mut conn,
+        tenant,
+        &meta.id,
+        &base_tree,
+        &ours_tree,
+        &source_tree,
+        &source_label,
+    )
+    .await
+    .map_err(merge_failed)?;
+    drop(conn);
     let author = req
         .author
         .clone()
@@ -3164,7 +3012,25 @@ pub async fn merge(
     let committed_message = compose_commit_message(&message, &req.trailers)?;
     if !outcome.conflicts.is_empty() {
         let mut tx = pool.begin().await?;
-        let (conflict_revision, pre_revision) = materialize_tree_tx(
+        lock_checkout_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            Some(meta.revision),
+            &branch_name,
+            None,
+        )
+        .await?;
+        lock_branch_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            &branch_name,
+            branch.head_commit.as_deref(),
+        )
+        .await?;
+        tree_rows::put_blobs_tx(&mut tx, tenant, &outcome.blobs).await?;
+        let (conflict_revision, pre_revision) = tree_rows::materialize_tx(
             &mut tx,
             tenant,
             &meta.id,
@@ -3177,7 +3043,7 @@ pub async fn merge(
             branch: branch_name.clone(),
             source_ref: Some(source_label.clone()),
             source_commit: source_commit_id.clone(),
-            pre_head_commit: branch.head_commit.clone(),
+            pre_head_commit: position.clone(),
             pre_revision,
             message: committed_message,
             author: Some(author),
@@ -3200,7 +3066,25 @@ pub async fn merge(
         return Err(conflict_error("merge_conflict", report));
     }
     let mut tx = pool.begin().await?;
-    let (revision, _previous) = materialize_tree_tx(
+    lock_checkout_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        Some(meta.revision),
+        &branch_name,
+        None,
+    )
+    .await?;
+    lock_branch_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        &branch_name,
+        branch.head_commit.as_deref(),
+    )
+    .await?;
+    tree_rows::put_blobs_tx(&mut tx, tenant, &outcome.blobs).await?;
+    let (revision, _previous) = tree_rows::materialize_tx(
         &mut tx,
         tenant,
         &meta.id,
@@ -3209,11 +3093,11 @@ pub async fn merge(
         req.expected_revision,
     )
     .await?;
-    let parents: Vec<String> = match (&branch.head_commit, source_commit_id.clone()) {
-        (Some(head), source) => vec![head.clone(), source],
-        (None, source) => vec![source],
-    };
-    let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&outcome.tree)?;
+    let parents: Vec<String> = position
+        .into_iter()
+        .chain([source_commit_id.clone()])
+        .collect();
+    let tree_sha = tree_rows::tree_sha(&mut tx, tenant, &meta.id, &outcome.tree).await?;
     let committed_at = now_epoch_tx(&mut tx).await?;
     let commit_id = crate::dev_container::git_checkout::build_commit(
         &tree_sha,
@@ -3252,16 +3136,16 @@ pub async fn merge(
         &commit_id,
     )
     .await?;
-    sqlx::query(
-        "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+    set_head_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        &branch_name,
+        branch.head_commit.as_deref(),
+        &commit_id,
     )
-    .bind(tenant)
-    .bind(&meta.id)
-    .bind(&branch_name)
-    .bind(&commit_id)
-    .execute(&mut *tx)
     .await?;
+    adopt_base_tx(&mut tx, tenant, &meta.id, Some(source_commit)).await?;
     tx.commit().await?;
     let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
@@ -3281,8 +3165,29 @@ pub async fn merge(
     }))
 }
 
+/// A merge or rebase writes its result into the working files, so it can only work on the branch
+/// they belong to.
+fn ensure_checked_out(branch: &str, current: &str) -> Result<(), AppError> {
+    if branch == current {
+        return Ok(());
+    }
+    Err(AppError::coded(
+        StatusCode::CONFLICT,
+        "branch_not_checked_out",
+        format!(
+            "branch {branch:?} is not checked out: the workspace holds the files of {current:?}, \
+             and the result would be written into them. Nothing was changed"
+        ),
+    )
+    .with_details(json!({
+        "branch": branch,
+        "current_branch": current,
+        "hint": "Check the branch out with POST /api/git/branch (operation switch), then repeat \
+                 the request.",
+    })))
+}
+
 struct RebaseContext<'a> {
-    pool: &'a sqlx::PgPool,
     tenant: &'a str,
     workspace_id: &'a str,
     branch: &'a str,
@@ -3290,10 +3195,11 @@ struct RebaseContext<'a> {
     onto_commit: &'a str,
     pre_head_commit: &'a str,
     pre_revision: i64,
-    current_tree: Tree,
+    current_tree: RowTree,
     current_head: String,
     remaining: Vec<ReplayCommitState>,
     commits: BTreeMap<String, CommitRow>,
+    meta: &'a WorkspaceMeta,
     replayed: usize,
     total_commits: usize,
     last_revision: i64,
@@ -3315,35 +3221,30 @@ async fn replay_rebase_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ctx: &mut RebaseContext<'_>,
 ) -> Result<ReplayOutcome, AppError> {
+    tree_rows::lock_blobs_tx(tx).await?;
     let remaining = ctx.remaining.clone();
     for (index, commit) in remaining.iter().enumerate() {
-        let base_tree = match commit.parent_commit.as_deref() {
-            Some(parent) => match ctx.commits.get(parent) {
-                Some(row) => {
-                    load_tree(
-                        ctx.pool,
-                        ctx.tenant,
-                        ctx.workspace_id,
-                        TreeSource::Revision(row.revision),
-                    )
-                    .await?
-                }
-                None => load_tree_optional(ctx.pool, ctx.tenant, ctx.workspace_id, 0).await?,
-            },
-            None => load_tree_optional(ctx.pool, ctx.tenant, ctx.workspace_id, 0).await?,
-        };
-        let theirs_tree = load_tree(
-            ctx.pool,
+        let base_revision =
+            merge_base_revision(ctx.meta, &ctx.commits, commit.parent_commit.as_deref())?;
+        let base_tree =
+            tree_rows::load_revision(tx, ctx.tenant, ctx.workspace_id, base_revision).await?;
+        let theirs_tree =
+            tree_rows::load_revision(tx, ctx.tenant, ctx.workspace_id, commit.revision).await?;
+        let label = short_commit(&commit.commit_id);
+        let outcome = tree_rows::merge_rows(
+            tx,
             ctx.tenant,
             ctx.workspace_id,
-            TreeSource::Revision(commit.revision),
+            &base_tree,
+            &ctx.current_tree,
+            &theirs_tree,
+            &label,
         )
-        .await?;
-        let label = short_commit(&commit.commit_id);
-        let outcome = merge::merge_trees(&base_tree, &ctx.current_tree, &theirs_tree, &label)
-            .map_err(too_many_conflicts)?;
+        .await
+        .map_err(merge_failed)?;
+        tree_rows::put_blobs_tx(tx, ctx.tenant, &outcome.blobs).await?;
         if !outcome.conflicts.is_empty() {
-            let (conflict_revision, _previous) = materialize_tree_tx(
+            let (conflict_revision, _previous) = tree_rows::materialize_tx(
                 tx,
                 ctx.tenant,
                 ctx.workspace_id,
@@ -3379,7 +3280,7 @@ async fn replay_rebase_in_tx(
                 report,
             });
         }
-        let (revision, _previous) = materialize_tree_tx(
+        let (revision, _previous) = tree_rows::materialize_tx(
             tx,
             ctx.tenant,
             ctx.workspace_id,
@@ -3390,7 +3291,7 @@ async fn replay_rebase_in_tx(
         .await?;
         let committer = commit.committer.clone().or_else(|| commit.author.clone());
         let parents = vec![ctx.current_head.clone()];
-        let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&outcome.tree)?;
+        let tree_sha = tree_rows::tree_sha(tx, ctx.tenant, ctx.workspace_id, &outcome.tree).await?;
         let committed_at = now_epoch_tx(tx).await?;
         let commit_id = crate::dev_container::git_checkout::build_commit(
             &tree_sha,
@@ -3469,8 +3370,9 @@ pub async fn rebase(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     validate_branch_name(&branch_name)?;
+    ensure_checked_out(&branch_name, &current_branch)?;
     ensure_no_operation(pool, tenant, &meta.id).await?;
     let branch = get_branch(pool, tenant, &meta.id, &branch_name)
         .await?
@@ -3486,7 +3388,7 @@ pub async fn rebase(
     let head_commit = get_commit(pool, tenant, &meta.id, &head_commit_id)
         .await?
         .ok_or_else(|| commit_not_found(&head_commit_id))?;
-    if branch.head_commit.as_deref() == Some(onto_commit_id.as_str()) {
+    if head_commit_id == onto_commit_id {
         let head = get_commit(pool, tenant, &meta.id, &head_commit_id)
             .await?
             .map(|row| commit_json(&row));
@@ -3515,16 +3417,31 @@ pub async fn rebase(
         .get(&onto_commit_id)
         .ok_or_else(|| commit_not_found(&onto_commit_id))?
         .clone();
-    let onto_tree = load_tree(
-        pool,
-        tenant,
-        &meta.id,
-        TreeSource::Revision(onto_commit.revision),
-    )
-    .await?;
-    if is_ancestor(&commits, &head_commit_id, &onto_commit_id) {
+    let history = History::load(pool, tenant, &meta.id, &commits).await?;
+    let onto_tree = {
+        let mut conn = pool.acquire().await?;
+        tree_rows::load_revision(&mut conn, tenant, &meta.id, onto_commit.revision).await?
+    };
+    if history.is_ancestor(&head_commit_id, &onto_commit_id) {
         let mut tx = pool.begin().await?;
-        let (revision, _previous) = materialize_tree_tx(
+        lock_checkout_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            Some(meta.revision),
+            &branch_name,
+            None,
+        )
+        .await?;
+        lock_branch_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            &branch_name,
+            Some(&head_commit_id),
+        )
+        .await?;
+        let (revision, _previous) = tree_rows::materialize_tx(
             &mut tx,
             tenant,
             &meta.id,
@@ -3533,16 +3450,17 @@ pub async fn rebase(
             req.expected_revision,
         )
         .await?;
-        sqlx::query(
-            "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+        set_head_tx(
+            &mut tx,
+            tenant,
+            &meta.id,
+            &branch_name,
+            Some(&head_commit_id),
+            &onto_commit_id,
         )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&branch_name)
-        .bind(&onto_commit_id)
-        .execute(&mut *tx)
         .await?;
+        lineage::took_in(&mut tx, tenant, &meta.id, revision, &onto_commit_id).await?;
+        adopt_base_tx(&mut tx, tenant, &meta.id, Some(&onto_commit)).await?;
         tx.commit().await?;
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &onto_commit_id)
@@ -3564,14 +3482,24 @@ pub async fn rebase(
             "status": status_out,
         }));
     }
-    let base_id = merge_base_commit(&commits, &head_commit_id, &onto_commit_id);
+    let below_onto = history.ancestors(&onto_commit_id);
     let mut replay: Vec<ReplayCommitState> = Vec::new();
     let mut cursor = Some(head_commit_id.clone());
     while let Some(id) = cursor {
-        if Some(id.as_str()) == base_id.as_deref() {
+        if below_onto.contains(&id) {
             break;
         }
-        let row = commits.get(&id).ok_or_else(|| commit_not_found(&id))?;
+        let Some(row) = commits.get(&id).filter(|row| row.upstream_repo.is_none()) else {
+            // Replaying a commit that belongs to someone else would duplicate it.
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "rebase_upstream_commit",
+                format!(
+                    "branch {branch_name:?} contains upstream commit {id}, which is not part of \
+                     {onto_spec:?}; merge instead of rebasing"
+                ),
+            ));
+        };
         let parents = commit_parents(row);
         let first_parent = parents
             .first()
@@ -3598,7 +3526,6 @@ pub async fn rebase(
     replay.reverse();
     let total_commits = replay.len();
     let mut ctx = RebaseContext {
-        pool,
         tenant,
         workspace_id: &meta.id,
         branch: &branch_name,
@@ -3610,11 +3537,29 @@ pub async fn rebase(
         current_head: onto_commit_id.clone(),
         remaining: replay,
         commits,
+        meta: &meta,
         replayed: 0,
         total_commits,
         last_revision: meta.revision,
     };
     let mut tx = pool.begin().await?;
+    lock_checkout_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        Some(meta.revision),
+        &branch_name,
+        None,
+    )
+    .await?;
+    lock_branch_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        &branch_name,
+        Some(&head_commit_id),
+    )
+    .await?;
     let outcome = replay_rebase_in_tx(&mut tx, &mut ctx).await?;
     match outcome {
         ReplayOutcome::Conflict { state, report } => {
@@ -3627,16 +3572,17 @@ pub async fn rebase(
             head_commit: new_head,
             revision,
         } => {
-            sqlx::query(
-                "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-                 WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+            set_head_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                &branch_name,
+                Some(&head_commit_id),
+                &new_head,
             )
-            .bind(tenant)
-            .bind(&meta.id)
-            .bind(&branch_name)
-            .bind(&new_head)
-            .execute(&mut *tx)
             .await?;
+            lineage::took_in(&mut tx, tenant, &meta.id, revision, &onto_commit_id).await?;
+            adopt_base_tx(&mut tx, tenant, &meta.id, Some(&onto_commit)).await?;
             tx.commit().await?;
             let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
@@ -3701,6 +3647,21 @@ fn check_resolved_conflicts(
     ))
 }
 
+/// The working tree, and the content of the files that were in conflict.
+async fn load_resolution(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    conflicts: &[ConflictEntry],
+) -> Result<(RowTree, Tree), AppError> {
+    let mut conn = pool.acquire().await?;
+    let working =
+        tree_rows::load_rows(&mut conn, tenant, workspace_id, TreeSource::Working).await?;
+    let paths: BTreeSet<String> = conflicts.iter().map(|entry| entry.path.clone()).collect();
+    let files = tree_rows::load_files(&mut conn, tenant, workspace_id, &working, &paths).await?;
+    Ok((working, files))
+}
+
 /// `POST /api/git/continue`: finish an in-progress merge or rebase with the resolved tree.
 ///
 /// # Errors
@@ -3725,6 +3686,24 @@ pub async fn continue_operation(
             "no merge or rebase is in progress in this workspace",
         ));
     };
+    // Files that do not continue the conflicted ones never had the other side in them.
+    let conflict_revision = state.conflict_revision();
+    let descent = Descent::load(pool, tenant, &meta.id, meta.revision).await?;
+    if !descent.holds_revision(conflict_revision) {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "conflict_files_replaced",
+            format!(
+                "the files no longer continue revision {conflict_revision}, where the {} on \
+                 branch {:?} stopped, so finishing it would undo the other side's changes; call \
+                 /api/git/abort and start it again",
+                state.kind(),
+                state.branch()
+            ),
+        )
+        .with_details(json!({"conflict_revision": conflict_revision})));
+    }
+    let stored = state.clone();
     match state {
         OperationState::Merge(merge_state) => {
             if let Some(requested) = req.branch.as_deref()
@@ -3735,7 +3714,8 @@ pub async fn continue_operation(
                     merge_state.branch
                 )));
             }
-            let working = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
+            let (working, resolved) =
+                load_resolution(pool, tenant, &meta.id, &merge_state.conflicts).await?;
             check_resolved_conflicts(
                 "merge",
                 &merge_state.branch,
@@ -3743,18 +3723,39 @@ pub async fn continue_operation(
                 merge_state.conflict_revision,
                 &merge_state.conflicts,
                 merge_state.truncated,
-                &working,
+                &resolved,
             )?;
             let branch = get_branch(pool, tenant, &meta.id, &merge_state.branch)
                 .await?
                 .ok_or_else(|| branch_not_found(&merge_state.branch))?;
+            if branch_position(&meta, &branch) != merge_state.pre_head_commit {
+                return Err(branch_moved(&merge_state.branch));
+            }
             let parents: Vec<String> = match &merge_state.pre_head_commit {
                 Some(head) => vec![head.clone(), merge_state.source_commit.clone()],
                 None => vec![merge_state.source_commit.clone()],
             };
             let revision = meta.revision;
-            let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&working)?;
+            let source = get_commit(pool, tenant, &meta.id, &merge_state.source_commit).await?;
             let mut tx = pool.begin().await?;
+            lock_checkout_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                Some(meta.revision),
+                &merge_state.branch,
+                Some(&stored),
+            )
+            .await?;
+            lock_branch_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                &merge_state.branch,
+                branch.head_commit.as_deref(),
+            )
+            .await?;
+            let tree_sha = tree_rows::tree_sha(&mut tx, tenant, &meta.id, &working).await?;
             let committed_at = now_epoch_tx(&mut tx).await?;
             let commit_id = crate::dev_container::git_checkout::build_commit(
                 &tree_sha,
@@ -3793,17 +3794,17 @@ pub async fn continue_operation(
                 &commit_id,
             )
             .await?;
-            sqlx::query(
-                "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-                 WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+            set_head_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                &merge_state.branch,
+                branch.head_commit.as_deref(),
+                &commit_id,
             )
-            .bind(tenant)
-            .bind(&meta.id)
-            .bind(&merge_state.branch)
-            .bind(&commit_id)
-            .execute(&mut *tx)
             .await?;
-            clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+            finish_operation_tx(&mut tx, tenant, &meta.id, revision).await?;
+            adopt_base_tx(&mut tx, tenant, &meta.id, source.as_ref()).await?;
             tx.commit().await?;
             let status_out = status_value(pool, tenant, &meta.id, &merge_state.branch).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
@@ -3832,7 +3833,8 @@ pub async fn continue_operation(
                     rebase_state.branch
                 )));
             }
-            let working = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
+            let (working, resolved) =
+                load_resolution(pool, tenant, &meta.id, &rebase_state.conflicts).await?;
             let source_label = rebase_state
                 .onto_ref
                 .clone()
@@ -3844,21 +3846,39 @@ pub async fn continue_operation(
                 rebase_state.conflict_revision,
                 &rebase_state.conflicts,
                 rebase_state.truncated,
-                &working,
+                &resolved,
             )?;
             if rebase_state.remaining.is_empty() {
                 let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-                     WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+                lock_checkout_tx(
+                    &mut tx,
+                    tenant,
+                    &meta.id,
+                    Some(meta.revision),
+                    &rebase_state.branch,
+                    Some(&stored),
                 )
-                .bind(tenant)
-                .bind(&meta.id)
-                .bind(&rebase_state.branch)
-                .bind(&rebase_state.current_head)
-                .execute(&mut *tx)
                 .await?;
-                clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                lock_branch_tx(
+                    &mut tx,
+                    tenant,
+                    &meta.id,
+                    &rebase_state.branch,
+                    Some(&rebase_state.pre_head_commit),
+                )
+                .await?;
+                set_head_tx(
+                    &mut tx,
+                    tenant,
+                    &meta.id,
+                    &rebase_state.branch,
+                    Some(&rebase_state.pre_head_commit),
+                    &rebase_state.current_head,
+                )
+                .await?;
+                finish_operation_tx(&mut tx, tenant, &meta.id, meta.revision).await?;
+                let onto = &rebase_state.onto_commit;
+                lineage::took_in(&mut tx, tenant, &meta.id, meta.revision, onto).await?;
                 tx.commit().await?;
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &rebase_state.current_head)
@@ -3885,14 +3905,32 @@ pub async fn continue_operation(
                 ));
             };
             let commits = load_commits(pool, tenant, &meta.id).await?;
+            let onto = commits.get(&rebase_state.onto_commit).cloned();
             let revision = meta.revision;
             let committer = current_commit
                 .committer
                 .clone()
                 .or_else(|| current_commit.author.clone());
             let parents = vec![rebase_state.current_head.clone()];
-            let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&working)?;
             let mut tx = pool.begin().await?;
+            lock_checkout_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                Some(meta.revision),
+                &rebase_state.branch,
+                Some(&stored),
+            )
+            .await?;
+            lock_branch_tx(
+                &mut tx,
+                tenant,
+                &meta.id,
+                &rebase_state.branch,
+                Some(&rebase_state.pre_head_commit),
+            )
+            .await?;
+            let tree_sha = tree_rows::tree_sha(&mut tx, tenant, &meta.id, &working).await?;
             let committed_at = now_epoch_tx(&mut tx).await?;
             let commit_id = crate::dev_container::git_checkout::build_commit(
                 &tree_sha,
@@ -3933,17 +3971,19 @@ pub async fn continue_operation(
             .await?;
             let replayed = rebase_state.replayed + 1;
             if rest.is_empty() {
-                sqlx::query(
-                    "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-                     WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+                set_head_tx(
+                    &mut tx,
+                    tenant,
+                    &meta.id,
+                    &rebase_state.branch,
+                    Some(&rebase_state.pre_head_commit),
+                    &commit_id,
                 )
-                .bind(tenant)
-                .bind(&meta.id)
-                .bind(&rebase_state.branch)
-                .bind(&commit_id)
-                .execute(&mut *tx)
                 .await?;
-                clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                finish_operation_tx(&mut tx, tenant, &meta.id, revision).await?;
+                let onto_id = &rebase_state.onto_commit;
+                lineage::took_in(&mut tx, tenant, &meta.id, revision, onto_id).await?;
+                adopt_base_tx(&mut tx, tenant, &meta.id, onto.as_ref()).await?;
                 tx.commit().await?;
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
@@ -3965,7 +4005,6 @@ pub async fn continue_operation(
                 }));
             }
             let mut ctx = RebaseContext {
-                pool,
                 tenant,
                 workspace_id: &meta.id,
                 branch: &rebase_state.branch,
@@ -3977,6 +4016,7 @@ pub async fn continue_operation(
                 current_head: commit_id.clone(),
                 remaining: rest.to_vec(),
                 commits,
+                meta: &meta,
                 replayed,
                 total_commits: rebase_state.total_commits,
                 last_revision: revision,
@@ -3993,17 +4033,19 @@ pub async fn continue_operation(
                     head_commit: new_head,
                     revision: final_revision,
                 } => {
-                    sqlx::query(
-                        "UPDATE workspace_git_branches SET head_commit = $4, updated_at = now() \
-                         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3",
+                    set_head_tx(
+                        &mut tx,
+                        tenant,
+                        &meta.id,
+                        &rebase_state.branch,
+                        Some(&rebase_state.pre_head_commit),
+                        &new_head,
                     )
-                    .bind(tenant)
-                    .bind(&meta.id)
-                    .bind(&rebase_state.branch)
-                    .bind(&new_head)
-                    .execute(&mut *tx)
                     .await?;
-                    clear_operation_tx(&mut tx, tenant, &meta.id).await?;
+                    finish_operation_tx(&mut tx, tenant, &meta.id, final_revision).await?;
+                    let onto_id = &rebase_state.onto_commit;
+                    lineage::took_in(&mut tx, tenant, &meta.id, final_revision, onto_id).await?;
+                    adopt_base_tx(&mut tx, tenant, &meta.id, onto.as_ref()).await?;
                     tx.commit().await?;
                     let status_out =
                         status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
@@ -4073,15 +4115,34 @@ pub async fn abort_operation(
             "branch {requested:?} does not match the in-progress {kind} on {branch:?}"
         )));
     }
-    let tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(pre_revision)).await?;
     let mut tx = pool.begin().await?;
-    let (revision, _previous) = materialize_tree_tx(
+    lock_checkout_tx(
+        &mut tx,
+        tenant,
+        &meta.id,
+        Some(meta.revision),
+        &branch,
+        Some(&state),
+    )
+    .await?;
+    let tree = tree_rows::load_revision(&mut tx, tenant, &meta.id, pre_revision).await?;
+    let (revision, _previous) = tree_rows::materialize_tx(
         &mut tx,
         tenant,
         &meta.id,
         &tree,
         "restore",
         req.expected_revision,
+    )
+    .await?;
+    // What the aborted operation brought into the files is gone again.
+    lineage::jump(
+        &mut tx,
+        tenant,
+        &meta.id,
+        revision,
+        Some(pre_revision),
+        None,
     )
     .await?;
     clear_operation_tx(&mut tx, tenant, &meta.id).await?;
@@ -4127,6 +4188,9 @@ mod tests {
             "a?b",
             "a*b",
             "a\\b",
+            "./main",
+            "a/.b",
+            "a.lock/b",
         ] {
             assert!(
                 validate_branch_name(bad).is_err(),
@@ -4213,6 +4277,7 @@ mod tests {
         assert!(validate_ref_name("refs/heads/main").is_ok());
         assert!(validate_ref_name("").is_err());
         assert!(validate_ref_name("a b").is_err());
+        assert!(validate_ref_name("./main").is_err());
     }
 
     #[test]

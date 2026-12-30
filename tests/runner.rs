@@ -1407,6 +1407,7 @@ fn tools_with(
         gradle: "gradle",
         google_java_format: "google-java-format",
         dotnet: "dotnet",
+        crates_index: coding::runner::security::IMAGE_CRATES_INDEX,
     }
 }
 
@@ -2383,6 +2384,7 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         gradle: "gradle",
         google_java_format: "google-java-format",
         dotnet: "dotnet",
+        crates_index: coding::runner::security::IMAGE_CRATES_INDEX,
     }
 }
 
@@ -3197,6 +3199,7 @@ async fn dependency_upgrade_apply_rewrites_the_lockfile_and_returns_it() {
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3231,28 +3234,155 @@ async fn dependency_upgrade_apply_rewrites_the_lockfile_and_returns_it() {
     assert_eq!(result.checks[0].name, "outdated", "{result:?}");
 }
 
-#[tokio::test]
-async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
-    let work = WorkDir::new("upgrade-apply-python");
-    let body = "if [ \"$1\" = \"lock\" ] && [ \"$2\" = \"--upgrade-package\" ] && [ \"$3\" = \"fastapi\" ]; then printf 'version = 1\\n' > uv.lock; exit 0; fi; echo bad-args >&2; exit 9";
-    let tools = report_tools(work.source(), body, "exit 1");
-    let source = inline_source(&[
-        (
-            "pyproject.toml",
-            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
-        ),
-        ("uv.lock", "version = 0\n"),
-    ]);
+/// The absolute path of a captured fixture, for a fake tool to copy or print.
+fn upgrade_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/upgrade")
+        .join(name)
+}
+
+/// Run an apply for the named packages.
+async fn run_named_upgrade(
+    tools: &coding::runner::security::Tools,
+    source: Source,
+    work: &WorkDir,
+    mode: coding::domain::UpgradeMode,
+    packages: &[&str],
+) -> coding::runner::result::RunnerResult {
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
-        packages: vec!["fastapi".to_owned()],
+        packages: packages.iter().map(|name| (*name).to_owned()).collect(),
+        mode,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
-    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
-    assert_eq!(result.status, Status::Succeeded, "{result:?}");
-    assert_eq!(result.files.len(), 1, "{result:?}");
-    assert_eq!(result.files[0].path, "uv.lock");
+    // Boxed: the future is over clippy's size limit once a caller holds it.
+    Box::pin(exec::run_in_with(
+        tools,
+        &request,
+        &mut cancel,
+        work.source(),
+    ))
+    .await
+}
+
+/// A named request either returns exactly `files` and says for each package what became of it, or
+/// fails with the expected reason and returns nothing.
+fn assert_named_upgrade(
+    result: &coding::runner::result::RunnerResult,
+    expected: Result<&[(&str, &str)], &str>,
+    files: &[&str],
+) {
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    match expected {
+        Err(refusal) => {
+            assert_eq!(result.status, Status::Failed, "{refusal}: {result:?}");
+            let reason = result.checks[0].reason.as_deref().unwrap_or("");
+            assert!(reason.contains(refusal), "{refusal}: {reason}");
+            assert!(paths.is_empty(), "{refusal}: {paths:?}");
+        }
+        Ok(packages) => {
+            assert_eq!(result.status, Status::Succeeded, "{packages:?}: {result:?}");
+            assert_eq!(paths, files, "{packages:?}");
+            assert_eq!(result.checks.len(), packages.len() + 1, "{result:?}");
+            for (package, outcome) in packages {
+                let reason =
+                    package_reason(result, package, coding::runner::result::CheckStatus::Passed);
+                assert!(reason.starts_with(outcome), "{package}: {reason}");
+            }
+        }
+    }
+}
+
+/// The reason of the check for one named package, which must have `status`.
+fn package_reason<'a>(
+    result: &'a coding::runner::result::RunnerResult,
+    package: &str,
+    status: coding::runner::result::CheckStatus,
+) -> &'a str {
+    let name = format!("upgrade {package}");
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .unwrap_or_else(|| panic!("no check for {package}: {result:?}"));
+    assert_eq!(check.status, status, "{package}: {result:?}");
+    check.reason.as_deref().unwrap_or("")
+}
+
+#[tokio::test]
+async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
+    // The manifest, both lockfiles, the tree and the exit codes are uv 0.13.7's: `idna` is pinned,
+    // so uv exits 0 and leaves the lockfile alone, as it does for a package nothing declares.
+    let updated = upgrade_fixture("python/lock-updated.toml");
+    let tree = upgrade_fixture("python/tree.txt");
+    let bumped = ("requests", "bumped: 2.31.0 -> 2.34.2");
+    let pinned = (
+        "idna",
+        "no_change: `idna` stays at 3.4: the project's constraints and resolver settings keep it \
+         there; the newest release is 3.22",
+    );
+    for (packages, calls, expected, files) in [
+        (vec!["requests"], 1, Ok(vec![bumped]), vec!["uv.lock"]),
+        (vec!["idna"], 2, Ok(vec![pinned]), vec![]),
+        (
+            vec!["requests", "idna"],
+            3,
+            Ok(vec![bumped, pinned]),
+            vec!["uv.lock"],
+        ),
+        (
+            vec!["left-pad"],
+            0,
+            Err("`left-pad` is not a direct"),
+            vec![],
+        ),
+        // Locked, but only because `requests` needs it.
+        (vec!["urllib3"], 0, Err("`urllib3` is not a direct"), vec![]),
+    ] {
+        let work = WorkDir::new(&format!("upgrade-apply-python-{}", packages.join("-")));
+        let log = work.source().join("uv-lines");
+        let body = format!(
+            r#"printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "lock --upgrade-package requests") cp '{updated}' uv.lock ;;
+  "lock --upgrade-package "*) ;;
+  "tree "*) cat '{tree}' ;;
+  *) exit 9 ;;
+esac"#,
+            log = log.display(),
+            updated = updated.display(),
+            tree = tree.display(),
+        );
+        let tools = report_tools(work.source(), &body, "exit 1");
+        let source = inline_source(&[
+            (
+                "pyproject.toml",
+                include_str!("fixtures/upgrade/python/manifest.toml"),
+            ),
+            ("uv.lock", include_str!("fixtures/upgrade/python/lock.toml")),
+        ]);
+        let result = run_named_upgrade(
+            &tools,
+            source,
+            &work,
+            coding::domain::UpgradeMode::InRange,
+            &packages,
+        )
+        .await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            invocations.lines().count(),
+            calls,
+            "{packages:?}: {result:?}"
+        );
+        assert_named_upgrade(
+            &result,
+            expected.as_deref().map_err(|reason| *reason),
+            &files,
+        );
+    }
 
     // A failing update is a failed check with no files.
     let work = WorkDir::new("upgrade-apply-fail");
@@ -3268,11 +3398,1485 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
     assert_eq!(result.files.len(), 0, "{result:?}");
+}
+
+/// A local crates.io sparse-index fixture: one route per `(path, body)` pair, `404` otherwise.
+async fn serve_crates_index(entries: &[(&str, &str)]) -> &'static str {
+    let routes: Vec<(String, String)> = entries
+        .iter()
+        .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind index fixture");
+    let address = listener.local_addr().expect("index fixture address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => {
+                            buffer.extend_from_slice(&chunk[..count]);
+                            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                            if buffer.len() > 16 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .trim_start_matches('/');
+                let (status, body) = match routes.iter().find(|(candidate, _)| candidate == path) {
+                    Some((_, body)) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", String::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Box::leak(format!("http://{address}").into_boxed_str())
+}
+
+const LATEST_CARGO_TOML: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\ntokio = { version = \"1.2\", features = [\"full\"] }\n";
+const LATEST_CARGO_LOCK: &str = "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+const SERDE_INDEX: &str = r#"{"name":"serde","vers":"1.0.200","yanked":false}
+{"name":"serde","vers":"2.0.1","yanked":false}
+{"name":"serde","vers":"3.0.0-rc.1","yanked":false}
+"#;
+const TOKIO_INDEX: &str = r#"{"name":"tokio","vers":"1.2.0","yanked":false}
+{"name":"tokio","vers":"1.38.0","yanked":false}
+{"name":"tokio","vers":"1.40.0","yanked":false}
+"#;
+
+/// A fake `cargo` for the `latest` upgrade: answers `metadata` with two direct crates.io
+/// dependencies and rewrites `Cargo.lock` on `update`, logging every invocation.
+fn latest_cargo_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
+    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.0","kind":null,"rename":null},{"name":"tokio","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.2","kind":null,"rename":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    cargo_tool_with_metadata(work, log, metadata)
+}
+
+/// [`latest_cargo_tool`] for the workspace `cargo metadata` describes as `metadata`.
+fn cargo_tool_with_metadata(
+    work: &Path,
+    log: &Path,
+    metadata: &str,
+) -> coding::runner::security::Tools {
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "metadata" ]; then
+  cat <<'EOF'
+{metadata}
+EOF
+  exit 0
+fi
+if [ "$1" = "update" ]; then
+  printf 'version = 4\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "2.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n[[package]]\nname = "tokio"\nversion = "1.40.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' > Cargo.lock
+  exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 9"#,
+        log = log.display(),
+        metadata = metadata,
+    );
+    report_tools(work, "exit 1", &body)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end latest-upgrade journey over lookup/rewrite/lock.
+async fn dependency_upgrade_latest_bumps_all_direct_dependencies_and_reports_outdated() {
+    let work = WorkDir::new("upgrade-latest-rust");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index =
+        serve_crates_index(&[("se/rd/serde", SERDE_INDEX), ("to/ki/tokio", TOKIO_INDEX)]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "upgrade");
+    let findings = check.findings.as_ref().expect("outdated findings");
+    assert_eq!(findings.count, 2, "{findings:?}");
+    let serde = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "serde")
+        .expect("serde is outdated");
+    assert_eq!(serde.title, "1.0.200 -> 2.0.1");
+    assert_eq!(serde.version.as_deref(), Some("1.0.200"));
+    assert_eq!(serde.latest_version.as_deref(), Some("2.0.1"));
+    let tokio = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "tokio")
+        .expect("tokio is outdated");
+    assert_eq!(tokio.title, "1.2.0 -> 1.40.0");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"Cargo.toml"), "{paths:?}");
+    assert!(paths.contains(&"Cargo.lock"), "{paths:?}");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("rewritten Cargo.toml");
+    assert!(cargo_toml.contains("serde = \"2.0.1\""), "{cargo_toml}");
+    assert!(
+        cargo_toml.contains("tokio = { version = \"1.40.0\", features = [\"full\"] }"),
+        "{cargo_toml}"
+    );
+    let lock = std::fs::read_to_string(work.source().join("src/Cargo.lock"))
+        .expect("rewritten Cargo.lock");
+    assert!(lock.contains("version = \"2.0.1\""), "{lock}");
+    assert!(lock.contains("version = \"1.40.0\""), "{lock}");
+    let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec!["metadata --locked --no-deps --format-version 1", "update"]
+    );
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown() {
+    let work = WorkDir::new("upgrade-latest-selected");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[("se/rd/serde", SERDE_INDEX)]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["serde".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1, "{findings:?}");
+    assert_eq!(findings.items[0].id, "serde");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("rewritten Cargo.toml");
+    assert!(cargo_toml.contains("serde = \"2.0.1\""), "{cargo_toml}");
+    assert!(
+        cargo_toml.contains("tokio = { version = \"1.2\", features = [\"full\"] }"),
+        "an unselected dependency keeps its constraint: {cargo_toml}"
+    );
+    let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "metadata --locked --no-deps --format-version 1",
+            "metadata --locked --no-deps --format-version 1",
+            "update -p serde@1.0.200"
+        ]
+    );
+
+    // A requested name that is not a direct crates.io dependency fails before any index request.
+    let work = WorkDir::new("upgrade-latest-unknown");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["nope".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert_eq!(result.checks[0].name, "upgrade");
+    assert!(
+        result.checks[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("nope")),
+        "{result:?}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+}
+
+/// A crate locked at several versions is named with the version the direct dependency uses, in one
+/// `cargo update`: by bare name real cargo refuses it as ambiguous.
+#[tokio::test]
+async fn dependency_upgrade_names_the_direct_version_of_a_crate_locked_twice() {
+    const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    let lock = ["1.0.200", "2.0.0"].iter().fold(
+        LATEST_CARGO_LOCK.replace("name = \"serde\"", "name = \"other\""),
+        |lock, version| {
+            format!(
+                "{lock}\n[[package]]\nname = \"serde\"\nversion = \"{version}\"\nsource = \"{REGISTRY}\"\n\n[[package]]\nname = \"syn\"\nversion = \"{version}\"\nsource = \"{REGISTRY}\"\n"
+            )
+        },
+    );
+    let latest = coding::domain::UpgradeMode::Latest;
+    let in_range = coding::domain::UpgradeMode::InRange;
+    for (name, mode, packages, update) in [
+        (
+            "twice-latest",
+            latest,
+            vec!["serde"],
+            Some("update -p serde@1.0.200"),
+        ),
+        (
+            "twice-range",
+            in_range,
+            vec!["serde"],
+            Some("update -p serde@1.0.200"),
+        ),
+        (
+            "twice-both",
+            in_range,
+            vec!["serde", "tokio"],
+            Some("update -p serde@1.0.200 -p tokio"),
+        ),
+        (
+            "once-range",
+            in_range,
+            vec!["tokio"],
+            Some("update -p tokio"),
+        ),
+        // Locked twice but not a direct dependency: nothing says which one is meant.
+        ("twice-indirect", in_range, vec!["syn"], None),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("cargo-lines");
+        let mut tools = latest_cargo_tool(work.source(), &log);
+        tools.crates_index = serve_crates_index(&[("se/rd/serde", SERDE_INDEX)]).await;
+        let source = inline_source(&[("Cargo.toml", LATEST_CARGO_TOML), ("Cargo.lock", &lock)]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages: packages.into_iter().map(str::to_owned).collect(),
+            mode,
+            ecosystem: None,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+        let updates: Vec<&str> = invocations
+            .lines()
+            .filter(|line| line.starts_with("update"))
+            .collect();
+        assert_eq!(
+            updates,
+            update.into_iter().collect::<Vec<_>>(),
+            "{name}: {result:?}"
+        );
+        if update.is_some() {
+            assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        } else {
+            assert_eq!(result.status, Status::Failed, "{name}: {result:?}");
+            let reason = result.checks[0].reason.as_deref().unwrap_or("");
+            assert!(reason.contains("`syn` is not a direct"), "{reason}");
+        }
+    }
+}
+
+/// A crate that cannot move is `no_change` with the reason: `latest` finds nothing newer in the
+/// index, and in range cargo resolves the crate again and keeps it.
+#[tokio::test]
+async fn dependency_upgrade_reports_an_unmoved_crate_as_no_change() {
+    use coding::domain::UpgradeMode::{InRange, Latest};
+    const CURRENT: &str = "{\"name\":\"serde\",\"vers\":\"1.0.200\",\"yanked\":false}\n";
+    let newest = "no_change: `serde` stays at 1.0.200: it is already the newest release";
+    let kept = "no_change: `serde` stays at 1.0.200: the project's constraints and resolver \
+                settings keep it there; the newest release is 2.0.1";
+    for (mode, index, reason) in [
+        (Latest, CURRENT, newest),
+        (InRange, CURRENT, newest),
+        (InRange, SERDE_INDEX, kept),
+    ] {
+        let work = WorkDir::new("upgrade-rust-no-change");
+        let log = work.source().join("cargo-lines");
+        let mut tools = latest_cargo_tool(work.source(), &log);
+        let metadata = tools.cargo;
+        tools.cargo = fake_tool(
+            &work.source().join(".tools"),
+            "cargo-unmoved",
+            &format!("if [ \"$1\" = update ]; then exit 0; fi\nexec '{metadata}' \"$@\""),
+        );
+        tools.crates_index = serve_crates_index(&[("se/rd/serde", index)]).await;
+        let source = inline_source(&[
+            ("Cargo.toml", LATEST_CARGO_TOML),
+            ("Cargo.lock", LATEST_CARGO_LOCK),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &["serde"]).await;
+        assert_named_upgrade(&result, Ok(&[("serde", reason)]), &[]);
+        assert!(
+            result.summary.contains("no_change: serde 1.0.200"),
+            "{}",
+            result.summary
+        );
+    }
+}
+
+/// A virtual workspace whose member inherits a renamed dependency and declares a target-specific
+/// one, with metadata in the shape real cargo emits (`name` published, `rename` the manifest key).
+#[tokio::test]
+async fn dependency_upgrade_latest_covers_workspace_renamed_and_target_dependencies() {
+    const ROOT: &str = "[workspace]\nmembers = [\"crates/a\"]\n\n[workspace.dependencies]\nwire = { package = \"serde\", version = \"1.0\" }\n";
+    const MEMBER: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n\n[dependencies]\nwire = { workspace = true }\n\n[target.'cfg(unix)'.dependencies]\ntokio = \"1.2\"\n";
+    const METADATA: &str = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.0","kind":null,"rename":"wire","target":null},{"name":"tokio","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.2","kind":null,"rename":null,"target":"cfg(unix)"}]}],"workspace_members":["path+file:///tmp/src/crates/a#sample@0.1.0"]}"#;
+    for (name, packages, update, tokio) in [
+        ("upgrade-latest-ws-all", vec![], "update", "1.40.0"),
+        (
+            "upgrade-latest-ws-alias",
+            vec!["wire".to_owned()],
+            "update -p serde@1.0.200",
+            "1.2",
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("cargo-lines");
+        let mut tools = cargo_tool_with_metadata(work.source(), &log, METADATA);
+        tools.crates_index =
+            serve_crates_index(&[("se/rd/serde", SERDE_INDEX), ("to/ki/tokio", TOKIO_INDEX)]).await;
+        let source = inline_source(&[
+            ("Cargo.toml", ROOT),
+            ("crates/a/Cargo.toml", MEMBER),
+            ("Cargo.lock", LATEST_CARGO_LOCK),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages,
+            mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: Some(coding::domain::UpgradeEcosystem::Rust),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        let root = std::fs::read_to_string(work.source().join("src/Cargo.toml")).expect("root");
+        assert_eq!(root, ROOT.replace("\"1.0\"", "\"2.0.1\""), "{name}");
+        let member =
+            std::fs::read_to_string(work.source().join("src/crates/a/Cargo.toml")).expect("member");
+        assert_eq!(
+            member,
+            MEMBER.replace("\"1.2\"", &format!("\"{tokio}\"")),
+            "{name}"
+        );
+        let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+        assert_eq!(invocations.lines().last(), Some(update), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_fails_when_index_is_unreachable_and_marks_java_unsupported() {
+    let work = WorkDir::new("upgrade-latest-404");
+    let log = work.source().join("cargo-lines");
+    let mut tools = latest_cargo_tool(work.source(), &log);
+    tools.crates_index = serve_crates_index(&[]).await;
+    let source = inline_source(&[
+        ("Cargo.toml", LATEST_CARGO_TOML),
+        ("Cargo.lock", LATEST_CARGO_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let reason = result.checks[0].reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("404") && reason.contains("serde"),
+        "{reason}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+    let cargo_toml = std::fs::read_to_string(work.source().join("src/Cargo.toml"))
+        .expect("Cargo.toml untouched");
+    assert!(cargo_toml.contains("serde = \"1.0\""), "{cargo_toml}");
+
+    // Java/C#/C trees answer an explicit unsupported verdict, never a partial bump.
+    for (name, file) in [
+        ("upgrade-latest-java", ("pom.xml", "<project/>")),
+        ("upgrade-latest-csharp", ("App.csproj", "<Project/>")),
+        (
+            "upgrade-latest-c",
+            ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"),
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let tools = report_tools(work.source(), "exit 1", "exit 1");
+        let source = inline_source(&[file]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages: Vec::new(),
+            mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: None,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Unsupported, "{name}: {result:?}");
+        assert!(
+            result.summary.contains("dependency_upgrade"),
+            "{name}: {}",
+            result.summary
+        );
+        assert!(result.files.is_empty(), "{name}: {result:?}");
+    }
+}
+
+// ── multi-language dependency_upgrade (Python/JS/Go) ──────────────────────────────────────
+
+const PYTHON_LATEST_PYPROJECT: &str = "[project]\nname = \"sample\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12,<3.13\"\ndependencies = [\"fastapi>=0.110.0\", \"httpx>=0.27.0\"]\n\n[dependency-groups]\ndev = [\"pytest>=8.0.0\"]\n";
+const PYTHON_LATEST_TREE: &str = "sample v0.1.0\n\
+    ├── fastapi v0.110.0 (latest: v0.115.0)\n\
+    ├── httpx v0.27.0 (latest: v0.28.1)\n\
+    └── pytest v8.0.0 (group: dev) (latest: v8.3.0)";
+
+const PYTHON_LATEST_LOCK: &str = "version = 1\n\n[[package]]\nname = \"fastapi\"\nversion = \"0.110.0\"\n\n[[package]]\nname = \"httpx\"\nversion = \"0.27.0\"\n\n[[package]]\nname = \"pytest\"\nversion = \"8.0.0\"\n";
+
+fn python_latest_uv_tool(work: &Path, log: &Path, tree: &str) -> coding::runner::security::Tools {
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "tree" ]; then
+  cat <<'EOF'
+{tree}
+EOF
+  exit 0
+fi
+if [ "$1" = "lock" ]; then
+  sed -e 's/0\.110\.0/0.115.0/' -e 's/0\.27\.0/0.28.1/' -e 's/8\.0\.0/8.3.0/' uv.lock > uv.lock.new
+  mv uv.lock.new uv.lock
+  exit 0
+fi
+echo "unexpected uv args: $*" >&2
+exit 9"#,
+        log = log.display(),
+        tree = tree,
+    );
+    report_tools(work, &body, "exit 1")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end Python latest-upgrade journey.
+async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_respecting_pins() {
+    let work = WorkDir::new("upgrade-latest-python");
+    let log = work.source().join("uv-lines");
+    let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+    let source = inline_source(&[
+        ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+        ("requirements.txt", "httpx==0.27.0  # http client\n"),
+        ("uv.lock", PYTHON_LATEST_LOCK),
+        (".python-version", "3.12\n"),
+        ("Dockerfile", "FROM python:3.12-slim\n"),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "upgrade");
+    let findings = check.findings.as_ref().expect("outdated findings");
+    assert_eq!(findings.count, 3, "{findings:?}");
+    let fastapi = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "fastapi")
+        .expect("fastapi is outdated");
+    assert_eq!(fastapi.title, "0.110.0 -> 0.115.0");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    for expected in ["pyproject.toml", "requirements.txt", "uv.lock"] {
+        assert!(paths.contains(&expected), "missing {expected}: {paths:?}");
+    }
+    let pyproject = std::fs::read_to_string(work.source().join("src/pyproject.toml"))
+        .expect("rewritten pyproject.toml");
+    assert!(
+        pyproject.contains("fastapi>=0.115.0"),
+        "pyproject rewritten: {pyproject}"
+    );
+    assert!(
+        pyproject.contains("httpx>=0.28.1"),
+        "pyproject rewritten: {pyproject}"
+    );
+    assert!(
+        pyproject.contains("pytest>=8.3.0"),
+        "pyproject dev group rewritten: {pyproject}"
+    );
+    assert!(
+        pyproject.contains("requires-python = \">=3.12,<3.13\""),
+        "the Python version pin must never be bumped: {pyproject}"
+    );
+    let requirements = std::fs::read_to_string(work.source().join("src/requirements.txt"))
+        .expect("rewritten requirements.txt");
+    assert_eq!(requirements, "httpx>=0.28.1  # http client\n");
+    let python_version = std::fs::read_to_string(work.source().join("src/.python-version"))
+        .expect(".python-version untouched");
+    assert_eq!(python_version, "3.12\n");
+    let dockerfile = std::fs::read_to_string(work.source().join("src/Dockerfile"))
+        .expect("Dockerfile untouched");
+    assert_eq!(dockerfile, "FROM python:3.12-slim\n");
+    let invocations = std::fs::read_to_string(&log).expect("uv invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "tree --outdated --depth 1 --all-groups --frozen --universal --color never --no-progress",
+            "lock --upgrade"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_python_refuses_hash_pinned_requirements() {
+    const PINNED: &str = "httpx==0.27.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+    for (name, packages, succeeds) in [
+        ("upgrade-latest-python-hashes", vec![], false),
+        (
+            "upgrade-latest-python-hashes-other",
+            vec!["fastapi".to_owned()],
+            true,
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("uv-lines");
+        let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+        let source = inline_source(&[
+            ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+            ("requirements.txt", PINNED),
+            ("uv.lock", PYTHON_LATEST_LOCK),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages,
+            mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: None,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        let requirements = std::fs::read_to_string(work.source().join("src/requirements.txt"))
+            .expect("requirements.txt");
+        assert_eq!(
+            requirements, PINNED,
+            "a hash-pinned file is never rewritten"
+        );
+        if succeeds {
+            assert_eq!(result.status, Status::Succeeded, "{result:?}");
+            continue;
+        }
+        assert_eq!(result.status, Status::Failed, "{result:?}");
+        let reason = result.checks[0].reason.as_deref().expect("reason");
+        assert!(
+            reason.contains("requirements.txt pins `httpx` with --hash"),
+            "{reason}"
+        );
+        assert!(result.files.is_empty(), "{result:?}");
+        let pyproject = std::fs::read_to_string(work.source().join("src/pyproject.toml"))
+            .expect("pyproject.toml");
+        assert_eq!(pyproject, PYTHON_LATEST_PYPROJECT, "no partial rewrite");
+        let invocations = std::fs::read_to_string(&log).expect("uv invocations");
+        assert!(!invocations.contains("lock"), "{invocations}");
+    }
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown() {
+    let work = WorkDir::new("upgrade-latest-python-selected");
+    let log = work.source().join("uv-lines");
+    let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+    let source = inline_source(&[
+        ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+        ("uv.lock", PYTHON_LATEST_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["fastapi".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1, "{findings:?}");
+    assert_eq!(findings.items[0].id, "fastapi");
+    let pyproject = std::fs::read_to_string(work.source().join("src/pyproject.toml"))
+        .expect("rewritten pyproject.toml");
+    assert!(pyproject.contains("fastapi>=0.115.0"), "{pyproject}");
+    assert!(
+        pyproject.contains("httpx>=0.27.0"),
+        "unselected dependency keeps its constraint: {pyproject}"
+    );
+    assert!(
+        pyproject.contains("pytest>=8.0.0"),
+        "unselected dev dependency keeps its constraint: {pyproject}"
+    );
+    let invocations = std::fs::read_to_string(&log).expect("uv invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "tree --outdated --depth 1 --all-groups --frozen --universal --color never --no-progress",
+            "lock --upgrade-package fastapi"
+        ]
+    );
+
+    // A requested name that is not a direct dependency fails before any rewrite.
+    let work = WorkDir::new("upgrade-latest-python-unknown");
+    let log = work.source().join("uv-lines");
+    let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+    let source = inline_source(&[
+        ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+        ("uv.lock", PYTHON_LATEST_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["nope".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert!(
+        result.checks[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("nope")),
+        "{result:?}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+}
+
+// `tests/fixtures/upgrade` is captured from npm 11.21, pnpm 9.15.3, bun 1.1.38, go 1.23.4 and uv
+// 0.13.7; only absolute paths are replaced.
+const JS_PACKAGE_JSON: &str = include_str!("fixtures/upgrade/npm/manifest.json");
+const JS_PACKAGE_LOCK: &str = include_str!("fixtures/upgrade/npm/lock.json");
+const NPM_CI: &str = "ci --ignore-scripts --no-audit --no-fund";
+
+/// npm as captured: `outdated` has no `current` and omits the dev dependency until `ci` ran, it
+/// lists `semver` until that is updated, and `update` exits 0 without a change when the constraint allows nothing newer.
+fn npm_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "{NPM_CI}") mkdir node_modules ;;
+  "outdated --json")
+    if cmp -s package-lock.json '{fixtures}/lock-updated.json'; then cat '{fixtures}/outdated-updated.json'
+    elif [ -d node_modules ]; then cat '{fixtures}/outdated.json'; else cat '{fixtures}/outdated-not-installed.json'; fi
+    exit 1 ;;
+  "install") cp '{fixtures}/lock-latest.json' package-lock.json ;;
+  "update" | "update -- semver") cp '{fixtures}/lock-updated.json' package-lock.json ;;
+  "update -- "*) ;;
+  *) echo "unexpected npm args: $*" >&2; exit 9 ;;
+esac"#,
+        log = log.display(),
+        fixtures = upgrade_fixture("npm").display(),
+    );
+    let mut tools = report_tools(work, "exit 1", "exit 1");
+    tools.npm = fake_tool(&work.join(".tools"), "npm", &body);
+    tools
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end npm latest-upgrade journey.
+async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfile() {
+    let work = WorkDir::new("upgrade-latest-js");
+    let log = work.source().join("npm-lines");
+    let tools = npm_latest_tool(work.source(), &log);
+    let source = inline_source(&[
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    let titles: Vec<(&str, &str)> = findings
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.title.as_str()))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            ("is-odd", "2.0.0 -> 3.0.1"),
+            ("ms", "2.0.0 -> 2.1.3"),
+            ("semver", "7.0.0 -> 7.8.6"),
+        ]
+    );
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"package.json"), "{paths:?}");
+    assert!(paths.contains(&"package-lock.json"), "{paths:?}");
+    let package = std::fs::read_to_string(work.source().join("src/package.json"))
+        .expect("rewritten package.json");
+    assert!(package.contains("\"is-odd\": \"^3.0.1\""), "{package}");
+    assert!(package.contains("\"semver\": \"^7.8.6\""), "{package}");
+    assert!(package.contains("\"ms\": \"^2.1.3\""), "{package}");
+    let invocations = std::fs::read_to_string(&log).expect("npm invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![NPM_CI, "outdated --json", "install"]
+    );
+}
+
+#[tokio::test]
+async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
+    use coding::domain::{UpgradeEcosystem, UpgradeMode, UpgradeSpec};
+    let cargo_toml = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n";
+    for (name, js_dir, apply, mode, npm_calls) in [
+        (
+            "req-js-lookup",
+            "",
+            false,
+            UpgradeMode::InRange,
+            vec![NPM_CI, "outdated --json"],
+        ),
+        (
+            "req-js-in-range",
+            "",
+            true,
+            UpgradeMode::InRange,
+            vec!["update"],
+        ),
+        (
+            "req-js-latest",
+            "",
+            true,
+            UpgradeMode::Latest,
+            vec![NPM_CI, "outdated --json", "install"],
+        ),
+        (
+            "req-js-nested-lookup",
+            "web/",
+            false,
+            UpgradeMode::InRange,
+            vec![],
+        ),
+        (
+            "req-js-nested-apply",
+            "web/",
+            true,
+            UpgradeMode::InRange,
+            vec![],
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("npm-lines");
+        let cargo_log = work.source().join("cargo-lines");
+        let mut tools = npm_latest_tool(work.source(), &log);
+        tools.cargo = fake_tool(
+            &work.source().join(".tools"),
+            "cargo-logged",
+            &format!("echo \"$*\" >> '{}'; exit 1", cargo_log.display()),
+        );
+        let (package, lock) = (
+            format!("{js_dir}package.json"),
+            format!("{js_dir}package-lock.json"),
+        );
+        let source = inline_source(&[
+            ("Cargo.toml", cargo_toml),
+            ("Cargo.lock", "version = 4\n"),
+            (package.as_str(), JS_PACKAGE_JSON),
+            (lock.as_str(), JS_PACKAGE_LOCK),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(UpgradeSpec {
+            apply,
+            packages: Vec::new(),
+            mode,
+            ecosystem: Some(UpgradeEcosystem::JavaScript),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert!(
+            !cargo_log.exists(),
+            "{name}: cargo must not run: {result:?}"
+        );
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.lines().collect::<Vec<_>>(), npm_calls, "{name}");
+        if npm_calls.is_empty() {
+            assert_eq!(result.status, Status::Unsupported, "{name}: {result:?}");
+            assert!(result.summary.contains("javascript"), "{}", result.summary);
+        } else {
+            assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        }
+        assert!(
+            result
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with("Cargo")),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dependency_upgrade_apply_in_range_js_runs_manager_update() {
+    let bumped = ("semver", "bumped: 7.0.0 -> 7.8.6");
+    let pinned = (
+        "ms",
+        "no_change: `ms` stays at 2.0.0: the declared range allows no newer release",
+    );
+    for (packages, updates, looked_up, expected, files) in [
+        (
+            vec!["semver"],
+            vec!["update -- semver"],
+            false,
+            Ok(vec![bumped]),
+            vec!["package-lock.json"],
+        ),
+        // npm exits 0 and changes nothing.
+        (
+            vec!["ms"],
+            vec!["update -- ms"],
+            true,
+            Ok(vec![pinned]),
+            vec![],
+        ),
+        (
+            vec!["semver", "ms"],
+            vec!["update -- ms", "update -- semver"],
+            true,
+            Ok(vec![bumped, pinned]),
+            vec!["package-lock.json"],
+        ),
+        (
+            vec!["left-pad"],
+            vec![],
+            false,
+            Err("`left-pad` is not a direct"),
+            vec![],
+        ),
+    ] {
+        let work = WorkDir::new(&format!("upgrade-apply-js-{}", packages.join("-")));
+        let log = work.source().join("npm-lines");
+        let tools = npm_latest_tool(work.source(), &log);
+        let source = inline_source(&[
+            ("package.json", JS_PACKAGE_JSON),
+            ("package-lock.json", JS_PACKAGE_LOCK),
+        ]);
+        let result = run_named_upgrade(
+            &tools,
+            source,
+            &work,
+            coding::domain::UpgradeMode::InRange,
+            &packages,
+        )
+        .await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        let mut calls = updates;
+        if looked_up {
+            calls.extend([NPM_CI, "outdated --json"]);
+        }
+        assert_eq!(
+            invocations.lines().collect::<Vec<_>>(),
+            calls,
+            "{packages:?}: {result:?}"
+        );
+        assert_named_upgrade(
+            &result,
+            expected.as_deref().map_err(|reason| *reason),
+            &files,
+        );
+    }
+}
+
+/// One package that cannot be upgraded fails the request, and the others say that nothing of them
+/// was returned.
+#[tokio::test]
+async fn dependency_upgrade_returns_nothing_when_one_named_package_fails() {
+    let files = [
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ];
+    let in_range = coding::domain::UpgradeMode::InRange;
+
+    // Undeclared: refused before npm runs.
+    let work = WorkDir::new("upgrade-js-one-undeclared");
+    let log = work.source().join("npm-lines");
+    let tools = npm_latest_tool(work.source(), &log);
+    let packages = ["semver", "left-pad", "nope"];
+    let result = run_named_upgrade(&tools, inline_source(&files), &work, in_range, &packages).await;
+    assert_named_upgrade(&result, Err("`left-pad` is not a direct"), &[]);
+    assert!(!log.exists(), "npm must not run: {result:?}");
+    for package in ["left-pad", "nope"] {
+        let reason = package_reason(
+            &result,
+            package,
+            coding::runner::result::CheckStatus::Failed,
+        );
+        assert!(reason.contains("is not a direct"), "{reason}");
+    }
+    let reason = package_reason(
+        &result,
+        "semver",
+        coding::runner::result::CheckStatus::Unavailable,
+    );
+    assert!(reason.starts_with("not upgraded"), "{reason}");
+
+    // `npm update` moves nothing although its own report says that a newer release is allowed.
+    for (outdated, refusal) in [
+        (
+            "cat \"$FIXTURES/outdated.json\"; exit 1",
+            "although 7.8.6 is allowed",
+        ),
+        (
+            "echo offline >&2; exit 1",
+            "could not confirm why `semver` did not move",
+        ),
+    ] {
+        let work = WorkDir::new("upgrade-js-unmoved");
+        let body = format!(
+            r#"FIXTURES='{fixtures}'
+case "$*" in
+  "update -- "* | "{NPM_CI}") ;;
+  "outdated --json") {outdated} ;;
+  *) exit 9 ;;
+esac"#,
+            fixtures = upgrade_fixture("npm").display(),
+        );
+        let tools = js_workspace_tool(work.source(), "npm", &body);
+        let result =
+            run_named_upgrade(&tools, inline_source(&files), &work, in_range, &["semver"]).await;
+        assert_named_upgrade(&result, Err(refusal), &[]);
+    }
+}
+
+fn js_workspace_tool(work: &Path, manager: &str, body: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 1", "exit 1");
+    let program = fake_tool(&work.join(".tools"), manager, body);
+    match manager {
+        "npm" => tools.npm = program,
+        "pnpm" => tools.pnpm = program,
+        _ => tools.bun = program,
+    }
+    tools
+}
+
+/// bun 1.1.38 ignores a text `bun.lock`: `update` exits 0 after it wrote a second lockfile.
+#[tokio::test]
+async fn dependency_upgrade_with_a_text_bun_lockfile_is_not_a_success() {
+    let work = WorkDir::new("upgrade-bun-text-lock");
+    let tools = js_workspace_tool(work.source(), "bun", "printf new > bun.lockb");
+    let source = inline_source(&[
+        ("package.json", JS_PACKAGE_JSON),
+        (
+            "bun.lock",
+            include_str!("fixtures/upgrade/bun-workspace/lock-text.txt"),
+        ),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        ..coding::domain::UpgradeSpec::default()
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_named_upgrade(&result, Err("does not read the text"), &[]);
+}
+
+/// A dependency that only a workspace member declares, with each manager's own workspace argv.
+#[tokio::test]
+async fn dependency_upgrade_covers_js_workspace_members() {
+    let cases = [
+        (
+            "npm",
+            "package-lock.json",
+            include_str!("fixtures/upgrade/npm-workspace/lock.json"),
+            r#"case "$*" in
+  "ci --ignore-scripts --no-audit --no-fund") ;;
+  "outdated --json") cat "$FIXTURES/outdated.json"; exit 1 ;;
+  "update -- semver") cp "$FIXTURES/lock-updated.json" package-lock.json ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+        (
+            "pnpm",
+            "pnpm-lock.yaml",
+            include_str!("fixtures/upgrade/pnpm-workspace/lock.yaml"),
+            r#"case "$*" in
+  "install --frozen-lockfile --ignore-scripts") ;;
+  "outdated --json --recursive") cat "$FIXTURES/outdated.json"; exit 1 ;;
+  "update --recursive -- semver") cp "$FIXTURES/lock-updated.yaml" pnpm-lock.yaml ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+        // The stand-in for the binary lockfile is only copied; `bun bun.lockb` prints the text.
+        (
+            "bun",
+            "bun.lockb",
+            "before",
+            r#"case "$*" in
+  "outdated --filter=*") cat "$FIXTURES/outdated.txt" ;;
+  "bun.lockb") if [ "$(cat bun.lockb)" = before ]; then cat "$FIXTURES/lockb.txt"; else cat "$FIXTURES/lockb-updated.txt"; fi ;;
+  "update --cwd packages/a -- semver") printf after > bun.lockb ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+    ];
+    for (manager, lockfile, lock, body) in cases {
+        let fixtures = upgrade_fixture(&format!("{manager}-workspace"));
+        let read = |name: &str| std::fs::read_to_string(fixtures.join(name)).expect("fixture");
+        let (root, a, b) = (read("root.json"), read("a.json"), read("b.json"));
+        let body = format!("FIXTURES='{}'\n{body}", fixtures.display());
+        let mut files = vec![
+            ("package.json", root.as_str()),
+            ("packages/a/package.json", a.as_str()),
+            ("packages/b/package.json", b.as_str()),
+            (lockfile, lock),
+        ];
+        if manager == "pnpm" {
+            files.push(("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n"));
+        }
+
+        let work = WorkDir::new(&format!("upgrade-ws-lookup-{manager}"));
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &js_workspace_tool(work.source(), manager, &body),
+            &spec(JobKind::DependencyUpgrade, Some(inline_source(&files))),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Succeeded, "{manager}: {result:?}");
+        let findings = result.checks[0].findings.as_ref().expect("findings");
+        let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["is-number", "is-odd", "ms", "semver"], "{manager}");
+
+        let work = WorkDir::new(&format!("upgrade-ws-apply-{manager}"));
+        let tools = js_workspace_tool(work.source(), manager, &body);
+        let in_range = coding::domain::UpgradeMode::InRange;
+        let result =
+            run_named_upgrade(&tools, inline_source(&files), &work, in_range, &["semver"]).await;
+        let bumped = [("semver", "bumped: 7.0.0 -> 7.8.6")];
+        assert_named_upgrade(&result, Ok(&bumped), &[lockfile]);
+    }
+}
+
+const GO_MOD_FIXTURE: &str = include_str!("fixtures/upgrade/go/mod.txt");
+
+fn go_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "list" ]; then
+  if cmp -s go.mod '{fixtures}/mod-latest.txt'; then cat '{fixtures}/list-latest.json'; else cat '{fixtures}/list.json'; fi
+  exit 0
+fi
+if [ "$1" = "get" ]; then
+  cp '{fixtures}/mod-latest.txt' go.mod
+  exit 0
+fi
+if [ "$1" = "mod" ] && [ "$2" = "tidy" ]; then
+  printf 'github.com/pkg/errors v0.9.1 h1:x\n' > go.sum
+  exit 0
+fi
+echo "unexpected go args: $*" >&2
+exit 9"#,
+        log = log.display(),
+        fixtures = upgrade_fixture("go").display(),
+    );
+    let mut tools = report_tools(work, "exit 1", "exit 1");
+    tools.go = fake_tool(&work.join(".tools"), "go-fixture", &body);
+    tools
+}
+
+#[tokio::test]
+async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
+    let work = WorkDir::new("upgrade-latest-go");
+    let log = work.source().join("go-lines");
+    let tools = go_latest_tool(work.source(), &log);
+    let source = inline_source(&[
+        ("go.mod", GO_MOD_FIXTURE),
+        ("go.sum", "github.com/pkg/errors v0.8.0 h1:old\n"),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2, "{findings:?}");
+    let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["github.com/pkg/errors", "github.com/spf13/cobra"]);
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"go.mod"), "{paths:?}");
+    assert!(paths.contains(&"go.sum"), "{paths:?}");
+    let invocations = std::fs::read_to_string(&log).expect("go invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "list -m -u -json all",
+            "get -- github.com/pkg/errors@latest",
+            "get -- github.com/spf13/cobra@latest",
+            "mod tidy"
+        ]
+    );
+}
+
+/// Both modes on a module that is already current, and a module under `replace`.
+#[tokio::test]
+async fn dependency_upgrade_reports_a_current_go_module_and_refuses_a_replaced_one() {
+    use coding::domain::UpgradeMode::{InRange, Latest};
+    const COBRA: &str = "github.com/spf13/cobra";
+    const CURRENT: &str = include_str!("fixtures/upgrade/go/mod-latest.txt");
+    for (mode, calls) in [
+        (Latest, "list -m -u -json all"),
+        (
+            InRange,
+            "get -u -- github.com/spf13/cobra\nmod tidy\nlist -m -u -json all",
+        ),
+    ] {
+        let work = WorkDir::new("upgrade-go-current");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let source = inline_source(&[
+            ("go.mod", CURRENT),
+            ("go.sum", "github.com/pkg/errors v0.9.1 h1:x\n"),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &[COBRA]).await;
+        let outcome = "no_change: `github.com/spf13/cobra` stays at v1.10.2: it is already the \
+                       newest release";
+        assert_named_upgrade(&result, Ok(&[(COBRA, outcome)]), &[]);
+        let invocations = std::fs::read_to_string(&log).expect("go invocations");
+        assert_eq!(invocations.trim_end(), calls);
+
+        let work = WorkDir::new("upgrade-go-replaced");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let replaced = format!("{GO_MOD_FIXTURE}\nreplace {COBRA} => ../cobra\n");
+        let source = inline_source(&[("go.mod", replaced.as_str())]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &[COBRA]).await;
+        assert_named_upgrade(&result, Err("under a `replace` directive"), &[]);
+        assert!(!log.exists(), "go must not run: {result:?}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one journey over in-range apply, selection and failure.
+async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
+    // In-range apply runs `go get -u ./...` then `go mod tidy`.
+    let work = WorkDir::new("upgrade-apply-go");
+    let log = work.source().join("go-lines");
+    let tools = go_latest_tool(work.source(), &log);
+    let source = inline_source(&[
+        ("go.mod", GO_MOD_FIXTURE),
+        ("go.sum", "github.com/pkg/errors v0.8.0 h1:old\n"),
+    ]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"go.mod"), "{paths:?}");
+    assert!(paths.contains(&"go.sum"), "{paths:?}");
+    let invocations = std::fs::read_to_string(&log).expect("go invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec!["get -u ./...", "mod tidy"]
+    );
+
+    // Named in range: an undeclared module is refused before Go could add it, and a flag is not a
+    // module.
+    let in_range = coding::domain::UpgradeMode::InRange;
+    for (package, calls, expected) in [
+        (
+            "github.com/pkg/errors",
+            "get -u -- github.com/pkg/errors\nmod tidy",
+            Ok("bumped: v0.8.0 -> v0.9.1"),
+        ),
+        ("github.com/google/uuid", "", Err("is not a direct")),
+        ("github.com/spf13/pflag", "", Err("is not a direct")),
+        ("-t", "", Err("is not a direct")),
+    ] {
+        let work = WorkDir::new("upgrade-range-go-named");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
+        let result = run_named_upgrade(&tools, source, &work, in_range, &[package]).await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.trim_end(), calls, "{package}: {result:?}");
+        let expected = expected.map(|outcome| [(package, outcome)]);
+        assert_named_upgrade(
+            &result,
+            expected
+                .as_ref()
+                .map(|one| &one[..])
+                .map_err(|reason| *reason),
+            &["go.mod", "go.sum"],
+        );
+    }
+
+    // Selection: only the named direct module is bumped; an unknown module fails.
+    let work = WorkDir::new("upgrade-latest-go-selected");
+    let log = work.source().join("go-lines");
+    let tools = go_latest_tool(work.source(), &log);
+    let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["github.com/pkg/errors".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1, "{findings:?}");
+    assert_eq!(findings.items[0].id, "github.com/pkg/errors");
+    let invocations = std::fs::read_to_string(&log).expect("go invocations");
+    assert_eq!(
+        invocations.lines().collect::<Vec<_>>(),
+        vec![
+            "list -m -u -json all",
+            "get -- github.com/pkg/errors@latest",
+            "mod tidy"
+        ]
+    );
+
+    let work = WorkDir::new("upgrade-latest-go-unknown");
+    let log = work.source().join("go-lines");
+    let tools = go_latest_tool(work.source(), &log);
+    let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: vec!["example.com/nope".to_owned()],
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert!(
+        result.checks[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("example.com/nope")),
+        "{result:?}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+
+    // A go.mod requiring a newer Go than the image's 1.23.4 fails with Go's own words.
+    let work = WorkDir::new("upgrade-latest-go-toolchain");
+    let log = work.source().join("go-lines");
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+echo "go: go.mod requires go >= 1.24 (running go 1.23.4; GOTOOLCHAIN=local)" >&2
+exit 1"#,
+        log = log.display(),
+    );
+    let mut tools = report_tools(work.source(), "exit 1", "exit 1");
+    tools.go = fake_tool(&work.source().join(".tools"), "go-fixture", &body);
+    let source = inline_source(&[(
+        "go.mod",
+        "module example.com/sample\n\ngo 1.24\n\nrequire example.com/dep v1.0.0\n",
+    )]);
+    let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+    request.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+        mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let reason = result.checks[0].reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("1.23.4") && reason.contains("GOTOOLCHAIN=local"),
+        "{reason}"
+    );
+    assert!(result.files.is_empty(), "{result:?}");
+}
+
+#[tokio::test]
+async fn dependency_upgrade_reports_js_and_go_outdated_lookups() {
+    // JS: npm outdated --json exits 1 when outdated packages exist; that is a completed lookup.
+    let work = WorkDir::new("upgrade-outdated-js");
+    let log = work.source().join("npm-lines");
+    let tools = npm_latest_tool(work.source(), &log);
+    let source = inline_source(&[
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 3, "{findings:?}");
+    assert!(result.files.is_empty(), "{result:?}");
+
+    // Go: go list -m -u -json all reports direct modules with an Update only.
+    let work = WorkDir::new("upgrade-outdated-go");
+    let log = work.source().join("go-lines");
+    let tools = go_latest_tool(work.source(), &log);
+    let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2, "{findings:?}");
+    let errors = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "github.com/pkg/errors")
+        .expect("errors outdated");
+    assert_eq!(errors.title, "v0.8.0 -> v0.9.1");
+}
+
+/// The repository's pinned toolchain channel; synthetic fixtures use it so a real `cargo` check
+/// in the temp tree never tries to download a different toolchain.
+fn repo_toolchain_channel() -> String {
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("rust-toolchain.toml"))
+            .expect("read rust-toolchain.toml");
+    text.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("channel")
+                .and_then(|rest| rest.trim().strip_prefix('='))
+                .map(|value| value.trim().trim_matches('"').to_owned())
+        })
+        .expect("rust-toolchain.toml names a channel")
+}
+
+/// A synthetic Rust workspace carrying `rust-toolchain.toml`, a Dockerfile with
+/// `ARG RUST_TOOLCHAIN` and matching README/fixture references passes the real check plan.
+#[tokio::test]
+async fn a_bumped_rust_workspace_including_dockerfile_passes_the_check_plan() {
+    let work = WorkDir::new("toolchain-bump-check");
+    let channel = repo_toolchain_channel();
+    let toolchain = format!(
+        "[toolchain]\nchannel = \"{channel}\"\ncomponents = [\"rustfmt\", \"clippy\"]\nprofile = \"minimal\"\n"
+    );
+    let dockerfile =
+        format!("FROM debian:13-slim\nARG RUST_TOOLCHAIN={channel}\nRUN rustc --version\n");
+    let runner_dockerfile =
+        format!("# base image\nARG RUST_TOOLCHAIN={channel}\nRUN rustc --version\n");
+    let readme = format!("Rust {channel} (pinned in rust-toolchain.toml).\n");
+    let fixture = format!("const FIXTURE_TOOLCHAIN: &str = \"{channel}\";\n");
+    let lib = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n\
+               #[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        \
+               assert_eq!(crate::add(1, 2), 3);\n    }\n}\n";
+    let source = inline_source(&[
+        ("rust-toolchain.toml", toolchain.as_str()),
+        ("Dockerfile", dockerfile.as_str()),
+        ("images/runner-base/Dockerfile", runner_dockerfile.as_str()),
+        ("README.md", readme.as_str()),
+        ("tests/fixtures/toolchain.txt", fixture.as_str()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "# This file is automatically @generated by Cargo.\nversion = 4\n\n\
+             [[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", lib),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::Check, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result
+        .checks
+        .iter()
+        .map(|check| check.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "cargo fmt",
+            "cargo clippy",
+            "cargo test --doc",
+            "cargo nextest"
+        ]
+    );
 }
 
 // ── language profiles: js, go, c (L7) ───────────────────────────────────────────────────────
@@ -4203,6 +5807,7 @@ async fn multi_source_unsupported_merges_earlier_results() {
     upgrade_spec.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
         packages: Vec::new(),
+        ..coding::domain::UpgradeSpec::default()
     });
     let result = exec::run_in_with(&tools, &upgrade_spec, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
@@ -4215,6 +5820,78 @@ async fn multi_source_unsupported_merges_earlier_results() {
         "{}",
         result.summary
     );
+}
+
+/// One failed source fails the whole upgrade: the files of the source that succeeded are neither
+/// returned nor uploaded, whichever source runs first.
+#[tokio::test]
+async fn multi_source_upgrade_returns_nothing_when_one_source_fails() {
+    use coding::domain::{ResultFiles, UpgradeMode, UpgradeSpec};
+    let declares = inline_source(&[
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    let without_semver = JS_PACKAGE_JSON.replace("\"semver\"", "\"left-pad\"");
+    let lacks = inline_source(&[
+        ("package.json", without_semver.as_str()),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ]);
+    for (name, first, second, transport) in [
+        ("inline", &declares, &lacks, ResultFiles::Inline),
+        ("artifact", &declares, &lacks, ResultFiles::Artifact),
+        ("failed-first", &lacks, &declares, ResultFiles::Artifact),
+    ] {
+        let (url, stub) = start_upload_stub().await;
+        let work = WorkDir::new(&format!("multi-upgrade-failed-{name}"));
+        let log = work.source().join("npm-lines");
+        let tools = npm_latest_tool(work.source(), &log);
+        let mut request = sources_spec(
+            JobKind::DependencyUpgrade,
+            &[
+                ("one", Profile::Js, first.clone()),
+                ("two", Profile::Js, second.clone()),
+            ],
+        );
+        request.input.upgrade = Some(UpgradeSpec {
+            apply: true,
+            packages: vec!["semver".to_owned()],
+            mode: UpgradeMode::InRange,
+            ecosystem: None,
+        });
+        request.input.options.result_files = Some(transport);
+        request.files_upload = Some(coding::runner::spec::FilesUpload {
+            url,
+            token: "ab".repeat(16),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        // Boxed: the future is over clippy's size limit once a caller holds it.
+        let result = Box::pin(exec::run_in_with(
+            &tools,
+            &request,
+            &mut cancel,
+            work.source(),
+        ))
+        .await;
+        assert_eq!(result.status, Status::Failed, "{name}: {result:?}");
+        // The other source really was upgraded, so there were files to drop.
+        let invocations = std::fs::read_to_string(&log).expect("npm invocations");
+        assert_eq!(invocations.trim(), "update -- semver", "{name}");
+        package_reason(
+            &result,
+            "semver",
+            if name == "failed-first" {
+                coding::runner::result::CheckStatus::Failed
+            } else {
+                coding::runner::result::CheckStatus::Passed
+            },
+        );
+        assert!(result.files.is_empty(), "{name}: {result:?}");
+        assert!(result.files_artifact.is_none(), "{name}: {result:?}");
+        assert!(
+            stub.requests.lock().expect("stub lock").is_empty(),
+            "{name}: files were uploaded"
+        );
+    }
 }
 
 #[tokio::test]

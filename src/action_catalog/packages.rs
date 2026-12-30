@@ -407,7 +407,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             "packages.upgrade_in_range",
             "Upgrade dependencies in range",
-            "Submit the existing dependency_upgrade job to rewrite Cargo.lock or uv.lock within manifest constraints.",
+            "Submit the existing dependency_upgrade job to rewrite Cargo.lock, uv.lock or a JavaScript lockfile (package-lock.json/pnpm-lock.yaml/bun.lock) within manifest constraints.",
             ExecutionTarget::Job,
             ENDPOINT_UPGRADE_IN_RANGE,
             vec![

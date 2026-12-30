@@ -28,6 +28,8 @@ use crate::workspace::{
     is_binary, validate_path,
 };
 use crate::workspace_git;
+use crate::workspace_git::import_check::{self, ImportCheck};
+use crate::workspace_git::remote_heads;
 use crate::workspace_search::{self, SearchBudget, SearchResponse};
 use crate::workspace_store::{self, FileMeta, WorkspaceMeta, WorkspaceRevision};
 use crate::workspace_view;
@@ -289,7 +291,7 @@ pub struct CreateWorkspaceRequest {
     params(TenantHeader),
     request_body = CreateWorkspaceRequest,
     responses(
-        (status = 201, description = "Workspace created", body = WorkspaceMeta),
+        (status = 201, description = "Workspace created", body = WorkspaceCreated),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Upload source not found"),
         (status = 413, description = "Tree over the workspace caps"),
@@ -315,8 +317,8 @@ pub async fn create_workspace(
             &request_value,
             StatusCode::CREATED,
             async move {
-                let meta = create_workspace_inner(&run_state, &run_tenant, req).await?;
-                serde_json::to_value(meta).map_err(|_| {
+                let created = create_workspace_inner(&run_state, &run_tenant, req).await?;
+                serde_json::to_value(created).map_err(|_| {
                     AppError::Unavailable("workspace metadata could not be serialised".to_owned())
                 })
             },
@@ -600,11 +602,33 @@ fn upload_stream(
     Ok((store_stream, task))
 }
 
+/// A new workspace, and what its source held that the workspace does not.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceCreated {
+    #[serde(flatten)]
+    pub meta: WorkspaceMeta,
+    /// Source entries that could not be imported, each with its path, reason and declared size.
+    pub skipped: Vec<SkippedEntry>,
+    /// Why a push or delivery from this workspace would be refused; absent when nothing blocks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_check: Option<ImportCheck>,
+}
+
+/// Metadata of one workspace, and whether it can be published.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceStatus {
+    #[serde(flatten)]
+    pub meta: WorkspaceMeta,
+    /// Why a push or delivery from this workspace would be refused; absent when nothing blocks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_check: Option<ImportCheck>,
+}
+
 async fn create_workspace_inner(
     state: &AppState,
     tenant: &TenantId,
     req: CreateWorkspaceRequest,
-) -> Result<WorkspaceMeta, AppError> {
+) -> Result<WorkspaceCreated, AppError> {
     if let Some(name) = &req.name
         && (name.trim().is_empty() || name.len() > 200)
     {
@@ -615,7 +639,7 @@ async fn create_workspace_inner(
     match req.from {
         WorkspaceFrom::Empty => {
             let tree = Tree::new();
-            workspace_store::create_with_read_only(
+            let meta = workspace_store::create_with_read_only(
                 &state.pool,
                 tenant.as_str(),
                 req.name.as_deref(),
@@ -628,11 +652,16 @@ async fn create_workspace_inner(
                 &tree,
                 req.read_only,
             )
-            .await
+            .await?;
+            Ok(WorkspaceCreated {
+                meta,
+                skipped: Vec::new(),
+                import_check: None,
+            })
         }
         WorkspaceFrom::Upload { id } => {
-            let (tree, _skipped) = upload_tree(state, tenant, &id).await?;
-            workspace_store::create_with_read_only(
+            let (tree, skipped) = upload_tree(state, tenant, &id).await?;
+            let meta = workspace_store::create_with_read_only(
                 &state.pool,
                 tenant.as_str(),
                 req.name.as_deref(),
@@ -645,17 +674,24 @@ async fn create_workspace_inner(
                 &tree,
                 req.read_only,
             )
-            .await
+            .await?;
+            Ok(WorkspaceCreated {
+                meta,
+                skipped,
+                import_check: None,
+            })
         }
         WorkspaceFrom::Git { repo, git_ref } => {
             let tarball =
                 stream_git_tarball_for_tenant(state, tenant, "workspace_create", &repo, &git_ref)
                     .await?;
             let workspace_git::TarballStream {
+                upstream,
                 commit,
                 receiver,
                 task,
             } = tarball;
+            let heads = remote_heads::branches_of(&upstream, &git_ref, &commit).await?;
             let (stream, forward) = pass_tarball_stream(receiver, task);
             let result = workspace_store::create_from_stream(
                 &state.pool,
@@ -672,7 +708,21 @@ async fn create_workspace_inner(
             )
             .await;
             let _ = forward.await;
-            result
+            let (meta, skipped) = result?;
+            let (pool, tenant_id) = (&state.pool, tenant.as_str());
+            // A new workspace has no earlier head to compare with, so GitHub is not asked here.
+            for branch in &heads {
+                let repo = upstream.name();
+                remote_heads::saw(pool, tenant_id, &meta.id, repo, branch, &commit, &[]).await?;
+            }
+            let import_check =
+                import_check::after_import(&state.pool, tenant.as_str(), &meta.id, &upstream)
+                    .await?;
+            Ok(WorkspaceCreated {
+                meta,
+                skipped,
+                import_check,
+            })
         }
     }
 }
@@ -699,7 +749,7 @@ pub struct WorkspaceIdRequest {
     params(TenantHeader),
     request_body = WorkspaceIdRequest,
     responses(
-        (status = 200, description = "Workspace metadata", body = WorkspaceMeta),
+        (status = 200, description = "Workspace metadata", body = WorkspaceStatus),
         (status = 404, description = "Workspace not found"),
     )
 )]
@@ -707,11 +757,11 @@ pub async fn workspace_status(
     State(state): State<AppState>,
     tenant: TenantId,
     payload: Result<Json<WorkspaceIdRequest>, JsonRejection>,
-) -> Result<Json<WorkspaceMeta>, AppError> {
+) -> Result<Json<WorkspaceStatus>, AppError> {
     let req = parse_body(payload)?;
-    Ok(Json(
-        workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?,
-    ))
+    let meta = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let import_check = import_check::status(&state.pool, tenant.as_str(), &meta.id).await?;
+    Ok(Json(WorkspaceStatus { meta, import_check }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1054,7 +1104,8 @@ pub struct BlobRequest {
     /// Byte offset to start from; default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.
+    /// Bytes to return; default 64 KiB, at most the 32 MiB file cap. `truncated` and
+    /// `next_offset` say whether and where more follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
     /// Read the file as recorded at this revision; omitted reads the current tree.
@@ -1122,7 +1173,7 @@ pub async fn workspace_blob(
     let offset = req.offset.unwrap_or(0);
     let length = req
         .length
-        .unwrap_or(u64::try_from(workspace::MAX_READ_FILE_BYTES).unwrap_or(u64::MAX));
+        .unwrap_or(u64::try_from(workspace::DEFAULT_BLOB_BYTES).unwrap_or(u64::MAX));
     let max_length = u64::try_from(workspace::MAX_WORKSPACE_FILE_BYTES).unwrap_or(u64::MAX);
     if length == 0 || length > max_length {
         return Err(AppError::coded(
@@ -1252,6 +1303,8 @@ pub struct SearchRequest {
     pub include: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// Lines before and after each hit (0..=20). Above 5, `max_results` must be low enough that
+    /// hits and context stay within 5500 lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1328,7 +1381,13 @@ pub struct ApplyRequest {
     /// When supplied, the apply only succeeds if the workspace is still at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// The edit operations. Leave it out when `job` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<EditOp>,
+    /// Apply the stored changed files and deletions of this succeeded job instead of `ops`, all or
+    /// none. Needs `expected_revision`, which must be the revision the job ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1375,14 +1434,33 @@ pub async fn workspace_apply(
         &value,
         StatusCode::OK,
         async move {
-            let (revision, results) = workspace_store::apply(
-                &run_state.pool,
-                run_tenant.as_str(),
-                &req.id,
-                req.expected_revision,
-                &req.ops,
-            )
-            .await?;
+            let (revision, results) = match (&req.job, req.expected_revision) {
+                (None, expected) => {
+                    workspace_store::apply(
+                        &run_state.pool,
+                        run_tenant.as_str(),
+                        &req.id,
+                        expected,
+                        &req.ops,
+                    )
+                    .await?
+                }
+                (Some(job), Some(expected)) if req.ops.is_empty() => {
+                    workspace_store::apply_job_files(
+                        &run_state.pool,
+                        run_tenant.as_str(),
+                        &req.id,
+                        expected,
+                        job,
+                    )
+                    .await?
+                }
+                (Some(_), _) => {
+                    return Err(AppError::BadRequest(
+                        "job needs expected_revision and excludes ops".to_owned(),
+                    ));
+                }
+            };
             serde_json::to_value(ApplyResponse {
                 id: req.id,
                 revision,
@@ -1450,6 +1528,9 @@ pub struct ImportResponse {
     /// Source entries that could not be imported (over the per-file cap, unsupported type, or
     /// an escaping symlink), each with its path, reason and declared size.
     pub skipped: Vec<SkippedEntry>,
+    /// Why a push or delivery from this workspace would be refused; absent when nothing blocks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_check: Option<ImportCheck>,
     pub files: i64,
     pub bytes: i64,
 }
@@ -1509,11 +1590,11 @@ pub async fn workspace_import(
                 _ => None,
             };
             let base_root = prefix.clone().unwrap_or_default();
-            let (stream, forward, git_base) = match &req.from {
+            let (stream, forward, git_base, upstream) = match &req.from {
                 ImportSource::Upload { id } => {
                     let (tree, skipped) = upload_tree(&run_state, &run_tenant, id).await?;
                     let (rx, handle) = upload_stream(tree, skipped, &filter, prefix.as_deref())?;
-                    (rx, handle, None::<(String, String, String)>)
+                    (rx, handle, None::<(String, String, String)>, None)
                 }
                 ImportSource::Git { repo, git_ref } => {
                     let tarball = stream_git_tarball_for_tenant(
@@ -1525,12 +1606,18 @@ pub async fn workspace_import(
                     )
                     .await?;
                     let workspace_git::TarballStream {
+                        upstream,
                         commit,
                         receiver,
                         task,
                     } = tarball;
                     let (rx, handle) = map_tarball_stream(receiver, task, filter, prefix);
-                    (rx, handle, Some((repo.clone(), git_ref.clone(), commit)))
+                    (
+                        rx,
+                        handle,
+                        Some((repo.clone(), git_ref.clone(), commit)),
+                        Some(upstream),
+                    )
                 }
             };
             let base =
@@ -1553,6 +1640,16 @@ pub async fn workspace_import(
                 commit: git_base.as_ref().map(|(_, _, commit)| commit.as_str()),
                 read_only: req.read_only,
             };
+            // Before the import is stored: GitHub not answering then fails an import that changed
+            // nothing. If the import fails later, the record stays, with the fact that the
+            // earlier head is below it.
+            if let (Some(upstream), Some((_, git_ref, commit))) = (&upstream, &git_base) {
+                let (pool, tenant_id) = (&run_state.pool, run_tenant.as_str());
+                workspace_store::get(pool, tenant_id, &req.id).await?;
+                let heads = remote_heads::branches_of(upstream, git_ref, commit).await?;
+                remote_heads::saw_import(pool, tenant_id, &req.id, upstream, &heads, commit)
+                    .await?;
+            }
             let result = workspace_store::import_from_stream(
                 &run_state.pool,
                 run_tenant.as_str(),
@@ -1566,6 +1663,18 @@ pub async fn workspace_import(
             .await;
             let _ = forward.await;
             let (outcome, skipped_entries) = result?;
+            let import_check = match &upstream {
+                Some(upstream) => {
+                    import_check::after_import(
+                        &run_state.pool,
+                        run_tenant.as_str(),
+                        &req.id,
+                        upstream,
+                    )
+                    .await?
+                }
+                None => None,
+            };
             serde_json::to_value(ImportResponse {
                 id: req.id.clone(),
                 revision: outcome.revision,
@@ -1573,6 +1682,7 @@ pub async fn workspace_import(
                 replaced: outcome.replaced,
                 existing_skipped: outcome.existing_skipped,
                 skipped: skipped_entries,
+                import_check,
                 files: outcome.files,
                 bytes: outcome.bytes,
             })

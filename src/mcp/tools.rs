@@ -374,14 +374,17 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "workspace_blob",
-            "description": "Read a base64 byte range of one workspace file (binaries, large files).",
+            "description": "Read a base64 byte range of one workspace file (binaries, large files). Returns 64 KiB unless length is set; while truncated is true, repeat with offset set to next_offset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": workspace,
                     "path": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "length": {"type": "integer"},
+                    "length": {
+                        "type": "integer",
+                        "description": "Bytes to return (default 65536)."
+                    },
                     "revision": {"type": "integer"}
                 },
                 "required": ["path"],
@@ -417,7 +420,10 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "path_prefix": {"type": "string"},
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
-                    "context_lines": {"type": "integer"},
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "Lines before and after each hit (0..=20); above 5, lower max_results."
+                    },
                     "max_results": {"type": "integer"},
                     "cursor": {"type": "string"}
                 },
@@ -693,7 +699,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "job_events",
-            "description": "Read a page of a job's event log after a cursor.",
+            "description": "Read a page of a job's event log after a cursor. A running job reports `progress` events: its current phase and the last part of its output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -717,14 +723,15 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "jobs_list",
-            "description": "List the tenant's jobs with a keyset cursor and optional kind/status filters.",
+            "description": "List the tenant's jobs, newest first, with a keyset cursor and optional kind/status/workspace filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer"},
                     "after": {"type": "string"},
                     "kind": {"type": "string"},
-                    "status": {"type": "string"}
+                    "status": {"type": "string"},
+                    "workspace": {"type": "string", "description": "Only jobs that ran on this workspace id."}
                 },
                 "additionalProperties": false
             }
@@ -812,13 +819,23 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         ),
         json!({
             "name": "run_upgrade",
-            "description": "Run dependency_upgrade on a workspace (lookup, or apply within constraints) and wait up to 45 seconds.",
+            "description": "Run dependency_upgrade on a workspace (outdated lookup, an in-range lockfile rewrite with apply, or apply with mode latest to bump every outdated direct dependency of Rust, Python uv, JavaScript/TypeScript npm/pnpm/bun or Go and rewrite manifest constraints; C/C++, Java and C# answer unsupported) and wait up to 45 seconds.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": workspace,
                     "apply": {"type": "boolean"},
                     "packages": {"type": "array", "items": {"type": "string"}},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["in_range", "latest", "all", "major"],
+                        "description": "in_range (default) refreshes the lockfile within manifest constraints; latest (aliases all/major) bumps every outdated direct dependency to its newest stable release, rewriting manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go; C/C++, Java and C# answer unsupported)."
+                    },
+                    "ecosystem": {
+                        "type": "string",
+                        "enum": ["rust", "python", "javascript", "go"],
+                        "description": "Look up or upgrade only this ecosystem; the job is unsupported when its files are not at the project root. Omit to detect one ecosystem from the root."
+                    },
                     "profile": {"type": "string"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
@@ -880,7 +897,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "job_apply_files",
-            "description": "Decode a succeeded mutating job's gzip+base64 result files and apply them atomically at the journal-recorded revision with an expected_revision pin.",
+            "description": "Apply every file a succeeded mutating job changed or deleted, all or none, at the journal-recorded revision (at most 2,000 files, 64 MiB and 1,000 deletions). ignored_changes in the answer names changes under skipped directories (dist, build, bin, target, ...) that were NOT applied.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -896,7 +913,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "deliver",
-            "description": "Submit a github_op delivery from the current (or named) workspace as a branch and pull request, and wait up to 45 seconds.",
+            "description": "Submit a github_op delivery from the current (or named) workspace as a branch and pull request, and wait up to 45 seconds. An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -914,6 +931,8 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "root": {"type": "string", "description": "Workspace subtree whose contents become the repository root; paths outside it are not delivered"},
                     "prune": {"type": "boolean", "description": "Delete paths imported from the repository base that are absent from the delivered subtree; default false (overlay only). Requires a recorded workspace base"},
                     "mark_ready": {"type": "boolean"},
+                    "allow_moved_base": {"type": "boolean", "description": "Deliver although the base branch moved past the workspace base, as long as no path changed on both sides; default false (refuse with workspace_base_stale)"},
+                    "expected_head": {"type": "string", "description": "Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version instead of output_branch_conflict"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
                     "idempotency_key": idempotency
@@ -973,6 +992,9 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
                 "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
                 "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
+                "no_fail_fast": {"type": "boolean", "description": "Rust test/check only: run every test even after one failed"},
+                "partition": {"type": "string", "description": "Rust test only: one shard, count:M/N or hash:M/N (N <= 64); doctests run in shard 1"},
+                "test_threads": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Rust test/check only: concurrent test processes"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -3096,12 +3118,13 @@ async fn job_cancel(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
 }
 
 async fn jobs_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["limit", "after", "kind", "status"])?;
+    check_keys(map, &["limit", "after", "kind", "status", "workspace"])?;
     let mut body = Map::new();
     insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
     insert_str(&mut body, "after", opt_str(map, "after")?);
     insert_str(&mut body, "kind", opt_str(map, "kind")?);
     insert_str(&mut body, "status", opt_str(map, "status")?);
+    insert_str(&mut body, "workspace_id", opt_str(map, "workspace")?);
     ctx.http
         .post("/api/jobs/list", &Value::Object(body), None)
         .await
@@ -3320,6 +3343,9 @@ const RUN_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
     "profile",
     "changes",
     "expected_revision",
@@ -3328,6 +3354,43 @@ const RUN_KEYS: &[&str] = &[
     "evaluate",
     "apply",
     "packages",
+    "upgrade",
+    "image",
+    "read",
+    "report",
+    "kind",
+    "timeout_seconds",
+    "wait_seconds",
+    "idempotency_key",
+    "input",
+];
+
+/// `run_upgrade` accepts `RUN_KEYS` plus the dependency-upgrade `mode` and `ecosystem`; keeping it separate means
+/// gate and report helpers still refuse both as unknown arguments.
+const RUN_UPGRADE_KEYS: &[&str] = &[
+    "workspace",
+    "source",
+    "sources",
+    "root",
+    "options",
+    "skip_doc_tests",
+    "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
+    "profile",
+    "changes",
+    "expected_revision",
+    "evaluate_kind",
+    "target",
+    "evaluate",
+    "apply",
+    "packages",
+    "mode",
+    "ecosystem",
     "upgrade",
     "image",
     "read",
@@ -3403,10 +3466,16 @@ fn apply_options(
     if let Some(filter) = opt_str(map, "test_filter")? {
         options.insert("test_filter".to_owned(), json!(filter));
     }
-    for key in ["coverage", "list_tests", "race"] {
+    for key in ["coverage", "list_tests", "race", "no_fail_fast"] {
         if let Some(value) = opt_bool(map, key)? {
             options.insert(key.to_owned(), json!(value));
         }
+    }
+    if let Some(partition) = opt_str(map, "partition")? {
+        options.insert("partition".to_owned(), json!(partition));
+    }
+    if let Some(threads) = opt_u64(map, "test_threads")? {
+        options.insert("test_threads".to_owned(), json!(threads));
     }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));
@@ -3493,14 +3562,17 @@ async fn run_gate(
 }
 
 /// Keys that only the test/gate run helpers apply through `apply_options`. `run_report` and
-/// `run_upgrade` share `RUN_KEYS` for the workspace/source/profile args but never apply options,
-/// so accepting these keys would silently ignore them; they are refused with a clear error.
+/// `run_upgrade` share the workspace/source/profile args but never apply options, so accepting
+/// these keys would silently ignore them; they are refused with a clear error.
 const GATE_ONLY_KEYS: &[&str] = &[
     "skip_doc_tests",
     "test_filter",
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
 ];
 
 fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {
@@ -3519,7 +3591,7 @@ async fn prepare_run_upgrade(
     ctx: &Context,
     map: &Map<String, Value>,
 ) -> Result<JobSpec, AdapterError> {
-    check_keys(map, RUN_KEYS)?;
+    check_keys(map, RUN_UPGRADE_KEYS)?;
     reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
@@ -3536,6 +3608,22 @@ async fn prepare_run_upgrade(
     }
     if let Some(packages) = opt_str_array(map, "packages")? {
         upgrade.insert("packages".to_owned(), json!(packages));
+    }
+    if let Some(mode) = opt_str(map, "mode")? {
+        if !matches!(mode, "in_range" | "latest" | "all" | "major") {
+            return Err(AdapterError::invalid_argument(format!(
+                "mode must be in_range or latest, got {mode:?}"
+            )));
+        }
+        upgrade.insert("mode".to_owned(), json!(mode));
+    }
+    if let Some(ecosystem) = opt_str(map, "ecosystem")? {
+        if !matches!(ecosystem, "rust" | "python" | "javascript" | "go") {
+            return Err(AdapterError::invalid_argument(format!(
+                "ecosystem must be rust, python, javascript or go, got {ecosystem:?}"
+            )));
+        }
+        upgrade.insert("ecosystem".to_owned(), json!(ecosystem));
     }
     if !upgrade.is_empty() {
         input.insert("upgrade".to_owned(), Value::Object(upgrade));
@@ -3664,6 +3752,8 @@ async fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobS
             "root",
             "prune",
             "mark_ready",
+            "allow_moved_base",
+            "expected_head",
             "timeout_seconds",
             "wait_seconds",
             "idempotency_key",
@@ -3694,6 +3784,12 @@ async fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobS
         "mark_ready",
         opt_bool(map, "mark_ready")?.map(Value::Bool),
     );
+    insert_opt(
+        &mut output,
+        "allow_moved_base",
+        opt_bool(map, "allow_moved_base")?.map(Value::Bool),
+    );
+    insert_str(&mut output, "expected_head", opt_str(map, "expected_head")?);
     let include = opt_str_array(map, "include")?;
     let exclude = opt_str_array(map, "exclude")?;
     insert_str_array(&mut output, "include", include.as_deref());
@@ -3922,10 +4018,48 @@ async fn apply_job_result_files(
             }
         }
     }
+    let ignored = job.pointer("/result/ignored_changes").cloned();
+    let deleted = job
+        .pointer("/result/deleted_files")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let artifact = job.pointer("/result/files_artifact");
+    if artifact.is_some() || deleted > 0 {
+        // The server holds the files: it verifies the set and applies it in one transaction.
+        let payload = json!({
+            "id": workspace_id,
+            "expected_revision": recorded_revision,
+            "job": job_id
+        });
+        let key = idempotency_key(provided_key, &ctx.tenant, "job.apply_files", &payload)?;
+        ctx.journal
+            .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))
+            .await?;
+        let response = ctx
+            .http
+            .post("/api/workspaces/apply", &payload, Some(&key))
+            .await?;
+        record_revision(ctx, workspace_id, &response).await?;
+        // A set can hold thousands of files, so the answer counts them.
+        let mut summary = json!({
+            "id": workspace_id,
+            "revision": response.get("revision"),
+            "applied": artifact.and_then(|artifact| artifact.get("count")).unwrap_or(&json!(0)),
+            "deleted": deleted
+        });
+        if let Some(ignored) = ignored {
+            summary["ignored_changes"] = ignored;
+        }
+        return Ok(summary);
+    }
     let Some(files) = job.pointer("/result/files").and_then(Value::as_array) else {
-        return Err(AdapterError::unsupported(format!(
-            "job {job_id} result carries no inline files[] to apply"
-        )));
+        let error = AdapterError::unsupported(format!(
+            "job {job_id} result carries no changed files to apply"
+        ));
+        return Err(match ignored {
+            Some(ignored) => error.with_details(json!({"ignored_changes": ignored})),
+            None => error,
+        });
     };
     if files.is_empty() {
         return Ok(json!({
@@ -3988,11 +4122,14 @@ async fn apply_job_result_files(
     ctx.journal
         .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))
         .await?;
-    let response = ctx
+    let mut response = ctx
         .http
         .post("/api/workspaces/apply", &payload, Some(&key))
         .await?;
     record_revision(ctx, workspace_id, &response).await?;
+    if let (Some(ignored), Some(object)) = (ignored, response.as_object_mut()) {
+        object.insert("ignored_changes".to_owned(), ignored);
+    }
     Ok(response)
 }
 

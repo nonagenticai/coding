@@ -130,6 +130,9 @@ jobs:
             initdb --version
             pg_ctl --version
             redis-server --version
+            chromium --version
+            ffmpeg -version
+            ffprobe -version
             sccache --version
             cargo-nextest --version
             betterleaks --version
@@ -142,6 +145,32 @@ jobs:
             test -d /opt/semgrep-rules/typescript
             test -f /usr/share/postgresql/19/postgres.bki
             test ! -e /usr/local/bin/coding-runner
+          '
+
+      # `--version` does not prove that a browser starts or that a caption renders. Run both under
+      # the job Pod's own limits: uid 65532, read-only root, no capabilities, no_new_privs, a
+      # 64 MiB /dev/shm and a writable /tmp only.
+      - name: smoke the browser and ffmpeg as a job Pod runs them
+        run: |
+          set -euo pipefail
+          docker run --rm --user 65532:65532 --read-only --tmpfs /tmp:exec,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --shm-size 64m --network none \
+            -e HOME=/tmp --entrypoint /bin/bash "$IMG" -c '
+            set -euo pipefail
+            cd /tmp
+            echo "<p id=proof></p><script>proof.textContent = 6 * 7</script>" > page.html
+            timeout 60 "$CHROME_BIN" --headless=new --disable-gpu --no-first-run \
+              --user-data-dir=/tmp/profile --dump-dom file:///tmp/page.html > dom.html
+            grep -q "<p id=\"proof\">42</p>" dom.html
+            printf "1\n00:00:00,000 --> 00:00:01,000\nburned in\n" > captions.srt
+            ffmpeg -hide_banner -loglevel error \
+              -f lavfi -i color=c=blue:s=320x240:r=25:d=2 \
+              -f lavfi -i color=c=red:s=320x240:r=25:d=2 \
+              -f lavfi -i sine=frequency=440:duration=3 \
+              -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=1,drawtext=text=title:font=DejaVu Sans:fontsize=24:fontcolor=white,subtitles=filename=captions.srt[v];[2:a]loudnorm=I=-16:TP=-1.5:LRA=11[a]" \
+              -map "[v]" -map "[a]" -c:v libx264 -pix_fmt yuv420p -c:a aac film.mp4
+            streams="$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 film.mp4 | sort | tr "\n" " ")"
+            test "$streams" = "aac h264 "
           '
 
       - name: push to ghcr.io (main only)

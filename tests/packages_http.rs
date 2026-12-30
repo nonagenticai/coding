@@ -337,7 +337,7 @@ async fn status_install_and_in_range_upgrade_are_honest() {
     assert_eq!(stale_body["error"]["code"], "revision_conflict");
     assert_eq!(stale_body["error"]["details"]["current_revision"], revision);
 
-    // JavaScript-only workspace: in-range downgrade is unavailable with a reason, not "up to date".
+    // JavaScript-only workspace: in-range upgrade submits dependency_upgrade for the js profile.
     let (js_id, js_rev) = create_workspace(
         &db.pool,
         TENANT,
@@ -354,11 +354,34 @@ async fn status_install_and_in_range_upgrade_are_honest() {
         json!({"workspace_id": js_id, "expected_revision": js_rev}),
     )
     .await;
-    assert_eq!(js_upgrade.status(), StatusCode::OK);
+    assert_eq!(js_upgrade.status(), StatusCode::ACCEPTED);
     let js_body = body_json(js_upgrade).await;
-    assert_eq!(js_body["state"], "unavailable");
-    assert!(js_body["reason"].as_str().unwrap().contains("Rust"));
-    assert!(js_body["job"].is_null());
+    assert_eq!(js_body["state"], "submitted");
+    assert_eq!(js_body["ecosystem"], "javascript");
+    assert_eq!(js_body["job"]["kind"], "dependency_upgrade");
+    assert_eq!(js_body["job"]["status"], "queued");
+
+    // A Yarn lockfile only: unavailable with an honest reason, not "up to date".
+    let (js_yarn_id, js_yarn_rev) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("package.json", PACKAGE_JSON),
+            ("yarn.lock", "# yarn lockfile v1\n"),
+        ],
+    )
+    .await;
+    let js_yarn = post_json(
+        &state,
+        TENANT,
+        "/api/packages/upgrade/in-range",
+        json!({"workspace_id": js_yarn_id, "expected_revision": js_yarn_rev}),
+    )
+    .await;
+    assert_eq!(js_yarn.status(), StatusCode::OK);
+    let js_yarn_body = body_json(js_yarn).await;
+    assert_eq!(js_yarn_body["state"], "unavailable");
+    assert!(js_yarn_body["reason"].as_str().unwrap().contains("yarn"));
 
     // Yarn is recognised but not on the command allowlist: unavailable with a reason.
     let (yarn_id, _) = create_workspace(
@@ -382,6 +405,322 @@ async fn status_install_and_in_range_upgrade_are_honest() {
     assert_eq!(yarn_body["state"], "unavailable");
     assert!(yarn_body["reason"].as_str().unwrap().contains("yarn"));
 
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn in_range_upgrade_defaults_to_rust_or_python_beside_a_javascript_lockfile() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let web = [
+        ("web/package.json", PACKAGE_JSON),
+        ("web/package-lock.json", PACKAGE_LOCK),
+    ];
+    for (native, expected) in [
+        (
+            [("Cargo.toml", CARGO_TOML), ("Cargo.lock", CARGO_LOCK)],
+            "rust",
+        ),
+        (
+            [("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)],
+            "python",
+        ),
+    ] {
+        let files = [native, web].concat();
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, &files).await;
+        let response = post_json(
+            &state,
+            TENANT,
+            "/api/packages/upgrade/in-range",
+            json!({"workspace_id": workspace_id, "expected_revision": revision}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{expected}");
+        let body = body_json(response).await;
+        assert_eq!(body["state"], "submitted", "{body}");
+        assert_eq!(body["ecosystem"], expected, "{body}");
+        assert_eq!(body["job"]["kind"], "dependency_upgrade", "{body}");
+        assert_eq!(submitted_upgrade_ecosystem(&db.pool, &body).await, expected);
+    }
+    db.finish().await;
+}
+
+/// The ecosystem the submitted job tells the runner to upgrade.
+async fn submitted_upgrade_ecosystem(pool: &PgPool, body: &Value) -> Value {
+    let input: Value = sqlx::query_scalar("SELECT input FROM jobs WHERE id = $1::uuid")
+        .bind(body["job"]["id"].as_str().expect("job id"))
+        .fetch_one(pool)
+        .await
+        .expect("job input");
+    input["upgrade"]["ecosystem"].clone()
+}
+
+/// A runner from before `input.upgrade.ecosystem` refuses the field, so an ordinary call for a
+/// workspace with one ecosystem does not carry it.
+#[tokio::test]
+async fn in_range_upgrade_sends_the_ecosystem_only_when_it_is_needed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let rust = [("Cargo.toml", CARGO_TOML), ("Cargo.lock", CARGO_LOCK)];
+    let python = [("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)];
+    let javascript = [
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ];
+    let go = [("go.mod", "module example.com/x\n\ngo 1.23\n")];
+    for (files, requested, served, sent) in [
+        (rust.to_vec(), None, "rust", false),
+        (python.to_vec(), None, "python", false),
+        (javascript.to_vec(), None, "javascript", false),
+        (rust.to_vec(), Some("rust"), "rust", true),
+        ([rust, javascript].concat(), None, "rust", true),
+        ([&rust[..], &go[..]].concat(), None, "rust", true),
+    ] {
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, &files).await;
+        let mut request = json!({"workspace_id": workspace_id, "expected_revision": revision});
+        if let Some(requested) = requested {
+            request["ecosystem"] = json!(requested);
+        }
+        let response = post_json(&state, TENANT, "/api/packages/upgrade/in-range", request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["ecosystem"], served, "{body}");
+        let expected = if sent { json!(served) } else { Value::Null };
+        assert_eq!(
+            submitted_upgrade_ecosystem(&db.pool, &body).await,
+            expected,
+            "{files:?} {requested:?}"
+        );
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn package_routes_refuse_a_name_that_reads_as_an_option() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("package.json", PACKAGE_JSON),
+            ("package-lock.json", PACKAGE_LOCK),
+        ],
+    )
+    .await;
+    for (path, extra) in [
+        (
+            "/api/packages/upgrade/in-range",
+            json!({"packages": ["--latest"]}),
+        ),
+        (
+            "/api/packages/add",
+            json!({"name": "--latest", "constraint": "1.0.0"}),
+        ),
+        ("/api/packages/remove", json!({"name": "--latest"})),
+        (
+            "/api/packages/replace",
+            json!({"old_name": "ms", "name": "--latest", "constraint": "1.0.0"}),
+        ),
+    ] {
+        let mut request = extra;
+        request["workspace_id"] = json!(workspace_id);
+        request["expected_revision"] = json!(revision);
+        let response = post_json(&state, TENANT, path, request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn in_range_upgrade_serves_only_the_named_ecosystem() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    for (package, lock, served) in [
+        ("package.json", "package-lock.json", true),
+        ("web/package.json", "web/package-lock.json", false),
+    ] {
+        let (workspace_id, revision) = create_workspace(
+            &db.pool,
+            TENANT,
+            &[
+                ("Cargo.toml", CARGO_TOML),
+                ("Cargo.lock", CARGO_LOCK),
+                (package, PACKAGE_JSON),
+                (lock, PACKAGE_LOCK),
+            ],
+        )
+        .await;
+        let response = post_json(
+            &state,
+            TENANT,
+            "/api/packages/upgrade/in-range",
+            json!({
+                "workspace_id": workspace_id,
+                "expected_revision": revision,
+                "ecosystem": "javascript"
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = body_json(response).await;
+        if served {
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(body["ecosystem"], "javascript", "{body}");
+            assert_eq!(
+                submitted_upgrade_ecosystem(&db.pool, &body).await,
+                "javascript"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["state"], "unavailable", "{body}");
+            assert!(body["job"].is_null(), "{body}");
+            let reason = body["reason"].as_str().expect("reason");
+            assert!(reason.contains("only in a subdirectory"), "{reason}");
+        }
+    }
+    db.finish().await;
+}
+
+/// Every `ecosystem` choice on a root `Cargo.toml` beside a root JavaScript lockfile.
+#[tokio::test]
+async fn in_range_upgrade_resolves_each_ecosystem_choice_beside_a_root_javascript_lockfile() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let locked = [
+        ("Cargo.toml", CARGO_TOML),
+        ("Cargo.lock", CARGO_LOCK),
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ];
+    let unlocked = [locked[0], locked[2], locked[3]];
+    for (files, requested, expected) in [
+        (&locked[..], None, Some("rust")),
+        (&locked[..], Some("rust"), Some("rust")),
+        (&locked[..], Some("javascript"), Some("javascript")),
+        (&locked[..], Some("python"), None),
+        // Without a Cargo.lock there is nothing to upgrade for Rust, and it is not the default.
+        (&unlocked[..], None, Some("javascript")),
+        (&unlocked[..], Some("rust"), None),
+    ] {
+        let case = format!("{} files, {requested:?}", files.len());
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, files).await;
+        let mut request = json!({"workspace_id": workspace_id, "expected_revision": revision});
+        if let Some(requested) = requested {
+            request["ecosystem"] = json!(requested);
+        }
+        let response = post_json(&state, TENANT, "/api/packages/upgrade/in-range", request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        if let Some(expected) = expected {
+            assert_eq!(status, StatusCode::ACCEPTED, "{case}: {body}");
+            assert_eq!(body["ecosystem"], expected, "{case}: {body}");
+            assert_eq!(
+                submitted_upgrade_ecosystem(&db.pool, &body).await,
+                expected,
+                "{case}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert_eq!(body["state"], "unavailable", "{case}: {body}");
+            assert!(body["job"].is_null(), "{case}: {body}");
+        }
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn removing_a_hash_pinned_requirement_leaves_no_orphaned_hashes() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let requirements = "bar==1.0 \\\n    --hash=sha256:cccc\nfoo==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+    let (workspace_id, revision) =
+        create_workspace(&db.pool, TENANT, &[("requirements.txt", requirements)]).await;
+    let response = post_json(
+        &state,
+        TENANT,
+        "/api/packages/remove",
+        json!({"workspace_id": workspace_id, "expected_revision": revision, "name": "foo"}),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+    let after = read_workspace_file(&db.pool, TENANT, &workspace_id, "requirements.txt").await;
+    assert_eq!(after, "bar==1.0 \\\n    --hash=sha256:cccc\n");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn adding_or_replacing_in_a_hash_pinned_requirements_file_is_refused() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    // Its one requirement is the hashed one: a replace must not drop the pinning silently.
+    let requirements = "foo==1.0 \\\n    --hash=sha256:aaaa\n";
+    let (workspace_id, revision) =
+        create_workspace(&db.pool, TENANT, &[("requirements.txt", requirements)]).await;
+    for (path, extra) in [
+        ("/api/packages/add", json!({"name": "new"})),
+        (
+            "/api/packages/replace",
+            json!({"old_name": "foo", "name": "new"}),
+        ),
+    ] {
+        let mut request = extra;
+        request["workspace_id"] = json!(workspace_id);
+        request["expected_revision"] = json!(revision);
+        request["constraint"] = json!("==2.0");
+        let response = post_json(&state, TENANT, path, request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "manifest_edit_failed", "{body}");
+        let after = read_workspace_file(&db.pool, TENANT, &workspace_id, "requirements.txt").await;
+        assert_eq!(after, requirements, "{path}");
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn major_upgrade_edits_packages_that_live_in_different_manifests() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("a/Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+            ("b/Cargo.toml", "[dependencies]\ntokio = \"1\"\n"),
+        ],
+    )
+    .await;
+    let response = post_json(
+        &state,
+        TENANT,
+        "/api/packages/upgrade/major",
+        json!({
+            "workspace_id": workspace_id,
+            "expected_revision": revision,
+            "packages": ["serde", "tokio"],
+            "new_constraint": "2"
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+    for (path, line) in [
+        ("a/Cargo.toml", "serde = \"2\""),
+        ("b/Cargo.toml", "tokio = \"2\""),
+    ] {
+        let text = read_workspace_file(&db.pool, TENANT, &workspace_id, path).await;
+        assert!(text.contains(line), "{text}");
+    }
     db.finish().await;
 }
 

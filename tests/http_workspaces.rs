@@ -1903,6 +1903,19 @@ async fn binary_read_and_blob_chunks() {
     assert_eq!(read["files"][0]["data"], "AAECAw==");
     assert_eq!(read["files"][0]["truncated"], false);
 
+    // Without a length a blob read stays small and says how to continue.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "big.bin"}),
+    )
+    .await;
+    let head = body_json(resp).await;
+    assert_eq!(head["length"], 65_536);
+    assert_eq!(head["truncated"], true);
+    assert_eq!(head["next_offset"], 65_536);
+
     // Blob route: offset/length chunks with base64 and next_offset.
     let resp = post_json(
         &state,
@@ -3676,5 +3689,216 @@ async fn apply_supports_mkdir_and_directory_move_and_delete() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["error"]["code"], "path_invalid");
 
+    db.finish().await;
+}
+
+fn gzip_base64(data: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("gzip");
+    coding::workspace::base64_encode(&encoder.finish().expect("finish gzip"))
+}
+
+/// A succeeded job that ran on revision `revision` of `workspace`, with its stored files.
+async fn job_with_files(
+    pool: &PgPool,
+    workspace: &str,
+    revision: i64,
+    files: &[(String, String)],
+    deleted: &[&str],
+) -> String {
+    let job = store::create_job(
+        pool,
+        TENANT,
+        coding::domain::JobKind::Command,
+        None,
+        &json!({}),
+        None,
+        60,
+        "test-hash",
+    )
+    .await
+    .expect("job");
+    let rows: Vec<store::NewJobFile> = files
+        .iter()
+        .map(|(path, text)| store::NewJobFile {
+            path: path.clone(),
+            sha256: coding::workspace::sha256_hex(text.as_bytes()),
+            size: i64::try_from(text.len()).expect("size"),
+            encoding: "gzip+base64".to_owned(),
+            data: gzip_base64(text.as_bytes()),
+        })
+        .collect();
+    store::replace_job_files(pool, &job.id, TENANT, &rows)
+        .await
+        .expect("store files");
+    let sha256 = coding::change_set::digest(rows.iter().map(|row| {
+        (
+            row.path.as_str(),
+            row.sha256.as_str(),
+            u64::try_from(row.size).expect("size"),
+        )
+    }));
+    let total: usize = files.iter().map(|(_, text)| text.len()).sum();
+    let result = json!({
+        "status": "succeeded",
+        "files_artifact": {"count": files.len(), "total_bytes": total, "sha256": sha256},
+        "deleted_files": deleted,
+        "workspaces": [{"id": workspace, "revision": revision}]
+    });
+    sqlx::query("UPDATE jobs SET status = 'succeeded', result = $2 WHERE id = $1::uuid")
+        .bind(&job.id)
+        .bind(&result)
+        .execute(pool)
+        .await
+        .expect("finish the job");
+    job.id
+}
+
+async fn apply_job(state: &AppState, tenant: &str, body: Value) -> (StatusCode, Value) {
+    let resp = post_json(state, tenant, "/api/workspaces/apply", body).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+/// The revision and the sorted paths of a workspace.
+async fn head_of(pool: &PgPool, id: &str) -> (i64, Vec<String>) {
+    let revision = sqlx::query_scalar("SELECT revision FROM workspaces WHERE id = $1::uuid")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("revision");
+    let paths = sqlx::query_scalar(
+        r#"SELECT path FROM workspace_files WHERE workspace_id = $1::uuid ORDER BY path COLLATE "C""#,
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .expect("paths");
+    (revision, paths)
+}
+
+/// A workspace at revision 2 with `old.txt` and `keep.txt`.
+async fn small_workspace(state: &AppState) -> String {
+    let id = create_empty(state).await;
+    let (status, body) = apply_job(
+        state,
+        TENANT,
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "old.txt", "text": "old\n"},
+            {"op": "write", "path": "keep.txt", "text": "keep\n"}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    id
+}
+
+#[tokio::test]
+async fn a_large_job_change_set_with_deletions_is_one_revision() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = small_workspace(&state).await;
+    // More files than one ops batch takes.
+    let files: Vec<(String, String)> = (0..300)
+        .map(|index| (format!("gen/f{index:03}.txt"), format!("{index}\n")))
+        .collect();
+    let job = job_with_files(&db.pool, &id, 2, &files, &["old.txt"]).await;
+    let (status, body) = apply_job(
+        &state,
+        TENANT,
+        json!({"id": id, "expected_revision": 2, "job": job}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], 3, "{body}");
+    let (revision, paths) = head_of(&db.pool, &id).await;
+    assert_eq!(revision, 3);
+    assert_eq!(paths.len(), 301);
+    assert_eq!(paths[0], "gen/f000.txt");
+    assert_eq!(paths[300], "keep.txt");
+    db.finish().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one table of refusals over the same workspace.
+async fn a_job_change_set_is_applied_whole_or_not_at_all() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = small_workspace(&state).await;
+    let other = small_workspace(&state).await;
+    let before = head_of(&db.pool, &id).await;
+    let good = [
+        ("a.txt".to_owned(), "a\n".to_owned()),
+        ("b.txt".to_owned(), "b\n".to_owned()),
+    ];
+    let request = |job: &str| json!({"id": id, "expected_revision": 2, "job": job});
+    let one = |path: &str| [good[0].clone(), (path.to_owned(), "x\n".to_owned())];
+
+    // Refusals by what the job is.
+    let foreign = job_with_files(&db.pool, &other, 2, &good, &[]).await;
+    let outdated = job_with_files(&db.pool, &id, 1, &good, &[]).await;
+    let failed = job_with_files(&db.pool, &id, 2, &good, &[]).await;
+    sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid")
+        .bind(&failed)
+        .execute(&db.pool)
+        .await
+        .expect("fail the job");
+    // Refusals by what is stored: altered bytes, a missing row, an altered path.
+    let mut altered = Vec::new();
+    for change in [
+        "UPDATE job_files SET data = $2 WHERE job_id = $1::uuid AND ordinal = 2",
+        "DELETE FROM job_files WHERE job_id = $1::uuid AND ordinal = 2 AND $2 <> ''",
+        "UPDATE job_files SET path = 'c.txt' WHERE job_id = $1::uuid AND ordinal = 2 AND $2 <> ''",
+    ] {
+        let job = job_with_files(&db.pool, &id, 2, &good, &[]).await;
+        sqlx::query(change)
+            .bind(&job)
+            .bind(gzip_base64(b"z\n"))
+            .execute(&db.pool)
+            .await
+            .expect("alter the stored set");
+        altered.push(job);
+    }
+    // Refusals inside the transaction, after a good file.
+    let missing = job_with_files(&db.pool, &id, 2, &good, &["nope.txt"]).await;
+    let escape = job_with_files(&db.pool, &id, 2, &one("../x"), &[]).await;
+    let under_file = job_with_files(&db.pool, &id, 2, &one("keep.txt/x"), &[]).await;
+    let mut refused = vec![
+        ("another workspace", foreign),
+        ("another revision", outdated),
+        ("a failed job", failed),
+        ("a missing deletion", missing),
+        ("an escaping path", escape),
+        ("a file as directory", under_file),
+    ];
+    refused.extend(altered.into_iter().map(|job| ("an altered set", job)));
+    for (case, job) in &refused {
+        let (status, body) = apply_job(&state, TENANT, request(job)).await;
+        assert!(status.is_client_error(), "{case}: {status} {body}");
+        assert_eq!(head_of(&db.pool, &id).await, before, "{case}");
+    }
+
+    let job = job_with_files(&db.pool, &id, 2, &good, &["old.txt"]).await;
+    let (status, _) = apply_job(&state, OTHER_TENANT, request(&job)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another tenant");
+    for body in [
+        json!({"id": id, "job": job}),
+        json!({"id": id, "expected_revision": 2, "job": job,
+               "ops": [{"op": "write", "path": "x", "text": "x"}]}),
+    ] {
+        let (status, answer) = apply_job(&state, TENANT, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    assert_eq!(head_of(&db.pool, &id).await, before);
+
+    // The same set applies once; the second time the workspace has moved on.
+    let (status, body) = apply_job(&state, TENANT, request(&job)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = apply_job(&state, TENANT, request(&job)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (revision, paths) = head_of(&db.pool, &id).await;
+    assert_eq!(revision, 3);
+    assert_eq!(paths, ["a.txt", "b.txt", "keep.txt"]);
     db.finish().await;
 }

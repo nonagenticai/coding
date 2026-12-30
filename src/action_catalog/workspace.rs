@@ -461,6 +461,7 @@ fn build_apply(values: &Map<String, Value>) -> Result<ActionRequest, ActionError
         id: build::required_string(values, "id")?,
         expected_revision: build::i64_field(values, "expected_revision")?,
         ops: build::typed_list(values, "ops")?,
+        job: None,
     };
     finish(WorkspaceAction::Apply, &request)
 }
@@ -640,6 +641,7 @@ fn apply_single(
         id: build::required_string(values, "id")?,
         expected_revision: build::i64_field(values, "expected_revision")?,
         ops: vec![op],
+        job: None,
     };
     finish(action, &request)
 }
@@ -936,7 +938,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::integer(
                     "length",
                     "Length",
-                    "Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.",
+                    "Bytes to return; default 64 KiB, at most the 32 MiB file cap. Continue at next_offset while truncated.",
                     1,
                     i64::try_from(crate::limits::MAX_FILE_BYTES_USIZE).unwrap_or(i64::MAX),
                 ),
@@ -975,9 +977,9 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::integer(
                     "context_lines",
                     "Context lines",
-                    "Lines of context around each hit (0..=5).",
+                    "Lines before and after each hit (0..=20); above 5, lower max_results.",
                     0,
-                    5,
+                    20,
                 ),
                 FieldDescriptor::integer(
                     "max_results",

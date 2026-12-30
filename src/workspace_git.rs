@@ -13,13 +13,34 @@ pub mod state;
 #[path = "git/remote.rs"]
 pub mod remote;
 
+#[path = "git/fetch.rs"]
+pub mod fetch;
+
+#[path = "git/lineage.rs"]
+pub(crate) mod lineage;
+
+#[path = "git/import_check.rs"]
+pub mod import_check;
+
+#[path = "git/remote_heads.rs"]
+pub(crate) mod remote_heads;
+
+#[path = "git/switch.rs"]
+mod switch;
+
+#[path = "git/ancestry.rs"]
+pub(crate) mod ancestry;
+
+#[path = "git/tree_rows.rs"]
+pub(crate) mod tree_rows;
+
 #[path = "git/merge.rs"]
 pub mod merge;
 
 #[path = "git/pr_validation.rs"]
 pub mod pr_validation;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::time::Duration;
 
@@ -123,11 +144,11 @@ pub async fn fetch_history(
             ),
         ));
     }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+    if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
+            "input.from.ref must be a valid git ref of 1..=255 bytes",
         ));
     }
     let app = github_app.ok_or_else(|| {
@@ -776,6 +797,358 @@ where
         .map_err(|err| git_unavailable(format!("{what} failed: {err}")))
 }
 
+/// One commit as GitHub reports it: the real object id and the real parents, plus the metadata a
+/// workspace shows for it. Only `sha` is guaranteed; the other fields are display data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamCommit {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub message: Option<String>,
+    pub author: Option<String>,
+    pub committer: Option<String>,
+    /// Committer date, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub committed_at: Option<String>,
+}
+
+/// Whether `value` is a full git object id.
+pub(crate) fn is_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// One file, symlink or submodule in the tree of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedLeaf {
+    pub(crate) mode: String,
+    pub(crate) sha: String,
+}
+
+/// An authenticated, allowlisted read session on one source repository.
+#[derive(Clone)]
+pub struct UpstreamRepo {
+    client: reqwest::Client,
+    api: String,
+    token: String,
+    repo: String,
+}
+
+impl UpstreamRepo {
+    /// Validate the repository and ref, then authenticate against the repository.
+    ///
+    /// # Errors
+    ///
+    /// `source_repo_not_allowed`/`workspace_invalid` (400), `workspace_git_not_configured` (503)
+    /// or a token failure.
+    pub async fn open(
+        github_app: Option<&GitHubApp>,
+        allowlist: &[String],
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<Self, AppError> {
+        validate_repo(repo)?;
+        if !crate::allowlist::repo_allowed(allowlist, repo) {
+            return Err(git_error(
+                "source_repo_not_allowed",
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{repo} is not on {}; a workspace may only import an allowlisted repository",
+                    crate::allowlist::SOURCE_REPOS_ENV
+                ),
+            ));
+        }
+        if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_invalid",
+                "input.from.ref must be a valid git ref of 1..=255 bytes",
+            ));
+        }
+        let app = github_app.ok_or_else(|| {
+            git_error(
+                "workspace_git_not_configured",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the GitHub App is not configured, so a repository cannot be imported",
+            )
+        })?;
+        let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
+        Ok(Self {
+            client: streaming_client()?,
+            api,
+            token,
+            repo: repo.to_owned(),
+        })
+    }
+
+    /// A read session on `repo` for a caller that already holds a token for it.
+    pub(crate) fn with_token(client: &reqwest::Client, api: &str, token: &str, repo: &str) -> Self {
+        Self {
+            client: client.clone(),
+            api: api.to_owned(),
+            token: token.to_owned(),
+            repo: repo.to_owned(),
+        }
+    }
+
+    /// `owner/name`.
+    pub(crate) fn name(&self) -> &str {
+        &self.repo
+    }
+
+    pub(crate) fn is_repo(&self, repo: &str) -> bool {
+        self.repo.eq_ignore_ascii_case(repo)
+    }
+
+    /// GET one JSON document below the repository.
+    async fn read_json(&self, path: &str, what: &str) -> Result<Value, AppError> {
+        api_deadline(
+            async {
+                let response = self
+                    .client
+                    .get(format!("{}/repos/{}/{path}", self.api, self.repo))
+                    .bearer_auth(&self.token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "coding")
+                    .send()
+                    .await
+                    .map_err(|err| git_unavailable(format!("could not read {what}: {err}")))?;
+                if !response.status().is_success() {
+                    return Err(refused(&Refusal::read(response).await, what));
+                }
+                response.json().await.map_err(|err| {
+                    git_unavailable(format!("GitHub returned an unreadable {what}: {err}"))
+                })
+            },
+            what,
+        )
+        .await
+    }
+
+    /// The branches whose head is `commit`.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn branches_at(&self, commit: &str) -> Result<Vec<String>, AppError> {
+        let what = format!("the branches at {commit} of {}", self.repo);
+        let body = self
+            .read_json(&format!("commits/{commit}/branches-where-head"), &what)
+            .await?;
+        body.as_array()
+            .and_then(|branches| {
+                let names = branches.iter().map(|branch| branch["name"].as_str());
+                names.map(|name| name.map(str::to_owned)).collect()
+            })
+            .ok_or_else(|| git_unavailable(format!("GitHub returned an unreadable {what}")))
+    }
+
+    /// The tree id of one commit.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn tree_of(&self, commit: &str) -> Result<String, AppError> {
+        let what = format!("commit {commit} of {}", self.repo);
+        let body = self
+            .read_json(&format!("git/commits/{commit}"), &what)
+            .await?;
+        body["tree"]["sha"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| git_unavailable(format!("GitHub returned no tree for {what}")))
+    }
+
+    /// Every file, symlink and submodule of a tree by path, and whether GitHub cut the list.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`]; an incomplete entry is never left out silently.
+    pub(crate) async fn leaves(
+        &self,
+        tree: &str,
+    ) -> Result<(BTreeMap<String, ListedLeaf>, bool), AppError> {
+        let what = format!("tree {tree} of {}", self.repo);
+        let body = self
+            .read_json(&format!("git/trees/{tree}?recursive=1"), &what)
+            .await?;
+        let incomplete = || git_unavailable(format!("GitHub returned an incomplete {what}"));
+        let mut leaves = BTreeMap::new();
+        for item in body["tree"].as_array().ok_or_else(incomplete)? {
+            if item["type"] == "tree" {
+                continue;
+            }
+            let (Some(path), Some(mode), Some(sha)) = (
+                item["path"].as_str(),
+                item["mode"].as_str(),
+                item["sha"].as_str(),
+            ) else {
+                return Err(incomplete());
+            };
+            leaves.insert(
+                path.to_owned(),
+                ListedLeaf {
+                    mode: mode.to_owned(),
+                    sha: sha.to_owned(),
+                },
+            );
+        }
+        Ok((leaves, body["truncated"].as_bool().unwrap_or(false)))
+    }
+
+    /// Resolve a ref (or commit id) to its commit, real parents included.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub async fn resolve(&self, git_ref: &str) -> Result<UpstreamCommit, AppError> {
+        api_deadline(
+            resolve_upstream(&self.client, &self.api, &self.token, &self.repo, git_ref),
+            &format!("resolving {}@{git_ref}", self.repo),
+        )
+        .await
+    }
+
+    /// Download and validate the tree of one commit.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub async fn tree(&self, commit: &str) -> Result<FetchedTree, AppError> {
+        let repo = self.repo.as_str();
+        let response = api_deadline(
+            open_tarball(&self.client, &self.api, &self.token, repo, commit),
+            &format!("opening the tarball for {repo}@{commit}"),
+        )
+        .await?;
+        let (tree, walk) = run_tarball_walk(
+            response,
+            repo,
+            commit,
+            Tree::new(),
+            |tree: &mut Tree, path: &str, data: Vec<u8>, executable: bool, symlink: bool| {
+                tree.insert(
+                    path.to_owned(),
+                    TreeFile {
+                        data,
+                        executable,
+                        symlink,
+                    },
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(FetchedTree {
+            commit: commit.to_owned(),
+            tree,
+            skipped: walk.skipped,
+        })
+    }
+
+    /// Open the tarball of one commit and stream it through the archive validator, one file at a
+    /// time, so a repository far larger than memory never materialises.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`]; a failure after the stream opened arrives on it.
+    pub async fn tree_stream(&self, commit: &str) -> Result<TarballStream, AppError> {
+        let repo = self.repo.as_str();
+        let response = api_deadline(
+            open_tarball(&self.client, &self.api, &self.token, repo, commit),
+            &format!("opening the tarball for {repo}@{commit}"),
+        )
+        .await?;
+        let (tx, receiver) = mpsc::channel::<Result<TarballItem, AppError>>(TARBALL_STREAM_DEPTH);
+        let item_tx = tx.clone();
+        let repo_owned = repo.to_owned();
+        let commit_owned = commit.to_owned();
+        let task = tokio::spawn(async move {
+            let walked = run_tarball_walk(
+                response,
+                &repo_owned,
+                &commit_owned,
+                item_tx,
+                |tx: &mut mpsc::Sender<Result<TarballItem, AppError>>,
+                 path: &str,
+                 data: Vec<u8>,
+                 executable: bool,
+                 symlink: bool| {
+                    tx.blocking_send(Ok(TarballItem::File {
+                        path: path.to_owned(),
+                        data,
+                        executable,
+                        symlink,
+                    }))
+                    .map_err(|_| {
+                        git_error(
+                            "workspace_git_unavailable",
+                            StatusCode::BAD_GATEWAY,
+                            "the tarball stream was closed by its consumer",
+                        )
+                    })
+                },
+            )
+            .await;
+            let terminal = match walked {
+                Ok((_sender, walk)) => Ok(TarballItem::Finished {
+                    skipped: walk.skipped,
+                }),
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(terminal).await;
+        });
+        Ok(TarballStream {
+            upstream: self.clone(),
+            commit: commit.to_owned(),
+            receiver,
+            task,
+        })
+    }
+
+    /// The merge base of two commits as GitHub computes it over the full history. `None` when the
+    /// repository does not know one of them, or they share no history.
+    ///
+    /// # Errors
+    ///
+    /// `workspace_git_unavailable` or `github_permission_denied` when GitHub does not answer the
+    /// question; an unanswered question is never reported as "no common history".
+    pub async fn merge_base(&self, left: &str, right: &str) -> Result<Option<String>, AppError> {
+        let what = format!("comparing {left} with {right} in {}", self.repo);
+        api_deadline(
+            async {
+                // Page 2 with one commit per page: the changed-file list is only sent on page 1.
+                let url = format!(
+                    "{}/repos/{}/compare/{left}...{right}?per_page=1&page=2",
+                    self.api, self.repo
+                );
+                let response = self
+                    .client
+                    .get(&url)
+                    .bearer_auth(&self.token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "coding")
+                    .send()
+                    .await
+                    .map_err(|err| git_unavailable(format!("{what} failed: {err}")))?;
+                if response.status() == HttpStatus::NOT_FOUND {
+                    return Ok(None);
+                }
+                if !response.status().is_success() {
+                    return Err(refused(&Refusal::read(response).await, &what));
+                }
+                let body: Value = response.json().await.map_err(|err| {
+                    git_unavailable(format!("{what} returned an unreadable document: {err}"))
+                })?;
+                body["merge_base_commit"]["sha"]
+                    .as_str()
+                    .filter(|sha| is_commit_sha(sha))
+                    .map(|sha| Some(sha.to_owned()))
+                    .ok_or_else(|| git_unavailable(format!("{what} returned no merge base")))
+            },
+            &what,
+        )
+        .await
+    }
+}
+
 /// Fetch a repository at a ref and return its commit, tree and skipped-entry report.
 ///
 /// # Errors
@@ -791,67 +1164,9 @@ pub async fn fetch_tree(
     repo: &str,
     git_ref: &str,
 ) -> Result<FetchedTree, AppError> {
-    validate_repo(repo)?;
-    if !crate::allowlist::repo_allowed(allowlist, repo) {
-        return Err(git_error(
-            "source_repo_not_allowed",
-            StatusCode::BAD_REQUEST,
-            format!(
-                "{repo} is not on {}; a workspace may only import an allowlisted repository",
-                crate::allowlist::SOURCE_REPOS_ENV
-            ),
-        ));
-    }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
-        return Err(AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
-        ));
-    }
-    let app = github_app.ok_or_else(|| {
-        git_error(
-            "workspace_git_not_configured",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the GitHub App is not configured, so a repository cannot be imported",
-        )
-    })?;
-    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
-    let client = streaming_client()?;
-
-    let commit = api_deadline(
-        resolve_commit(&client, &api, &token, repo, git_ref),
-        &format!("resolving {repo}@{git_ref}"),
-    )
-    .await?;
-    let response = api_deadline(
-        open_tarball(&client, &api, &token, repo, &commit),
-        &format!("opening the tarball for {repo}@{commit}"),
-    )
-    .await?;
-    let (tree, walk) = run_tarball_walk(
-        response,
-        repo,
-        &commit,
-        Tree::new(),
-        |tree: &mut Tree, path: &str, data: Vec<u8>, executable: bool, symlink: bool| {
-            tree.insert(
-                path.to_owned(),
-                TreeFile {
-                    data,
-                    executable,
-                    symlink,
-                },
-            );
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(FetchedTree {
-        commit,
-        tree,
-        skipped: walk.skipped,
-    })
+    let upstream = UpstreamRepo::open(github_app, allowlist, repo, git_ref).await?;
+    let commit = upstream.resolve(git_ref).await?;
+    upstream.tree(&commit.sha).await
 }
 
 /// One item from a streamed repository tarball: a validated file to store, or the end of the
@@ -872,6 +1187,8 @@ pub enum TarballItem {
 /// time and then one terminal item ([`TarballItem::Finished`] or an error), and `task` drives
 /// the background download and parse to completion.
 pub struct TarballStream {
+    /// The repository session it came from, to compare the stored files with the commit.
+    pub upstream: UpstreamRepo,
     /// The commit the tarball was fetched at.
     pub commit: String,
     /// Landed files and the terminal item, one at a time.
@@ -891,94 +1208,15 @@ const TARBALL_STREAM_DEPTH: usize = 2;
 /// # Errors
 ///
 /// The same classes as [`fetch_tree`].
-#[allow(clippy::too_many_lines)] // reason: auth, request framing and stream setup in one flow.
 pub async fn stream_tarball(
     github_app: Option<&GitHubApp>,
     allowlist: &[String],
     repo: &str,
     git_ref: &str,
 ) -> Result<TarballStream, AppError> {
-    validate_repo(repo)?;
-    if !crate::allowlist::repo_allowed(allowlist, repo) {
-        return Err(git_error(
-            "source_repo_not_allowed",
-            StatusCode::BAD_REQUEST,
-            format!(
-                "{repo} is not on {}; a workspace may only import an allowlisted repository",
-                crate::allowlist::SOURCE_REPOS_ENV
-            ),
-        ));
-    }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
-        return Err(AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
-        ));
-    }
-    let app = github_app.ok_or_else(|| {
-        git_error(
-            "workspace_git_not_configured",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the GitHub App is not configured, so a repository cannot be imported",
-        )
-    })?;
-    let (token, api) = app.token_and_api_for(repo).await.map_err(token_error)?;
-    let client = streaming_client()?;
-    let commit = api_deadline(
-        resolve_commit(&client, &api, &token, repo, git_ref),
-        &format!("resolving {repo}@{git_ref}"),
-    )
-    .await?;
-    let response = api_deadline(
-        open_tarball(&client, &api, &token, repo, &commit),
-        &format!("opening the tarball for {repo}@{commit}"),
-    )
-    .await?;
-    let (tx, receiver) = mpsc::channel::<Result<TarballItem, AppError>>(TARBALL_STREAM_DEPTH);
-    let item_tx = tx.clone();
-    let repo_owned = repo.to_owned();
-    let commit_owned = commit.clone();
-    let task = tokio::spawn(async move {
-        let walked = run_tarball_walk(
-            response,
-            &repo_owned,
-            &commit_owned,
-            item_tx,
-            |tx: &mut mpsc::Sender<Result<TarballItem, AppError>>,
-             path: &str,
-             data: Vec<u8>,
-             executable: bool,
-             symlink: bool| {
-                tx.blocking_send(Ok(TarballItem::File {
-                    path: path.to_owned(),
-                    data,
-                    executable,
-                    symlink,
-                }))
-                .map_err(|_| {
-                    git_error(
-                        "workspace_git_unavailable",
-                        StatusCode::BAD_GATEWAY,
-                        "the tarball stream was closed by its consumer",
-                    )
-                })
-            },
-        )
-        .await;
-        let terminal = match walked {
-            Ok((_sender, walk)) => Ok(TarballItem::Finished {
-                skipped: walk.skipped,
-            }),
-            Err(error) => Err(error),
-        };
-        let _ = tx.send(terminal).await;
-    });
-    Ok(TarballStream {
-        commit,
-        receiver,
-        task,
-    })
+    let upstream = UpstreamRepo::open(github_app, allowlist, repo, git_ref).await?;
+    let commit = upstream.resolve(git_ref).await?;
+    upstream.tree_stream(&commit.sha).await
 }
 
 /// A selectively materialised repository tree: every blob path from the git-tree listing is
@@ -1027,11 +1265,11 @@ pub async fn fetch_tree_with_paths(
             ),
         ));
     }
-    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+    if git_ref.len() > 255 || crate::ref_name::problem(git_ref).is_some() {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
-            "input.from.ref must be 1..=255 non-whitespace characters",
+            "input.from.ref must be a valid git ref of 1..=255 bytes",
         ));
     }
     let app = github_app.ok_or_else(|| {
@@ -1258,6 +1496,28 @@ async fn resolve_commit(
     repo: &str,
     git_ref: &str,
 ) -> Result<String, AppError> {
+    let commit = resolve_upstream(client, api, token, repo, git_ref).await?;
+    Ok(commit.sha)
+}
+
+/// `Name <email>` of one GitHub commit signature, when it names anyone.
+fn signature_label(signature: &Value) -> Option<String> {
+    let name = signature["name"].as_str().unwrap_or("").trim();
+    let email = signature["email"].as_str().unwrap_or("").trim();
+    match (name.is_empty(), email.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(name.to_owned()),
+        _ => Some(format!("{name} <{email}>").trim().to_owned()),
+    }
+}
+
+async fn resolve_upstream(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Result<UpstreamCommit, AppError> {
     // A branch name may carry `#` or `%`; unencoded they would ask GitHub about another ref.
     let url = format!(
         "{api}/repos/{repo}/commits/{}",
@@ -1293,9 +1553,9 @@ async fn resolve_commit(
             "GitHub returned an unreadable commit document: {err}"
         ))
     })?;
-    body["sha"]
+    let sha = body["sha"]
         .as_str()
-        .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|sha| is_commit_sha(sha))
         .map(str::to_owned)
         .ok_or_else(|| {
             git_error(
@@ -1303,7 +1563,24 @@ async fn resolve_commit(
                 StatusCode::BAD_GATEWAY,
                 format!("GitHub returned no commit sha for {repo}@{git_ref}"),
             )
-        })
+        })?;
+    let parents = body["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|parent| parent["sha"].as_str())
+        .filter(|parent| is_commit_sha(parent))
+        .map(str::to_owned)
+        .collect();
+    let commit = &body["commit"];
+    Ok(UpstreamCommit {
+        sha,
+        parents,
+        message: commit["message"].as_str().map(str::to_owned),
+        author: signature_label(&commit["author"]),
+        committer: signature_label(&commit["committer"]),
+        committed_at: commit["committer"]["date"].as_str().map(str::to_owned),
+    })
 }
 
 fn host_of(url: &str) -> &str {

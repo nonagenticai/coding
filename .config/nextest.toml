@@ -1,0 +1,3 @@
+# One failing test must not hide the others: a run reports every failure.
+[profile.default]
+fail-fast = false

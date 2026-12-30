@@ -10,7 +10,7 @@
 # rootless base supplies `rootlesskit`, `buildkitd`, `buildctl` and `buildkit-runc`. The
 # entrypoint starts rootless BuildKit on demand and runs it inside a user namespace mapped to
 # the Pod's non-root uid (the `/etc/subuid`/`/etc/subgid` entries added below).
-ARG RUST_TOOLCHAIN=1.100.0
+ARG RUST_TOOLCHAIN=1.101.0
 ARG BUILDKIT_VERSION=0.35.2
 ARG BUILDKIT_SHA256=0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
 

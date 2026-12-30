@@ -21,7 +21,7 @@ use crate::workspace_git::state::{
     GitMergeRequest, GitOperationRequest, GitPushRequest, GitRebaseRequest, GitRestoreRequest,
     GitStatusRequest,
 };
-use crate::workspace_git::{pr_validation, remote};
+use crate::workspace_git::{fetch, pr_validation, remote};
 use crate::workspace_store;
 
 /// `POST /api/validation/pr` request.
@@ -170,7 +170,8 @@ pub async fn git_restore(
     ))
 }
 
-/// Create, list or switch workspace branches.
+/// Create, list or switch workspace branches. `switch` checks the branch out: it writes the
+/// branch's files and needs a clean working tree, unless both branches have the same files.
 ///
 /// # Errors
 ///
@@ -459,7 +460,7 @@ pub async fn git_fetch(
         .await;
         return Err(error);
     }
-    match remote::fetch(
+    match fetch::fetch(
         &state.pool,
         resolved.app(),
         &resolved.allowlists.source_repos,
