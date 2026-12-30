@@ -209,8 +209,8 @@ recommended set `fixed,github,workspace,execution,sessions,dev_env` lists 250 to
 ~64k tokens): the 52 fixed tools plus 198 generated tools — 186 `git.*`/`github.gateway.*`/
 `workspace.*`/`job.*`/`session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions
 (`github.pr_*` 5, `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`,
-`webhooks.list`). Without the header the server lists the full 372 tools
-(52 fixed + 320 generated, ~395 KB, ~99k tokens); `fixed` alone is 52. A filtered-out tool is
+`webhooks.list`). Without the header the server lists the full 376 tools
+(52 fixed + 324 generated, ~395 KB, ~99k tokens); `fixed` alone is 52. A filtered-out tool is
 neither listed nor callable (`unsupported`); the `coding_action_session_*` /
 `coding_action_dev_env_*` tools need the `sessions` / `dev_env` groups.
 
@@ -305,7 +305,7 @@ recommended header `fixed,github,workspace,execution,sessions,dev_env`; registra
    `dev_env.reopen` move edits between the container and the workspace (pinned revision).
 5. **Deliver** — `deliver` (or `job_submit` kind `github_op`) creates the branch and PR from the
    workspace; pass `branch` (the `github_op` job input uses `output.branch`) to keep one branch
-   + PR per unit.
+   + PR per unit. A later delivery adds a commit to it; commits already there are kept.
 6. **CI** — read the PR and checks via `github_call` (`pulls_get`, `pulls_checks`,
    `pulls_commits_list`) or a `ci_wait` job (`job_submit` kind `ci_wait`, then `job_wait`);
    comment/review via `pulls_comment`/`pulls_review`.

@@ -98,7 +98,7 @@ library.
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
 | Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; `apply` includes `mkdir` and directory-prefix `move`/`delete`; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
-| Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist (public or private), refuses protected/default branches and a moved remote head; `fetch` requires the source allowlist | **ported** |
+| Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,fetch,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist (public or private), refuses protected/default branches and a remote head the branch does not contain; `fetch` requires the source allowlist and keeps the real upstream commit and its parents | **ported** |
 | `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **ported** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) exposes deterministic status/inventory and manifest add/remove/replace edits (Cargo, Python, JS/TS), install via a bounded `command` job, in-range upgrade via `dependency_upgrade`; `/api/packages/upgrade/{major,cve}` accept explicit edits but registry/advisory lookups return `unavailable` with a reason (no registry/advisory source); `/api/packages/system/{known,detect,dockerfile,ci,script}` generate deterministic system-dependency text (Dockerfile, CI, shell install script for `apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper` from explicit safe package names or workspace detection; nothing is executed) with honest `unavailable`/`no_known_matches`/`degraded` states | **ported** (workspace package routes) |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **partial** — the runner runs compiled-in plans (`src/runner/mod.rs`) plus the bounded `command` job kind; interactive execution exists only inside opt-in, TTL-bounded session Pods (`POST /api/sessions/exec`, allowlisted argv, no shell) | **ported as sessions / command kind** |
 | `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
@@ -225,7 +225,7 @@ None of the gaps in the 2026-12-14 audit remain open:
    (`src/runner/exec.rs`, `src/runner/mutate.rs`).
 4. **`github_op` options are implemented.** `OutputSpec` carries `repo`, `base`, `branch_prefix`,
    `title`, `body`, `branch`, `commit_message`, `draft`, `mark_ready`, `include`, `exclude`,
-   `root` and `prune`, and `src/deliver.rs` honours them (including multiple outputs).
+   `root`, `prune`, `allow_moved_base` and `expected_head`, and `src/deliver.rs` honours them (including multiple outputs).
 5. **`/api/health/ready` exists** (`src/routes/health.rs`).
 
 ## Recommendations from the 2026-12-14 audit
@@ -382,10 +382,10 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
 `X-Tenant-Id`, registered in `src/lib.rs` and covered by the action catalog:
 
 - **Workspace git** — `/api/git/{status,diff,commit,restore,branch,push,fetch}` and
-  `/api/validation/pr` (`src/workspace_git.rs`, `src/git/{state,remote,pr_validation}.rs`).
+  `/api/validation/pr` (`src/workspace_git.rs`, `src/git/{state,fetch,remote,pr_validation}.rs`).
   Branches/commits map to immutable workspace revisions in Postgres; there is no local git
   worktree. `push` is the only remote write, requires `CODING_OUTPUT_REPOS`, a private target,
-  and refuses protected/default branches or a moved remote head; `fetch` requires
+  and refuses protected/default branches or a remote head the branch does not contain; `fetch` requires
   `CODING_SOURCE_REPOS`. PR validation is deterministic and rule-based, with no semantic model
   review.
 - **Sessions** — `/api/sessions/*` (`src/sessions/`, migration `0018_sessions.sql`): opt-in
@@ -457,8 +457,8 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   package dependencies, never similarity or filename guessing. Deleting a project never deletes
   its workspaces. All nine routes are catalogued (`projects.create`/`list`/`get`/`delete`/
   `add_repo`/`remove_repo`/`graph`/`stats`/`architecture`).
-- **Catalog, CLI and job context** — the action catalog now holds 250 entries (groups: `github`
-  66, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
+- **Catalog, CLI and job context** — the action catalog now holds 324 entries (groups: `github`
+  116, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
   `packages.system_script`, `projects` 9, etc.) with `edits` and `test_cases` field kinds;
   `POST /api/webhooks/github` stays deliberately not catalogued. The CLI reaches the catalog
   (`coding actions list|show`, `coding action <id>`, built through `POST /api/actions/build`;

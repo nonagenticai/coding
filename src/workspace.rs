@@ -1425,11 +1425,8 @@ pub fn merge_diff(into: &mut DiffSummary, mut piece: DiffSummary) {
     into.added.append(&mut piece.added);
     into.modified.append(&mut piece.modified);
     into.removed.append(&mut piece.removed);
-    if !piece.truncated && !into.truncated {
-        append_capped(&mut into.diff, &piece.diff, &mut into.truncated);
-    } else {
-        into.truncated = true;
-    }
+    append_capped(&mut into.diff, &piece.diff, &mut into.truncated);
+    into.truncated |= piece.truncated;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

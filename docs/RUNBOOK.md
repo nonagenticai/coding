@@ -114,7 +114,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
 | `CODING_MCP_JOURNAL` | `coding-mcp` | append-only journal path for aliases/revisions/job ids/idempotency keys (no repo content or tokens) |
 | `CODING_MCP_POLL_MS` | `coding-mcp` | `job_wait`/run-helper poll interval, clamped 10..=5000 ms (default 500) |
-| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 372 tools: 52 fixed + 320 generated), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens (13 groups, incl. `dev_env`); the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
+| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 376 tools: 52 fixed + 324 generated), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens (13 groups, incl. `dev_env`); the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
 
 ## Verify a deployment
 
@@ -275,7 +275,10 @@ run.
   to the repo root), `prune` (opt-in deletions limited to the recorded import base), and
   `mark_ready`; an existing open PR has its title/body updated only when changed and an
   already-ready PR is a no-op. `outputs[]` delivers several repositories in one job. A workspace
-  delivery whose base branch moved is refused (`workspace_base_stale`) before any write.
+  delivery whose base branch moved is refused (`workspace_base_stale`) before any write, unless
+  `allow_moved_base` is set and no file changed on both sides. `output_branch_conflict` and
+  `output_branch_moved` mean the delivery branch has commits the workspace does not know: fetch and
+  merge the branch, or deliver with `expected_head` set to the head you have reviewed.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.

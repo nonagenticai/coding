@@ -18,6 +18,10 @@ All notable changes to this project are documented here. The format follows
   in the same step as the changed files.
 - `result.ignored_changes` counts and names the changes a mutating job made under skipped
   directories (`dist`, `build`, `bin`, `obj`, `target`, …), which are not returned or applied.
+- Actions `git.merge`, `git.rebase`, `git.continue` and `git.abort`, so an agent with only MCP tools
+  can merge a fetched `main`, resolve conflicts and push.
+- `git.commit` action: `committer` and `trailers` (for example a `Signed-off-by:` line).
+- `deliver` and `job.github_op`: `allow_moved_base` (default false) and `expected_head`.
 - `POST /api/jobs/list` and `jobs_list` return the newest jobs first, not in random id order, and
   can filter by workspace. A cursor that is not one of the tenant's jobs is a 400.
 - The whole output of a `command` job goes to the Pod log and so to its `runner_log` artifact; the
@@ -101,6 +105,23 @@ All notable changes to this project are documented here. The format follows
   the redaction could not recognise. `truncated` is `null` when a log does not show its beginning.
 - A mutating `command` job that changed more than 64 files or 96 KiB failed, because the worker gave
   it no artifact upload.
+- `POST /api/git/fetch` keeps the fetched commit's real SHA and parents, so a merge or rebase onto
+  it can be pushed as a fast-forward. It used to record a synthetic commit, and a push was refused
+  for good once the remote branch had moved, for example after a branch claim. A fetch no longer
+  replaces the files of a branch that diverged or has uncommitted changes: it reports
+  `relation: diverged` with `merge_required`, or refuses with `workspace_git_dirty`.
+- A fetch into a branch that is not checked out no longer advances the base a delivery compares
+  with, which let a delivery revert the upstream change.
+- A `github_op` delivery onto an existing branch adds a commit on top of its head. It used to
+  replace the branch with one commit on the base, dropping the claim marker and earlier commits.
+  A file changed on both sides is refused (`output_branch_conflict`), a branch that moved meanwhile
+  too (`output_branch_moved`), and a repeated delivery creates no new commit.
+- `allow_moved_base` no longer refuses a delivery because upstream changed a file the workspace
+  carries but did not change.
+- `POST /api/git/diff` compares content hashes and loads only the changed files that `paths`
+  selects, in bounded batches, instead of both whole trees.
+- Workspace merge, rebase, continue and abort load only the files changed on both sides instead of
+  three whole trees.
 - A worker rollout no longer restarts a running job. A started runner Pod is adopted when it carries
   no spec fingerprint or only the runner image changed; it is still replaced when its spec differs.
   The image is recorded in its own annotation, `coding.io/runner-image`.

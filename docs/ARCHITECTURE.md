@@ -795,7 +795,8 @@ the JSON body):
 - **projects**: `POST /api/projects` (create), `/api/projects/list`, `/get`, `/delete`,
   `/add_repo`, `/remove_repo`, `/graph`, `/stats`, `/architecture`.
 - **git / PR validation**: `POST /api/git/status`, `/api/git/diff`, `/api/git/commit`,
-  `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`;
+  `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`, `/api/git/merge`,
+  `/api/git/rebase`, `/api/git/continue`, `/api/git/abort`;
   `POST /api/validation/pr` (deterministic diff, symbol-outline AST diff and public API breaking
   changes, logic-safety checks, context security/performance/maintainability analyzers,
   test-coverage correlation and documentation-sync checks; no model call, `semantic_review`
@@ -860,9 +861,10 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 250 actions grouped as `execution` (30), `analysis` (29), `security`
-(16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
-`sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
+contract version `1`): 324 actions grouped as `execution` (30), `analysis` (36), `security`
+(14), `github` (116), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
+`sessions` (10), `packages` (13), `annotations` (10), `projects` (9) and
+`dev_env` (19). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
 `source` and `named_sources` kinds. `POST /api/webhooks/github` is a GitHub-to-server signed
 callback and is deliberately not catalogued (`webhooks.list` is).
@@ -1089,6 +1091,30 @@ on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`), parsed f
 `nextest` JUnit XML, Bun's JUnit reporter, CTest's `--output-junit` report, and Go's
 `go test -json` event stream.
 
+### Workspace git and GitHub history
+
+`git/fetch` records the fetched commit under its real SHA with its real parents
+(`workspace_git_commits.upstream_repo`/`upstream_ref`), and asks GitHub's compare API how it
+relates to the commits the workspace builds on. The answers are kept as ancestor facts in
+`workspace_git_ancestry`, because the workspace does not store the upstream history itself.
+
+- A branch moves only when that is a fast-forward (`relation: created | fast_forward`), and a
+  checked-out branch must be clean. When both sides have commits the other lacks
+  (`relation: diverged`) the branch and the working tree stay as they are and the response has
+  `merge_required: true`: merge or rebase onto `fetched_commit`.
+- Merge and rebase take the merge base from the recorded history. If the shared commit is one the
+  workspace never had, the fetch stores its tree as well. A merge whose shared commit is not
+  stored is refused with `merge_base_unavailable`; a rebase does not replay upstream commits
+  (`rebase_upstream_commit`).
+- Push accepts a remote head that moved when it is part of the pushed history, and refuses it with
+  `non_fast_forward` otherwise. It never forces a ref. Upstream commits the target repository holds
+  are used as parents; into another repository they are recreated as snapshots, so the pushed ids
+  differ from the workspace ids there.
+- The base a delivery compares with (`workspace_bases`) advances when the working tree takes in an
+  upstream commit of the same ref, not when a ref is only fetched.
+
+Trees are compared by content hash; only files changed on both sides are loaded.
+
 ### Delivery from a workspace
 
 `github_op` accepts a workspace source. Every repository imported into a workspace records its
@@ -1105,6 +1131,15 @@ existing open PR for the branch has its title/body updated only when they differ
 cross-repo atomicity claim. `output` also carries `branch` (explicit branch under `branch_prefix`,
 reused across deliveries so one branch/PR serves a lane), `commit_message` and `draft`. Upload and
 inline sources keep the original overlay behaviour.
+
+An existing delivery branch is never replaced. The commit's parent is the branch head, its tree
+overlays the head's tree, and the ref moves without `force` (`output_branch_moved` when someone
+else moved it first). `workspace_deliveries` records which workspace revision a branch last
+received, so the next delivery applies only what changed in the workspace since then: a file only
+the branch changed keeps the branch's version (`branch_changes_kept`), a file both changed is
+refused (`output_branch_conflict`) unless `output.expected_head` names the current head. The same
+content again creates no commit. With `output.allow_moved_base` a moved base is accepted when no
+file changed both in the workspace and upstream.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
@@ -1269,7 +1304,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 250 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 324 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -1291,7 +1326,7 @@ storage.
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
-| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped); also re-exports `git/state.rs` (branch/commit/revision metadata in Postgres), `git/remote.rs` (explicit allowlisted fetch/push) and `git/pr_validation.rs` (deterministic PR validation) |
+| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped); also re-exports `git/state.rs` (branch/commit/revision metadata in Postgres), `git/fetch.rs` (allowlisted fetch with real upstream ancestry), `git/remote.rs` (explicit allowlisted push) and `git/pr_validation.rs` (deterministic PR validation) |
 | `project_store.rs`, `projects.rs` | tenant-scoped project groups of workspaces; pure combined graph, statistics and architecture composition (`coding.project_graph/1`, `coding.project_stats/1`, `coding.project_architecture/1`) |
 | `contracts.rs`, `contracts/*` | pure-Rust contract scanning (`check`, `dead_surface`, `flow`, `graphql`) and the `coding.contracts/1` report, run inside the runner Pod |
 | `hunt.rs`, `hunt/detectors.rs` | `hunt` job kind: deterministic line-based bug-hunter detectors, normalized findings with fingerprints, and `recheck` against a baseline |

@@ -1,11 +1,11 @@
-//! Explicit workspace fetch (read from an allowlisted GitHub source repository) and push
-//! (write a committed workspace branch to an allowlisted GitHub output repository).
+//! Explicit workspace push: write a committed workspace branch to an allowlisted GitHub output
+//! repository.
 //!
-//! Fetch reuses [`crate::workspace_git::fetch_tree`] (the same App auth, source allowlist and
-//! archive caps as workspace import). Push is only reachable through the dedicated explicit
-//! request, requires the branch to be on the output allowlist (public and private repositories
-//! alike), refuses protected/default branches and refuses to overwrite a remote head that moved
-//! since the recorded base/push. No other workspace git action touches GitHub.
+//! Push is only reachable through the dedicated explicit request, requires the repository to be
+//! on the output allowlist (public and private repositories alike), refuses protected/default
+//! branches and never forces a ref: a remote head that moved since the recorded base/push must be
+//! part of the pushed history (`fetch.rs` records it under its real SHA, a merge makes it a
+//! parent). Fetch is the only other workspace git action that touches GitHub.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -19,12 +19,12 @@ use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::github_gateway::is_protected_branch;
-use crate::workspace_store::{self, ImportBase};
+use crate::workspace_store;
 
+use super::ancestry::History;
 use super::state::{
-    self, BranchRow, GitFetchRequest, GitPushRequest, NewCommit, SnapshotBase, TreeSource,
-    branch_not_found, check_expected, ensure_state, get_branch, get_commit, insert_commit_tx,
-    validate_author, validate_branch_name, validate_commit_message, validate_ref_name,
+    self, CommitRow, GitPushRequest, TreeSource, branch_not_found, check_expected, ensure_state,
+    get_branch, get_commit, validate_branch_name, validate_commit_message, validate_ref_name,
     validate_repo,
 };
 
@@ -342,249 +342,6 @@ fn object_sha(value: &Value, what: &str) -> Result<String, AppError> {
         })
 }
 
-/// Fetch a GitHub ref tree into a workspace branch, recording the remote base metadata.
-///
-/// # Errors
-///
-/// `workspace_not_found` (404), `revision_conflict` (409), `source_repo_not_allowed` (400),
-/// `workspace_git_not_configured` (503), `workspace_git_not_found`/`workspace_git_unavailable`,
-/// `branch_not_found` (404), `git_invalid` (400) or a database error.
-#[allow(clippy::too_many_lines)] // reason: validate, fetch, import, record metadata in one flow.
-pub async fn fetch(
-    pool: &sqlx::PgPool,
-    github_app: Option<&GitHubApp>,
-    allowlist: &[String],
-    tenant: &str,
-    req: &GitFetchRequest,
-) -> Result<Value, AppError> {
-    validate_repo(&req.repo)?;
-    validate_ref_name(&req.git_ref)?;
-    if let Some(branch) = req.branch.as_deref() {
-        validate_branch_name(branch)?;
-    }
-    let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
-    check_expected(&meta, req.expected_revision)?;
-    let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
-    validate_branch_name(&branch_name)?;
-
-    let fetched =
-        crate::workspace_git::fetch_tree(github_app, allowlist, &req.repo, &req.git_ref).await?;
-    let entries: Vec<String> = fetched.tree.keys().cloned().collect();
-    let base = ImportBase {
-        repo: &req.repo,
-        git_ref: Some(&req.git_ref),
-        commit: &fetched.commit,
-        root: "",
-        entries: &entries,
-    };
-    let update_working = req.switch || branch_name == current_branch;
-    let (outcome_revision, imported, replaced, existing_skipped, files, bytes) = if update_working {
-        let outcome = workspace_store::import(
-            pool,
-            tenant,
-            &meta.id,
-            req.expected_revision,
-            &fetched.tree,
-            true,
-            Some(&base),
-        )
-        .await?;
-        (
-            outcome.revision,
-            outcome.imported,
-            outcome.replaced,
-            outcome.existing_skipped,
-            outcome.files,
-            outcome.bytes,
-        )
-    } else {
-        let revision = state::snapshot_tree(
-            pool,
-            tenant,
-            &meta.id,
-            req.expected_revision,
-            &fetched.tree,
-            SnapshotBase {
-                repo: &req.repo,
-                git_ref: Some(&req.git_ref),
-                commit: &fetched.commit,
-                entries: &entries,
-            },
-        )
-        .await?;
-        (revision, fetched.tree.len(), 0, 0, meta.files, meta.bytes)
-    };
-
-    let message = format!("fetch {}@{}", req.repo, req.git_ref);
-    validate_commit_message(&message)?;
-    validate_author(Some("coding-git"))?;
-    let mut tx = pool.begin().await?;
-    let branch: Option<BranchRow> = sqlx::query_as(
-        r#"
-        SELECT name,
-               head_commit,
-               base_repo,
-               base_ref,
-               base_commit,
-               pushed_commit,
-               pushed_revision,
-               to_char(pushed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS pushed_at,
-               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
-               to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
-        FROM workspace_git_branches
-        WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3
-        FOR UPDATE
-        "#,
-    )
-    .bind(tenant)
-    .bind(&meta.id)
-    .bind(&branch_name)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let old_head = branch.as_ref().and_then(|row| row.head_commit.clone());
-    let old_head_revision: Option<i64> = match old_head.as_deref() {
-        Some(commit_id) => {
-            let row: Option<(i64,)> = sqlx::query_as(
-                "SELECT revision FROM workspace_git_commits \
-                 WHERE tenant_id = $1 AND workspace_id = $2::uuid AND commit_id = $3",
-            )
-            .bind(tenant)
-            .bind(&meta.id)
-            .bind(commit_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            row.map(|(revision,)| revision)
-        }
-        None => None,
-    };
-    let new_head = if old_head.is_some() && old_head_revision == Some(outcome_revision) {
-        old_head.clone()
-    } else {
-        let parents: Vec<String> = old_head.clone().into_iter().collect();
-        let tree_sha = crate::dev_container::git_checkout::workspace_tree_sha(&fetched.tree)?;
-        let committed_at = state::now_epoch_tx(&mut tx).await?;
-        let commit_id = crate::dev_container::git_checkout::build_commit(
-            &tree_sha,
-            &parents,
-            &message,
-            Some("coding-git"),
-            Some("coding-git"),
-            committed_at,
-        )?
-        .sha;
-        insert_commit_tx(
-            &mut tx,
-            tenant,
-            &meta.id,
-            NewCommit {
-                commit_id: &commit_id,
-                branch: &branch_name,
-                parent_commit: old_head.as_deref(),
-                parents: &parents,
-                revision: outcome_revision,
-                message: &message,
-                author: Some("coding-git"),
-                committer: Some("coding-git"),
-                trailers: &[],
-                committed_at,
-            },
-        )
-        .await?;
-        let label = format!(
-            "git:{branch_name}:fetch:{}",
-            &commit_id[..12.min(commit_id.len())]
-        );
-        let label: String = label.chars().take(200).collect();
-        sqlx::query(
-            "UPDATE workspace_revisions SET label = $4 \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
-        )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(outcome_revision)
-        .bind(&label)
-        .execute(&mut *tx)
-        .await?;
-        Some(commit_id)
-    };
-    if branch.is_some() {
-        sqlx::query(
-            r"
-            UPDATE workspace_git_branches
-            SET head_commit = $4, base_repo = $5, base_ref = $6, base_commit = $7,
-                updated_at = now()
-            WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = $3
-            ",
-        )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&branch_name)
-        .bind(new_head.as_deref())
-        .bind(&req.repo)
-        .bind(&req.git_ref)
-        .bind(&fetched.commit)
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_git_branches
-                (tenant_id, workspace_id, name, head_commit, base_repo, base_ref, base_commit)
-            VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
-            ",
-        )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&branch_name)
-        .bind(new_head.as_deref())
-        .bind(&req.repo)
-        .bind(&req.git_ref)
-        .bind(&fetched.commit)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if req.switch {
-        sqlx::query(
-            "UPDATE workspace_git_state SET current_branch = $3, updated_at = now() \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid",
-        )
-        .bind(tenant)
-        .bind(&meta.id)
-        .bind(&branch_name)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-
-    let status_value = state::status(
-        pool,
-        tenant,
-        &state::GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
-    let skipped = serde_json::to_value(&fetched.skipped).unwrap_or(Value::Array(Vec::new()));
-    Ok(json!({
-        "workspace_id": meta.id,
-        "repo": req.repo,
-        "ref": req.git_ref,
-        "fetched_commit": fetched.commit,
-        "branch": branch_name,
-        "switched": req.switch,
-        "revision": outcome_revision,
-        "imported": imported,
-        "replaced": replaced,
-        "existing_skipped": existing_skipped,
-        "files": files,
-        "bytes": bytes,
-        "skipped": skipped,
-        "status": status_value,
-    }))
-}
-
 /// Maximum number of workspace commits one push materialises on the remote branch.
 const MAX_PUSH_COMMITS: usize = 200;
 
@@ -657,6 +414,69 @@ async fn record_pushed(
     Ok(())
 }
 
+/// The upstream commits below `head` that `repo` already holds. The push builds on them instead of
+/// recreating them, which it could not do: a workspace does not keep every byte of a commit made
+/// elsewhere.
+async fn present_upstream(
+    rest: &Rest<'_>,
+    repo: &str,
+    commits: &BTreeMap<String, CommitRow>,
+    head: &str,
+) -> Result<BTreeSet<String>, AppError> {
+    let mut present: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = vec![head.to_owned()];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(row) = commits.get(&id) else {
+            continue;
+        };
+        if let Some(origin) = row.upstream_repo.as_deref() {
+            let known = if origin.eq_ignore_ascii_case(repo) {
+                true
+            } else {
+                let path = format!("/repos/{repo}/git/commits/{id}");
+                let (status, body) = rest.send(Method::GET, &path, None).await?;
+                if !status.is_success() && status != StatusCode::NOT_FOUND {
+                    return Err(map_http_failure(status, &body, &path));
+                }
+                status.is_success()
+            };
+            if known {
+                present.insert(id);
+                continue;
+            }
+        }
+        stack.extend(state::commit_parents(row));
+    }
+    Ok(present)
+}
+
+/// The blobs GitHub holds for one commit, so a push does not upload them again. A truncated
+/// listing is still true for what it lists.
+async fn commit_blobs(
+    rest: &Rest<'_>,
+    repo: &str,
+    commit: &str,
+) -> Result<BTreeSet<String>, AppError> {
+    let path = format!("/repos/{repo}/git/commits/{commit}");
+    let body = rest.expect_ok(Method::GET, &path, None).await?;
+    let Some(tree) = body["tree"]["sha"].as_str() else {
+        return Ok(BTreeSet::new());
+    };
+    let path = format!("/repos/{repo}/git/trees/{tree}?recursive=1");
+    let listing = rest.expect_ok(Method::GET, &path, None).await?;
+    Ok(listing["tree"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "blob")
+        .filter_map(|item| item["sha"].as_str().map(str::to_owned))
+        .collect())
+}
+
 /// Explicitly push a committed workspace branch to an allowlisted private GitHub repository.
 ///
 /// The push materialises the branch's real workspace commit chain (parents, author/committer,
@@ -667,10 +487,10 @@ async fn record_pushed(
 /// `github_permission_denied` (403) for an off-allowlist target, `protected_branch` (403) for a
 /// protected/default branch refusal before any GitHub call when the name is main/master or the
 /// repository default branch, `workspace_git_dirty` (409) when the working tree has uncommitted
-/// changes, `non_fast_forward` (409) when the remote head moved or GitHub refused the ref update
-/// with 422 (naming fetch + merge/rebase as the recovery), `workspace_not_found` (404),
-/// `branch_not_found` (404), `github_not_configured` (503), `github_api_error` (retryable on
-/// upstream failure) or a database error.
+/// changes, `non_fast_forward` (409) when the remote head moved and is not part of the pushed
+/// history or GitHub refused the ref update with 422 (naming fetch + merge/rebase as the
+/// recovery), `workspace_not_found` (404), `branch_not_found` (404), `github_not_configured`
+/// (503), `github_api_error` (retryable on upstream failure) or a database error.
 #[allow(clippy::too_many_lines)] // reason: guards, chain upload, ref write and metadata in one flow.
 pub async fn push(
     pool: &sqlx::PgPool,
@@ -810,15 +630,19 @@ pub async fn push(
         .filter(|repo| repo.eq_ignore_ascii_case(&req.repo))
         .and(branch.base_commit.as_deref());
     let expected_remote = branch.pushed_commit.as_deref().or(recorded_base);
+    let commits_map = state::load_commits(pool, tenant, &meta.id).await?;
+    let history = History::load(pool, tenant, &meta.id, &commits_map).await?;
     if let (Some(remote), Some(expected)) = (remote_head.as_deref(), expected_remote)
         && remote != expected
+        && !history.is_ancestor(remote, &head_commit.commit_id)
     {
         return Err(non_fast_forward_error(
             &req.repo,
             &remote_branch,
             Some(expected),
             Some(remote),
-            "the remote branch moved since the recorded base",
+            "the remote branch moved since the recorded base and the local branch does not contain \
+             its head",
         ));
     }
     let base_ref_value = req
@@ -958,13 +782,21 @@ pub async fn push(
         }
     }
 
-    let commits_map = state::load_commits(pool, tenant, &meta.id).await?;
-    let chain = state::commit_chain(&commits_map, &head_commit.commit_id, MAX_PUSH_COMMITS);
+    let present = present_upstream(&rest, &req.repo, &commits_map, &head_commit.commit_id).await?;
+    for id in present.iter().filter(|id| **id != base_commit_sha) {
+        existing_blobs.append(&mut commit_blobs(&rest, &req.repo, id).await?);
+    }
+    let chain = state::commit_chain(
+        &commits_map,
+        &head_commit.commit_id,
+        MAX_PUSH_COMMITS,
+        &present,
+    );
     if chain.len() >= MAX_PUSH_COMMITS
         && let Some(first) = chain.first()
         && state::commit_parents(first)
             .iter()
-            .any(|parent| commits_map.contains_key(parent))
+            .any(|parent| commits_map.contains_key(parent) && !present.contains(parent))
     {
         return Err(AppError::coded(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -981,6 +813,16 @@ pub async fn push(
     // deltas against the remote base tree, every later commit against the tree just created.
     let mut previous_tree: Option<(String, BTreeMap<String, BaseTreeEntry>)> = None;
     let mut head_paths: BTreeSet<String> = BTreeSet::new();
+    if present.contains(&head_commit.commit_id) {
+        // The branch head is an upstream commit: only the ref has to move.
+        created.insert(head_commit.commit_id.clone(), head_commit.commit_id.clone());
+        let tree = TreeSource::Revision(head_commit.revision);
+        head_paths = state::load_tree_meta(pool, tenant, &meta.id, tree)
+            .await?
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+    }
     let mut files_written = 0usize;
     let blob_path = format!("/repos/{}/git/blobs", req.repo);
     let trees_path = format!("/repos/{}/git/trees", req.repo);
@@ -1109,9 +951,15 @@ pub async fn push(
         };
         previous_tree = Some((github_tree_sha.clone(), base_entries_from_files(&files)));
         let mut parents: Vec<String> = Vec::new();
+        // A commit made elsewhere that this repository lacks is recreated as a snapshot, so it
+        // and everything built on it get other ids here than in the workspace.
+        let mut rewritten = commit.upstream_repo.is_some();
         for declared in state::commit_parents(commit) {
             if let Some(created_sha) = created.get(&declared) {
+                rewritten |= *created_sha != declared;
                 parents.push(created_sha.clone());
+            } else if commit.upstream_repo.is_some() && !present.contains(&declared) {
+                // Its real parent is not in this repository either.
             } else if declared.len() == 40 && declared.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 parents.push(declared);
@@ -1167,7 +1015,7 @@ pub async fn push(
                 )
             })?
             .to_owned();
-        if commit.commit_id.len() == 40 && new_sha != commit.commit_id {
+        if commit.commit_id.len() == 40 && !rewritten && new_sha != commit.commit_id {
             return Err(AppError::coded(
                 StatusCode::BAD_GATEWAY,
                 "github_api_error",
