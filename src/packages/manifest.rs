@@ -5,7 +5,7 @@
 //! its common lockfiles). Every parser is bounded and deterministic; no registry or network data
 //! is consulted. Manifest rewrites validate the resulting TOML/JSON before returning it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -1145,17 +1145,91 @@ pub fn pyproject_update_constraints(
     Ok((Some(out), matched_names, missing))
 }
 
+/// The logical lines of a requirements file: a physical line ending in a backslash continues on
+/// the next one, and a comment line ends the continuation (pip's rules). Each logical line keeps
+/// its original text, line breaks included.
+fn requirement_logical_lines(content: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut open: Option<String> = None;
+    for raw in content.lines() {
+        let line = match open.take() {
+            Some(head) => format!("{head}\n{raw}"),
+            None => raw.to_owned(),
+        };
+        if raw.ends_with('\\') && !raw.trim_start().starts_with('#') {
+            open = Some(line);
+        } else {
+            logical.push(line);
+        }
+    }
+    logical.extend(open);
+    logical
+}
+
+/// Where the per-requirement options (`--hash`, `--config-settings`, ...) of a requirement start:
+/// the first `-` after whitespace, or the end of `code`.
+fn requirement_options_start(code: &str) -> usize {
+    let mut after_space = false;
+    for (index, ch) in code.char_indices() {
+        if ch == '-' && after_space {
+            return index;
+        }
+        after_space = ch.is_whitespace();
+    }
+    code.len()
+}
+
+enum RequirementRewrite {
+    /// Not a registry requirement for a target package.
+    Keep,
+    /// A target package pinned with `--hash`; a new version needs hashes nobody has here.
+    HashPinned(String),
+    /// The rewritten logical line for this normalized name.
+    Updated { name: String, line: String },
+}
+
+fn rewrite_requirement(raw: &str, targets: &BTreeMap<String, String>) -> RequirementRewrite {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+        return RequirementRewrite::Keep;
+    }
+    let code = &raw[..raw.find('#').unwrap_or(raw.len())];
+    let head = &code[..requirement_options_start(code)];
+    if head.contains("://") || head.contains('@') {
+        // A direct-URL requirement (`name @ url`) is not a registry constraint to rewrite.
+        return RequirementRewrite::Keep;
+    }
+    let requirement = head.trim_end_matches(|ch: char| ch.is_whitespace() || ch == '\\');
+    let Some(parts) = parse_requirement_parts(&requirement.replace("\\\n", "")) else {
+        return RequirementRewrite::Keep;
+    };
+    let name = normalized_name(&parts.name);
+    let Some(constraint) = targets.get(&name) else {
+        return RequirementRewrite::Keep;
+    };
+    if code[head.len()..].contains("--hash") {
+        return RequirementRewrite::HashPinned(name);
+    }
+    let leading = &raw[..raw.len() - raw.trim_start().len()];
+    // Whitespace, continuations, options and the comment after the requirement stay as written.
+    let rest = &raw[requirement.len()..];
+    let line = format!("{leading}{}{rest}", rebuild_requirement(&parts, constraint));
+    RequirementRewrite::Updated { name, line }
+}
+
 /// Update constraints for existing packages in a `requirements*.txt` file.
 ///
-/// Each requirement line keeps its name, extras, environment marker and trailing comment; options
-/// (`-r`, `-e`, `--index-url`, ...), comments, blank lines and direct-URL requirements (`name @
-/// url`) are left untouched.
+/// Each requirement keeps its name, extras, environment marker, per-requirement options and
+/// trailing comment, also when it spans backslash-continued lines; options (`-r`, `-e`,
+/// `--index-url`, ...), comments, blank lines and direct-URL requirements (`name @ url`) are left
+/// untouched.
 ///
 /// # Errors
 ///
-/// An invalid replacement constraint.
+/// An invalid replacement constraint, or a requirement to update that is pinned with `--hash`:
+/// the old hashes cannot match a new version and this function has no source for new ones.
 pub fn requirements_update_constraints(
-    _path: &str,
+    path: &str,
     content: &str,
     updates: &[(String, String)],
 ) -> ManifestUpdateResult {
@@ -1168,63 +1242,42 @@ pub fn requirements_update_constraints(
         .iter()
         .map(|(name, constraint)| (normalized_name(name), constraint.clone()))
         .collect();
-    let mut matched: BTreeMap<String, String> = BTreeMap::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    let mut hash_pinned: BTreeSet<String> = BTreeSet::new();
     let mut lines: Vec<String> = Vec::new();
-    for raw in content.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
-            lines.push(raw.to_owned());
-            continue;
+    for raw in requirement_logical_lines(content) {
+        match rewrite_requirement(&raw, &targets) {
+            RequirementRewrite::Keep => lines.push(raw),
+            RequirementRewrite::HashPinned(name) => {
+                hash_pinned.insert(name);
+            }
+            RequirementRewrite::Updated { name, line } => {
+                matched.insert(name);
+                lines.push(line);
+            }
         }
-        let (code, comment) = match raw.split_once('#') {
-            Some((code, rest)) => (code, Some(format!("#{rest}"))),
-            None => (raw, None),
-        };
-        if code.contains("://") || code.contains('@') {
-            // A direct-URL requirement (`name @ url`) is not a registry constraint to rewrite.
-            lines.push(raw.to_owned());
-            continue;
-        }
-        let code_trimmed = code.trim_end();
-        let Some(parts) = parse_requirement_parts(code_trimmed) else {
-            lines.push(raw.to_owned());
-            continue;
-        };
-        let norm = normalized_name(&parts.name);
-        let Some(constraint) = targets.get(&norm) else {
-            lines.push(raw.to_owned());
-            continue;
-        };
-        if parts
-            .constraint
-            .as_deref()
-            .is_some_and(|value| value.starts_with('@'))
-        {
-            lines.push(raw.to_owned());
-            continue;
-        }
-        let leading = &raw[..raw.len() - raw.trim_start().len()];
-        let trailing = &code[code_trimmed.len()..];
-        let mut line = format!(
-            "{leading}{}{trailing}",
-            rebuild_requirement(&parts, constraint)
-        );
-        if let Some(comment) = comment {
-            line.push_str(&comment);
-        }
-        lines.push(line);
-        matched.insert(norm, constraint.clone());
     }
-    let matched_names: Vec<String> = updates
+    if !hash_pinned.is_empty() {
+        const SHOWN: usize = 5;
+        let mut names = hash_pinned
+            .iter()
+            .take(SHOWN)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if hash_pinned.len() > SHOWN {
+            let _ = write!(names, " and {} more", hash_pinned.len() - SHOWN);
+        }
+        return Err(format!(
+            "{path} pins {names} with --hash: the old hashes cannot match a new version and new \
+             ones cannot be generated here, so no manifest was rewritten; select only packages \
+             that are not hash-pinned, or regenerate {path} with its own tool"
+        ));
+    }
+    let (matched_names, missing): (Vec<String>, Vec<String>) = updates
         .iter()
-        .filter(|(name, _)| matched.contains_key(&normalized_name(name)))
         .map(|(name, _)| name.clone())
-        .collect();
-    let missing: Vec<String> = updates
-        .iter()
-        .filter(|(name, _)| !matched.contains_key(&normalized_name(name)))
-        .map(|(name, _)| name.clone())
-        .collect();
+        .partition(|name| matched.contains(&normalized_name(name)));
     if matched_names.is_empty() {
         return Ok((None, matched_names, missing));
     }
@@ -2173,6 +2226,84 @@ mod tests {
                 .0
                 .is_none()
         );
+    }
+
+    #[test]
+    fn requirements_constraint_update_refuses_hash_pinned_targets() {
+        let updates = [("foo".to_owned(), ">=2.0".to_owned())];
+        for content in [
+            "foo==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n    # via bar\n",
+            "foo==1.0 --hash=sha256:aaaa\n",
+            "foo==1.0 ; python_version >= \"3.12\" \\\n    --hash=sha256:aaaa\n",
+            "foo \\\n    ==1.0 \\\r\n    --hash=sha256:aaaa\n",
+            "foo==1.0 \\\n--hash=sha256:aaaa",
+        ] {
+            let error = requirements_update_constraints("requirements.txt", content, &updates)
+                .expect_err(content);
+            assert!(error.contains("requirements.txt"), "{error}");
+            assert!(error.contains("`foo`"), "{error}");
+            assert!(error.contains("--hash"), "{error}");
+        }
+    }
+
+    #[test]
+    fn requirements_constraint_update_leaves_other_hash_pins_byte_identical() {
+        let content = concat!(
+            "foo==1.0 \\\n",
+            "    --hash=sha256:aaaa \\\n",
+            "    --hash=sha256:bbbb\n",
+            "bar==1.0\n",
+        );
+        let (updated, matched, missing) = requirements_update_constraints(
+            "requirements.txt",
+            content,
+            &[("bar".to_owned(), ">=2.0".to_owned())],
+        )
+        .expect("update");
+        assert_eq!(matched, vec!["bar".to_owned()]);
+        assert!(missing.is_empty());
+        assert_eq!(
+            updated.expect("changed"),
+            content.replace("bar==1.0", "bar>=2.0")
+        );
+    }
+
+    #[test]
+    fn requirements_constraint_update_handles_continuation_lines() {
+        let updates = [("foo".to_owned(), ">=2.0".to_owned())];
+        for (content, expected) in [
+            // Options on continuation lines stay attached to the requirement.
+            (
+                "foo==1.0 \\\n    --config-settings=\"a=b\"\nbar==1.0\n",
+                "foo>=2.0 \\\n    --config-settings=\"a=b\"\nbar==1.0\n",
+            ),
+            // A constraint or marker on a continuation line is replaced or kept, never orphaned.
+            ("foo \\\n    ==1.0\nbar==1.0\n", "foo>=2.0\nbar==1.0\n"),
+            (
+                "foo==1.0 \\\n    ; python_version >= \"3.12\"\n",
+                "foo>=2.0; python_version >= \"3.12\"\n",
+            ),
+            // A comment line ends the continuation; the next line is its own requirement.
+            (
+                "foo==1.0 \\\n    # note\nbar==1.0\n",
+                "foo>=2.0 \\\n    # note\nbar==1.0\n",
+            ),
+            // A comment ending in a backslash does not swallow the next requirement.
+            ("# note \\\nfoo==1.0\n", "# note \\\nfoo>=2.0\n"),
+        ] {
+            let (updated, matched, _) =
+                requirements_update_constraints("requirements.txt", content, &updates)
+                    .expect(content);
+            assert_eq!(matched, vec!["foo".to_owned()], "{content}");
+            assert_eq!(updated.as_deref(), Some(expected));
+        }
+        // A direct URL on a continuation line is still a direct-URL requirement.
+        let direct = "foo \\\n    @ https://example.invalid/foo.whl \\\n    --hash=sha256:aaaa\n";
+        let (updated, matched, missing) =
+            requirements_update_constraints("requirements.txt", direct, &updates).expect("direct");
+        assert!(updated.is_none());
+        assert!(matched.is_empty());
+        assert_eq!(missing, vec!["foo".to_owned()]);
     }
 
     #[test]

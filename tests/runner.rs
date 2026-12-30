@@ -3661,6 +3661,58 @@ async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_re
 }
 
 #[tokio::test]
+async fn dependency_upgrade_latest_python_refuses_hash_pinned_requirements() {
+    const PINNED: &str = "httpx==0.27.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+    for (name, packages, succeeds) in [
+        ("upgrade-latest-python-hashes", vec![], false),
+        (
+            "upgrade-latest-python-hashes-other",
+            vec!["fastapi".to_owned()],
+            true,
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("uv-lines");
+        let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+        let source = inline_source(&[
+            ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+            ("requirements.txt", PINNED),
+            ("uv.lock", "version = 1\n"),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages,
+            mode: coding::domain::UpgradeMode::Latest,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        let requirements = std::fs::read_to_string(work.source().join("src/requirements.txt"))
+            .expect("requirements.txt");
+        assert_eq!(
+            requirements, PINNED,
+            "a hash-pinned file is never rewritten"
+        );
+        if succeeds {
+            assert_eq!(result.status, Status::Succeeded, "{result:?}");
+            continue;
+        }
+        assert_eq!(result.status, Status::Failed, "{result:?}");
+        let reason = result.checks[0].reason.as_deref().expect("reason");
+        assert!(
+            reason.contains("requirements.txt pins `httpx` with --hash"),
+            "{reason}"
+        );
+        assert!(result.files.is_empty(), "{result:?}");
+        let pyproject = std::fs::read_to_string(work.source().join("src/pyproject.toml"))
+            .expect("pyproject.toml");
+        assert_eq!(pyproject, PYTHON_LATEST_PYPROJECT, "no partial rewrite");
+        let invocations = std::fs::read_to_string(&log).expect("uv invocations");
+        assert!(!invocations.contains("lock"), "{invocations}");
+    }
+}
+
+#[tokio::test]
 async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown() {
     let work = WorkDir::new("upgrade-latest-python-selected");
     let log = work.source().join("uv-lines");

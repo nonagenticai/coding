@@ -409,6 +409,42 @@ async fn status_install_and_in_range_upgrade_are_honest() {
 }
 
 #[tokio::test]
+async fn in_range_upgrade_defaults_to_rust_or_python_beside_a_javascript_lockfile() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let web = [
+        ("web/package.json", PACKAGE_JSON),
+        ("web/package-lock.json", PACKAGE_LOCK),
+    ];
+    for (native, expected) in [
+        (
+            [("Cargo.toml", CARGO_TOML), ("Cargo.lock", CARGO_LOCK)],
+            "rust",
+        ),
+        (
+            [("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)],
+            "python",
+        ),
+    ] {
+        let files = [native, web].concat();
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, &files).await;
+        let response = post_json(
+            &state,
+            TENANT,
+            "/api/packages/upgrade/in-range",
+            json!({"workspace_id": workspace_id, "expected_revision": revision}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{expected}");
+        let body = body_json(response).await;
+        assert_eq!(body["state"], "submitted", "{body}");
+        assert_eq!(body["ecosystem"], expected, "{body}");
+        assert_eq!(body["job"]["kind"], "dependency_upgrade", "{body}");
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn manifest_edits_major_cve_add_remove_replace() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
