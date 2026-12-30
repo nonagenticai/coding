@@ -289,7 +289,9 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
     Job::try_from(row)
 }
 
-/// List jobs for a tenant with an id keyset cursor and optional kind/status and context filters.
+/// List jobs for a tenant, newest first, with optional kind/status, context and workspace filters.
+/// The cursor is the id of the last job already read; jobs queued later never shift a page.
+/// `workspace_id` matches a job whose source, or one of whose sources, is that workspace.
 /// `project_id` and `action_id` match `context->>'project_id'` / `context->>'action_id'`; jobs
 /// without context never match a context filter.
 ///
@@ -299,7 +301,7 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
+/// `AppError::BadRequest` for an `after` that is not one of the tenant's jobs, `AppError::Unavailable` when a stored row
 /// cannot be decoded, and `AppError::Database` when the query fails.
 #[allow(clippy::too_many_arguments)] // reason: one list contract; every filter is its own bind.
 pub async fn list_jobs(
@@ -311,17 +313,38 @@ pub async fn list_jobs(
     status: Option<JobStatus>,
     project_id: Option<&str>,
     action_id: Option<&str>,
+    workspace_id: Option<&str>,
 ) -> Result<(Vec<Job>, bool), AppError> {
+    if let Some(cursor) = after {
+        // Without this an unknown cursor would compare as NULL and read as an empty last page.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $1 AND id::text = lower($2))",
+        )
+        .bind(tenant)
+        .bind(cursor)
+        .fetch_one(pool)
+        .await?;
+        if !known {
+            return Err(AppError::BadRequest(format!(
+                "invalid job cursor: {cursor}"
+            )));
+        }
+    }
     let sql = format!(
         r"
         SELECT {JOB_SUMMARY_COLUMNS} FROM jobs
         WHERE tenant_id = $1
-          AND ($3::uuid IS NULL OR id > $3::uuid)
+          AND ($3::uuid IS NULL OR (queued_at, id) < (
+              SELECT cursor.queued_at, cursor.id FROM jobs cursor WHERE cursor.id = $3::uuid
+          ))
           AND ($4::text IS NULL OR kind = $4)
           AND ($5::text IS NULL OR status = $5)
           AND ($6::text IS NULL OR context->>'project_id' = $6)
           AND ($7::text IS NULL OR context->>'action_id' = $7)
-        ORDER BY id ASC
+          AND ($8::text IS NULL OR workspace_id::text = $8 OR input->'source'->>'id' = $8
+               OR input->'sources' @> jsonb_build_array(
+                   jsonb_build_object('source', jsonb_build_object('id', $8::text))))
+        ORDER BY queued_at DESC, id DESC
         LIMIT $2
         "
     );
@@ -333,16 +356,9 @@ pub async fn list_jobs(
         .bind(status.map(JobStatus::as_str))
         .bind(project_id)
         .bind(action_id)
+        .bind(workspace_id)
         .fetch_all(pool)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref db)
-                if db.code().as_deref() == Some("22P02") && after.is_some() =>
-            {
-                AppError::BadRequest(format!("invalid job cursor: {}", after.unwrap_or_default()))
-            }
-            other => AppError::Database(other),
-        })?;
+        .await?;
     let has_more = rows.len() > limit as usize;
     let jobs: Vec<Job> = rows
         .into_iter()

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `POST /api/jobs/list` and `jobs_list` return the newest jobs first, not in random id order, and
+  can filter by workspace. A cursor that is not one of the tenant's jobs is a 400.
 - The whole output of a `command` job goes to the Pod log and so to its `runner_log` artifact; the
   result still carries the first 32 KiB of stdout and 16 KiB of stderr.
 - A `command` job can run a script of its source tree: `bash <relative path> [literal args]`.

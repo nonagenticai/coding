@@ -1729,7 +1729,7 @@ async fn new_tools_and_complete_surface() {
     client
         .ok(
             "jobs_list",
-            json!({"limit": 5, "kind": "check", "status": "failed", "after": "job-1"}),
+            json!({"limit": 5, "kind": "check", "status": "failed", "after": "job-1", "workspace": WS}),
         )
         .await;
     let list = mock.requests("/api/jobs/list").remove(0);
@@ -1737,6 +1737,7 @@ async fn new_tools_and_complete_surface() {
     assert_eq!(list.body["kind"], "check");
     assert_eq!(list.body["status"], "failed");
     assert_eq!(list.body["after"], "job-1");
+    assert_eq!(list.body["workspace_id"], WS);
 
     mock.push("/api/jobs/files", 200, json!({"files": [], "total": 0}));
     client

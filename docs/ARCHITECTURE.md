@@ -70,7 +70,8 @@ never exposed to browser code.
    succeeded job and stores a request hash (reuse for a different request is `409
    idempotency_conflict`); once a job ends non-succeeded the key may create a fresh job, and
    keys on terminal jobs are cleared after 7 days by the reaper. `POST /api/jobs/list` lists the
-   tenant's jobs with a keyset cursor and optional `kind`/`status` filters plus `project_id`/
+   tenant's jobs, newest first, with a keyset cursor and optional `kind`/`status`/`workspace_id`
+   filters plus `project_id`/
    `action_id` context filters (matching `context->>'project_id'` / `context->>'action_id'`; a
    job without context never matches a context filter). `POST /api/jobs` also accepts an optional
    `context` object (`project_id`, `project_name`, `repo`, `action_id`, `workspace_id`; each a

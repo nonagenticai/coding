@@ -421,7 +421,7 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_status` | `POST /api/jobs/status` |
 | `job_events` | `POST /api/jobs/events` |
 | `job_cancel` | `POST /api/jobs/cancel` |
-| `jobs_list` | `POST /api/jobs/list` (keyset cursor, optional `kind`/`status`) |
+| `jobs_list` | `POST /api/jobs/list` (newest first, keyset cursor, optional `kind`/`status`/`workspace`) |
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_artifact` | `POST /api/jobs/artifacts` (complete stored report artifact JSON; `kind` defaults to `duplication_report`) |
 | `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |

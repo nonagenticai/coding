@@ -717,14 +717,15 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "jobs_list",
-            "description": "List the tenant's jobs with a keyset cursor and optional kind/status filters.",
+            "description": "List the tenant's jobs, newest first, with a keyset cursor and optional kind/status/workspace filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer"},
                     "after": {"type": "string"},
                     "kind": {"type": "string"},
-                    "status": {"type": "string"}
+                    "status": {"type": "string"},
+                    "workspace": {"type": "string", "description": "Only jobs that ran on this workspace id."}
                 },
                 "additionalProperties": false
             }
@@ -3104,12 +3105,13 @@ async fn job_cancel(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
 }
 
 async fn jobs_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["limit", "after", "kind", "status"])?;
+    check_keys(map, &["limit", "after", "kind", "status", "workspace"])?;
     let mut body = Map::new();
     insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
     insert_str(&mut body, "after", opt_str(map, "after")?);
     insert_str(&mut body, "kind", opt_str(map, "kind")?);
     insert_str(&mut body, "status", opt_str(map, "status")?);
+    insert_str(&mut body, "workspace_id", opt_str(map, "workspace")?);
     ctx.http
         .post("/api/jobs/list", &Value::Object(body), None)
         .await
