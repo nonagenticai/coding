@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
+  recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
+  no branch is created. An optional `message` replaces `lane: start`.
 - A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
   down or refusing access. 404 now means GitHub said the repository or ref does not exist; a rate
   limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable

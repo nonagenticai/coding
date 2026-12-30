@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 
+mod signoff;
+
+use self::signoff::create_signed_off_commit;
 use crate::allowlist::{GITHUB_ADMIN_REPOS_ENV, OUTPUT_REPOS_ENV, SOURCE_REPOS_ENV, repo_allowed};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
@@ -121,7 +124,8 @@ const MAX_ANNOTATION_CHECK_RUNS: usize = 20;
 const MAX_REVIEW_THREAD_LOOKUP_PAGES: u32 = 100;
 /// Largest number of check-run pages read when aggregating annotations for one commit.
 const MAX_CHECK_RUN_PAGES: u32 = 10;
-/// Commit message of the empty marker commit created by `branches_claim`.
+/// Default commit message of the empty marker commit created by `branches_claim`, before its
+/// `Signed-off-by` trailer.
 const LANE_MARKER_MESSAGE: &str = "lane: start";
 
 const MAX_REPO_BYTES: usize = 140;
@@ -799,7 +803,8 @@ pub struct GithubRequest {
     /// Milestone due date (ISO-8601).
     #[serde(default)]
     pub due_on: Option<String>,
-    /// Commit message for `commits_create_file_changes`.
+    /// Commit message for `commits_create_file_changes`; optional marker commit message for
+    /// `branches_claim`, which appends the `Signed-off-by` trailer itself.
     #[serde(default)]
     pub message: Option<String>,
     /// Merge commit title.
@@ -1142,11 +1147,23 @@ impl GithubRequest {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
                 reject_all_state(self.state)?;
             }
-            GithubOp::BranchesGet
-            | GithubOp::BranchesDelete
-            | GithubOp::BranchesClaim
-            | GithubOp::BranchProtectionGet => {
+            GithubOp::BranchesGet | GithubOp::BranchesDelete | GithubOp::BranchProtectionGet => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::BranchesClaim => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+                if let Some(message) = self.message.as_deref() {
+                    required_text("message", Some(message), MAX_COMMIT_MESSAGE_BYTES)?;
+                    if message
+                        .chars()
+                        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+                    {
+                        return Err(bad(
+                            "message must not contain control characters other than newline and tab"
+                                .to_owned(),
+                        ));
+                    }
+                }
             }
             GithubOp::BranchesCreate => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
@@ -2565,24 +2582,9 @@ async fn branches_group(
                         format!("GitHub returned no tree sha for base commit {base_sha:?}"),
                     )
                 })?;
-            let marker = api
-                .expect_ok(
-                    Method::POST,
-                    &format!("/repos/{repo}/git/commits"),
-                    Some(&json!({
-                        "message": LANE_MARKER_MESSAGE,
-                        "tree": &tree_sha,
-                        "parents": [&base_sha],
-                    })),
-                )
-                .await?;
-            let marker_sha = marker["sha"].as_str().map(str::to_owned).ok_or_else(|| {
-                AppError::coded(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("GitHub returned no sha for the marker commit on {repo}"),
-                )
-            })?;
+            let subject = req.message.as_deref().unwrap_or(LANE_MARKER_MESSAGE);
+            let marker = create_signed_off_commit(api, repo, subject, &tree_sha, &base_sha).await?;
+            let marker_sha = marker.sha;
             api.expect_ok(
                 Method::POST,
                 &format!("/repos/{repo}/git/refs"),
@@ -2599,7 +2601,8 @@ async fn branches_group(
                 "base_sha": base_sha,
                 "sha": marker_sha,
                 "tree_sha": tree_sha,
-                "message": LANE_MARKER_MESSAGE,
+                "message": marker.message,
+                "signed_off_by": marker.signed_off_by,
                 "created": true,
                 "marker": true,
             }))
@@ -6711,6 +6714,16 @@ mod tests {
     const CLAIM_TREE_SHA: &str = "3333333333333333333333333333333333333333";
     const CLAIM_MARKER_SHA: &str = "2222222222222222222222222222222222222222";
     const CLAIM_EXISTING_SHA: &str = "4444444444444444444444444444444444444444";
+    const CLAIM_PROBE_SHA: &str = "5555555555555555555555555555555555555555";
+    const CLAIM_TRAILER: &str =
+        "Signed-off-by: fixture-app[bot] <7+fixture-app[bot]@users.noreply.github.com>";
+
+    fn claim_author() -> Value {
+        json!({
+            "name": "fixture-app[bot]",
+            "email": "7+fixture-app[bot]@users.noreply.github.com"
+        })
+    }
 
     #[derive(Clone)]
     enum RefLookup {
@@ -6726,6 +6739,8 @@ mod tests {
         base_tree_sha: String,
         marker_sha: String,
         ref_lookup: RefLookup,
+        /// The author GitHub reports for each created commit, in order; the last one repeats.
+        authors: Arc<Mutex<Vec<Value>>>,
         requests: Arc<Mutex<Vec<RecordedClaimRequest>>>,
         unexpected: Arc<AtomicUsize>,
     }
@@ -6813,7 +6828,26 @@ mod tests {
                 .into_response();
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/commits" {
-            return (StatusCode::CREATED, Json(json!({"sha": &stub.marker_sha}))).into_response();
+            let mut authors = stub.authors.lock().expect("stub mutex");
+            let author = if authors.len() > 1 {
+                authors.remove(0)
+            } else {
+                authors.first().cloned().unwrap_or(Value::Null)
+            };
+            let signed = body
+                .as_ref()
+                .and_then(|value| value["message"].as_str())
+                .is_some_and(|message| message.contains("Signed-off-by: "));
+            let sha = if signed {
+                stub.marker_sha.as_str()
+            } else {
+                CLAIM_PROBE_SHA
+            };
+            return (
+                StatusCode::CREATED,
+                Json(json!({"sha": sha, "author": author})),
+            )
+                .into_response();
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/refs" {
             let ref_name = body.as_ref().and_then(|value| value.get("ref")).cloned();
@@ -6842,6 +6876,7 @@ mod tests {
             base_tree_sha: CLAIM_TREE_SHA.to_owned(),
             marker_sha: CLAIM_MARKER_SHA.to_owned(),
             ref_lookup,
+            authors: Arc::new(Mutex::new(vec![claim_author()])),
             requests: Arc::new(Mutex::new(Vec::new())),
             unexpected: Arc::new(AtomicUsize::new(0)),
         };
@@ -6892,13 +6927,15 @@ mod tests {
                 "base_sha": CLAIM_BASE_SHA,
                 "sha": CLAIM_MARKER_SHA,
                 "tree_sha": CLAIM_TREE_SHA,
-                "message": "lane: start",
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
+                "signed_off_by":
+                    "fixture-app[bot] <7+fixture-app[bot]@users.noreply.github.com>",
                 "created": true,
                 "marker": true,
             })
         );
         let requests = stub.requests.lock().expect("stub mutex").clone();
-        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(requests.len(), 7, "{requests:?}");
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/repos/fixture/gateway");
         assert_eq!(requests[1].method, "GET");
@@ -6927,15 +6964,93 @@ mod tests {
             }))
         );
         assert_eq!(requests[5].method, "POST");
-        assert_eq!(requests[5].path, "/repos/fixture/gateway/git/refs");
+        assert_eq!(requests[5].path, "/repos/fixture/gateway/git/commits");
         assert_eq!(
             requests[5].body,
+            Some(json!({
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
+                "tree": CLAIM_TREE_SHA,
+                "parents": [CLAIM_BASE_SHA],
+            }))
+        );
+        assert_eq!(requests[6].method, "POST");
+        assert_eq!(requests[6].path, "/repos/fixture/gateway/git/refs");
+        assert_eq!(
+            requests[6].body,
             Some(json!({
                 "ref": "refs/heads/lane/fresh",
                 "sha": CLAIM_MARKER_SHA,
             }))
         );
         assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_signs_off_a_custom_message_as_the_commit_author() {
+        let (base, stub) = claim_stub_server(RefLookup::Missing, "main").await;
+        let value = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "lane/custom",
+                "message": "#12 claim: start"
+            }),
+        )
+        .await
+        .expect("custom message claim");
+        assert_eq!(
+            value["message"],
+            format!("#12 claim: start\n\n{CLAIM_TRAILER}")
+        );
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_creates_no_ref_when_the_commit_author_is_unknown_or_changes() {
+        for authors in [
+            vec![Value::Null],
+            vec![json!({"name": "x", "email": "not-an-address"})],
+            vec![
+                claim_author(),
+                json!({"name": "someone else", "email": "else@example.test"}),
+            ],
+        ] {
+            let (base, stub) = claim_stub_server(RefLookup::Missing, "main").await;
+            *stub.authors.lock().expect("stub mutex") = authors;
+            let error = run_claim(
+                &base,
+                json!({
+                    "op": "branches_claim",
+                    "repo": "fixture/gateway",
+                    "branch": "lane/no-identity"
+                }),
+            )
+            .await
+            .expect_err("an unusable commit identity is refused");
+            assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", false);
+            let requests = stub.requests.lock().expect("stub mutex").clone();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.path != "/repos/fixture/gateway/git/refs"),
+                "no ref may be created: {requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branches_claim_bounds_the_optional_message() {
+        for (message, expected) in [
+            ("  ".to_owned(), "must not be empty"),
+            ("a\u{1b}b".to_owned(), "control characters"),
+            ("x".repeat(MAX_COMMIT_MESSAGE_BYTES + 1), "byte cap"),
+        ] {
+            let refused = bad_message(json!({
+                "op": "branches_claim", "repo": "o/r", "branch": "lane/x", "message": message
+            }));
+            assert!(refused.contains(expected), "{refused}");
+        }
     }
 
     #[tokio::test]
@@ -6955,15 +7070,15 @@ mod tests {
         assert_eq!(value["base"], "trunk");
         assert_eq!(value["base_sha"], CLAIM_BASE_SHA);
         let requests = stub.requests.lock().expect("stub mutex").clone();
-        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(requests.len(), 7, "{requests:?}");
         assert_eq!(
             requests[2].path,
             "/repos/fixture/gateway/git/ref/heads/trunk"
         );
         assert_eq!(
-            requests[4].body,
+            requests[5].body,
             Some(json!({
-                "message": "lane: start",
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
                 "tree": CLAIM_TREE_SHA,
                 "parents": [CLAIM_BASE_SHA],
             }))

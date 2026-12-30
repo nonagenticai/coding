@@ -138,6 +138,15 @@ fn message() -> FieldDescriptor {
     .limits(build::string_limits(10_000))
 }
 
+fn marker_message() -> FieldDescriptor {
+    FieldDescriptor::text(
+        "message",
+        "Marker commit message",
+        "Marker commit message (default \"lane: start\"); the Signed-off-by trailer is appended.",
+    )
+    .limits(build::string_limits(10_000))
+}
+
 fn commit_title() -> FieldDescriptor {
     FieldDescriptor::string(
         "commit_title",
@@ -534,7 +543,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             vec![repo().required(), branch().required()]
         }
         GithubOp::BranchesCreate => vec![repo().required(), branch().required(), sha(), base()],
-        GithubOp::BranchesClaim => vec![repo().required(), branch().required(), base()],
+        GithubOp::BranchesClaim => vec![
+            repo().required(),
+            branch().required(),
+            base(),
+            marker_message(),
+        ],
         GithubOp::CommitsGet | GithubOp::CommitsFiles => {
             vec![repo().required(), sha().required()]
         }
@@ -841,9 +855,10 @@ fn op_intent(op: GithubOp) -> &'static str {
              exclusive)."
         }
         GithubOp::BranchesClaim => {
-            "Claims a lane branch by creating an empty marker commit (message \"lane: start\", \
-             identical tree, one parent at base) and pointing the new branch at it; refuses an \
-             existing branch with 409 branch_exists naming the existing head sha."
+            "Claims a lane branch by creating an empty marker commit (message \"lane: start\" unless \
+             message is given, signed off as the commit's own author, identical tree, one parent \
+             at base) and pointing the new branch at it; refuses an existing branch with 409 \
+             branch_exists naming the existing head sha."
         }
         GithubOp::BranchesDelete => "Deletes a non-default branch.",
         GithubOp::CommitsGet => "Reads one commit by sha or ref.",
