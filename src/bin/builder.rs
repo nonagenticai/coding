@@ -72,6 +72,7 @@ async fn main() -> ExitCode {
         ));
         return ExitCode::SUCCESS;
     }
+    println!("{}", coding::log_text::start_line(&spec.job_id));
     match run(&spec).await {
         Ok(result) => {
             emit(&json!({ "coding_result": result }));
@@ -94,7 +95,9 @@ fn emit_failed(message: &str) {
 }
 
 fn emit(value: &Value) {
-    println!("{value}");
+    use std::io::Write as _;
+    // One write, so that a partial line of a build process cannot fuse with this one.
+    let _ = std::io::stdout().write_all(format!("\n{value}\n").as_bytes());
 }
 
 #[allow(clippy::too_many_lines)] // reason: one linear fetch → build → finalize → upload sequence.

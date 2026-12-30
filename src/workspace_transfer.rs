@@ -164,15 +164,16 @@ impl Transfer {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
     ) -> Result<PinnedRevision, AppError> {
         let session = self
             .cache
             .as_ref()
             .map(|cache| CacheSession::new(cache, tenant));
-        PinnedRevision::open(pool, tenant, id, session).await
+        PinnedRevision::open(pool, tenant, id, revision, session).await
     }
 
-    /// Load the workspace's current revision number and its whole tree.
+    /// Load the number and the whole tree of a recorded revision, by default the current one.
     ///
     /// # Errors
     ///
@@ -182,8 +183,9 @@ impl Transfer {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
     ) -> Result<(i64, Tree), AppError> {
-        let mut pinned = self.open(pool, tenant, id).await?;
+        let mut pinned = self.open(pool, tenant, id, revision).await?;
         let files = std::mem::take(&mut pinned.files);
         let shas: Vec<String> = files
             .iter()
@@ -337,6 +339,7 @@ impl PinnedRevision {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
         cache: Option<CacheSession>,
     ) -> Result<Self, AppError> {
         let started = Instant::now();
@@ -349,9 +352,10 @@ impl PinnedRevision {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| workspace_store::map_uuid(error, "workspace", id))?;
-        let Some((revision,)) = row else {
+        let Some((current,)) = row else {
             return Err(workspace_store::workspace_not_found(id));
         };
+        let revision = revision.unwrap_or(current);
         let pinned = sqlx::query(
             r"
             SELECT 1 FROM workspace_revision_files

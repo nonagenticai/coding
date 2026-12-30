@@ -47,6 +47,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    println!("{}", coding::log_text::start_line(&spec.job_id));
     let mut cancel = match Cancellation::new() {
         Ok(cancel) => cancel,
         Err(err) => {

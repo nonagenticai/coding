@@ -1331,7 +1331,13 @@ pub struct ApplyRequest {
     /// When supplied, the apply only succeeds if the workspace is still at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// The edit operations. Leave it out when `job` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<EditOp>,
+    /// Apply the stored changed files and deletions of this succeeded job instead of `ops`, all or
+    /// none. Needs `expected_revision`, which must be the revision the job ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1378,14 +1384,33 @@ pub async fn workspace_apply(
         &value,
         StatusCode::OK,
         async move {
-            let (revision, results) = workspace_store::apply(
-                &run_state.pool,
-                run_tenant.as_str(),
-                &req.id,
-                req.expected_revision,
-                &req.ops,
-            )
-            .await?;
+            let (revision, results) = match (&req.job, req.expected_revision) {
+                (None, expected) => {
+                    workspace_store::apply(
+                        &run_state.pool,
+                        run_tenant.as_str(),
+                        &req.id,
+                        expected,
+                        &req.ops,
+                    )
+                    .await?
+                }
+                (Some(job), Some(expected)) if req.ops.is_empty() => {
+                    workspace_store::apply_job_files(
+                        &run_state.pool,
+                        run_tenant.as_str(),
+                        &req.id,
+                        expected,
+                        job,
+                    )
+                    .await?
+                }
+                (Some(_), _) => {
+                    return Err(AppError::BadRequest(
+                        "job needs expected_revision and excludes ops".to_owned(),
+                    ));
+                }
+            };
             serde_json::to_value(ApplyResponse {
                 id: req.id,
                 revision,

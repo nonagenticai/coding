@@ -96,7 +96,9 @@ never exposed to browser code.
    grows with each attempt: 5 s, 20 s, at most 60 s, kept in `jobs.not_before`), anything else is
    the terminal `runner_failed`. Every Pod job's log is stored as the `runner_log` artifact
    (`coding.log/1`, the last 4 MiB), whatever the verdict, also for a timeout or a cancel, and is
-   fetched through `POST /api/jobs/artifacts`. Before any of a log is stored, private keys, provider
+   fetched through `POST /api/jobs/artifacts`. The worker deletes its content after 30 days
+   (`CODING_RUNNER_LOG_RETENTION_SECONDS`). `truncated` is `null` when the log does not show its
+   beginning, because the kubelet returns only the newest file of a rotated log. Before any of a log is stored, private keys, provider
    tokens, URL passwords, bearer and capability tokens and secrets in an environment dump are
    replaced with `[redacted]` (`log_text.rs`); a secret with no recognisable shape or name is not;
    a failed check's `output_tail` carries the first error lines and the tail with an explicit
@@ -122,7 +124,7 @@ cancellation within one 200 ms cancel poll.
   update` / `uv lock`) — the mutating kinds return changed files gzip+base64 inline in
   `result.files` when small, or upload them to the job artifact transport (`POST
   /api/jobs/files/upload` with a per-job capability token) and return
-  `files_artifact: {count, total_bytes}` when they exceed 64 files / 96 KiB; the caller pages them
+  `files_artifact: {count, total_bytes, sha256}` when they exceed 64 files / 96 KiB; the caller pages them
   through `POST /api/jobs/files` (`after`/`limit`, each item decodable by workspace apply) and
   mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
   + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
@@ -216,7 +218,8 @@ cancellation within one 200 ms cancel poll.
   `--no-fail-fast` to nextest and to the doctest step, so one failure no longer cancels the rest
   of the suite. `partition` (`count:M/N` or `hash:M/N`, N ≤ 64) runs one shard; doctests run in
   shard 1 only, so N jobs together equal one whole run, and a shard that selects no test fails.
-  It is refused with `coverage`. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
+  It is refused with `coverage`. The result names its shard in
+  `partition` and in the summary. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
   test processes. Without them the argv is unchanged. Gated on the runner image's
   `CODING_RUNNER_TEST_RUN_OPTIONS` flag.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
@@ -424,7 +427,7 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   `CODING_RUNNER_SBOM` (shared by `sbom` and `sbom_vulns`), `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
   `CODING_RUNNER_MUTATE`: small results carry `files: [{path, sha256, size,
   encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
-  uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
+  uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes, sha256}`.
   The ecosystem is detected from the manifest (`Cargo.toml` / `pyproject.toml` / `package.json`
   or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml` or
   `build.gradle(.kts)` / root `.sln` or `.csproj`), never from a lockfile the job may be creating.
@@ -466,8 +469,16 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   extra credentials are placed in the Pod manifest; it keeps the same Restricted-PSS isolation
   as every other kind. `sqlx` is refused `--database-url` so it uses the exported throwaway DSN.
 - `mutates: true` snapshots the source tree before/after and returns changed files in the
-  existing gzip+base64 `result.files`/artifact transport (deletions fail the check without
-  partial files). `mutates: false` returns no files.
+  existing gzip+base64 `result.files`/artifact transport, and removed files as
+  `result.deleted_files` (at most 1,000; the changed files then always use the artifact).
+  Changes under `dist`, `build`, `bin`, `obj`, `target` and the other skipped directories, and
+  changed links, are not returned: `result.ignored_changes` counts them and names the places.
+  `format`, `lock` and `dependency_upgrade` report them too, but still fail on a deletion.
+  `mutates: false` returns no files.
+- `POST /api/workspaces/apply` with `{id, expected_revision, job}` applies such a change set in one
+  transaction. The job must have succeeded on exactly that workspace revision, and the stored
+  files must match the count, size and sha256 on its result line; otherwise nothing is written.
+  At most 2,000 files, 64 MiB uncompressed and 1,000 deletions (`413 workspace_too_large`).
 - Gated before a Pod on `CODING_RUNNER_COMMAND` (`worker` env); off means create/claim refuses
   with `sandbox_not_configured` and no Pod exists.
 

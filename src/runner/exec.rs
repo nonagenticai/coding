@@ -201,13 +201,18 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
     // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
     // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
     // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
-    Box::pin(run_in_with(
+    let mut result = Box::pin(run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
     ))
-    .await
+    .await;
+    if let Some(partition) = &spec.input.options.partition {
+        result.summary = format!("partition {partition} only: {}", result.summary);
+        result.partition = Some(partition.clone());
+    }
+    result
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -933,6 +938,7 @@ pub async fn run_in_with(
     if matches!(spec.kind, JobKind::Format | JobKind::Lock) || upgrade_apply {
         let mut summaries: Vec<String> = Vec::new();
         let mut collected_files: Vec<crate::runner::result::ChangedFile> = Vec::new();
+        let mut ignored = std::collections::BTreeMap::new();
         let mut any_failed = false;
         let mut any_unsupported = false;
         for unit in &units {
@@ -941,6 +947,7 @@ pub async fn run_in_with(
             }
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
+            let ignored_before = crate::runner::mutate::ignored_snapshot(&plan_dir);
             let outcome = if upgrade_apply {
                 let upgrade = spec.input.upgrade.as_ref();
                 let packages: &[String] =
@@ -975,6 +982,12 @@ pub async fn run_in_with(
                 )
                 .await
             };
+            crate::runner::mutate::count_ignored(
+                &ignored_before,
+                &crate::runner::mutate::ignored_snapshot(&plan_dir),
+                unit.root,
+                &mut ignored,
+            );
             match outcome {
                 crate::runner::mutate::Outcome::Changed {
                     checks,
@@ -1021,6 +1034,7 @@ pub async fn run_in_with(
             Status::Succeeded
         };
         result.summary = summaries.join("; ");
+        crate::runner::mutate::note_ignored(&mut result, ignored);
         match crate::runner::mutate::finalize_files(
             collected_files,
             spec.input.options.result_files,
@@ -2377,6 +2391,9 @@ async fn run_command_kind(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    let ignored_before = command
+        .mutates
+        .then(|| crate::runner::mutate::ignored_snapshot(&plan_dir));
     let outcome = crate::runner::command::run_unit(
         command,
         &plan_dir,
@@ -2389,9 +2406,27 @@ async fn run_command_kind(
     result.status = outcome.status;
     result.summary = outcome.summary;
     result.error = outcome.error;
+    if let Some(before) = ignored_before {
+        let mut ignored = std::collections::BTreeMap::new();
+        crate::runner::mutate::count_ignored(
+            &before,
+            &crate::runner::mutate::ignored_snapshot(&plan_dir),
+            None,
+            &mut ignored,
+        );
+        crate::runner::mutate::note_ignored(&mut result, ignored);
+    }
+    // With deletions the files never travel inline: a client that applies only inline files would
+    // otherwise leave the deleted ones in place.
+    let transport = if outcome.deleted.is_empty() {
+        spec.input.options.result_files
+    } else {
+        Some(crate::domain::ResultFiles::Artifact)
+    };
+    result.deleted_files = outcome.deleted;
     match crate::runner::mutate::finalize_files(
         outcome.files,
-        spec.input.options.result_files,
+        transport,
         spec.files_upload.as_ref(),
     )
     .await
@@ -2402,6 +2437,7 @@ async fn run_command_kind(
         }
         Err(reason) => {
             result.status = Status::Failed;
+            result.deleted_files = Vec::new();
             result.summary =
                 format!("the command changed files could not be transported: {reason}");
             result.error = Some(reason);

@@ -111,6 +111,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
+| `CODING_RUNNER_LOG_RETENTION_SECONDS` | worker | age after which the content of a job's `runner_log` artifact is deleted (default 30 days). Only logs expire; reading an expired one answers `410 artifact_expired` |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
 | `CODING_MCP_JOURNAL` | `coding-mcp` | append-only journal path for aliases/revisions/job ids/idempotency keys (no repo content or tokens) |
@@ -179,7 +180,7 @@ external `$ref`, a malformed node), not infrastructure.
 | `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
 | check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
-| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of any Pod job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
+| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of any Pod job, fetched with `POST /api/jobs/artifacts`; `log.truncated` is `true` when the 4 MiB cap cut it, `false` when it still begins with the runner's start line, and `null` when the beginning is missing or cannot be shown (the kubelet rotated the container log, or an older runner). `410 artifact_expired`: older than `CODING_RUNNER_LOG_RETENTION_SECONDS` |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |
@@ -290,7 +291,11 @@ run.
   GitHub credential after the checkout, so a script's own `git fetch` works for a public repository
   only.
   `argv` is validated against the compiled-in allowlist at create and in the Pod; `mutates: true`
-  returns changed files gzip+base64 in `result.files`, applyable with `POST /api/workspaces/apply`.
+  returns changed files gzip+base64 in `result.files`, or in the job artifact when there are many,
+  and removed files in `result.deleted_files`. `job_apply_files` or `POST /api/workspaces/apply
+  {id, expected_revision, job}` applies all of them or none. The API must be live before the
+  runner that reports deletions; an older API or MCP adapter refuses such a set, it never applies
+  a part of it.
   Lazy throwaway Postgres/Redis export `TEST_DATABASE_URL` / `DATABASE_URL` and
   `TEST_REDIS_URL` / `REDIS_URL` to that child only. Roll the image digest and
   `CODING_RUNNER_COMMAND=1` together; without the flag a command job is refused

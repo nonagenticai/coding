@@ -13,7 +13,7 @@ use std::time::Duration;
 use coding::domain::{CommandServices, CommandSpec, InlineFile, JobInput, JobKind, Source};
 use coding::runner::command::{run_unit, validate_argv, validate_side_argv, validate_spec};
 use coding::runner::exec::{self, Cancellation};
-use coding::runner::result::Status;
+use coding::runner::result::{RunnerResult as RunResult, Status};
 use coding::runner::spec::RunnerSpec;
 use coding::workspace::{EditOp, Tree, apply_ops_full, sha256_hex};
 use serde_json::Value;
@@ -578,6 +578,9 @@ fn bash_runs_only_a_script_of_the_tree() {
     for refused in [
         &["bash"][..],
         &["bash", "-c", "id"],
+        &["bash", "+c", "id"],
+        &["bash", "+x", "-c", "id"],
+        &["bash", "+O", "extglob", "gate.sh"],
         &["bash", "-lc", "id"],
         &["bash", "-s"],
         &["bash", "-"],
@@ -847,6 +850,43 @@ async fn l10_6_command_timeout_and_cancel_are_reported() {
         value["coding_result"]["status"], "cancelled",
         "SIGTERM must produce cancelled: {stdout}"
     );
+    result_line_survives_a_child_that_keeps_printing();
+}
+
+/// A background process of a finished job still prints partial lines when the result is written.
+/// Part of the test above because the real binary always works in `/tmp/src`.
+fn result_line_survives_a_child_that_keeps_printing() {
+    // The outer shell keeps the runner's own stdout open for the background loop.
+    let runner = env!("CARGO_BIN_EXE_coding-runner");
+    let job_id = format!("job-noise-{}", std::process::id());
+    let job_spec = serde_json::json!({
+        "job_id": job_id,
+        "tenant_id": "tenant-test",
+        "kind": "command",
+        "attempt": 1,
+        "deadline_seconds": 60,
+        "input": {
+            "source": {"kind": "inline", "files": [{"path": "ok.sh", "text": "echo ok\n"}]},
+            "command": {"argv": ["bash", "ok.sh"]}
+        }
+    });
+    let noise = "while :; do printf 'partial '; done & noise=$!; \"$0\"; code=$?; \
+                 kill $noise; exit $code";
+    let output = Command::new("bash")
+        .args(["-c", noise, runner])
+        .env("CODING_JOB_SPEC", job_spec.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run coding-runner beside a noisy process");
+    assert!(output.status.success(), "{:?}", output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("{\"coding_result\""))
+        .expect("the result starts its own line");
+    assert!(line.contains("succeeded"), "{line}");
+    let start = coding::log_text::start_line(&job_id);
+    assert!(stdout.contains(&start), "the runner prints its start line");
 }
 
 fn database_url_env() -> String {
@@ -1013,4 +1053,110 @@ fn parity_side_allowlist_is_bounded_for_service_runtimes() {
             "refused {command:?} must be rejected"
         );
     }
+}
+
+/// Run `script` as a mutating job over `files`, with an upload that only counts requests.
+async fn mutate_with(name: &str, script: &str, files: &[(&str, &str)]) -> (RunResult, usize) {
+    let uploads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = uploads.clone();
+    let app = axum::Router::new().route(
+        "/upload",
+        axum::routing::post(move || async move {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upload stub");
+    let address = listener.local_addr().expect("stub address");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let work = WorkDir::new(name);
+    let mut tree = files.to_vec();
+    tree.push(("gen.sh", script));
+    let mut spec = spec_with(
+        &["bash", "gen.sh"],
+        Some(inline_source(&tree)),
+        None,
+        true,
+        None,
+        None,
+    );
+    spec.files_upload = Some(coding::runner::spec::FilesUpload {
+        url: format!("http://{address}/upload"),
+        token: "ab".repeat(16),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.path()).await;
+    (result, uploads.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn a_mutating_script_reports_deletions_and_changes_it_cannot_return() {
+    let script = "rm old.txt sub/gone.txt\necho new > kept.txt\nmkdir -p dist/js\n\
+                  echo 1 > dist/a.js\necho 2 > dist/js/b.js\n";
+    let files = [
+        ("old.txt", "old\n"),
+        ("sub/gone.txt", "gone\n"),
+        ("kept.txt", "old\n"),
+        ("same.txt", "same\n"),
+    ];
+    let (result, uploads) = mutate_with("deletes", script, &files).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.deleted_files, ["old.txt", "sub/gone.txt"]);
+    // An older client applies only inline files, so a set with deletions is never inline.
+    assert!(result.files.is_empty(), "{result:?}");
+    let artifact = result.files_artifact.as_ref().expect("artifact");
+    assert_eq!(artifact.count, 1);
+    let sha = sha256_hex(b"new\n");
+    assert_eq!(
+        artifact.sha256,
+        coding::change_set::digest([("kept.txt", sha.as_str(), 4)])
+    );
+    assert!(uploads > 0, "the changed file is stored");
+    let ignored = result.ignored_changes.as_ref().expect("ignored changes");
+    assert_eq!(ignored.count, 2, "{ignored:?}");
+    assert_eq!(ignored.paths[0].path, "dist");
+    assert!(result.summary.contains("dist"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn a_file_replaced_by_a_link_is_not_reported_as_deleted() {
+    let script = "rm old.txt\nln -s kept.txt old.txt\n";
+    let files = [("old.txt", "old\n"), ("kept.txt", "kept\n")];
+    let (result, uploads) = mutate_with("link", script, &files).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert!(result.deleted_files.is_empty(), "{result:?}");
+    assert_eq!(uploads, 0);
+}
+
+#[tokio::test]
+async fn a_script_without_ignored_changes_reports_none() {
+    let (result, uploads) = mutate_with("plain", "echo new > a.txt\n", &[]).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(uploads, 0, "a small set stays inline");
+    let line = serde_json::to_value(&result).expect("json");
+    for unset in [
+        "deleted_files",
+        "ignored_changes",
+        "files_artifact",
+        "partition",
+    ] {
+        assert!(line.get(unset).is_none(), "{unset} is left off the wire");
+    }
+}
+
+/// A shard must not read as a verdict about the whole suite.
+#[tokio::test]
+async fn a_partitioned_result_names_its_shard() {
+    let work = WorkDir::new("partition");
+    let mut spec = spec_with(&["cargo", "test"], None, None, false, None, None);
+    spec.kind = JobKind::Test;
+    spec.input.command = None;
+    spec.input.options.partition = Some("count:2/4".to_owned());
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.path()).await;
+    assert_eq!(result.partition.as_deref(), Some("count:2/4"));
+    assert!(result.summary.contains("count:2/4"), "{}", result.summary);
 }
