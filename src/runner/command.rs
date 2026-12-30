@@ -202,6 +202,8 @@ pub struct Outcome {
     pub summary: String,
     pub check: Option<Check>,
     pub files: Vec<ChangedFile>,
+    /// Files the command removed.
+    pub deleted: Vec<String>,
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
@@ -216,6 +218,7 @@ impl Outcome {
             summary,
             check: None,
             files: Vec::new(),
+            deleted: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
             stdout_truncated: false,
@@ -997,12 +1000,12 @@ pub async fn run_unit(
         Stop::Exited { code, .. } => {
             let succeeded = code == Some(0);
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let files = if succeeded && spec.mutates {
+            let (files, deleted) = if succeeded && spec.mutates {
                 match before.as_ref() {
                     Some(before) => {
                         let after = mutate::snapshot(dir);
                         match mutate::collect_changed_command(dir, before, &after) {
-                            Ok(files) => files,
+                            Ok(changes) => changes,
                             Err(reason) => {
                                 let check = Check {
                                     source: None,
@@ -1027,14 +1030,15 @@ pub async fn run_unit(
                                     stdout_truncated,
                                     stderr_truncated,
                                     error: Some(reason),
+                                    deleted: Vec::new(),
                                 };
                             }
                         }
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let failed = !succeeded;
             let output_tail = failed.then(|| bounded_tail(&combined_output(&stderr, &stdout)));
@@ -1075,6 +1079,7 @@ pub async fn run_unit(
                 stdout_truncated,
                 stderr_truncated,
                 error: None,
+                deleted,
             }
         }
     }

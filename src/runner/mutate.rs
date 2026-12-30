@@ -28,7 +28,8 @@ use crate::domain::{JobOptions, PathOptions, ResultFiles, UpgradeMode};
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
 use crate::runner::result::{
-    ChangedFile, Check, CheckStatus, FilesArtifact, Finding, Findings, Status,
+    ChangedFile, Check, CheckStatus, FilesArtifact, Finding, Findings, IgnoredChanges, IgnoredPath,
+    RunnerResult, Status,
 };
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
@@ -50,6 +51,8 @@ pub const MAX_FILES_RESULT_BYTES: usize = 96 * 1024;
 pub const MAX_CHANGED_FILES: usize = 64;
 /// The most stderr text a failed check carries.
 const MAX_TAIL: usize = 2048;
+/// Skipped places named in `ignored_changes.paths`.
+const MAX_IGNORED_PATHS: usize = 50;
 /// How long one artifact upload may take.
 const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -176,11 +179,17 @@ pub async fn finalize_files(
     };
     upload_artifact(upload, &files).await?;
     let total_bytes = files.iter().map(|file| file.size).sum::<u64>();
+    let sha256 = crate::change_set::digest(
+        files
+            .iter()
+            .map(|file| (file.path.as_str(), file.sha256.as_str(), file.size)),
+    );
     Ok(FinalFiles {
         files: Vec::new(),
         artifact: Some(FilesArtifact {
             count: files.len(),
             total_bytes,
+            sha256,
         }),
     })
 }
@@ -460,7 +469,7 @@ fn failed_outcome(source: Option<&str>, name: &str, reason: String, started: Ins
 }
 
 /// Encode the files whose bytes changed between two snapshots as gzip+base64, applying the
-/// caller's path filters. A deletion is still an error (a mutating job may not remove files); the
+/// caller's path filters. A deletion is an error here (only a `command` job may remove files); the
 /// count/byte limits are transport thresholds handled by [`finalize_files`], not failures here.
 fn collect_changed(
     dir: &Path,
@@ -477,9 +486,19 @@ fn collect_changed(
             deleted.join(", ")
         ));
     }
+    encode_changed(dir, &changed, root, selection)
+}
+
+/// Encode `changed` as gzip+base64 result files.
+fn encode_changed(
+    dir: &Path,
+    changed: &[(String, (String, u64))],
+    root: Option<&str>,
+    selection: &PathSelection,
+) -> Result<Vec<ChangedFile>, String> {
     let mut files = Vec::new();
     let mut encoded_total = 0usize;
-    for (path, (sha, size)) in &changed {
+    for (path, (sha, size)) in changed {
         let target = effective_path(root, path);
         if !selection.matches(&target) {
             continue;
@@ -505,18 +524,144 @@ fn collect_changed(
     Ok(files)
 }
 
-/// Collect all changed files for a mutating command (no path filter, no root prefix).
+/// Collect all changed files and all removed files of a mutating command (no path filter, no
+/// root prefix).
 ///
 /// # Errors
 ///
-/// The same reasons as [`collect_changed`].
+/// The size cap of [`collect_changed`], too many removals, or a path that vanished from the
+/// snapshot without being removed (it became a link, or cannot be read).
 pub(crate) fn collect_changed_command(
     dir: &Path,
     before: &BTreeMap<String, (String, u64)>,
     after: &BTreeMap<String, (String, u64)>,
-) -> Result<Vec<ChangedFile>, String> {
+) -> Result<(Vec<ChangedFile>, Vec<String>), String> {
     let selection = PathSelection::compile(None)?;
-    collect_changed(dir, before, after, None, &selection)
+    let (changed, deleted) = diff_snapshots(before, after);
+    let path_bytes: usize = deleted.iter().map(String::len).sum();
+    if deleted.len() > crate::change_set::MAX_DELETED
+        || path_bytes > crate::change_set::MAX_DELETED_BYTES
+    {
+        return Err(format!(
+            "the command removed {} file(s) ({path_bytes} path bytes), over the cap of {} files \
+             and {} path bytes",
+            deleted.len(),
+            crate::change_set::MAX_DELETED,
+            crate::change_set::MAX_DELETED_BYTES
+        ));
+    }
+    for path in &deleted {
+        // A snapshot leaves out links and unreadable files: only a path that is really gone, or
+        // is a directory now, was removed.
+        let gone = match std::fs::symlink_metadata(dir.join(path)) {
+            Ok(meta) => meta.is_dir(),
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        };
+        if !gone {
+            return Err(format!(
+                "{path} is no longer a readable regular file; that change cannot be returned"
+            ));
+        }
+    }
+    Ok((encode_changed(dir, &changed, None, &selection)?, deleted))
+}
+
+/// The entries [`snapshot`] leaves out: `path → (skipped directory or link, fingerprint)`. Files
+/// are told apart by size and modification time, because a build directory is too large to hash.
+pub(crate) fn ignored_snapshot(dir: &Path) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    walk_ignored(dir, dir, None, &mut out);
+    out
+}
+
+fn walk_ignored(
+    root: &Path,
+    dir: &Path,
+    skipped: Option<&str>,
+    out: &mut BTreeMap<String, (String, String)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (Ok(file_type), path) = (entry.file_type(), entry.path()) else {
+            continue;
+        };
+        let Some(key) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Git's own state and this runner's build directory are not part of the tree.
+            if matches!(name.as_ref(), ".git" | ".coding-build") {
+                continue;
+            }
+            let starts = skipped.is_none() && SKIP_DIRS.contains(&name.as_ref());
+            let skipped = if starts { Some(key) } else { skipped };
+            walk_ignored(root, &path, skipped, out);
+        } else if file_type.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap_or_default();
+            out.insert(
+                key.to_owned(),
+                (
+                    skipped.unwrap_or(key).to_owned(),
+                    format!("-> {}", target.display()),
+                ),
+            );
+        } else if let Some(skipped) = skipped {
+            let fingerprint = entry.metadata().map_or_else(
+                |_| String::new(),
+                |meta| format!("{} {:?}", meta.len(), meta.modified().ok()),
+            );
+            out.insert(key.to_owned(), (skipped.to_owned(), fingerprint));
+        }
+    }
+}
+
+/// Count in `places` (skipped directory or link → entries) what changed between two
+/// [`ignored_snapshot`]s. `root` prefixes the paths as [`effective_path`] does.
+pub(crate) fn count_ignored(
+    before: &BTreeMap<String, (String, String)>,
+    after: &BTreeMap<String, (String, String)>,
+    root: Option<&str>,
+    places: &mut BTreeMap<String, usize>,
+) {
+    let written = after
+        .iter()
+        .filter(|(path, entry)| before.get(*path) != Some(*entry));
+    let removed = before.iter().filter(|(path, _)| !after.contains_key(*path));
+    for (_, (place, _)) in written.chain(removed) {
+        *places.entry(effective_path(root, place)).or_default() += 1;
+    }
+}
+
+/// Record the counted changes in the job result, and say so in its summary.
+pub(crate) fn note_ignored(result: &mut RunnerResult, places: BTreeMap<String, usize>) {
+    let count: usize = places.values().sum();
+    if count == 0 {
+        return;
+    }
+    let mut paths: Vec<IgnoredPath> = places
+        .into_iter()
+        .map(|(path, count)| IgnoredPath { path, count })
+        .collect();
+    paths.sort_by(|left, right| (right.count, &left.path).cmp(&(left.count, &right.path)));
+    paths.truncate(MAX_IGNORED_PATHS);
+    let names: Vec<&str> = paths
+        .iter()
+        .take(3)
+        .map(|place| place.path.as_str())
+        .collect();
+    result.summary = format!(
+        "{}; {count} change(s) in skipped paths ({}) are not returned",
+        result.summary,
+        names.join(", ")
+    );
+    result.ignored_changes = Some(IgnoredChanges { count, paths });
 }
 
 /// One upgrade run: the tool to spawn, the argv of each step, and the environment they need.

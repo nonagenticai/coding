@@ -897,7 +897,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "job_apply_files",
-            "description": "Decode a succeeded mutating job's gzip+base64 result files and apply them atomically at the journal-recorded revision with an expected_revision pin.",
+            "description": "Apply every file a succeeded mutating job changed or deleted, all or none, at the journal-recorded revision (at most 2,000 files, 64 MiB and 1,000 deletions). ignored_changes in the answer names changes under skipped directories (dist, build, bin, target, ...) that were NOT applied.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4008,10 +4008,48 @@ async fn apply_job_result_files(
             }
         }
     }
+    let ignored = job.pointer("/result/ignored_changes").cloned();
+    let deleted = job
+        .pointer("/result/deleted_files")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let artifact = job.pointer("/result/files_artifact");
+    if artifact.is_some() || deleted > 0 {
+        // The server holds the files: it verifies the set and applies it in one transaction.
+        let payload = json!({
+            "id": workspace_id,
+            "expected_revision": recorded_revision,
+            "job": job_id
+        });
+        let key = idempotency_key(provided_key, &ctx.tenant, "job.apply_files", &payload)?;
+        ctx.journal
+            .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))
+            .await?;
+        let response = ctx
+            .http
+            .post("/api/workspaces/apply", &payload, Some(&key))
+            .await?;
+        record_revision(ctx, workspace_id, &response).await?;
+        // A set can hold thousands of files, so the answer counts them.
+        let mut summary = json!({
+            "id": workspace_id,
+            "revision": response.get("revision"),
+            "applied": artifact.and_then(|artifact| artifact.get("count")).unwrap_or(&json!(0)),
+            "deleted": deleted
+        });
+        if let Some(ignored) = ignored {
+            summary["ignored_changes"] = ignored;
+        }
+        return Ok(summary);
+    }
     let Some(files) = job.pointer("/result/files").and_then(Value::as_array) else {
-        return Err(AdapterError::unsupported(format!(
-            "job {job_id} result carries no inline files[] to apply"
-        )));
+        let error = AdapterError::unsupported(format!(
+            "job {job_id} result carries no changed files to apply"
+        ));
+        return Err(match ignored {
+            Some(ignored) => error.with_details(json!({"ignored_changes": ignored})),
+            None => error,
+        });
     };
     if files.is_empty() {
         return Ok(json!({
@@ -4074,11 +4112,14 @@ async fn apply_job_result_files(
     ctx.journal
         .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))
         .await?;
-    let response = ctx
+    let mut response = ctx
         .http
         .post("/api/workspaces/apply", &payload, Some(&key))
         .await?;
     record_revision(ctx, workspace_id, &response).await?;
+    if let (Some(ignored), Some(object)) = (ignored, response.as_object_mut()) {
+        object.insert("ignored_changes".to_owned(), ignored);
+    }
     Ok(response)
 }
 

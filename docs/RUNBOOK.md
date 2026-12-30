@@ -285,7 +285,11 @@ run.
   GitHub credential after the checkout, so a script's own `git fetch` works for a public repository
   only.
   `argv` is validated against the compiled-in allowlist at create and in the Pod; `mutates: true`
-  returns changed files gzip+base64 in `result.files`, applyable with `POST /api/workspaces/apply`.
+  returns changed files gzip+base64 in `result.files`, or in the job artifact when there are many,
+  and removed files in `result.deleted_files`. `job_apply_files` or `POST /api/workspaces/apply
+  {id, expected_revision, job}` applies all of them or none. The API must be live before the
+  runner that reports deletions; an older API or MCP adapter refuses such a set, it never applies
+  a part of it.
   Lazy throwaway Postgres/Redis export `TEST_DATABASE_URL` / `DATABASE_URL` and
   `TEST_REDIS_URL` / `REDIS_URL` to that child only. Roll the image digest and
   `CODING_RUNNER_COMMAND=1` together; without the flag a command job is refused

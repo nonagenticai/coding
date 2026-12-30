@@ -2015,6 +2015,8 @@ async fn poll_pod(
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
         // terminal state from the row. The read is bounded: a stalled database must not stop the
         // pod-state poll (the heartbeat task owns the lease decision on a database outage).
+        || (kind == JobKind::Command
+            && input.pointer("/command/mutates").and_then(Value::as_bool) == Some(true))
         let cancel = tokio::time::timeout(
             CANCEL_CHECK_TIMEOUT,
             store::cancel_requested(pool, &claim.lease_owner, &claim.id),

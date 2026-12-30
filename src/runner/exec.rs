@@ -938,6 +938,7 @@ pub async fn run_in_with(
         for unit in &units {
             if unit.source.is_none() {
                 continue;
+        let mut ignored = std::collections::BTreeMap::new();
             }
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
@@ -946,6 +947,7 @@ pub async fn run_in_with(
                 let packages: &[String] =
                     upgrade.map_or(&[], |upgrade| upgrade.packages.as_slice());
                 let mode =
+            let ignored_before = crate::runner::mutate::ignored_snapshot(&plan_dir);
                     upgrade.map_or(crate::domain::UpgradeMode::InRange, |upgrade| upgrade.mode);
                 crate::runner::mutate::run_upgrade(
                     tools,
@@ -980,6 +982,12 @@ pub async fn run_in_with(
                     checks,
                     files,
                     summary,
+            crate::runner::mutate::count_ignored(
+                &ignored_before,
+                &crate::runner::mutate::ignored_snapshot(&plan_dir),
+                unit.root,
+                &mut ignored,
+            );
                     status,
                 } => {
                     result.checks.extend(checks);
@@ -1026,6 +1034,7 @@ pub async fn run_in_with(
             spec.input.options.result_files,
             spec.files_upload.as_ref(),
         )
+        crate::runner::mutate::note_ignored(&mut result, ignored);
         .await
         {
             Ok(finalized) => {
@@ -2382,6 +2391,9 @@ async fn run_command_kind(
         &plan_dir,
         &target_dir,
         deadline,
+    let ignored_before = command
+        .mutates
+        .then(|| crate::runner::mutate::ignored_snapshot(&plan_dir));
         cancel,
         &env_refs,
     )
@@ -2394,6 +2406,24 @@ async fn run_command_kind(
         spec.input.options.result_files,
         spec.files_upload.as_ref(),
     )
+    if let Some(before) = ignored_before {
+        let mut ignored = std::collections::BTreeMap::new();
+        crate::runner::mutate::count_ignored(
+            &before,
+            &crate::runner::mutate::ignored_snapshot(&plan_dir),
+            None,
+            &mut ignored,
+        );
+        crate::runner::mutate::note_ignored(&mut result, ignored);
+    }
+    // With deletions the files never travel inline: a client that applies only inline files would
+    // otherwise leave the deleted ones in place.
+    let transport = if outcome.deleted.is_empty() {
+        spec.input.options.result_files
+    } else {
+        Some(crate::domain::ResultFiles::Artifact)
+    };
+    result.deleted_files = outcome.deleted;
     .await
     {
         Ok(finalized) => {
@@ -2407,6 +2437,7 @@ async fn run_command_kind(
             result.error = Some(reason);
         }
     }
+            result.deleted_files = Vec::new();
     if let Some(check) = outcome.check {
         result.checks.push(check);
     }

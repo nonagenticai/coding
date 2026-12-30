@@ -1455,6 +1455,61 @@ async fn job_apply_files_is_atomic_and_pinned() {
 }
 
 #[tokio::test]
+async fn job_apply_files_sends_a_stored_set_by_job_id() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 5));
+    mock.push("/api/jobs", 202, job("job-gen", "command", "queued", None));
+    let ignored = json!({"count": 2, "paths": [{"path": "dist", "count": 2}]});
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-gen",
+            "command",
+            "succeeded",
+            Some(json!({
+                "status": "succeeded",
+                "files_artifact": {"count": 300, "total_bytes": 900, "sha256": "ab"},
+                "deleted_files": ["old.txt"],
+                "ignored_changes": ignored,
+                "workspaces": [{"id": WS, "revision": 5}]
+            })),
+        ),
+    );
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 6, "results": [{"op": "write", "path": "a"}]}),
+    );
+    let journal = temp_journal("apply-stored");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "command", "input": {
+                "source": {"kind": "workspace", "id": "w"},
+                "command": {"argv": ["bash", "gen.sh"], "mutates": true}
+            }}),
+        )
+        .await;
+    let applied = client
+        .ok("job_apply_files", json!({"job": "job-gen"}))
+        .await;
+    assert_eq!(applied["revision"], 6, "{applied}");
+    assert_eq!(applied["applied"], 300);
+    assert_eq!(applied["deleted"], 1);
+    assert_eq!(applied["ignored_changes"], ignored);
+    let requests = mock.requests("/api/workspaces/apply");
+    assert_eq!(requests.len(), 1, "one request, so one transaction");
+    assert_eq!(
+        requests[0].body,
+        json!({"id": WS, "expected_revision": 5, "job": "job-gen"})
+    );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: deliver, create_repo and every stable error class.
 async fn deliver_create_repo_and_error_classes() {
     let (mock, url) = spawn_mock().await;

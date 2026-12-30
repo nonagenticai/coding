@@ -461,6 +461,7 @@ fn build_apply(values: &Map<String, Value>) -> Result<ActionRequest, ActionError
         id: build::required_string(values, "id")?,
         expected_revision: build::i64_field(values, "expected_revision")?,
         ops: build::typed_list(values, "ops")?,
+        job: None,
     };
     finish(WorkspaceAction::Apply, &request)
 }
@@ -640,6 +641,7 @@ fn apply_single(
         id: build::required_string(values, "id")?,
         expected_revision: build::i64_field(values, "expected_revision")?,
         ops: vec![op],
+        job: None,
     };
     finish(action, &request)
 }

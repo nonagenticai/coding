@@ -455,7 +455,7 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `jobs_list` | `POST /api/jobs/list` (newest first, keyset cursor, optional `kind`/`status`/`workspace`) |
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_artifact` | `POST /api/jobs/artifacts` (complete stored report artifact JSON; `kind` defaults to `duplication_report`) |
-| `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
+| `job_apply_files` | `POST /api/jobs/status` → one pinned `POST /api/workspaces/apply` with the verified `result.files[]`, or with `job` for a set stored as an artifact |
 
 Gate/test run helpers pass `no_fail_fast`, `partition` and `test_threads` (Rust suites),
 `skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race`
@@ -508,7 +508,10 @@ refuses a missing/mismatched snapshot with `stale_snapshot` (also when the resul
 `workspaces[]` revision differs from the recorded one), decodes each `gzip+base64` file,
 verifies its declared `size`/`sha256`, and sends **one** atomic `POST /api/workspaces/apply`
 with `expected_revision` equal to the recorded revision. A server `revision_conflict` is
-returned as `conflict_revision` with no retry.
+returned as `conflict_revision` with no retry. When the result has a `files_artifact` or
+`deleted_files`, the apply names the job instead and the server verifies and applies the stored set
+in one transaction; the answer is then `{id, revision, applied, deleted}`. `ignored_changes` in the
+answer names changes under skipped directories that were not applied.
 
 ### Toolchain and dependency bump by language (through MCP)
 

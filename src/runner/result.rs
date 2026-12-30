@@ -2233,6 +2233,24 @@ pub struct FilesArtifact {
     pub count: usize,
     /// Sum of the changed files' uncompressed sizes, in bytes.
     pub total_bytes: u64,
+    /// The digest of the whole set ([`crate::change_set::digest`]), checked before it is applied.
+    pub sha256: String,
+}
+
+/// Changes a mutating job made that its result does not carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IgnoredChanges {
+    /// How many files and links were written, created or removed and not returned.
+    pub count: usize,
+    /// Where they are, largest first: each skipped directory or link (at most 50).
+    pub paths: Vec<IgnoredPath>,
+}
+
+/// One skipped directory (or link) and how many entries changed in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IgnoredPath {
+    pub path: String,
+    pub count: usize,
 }
 
 /// One failing test named in a structured [`TestReport`].
@@ -2361,6 +2379,14 @@ pub struct RunnerResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout: Option<String>,
     /// Bounded stderr of a `command` job; absent for every other kind.
+    /// Files a mutating `command` job removed. They are applied together with the changed files,
+    /// which are then always stored through the artifact transport.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<String>,
+    /// Changes under directories the change detection skips (`dist`, `build`, `bin`, `target`, …)
+    /// and changed links. They are **not** in `files` and are never applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_changes: Option<IgnoredChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
     /// Whether the captured stdout hit [`crate::runner::command::MAX_STDOUT_BYTES`].
@@ -2410,6 +2436,8 @@ impl RunnerResult {
             stdout_truncated: false,
             stderr_truncated: false,
             log: LogInfo { truncated: false },
+            deleted_files: Vec::new(),
+            ignored_changes: None,
         }
     }
 

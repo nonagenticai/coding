@@ -415,7 +415,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, WorkspaceError> {
 
 /// Decode a `gzip+base64` payload (the encoding a job's `result.files[]` uses) with a bounded
 /// decompressed size, so a compressed bomb cannot exceed [`MAX_WORKSPACE_FILE_BYTES`].
-fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, WorkspaceError> {
+pub(crate) fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, WorkspaceError> {
     use std::io::Read as _;
     let compressed = base64_decode(encoded)?;
     let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
@@ -574,8 +574,28 @@ fn path_under(prefix: &str, path: &str) -> bool {
 ///
 /// `WorkspaceError` for an invalid path, an empty or oversized batch, a missing/ambiguous edit
 /// anchor, a malformed or non-matching patch, or a cap violation.
-#[allow(clippy::too_many_lines)] // reason: one sequential op loop; splitting scatters the atomic batch.
 pub fn apply_ops(
+    initial: &Tree,
+    base_files: i64,
+    base_bytes: i64,
+    ops: &[EditOp],
+) -> Result<ApplyOutcome, WorkspaceError> {
+    if ops.len() > MAX_APPLY_OPS {
+        return Err(WorkspaceError::Invalid(format!(
+            "ops carries {} operations, over the {MAX_APPLY_OPS}-operation cap",
+            ops.len()
+        )));
+    }
+    apply_bounded_ops(initial, base_files, base_bytes, ops)
+}
+
+/// [`apply_ops`] for a batch whose size the caller has already bounded (a job's change set).
+///
+/// # Errors
+///
+/// The same refusals as [`apply_ops`], except the operation cap.
+#[allow(clippy::too_many_lines)] // reason: one sequential op loop; splitting scatters the atomic batch.
+pub(crate) fn apply_bounded_ops(
     initial: &Tree,
     base_files: i64,
     base_bytes: i64,
@@ -585,12 +605,6 @@ pub fn apply_ops(
         return Err(WorkspaceError::Invalid(
             "ops must carry at least one operation".to_owned(),
         ));
-    }
-    if ops.len() > MAX_APPLY_OPS {
-        return Err(WorkspaceError::Invalid(format!(
-            "ops carries {} operations, over the {MAX_APPLY_OPS}-operation cap",
-            ops.len()
-        )));
     }
     for op in ops {
         for path in op_paths(op) {
