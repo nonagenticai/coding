@@ -647,7 +647,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::list(
                     "argv",
                     "argv",
-                    "Program and arguments; argv[0] and its subcommand are allowlisted.",
+                    "Program and arguments; argv[0] and its subcommand are allowlisted. A repository script runs as [\"bash\", \"<relative path>\", args...]; bash -c is refused.",
                 )
                 .required(),
                 FieldDescriptor::path("cwd", "Working directory", "Relative directory inside the source tree."),

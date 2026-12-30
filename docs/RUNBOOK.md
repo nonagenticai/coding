@@ -173,7 +173,7 @@ external `$ref`, a malformed node), not infrastructure.
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |
-| `400 invalid_job_input` on `command` | argv named a program/subcommand/flag outside the compiled-in allowlist, carried a URL, or exceeded the argument caps |
+| `400 invalid_job_input` on `command` | argv named a program/subcommand/flag outside the compiled-in allowlist, used `bash` for anything but a script path inside the tree, carried a URL, or exceeded the argument caps |
 | `command` `timeout` / `cancelled` | the `CommandSpec.timeout` (or job deadline) expired, or the Pod received SIGTERM from cancel |
 
 ## Security and report kinds
@@ -270,6 +270,12 @@ run.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.
+  A script of the source tree runs as `{"argv":["bash","scripts/ci/gate.sh","--flag"]}`: the path is
+  relative to `cwd`, must be a file inside the tree, and comes directly after `bash` (no `-c`, no
+  other option); the arguments after it are literal. A script that reads git history needs a `git`
+  source with enough `depth`: an uploaded or workspace source has no `.git`, and the Pod gets no
+  GitHub credential after the checkout, so a script's own `git fetch` works for a public repository
+  only.
   `argv` is validated against the compiled-in allowlist at create and in the Pod; `mutates: true`
   returns changed files gzip+base64 in `result.files`, applyable with `POST /api/workspaces/apply`.
   Lazy throwaway Postgres/Redis export `TEST_DATABASE_URL` / `DATABASE_URL` and

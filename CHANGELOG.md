@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A `command` job can run a script of its source tree: `bash <relative path> [literal args]`.
+  `bash -c`, absolute paths, `..` and links that leave the tree are refused.
 - The full log of every Pod job is kept as its `runner_log` artifact, not only that of a failed one,
   and credentials are redacted before a log is stored.
 - A running Pod job writes `progress` events with its current phase and the last part of its output,

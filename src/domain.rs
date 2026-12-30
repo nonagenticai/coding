@@ -811,7 +811,8 @@ pub struct UpgradeSpec {
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     /// The program and arguments, executed directly with exec (never through a shell).
-    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist.
+    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist. A script of the
+    /// source tree runs as `["bash", "<relative path>", args…]`; `bash -c` is refused.
     pub argv: Vec<String>,
     /// A relative directory inside the source tree to run in; omitted means the tree root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
