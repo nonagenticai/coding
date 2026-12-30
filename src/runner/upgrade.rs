@@ -1204,7 +1204,7 @@ pub async fn named_upgrade(
         BTreeSet::new()
     };
     let mut named = NamedUpgrade::default();
-    let mut names = BTreeSet::new();
+    let mut accepted = BTreeSet::new();
     for package in packages.iter().collect::<BTreeSet<_>>() {
         let name = if ecosystem == Ecosystem::Python {
             manifest_helpers::normalized_name(package)
@@ -1225,10 +1225,10 @@ pub async fn named_upgrade(
                 ),
             ));
         } else {
-            names.insert(name);
+            accepted.insert(name);
         }
     }
-    named.names = names.into_iter().collect();
+    named.names = accepted.into_iter().collect();
     named.specs.clone_from(&named.names);
     if named.refused.is_empty() {
         named.locked = locked_direct(
@@ -4062,10 +4062,10 @@ mod tests {
             listed,
             declared(&["idna", "iniconfig", "requests", "sample"])
         );
-        let names = ["colorama".to_owned(), "idna".to_owned()];
+        let requested = ["colorama".to_owned(), "idna".to_owned()];
         let named = NamedUpgrade {
-            locked: LockedVersions::select(&names, |_| declared(&["1.0"])),
-            names: names.to_vec(),
+            locked: LockedVersions::select(&requested, |_| declared(&["1.0"])),
+            names: requested.to_vec(),
             ..NamedUpgrade::default()
         };
         let results = already_newest(&named, &[], Some(&listed));

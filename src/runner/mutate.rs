@@ -1419,7 +1419,7 @@ async fn run_latest_python_upgrade(
         {
             return step_failure_outcome(source, started, failure);
         }
-        let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
+        let rewritten: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
         match package_results(
             tools,
             UpgradeEcosystem::Python,
@@ -1428,7 +1428,7 @@ async fn run_latest_python_upgrade(
             deadline,
             cancel,
             UpgradeMode::Latest,
-            &names,
+            &rewritten,
             &locked,
         )
         .await
@@ -1520,7 +1520,7 @@ async fn run_latest_js_upgrade(
         {
             return step_failure_outcome(source, started, failure);
         }
-        let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
+        let rewritten: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
         match package_results(
             tools,
             UpgradeEcosystem::Js(manager),
@@ -1529,7 +1529,7 @@ async fn run_latest_js_upgrade(
             deadline,
             cancel,
             UpgradeMode::Latest,
-            &names,
+            &rewritten,
             &locked,
         )
         .await
@@ -1625,7 +1625,7 @@ async fn run_latest_go_upgrade(
         {
             return step_failure_outcome(source, started, failure);
         }
-        let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
+        let rewritten: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
         match package_results(
             tools,
             UpgradeEcosystem::Go,
@@ -1634,7 +1634,7 @@ async fn run_latest_go_upgrade(
             deadline,
             cancel,
             UpgradeMode::Latest,
-            &names,
+            &rewritten,
             &locked,
         )
         .await
