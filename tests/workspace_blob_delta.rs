@@ -81,7 +81,7 @@ async fn the_same_tree_again_sends_no_content() {
 
     let streamed = bench.open("main").await;
     let uploaded = create(pool, &files).await;
-    assert!(blob_offers::take(pool).await.is_empty());
+    assert_eq!(blob_offers::take(pool).await, [] as [String; 0]);
     for workspace in [streamed, uploaded] {
         for (path, text) in files {
             assert_eq!(bench.read(&workspace, path).await.as_deref(), Some(text));
