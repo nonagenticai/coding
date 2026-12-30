@@ -478,10 +478,9 @@ mod tests {
     fn an_endless_line_is_clipped_in_memory() {
         let mut lines = LineSplitter::default();
         let mut seen = Vec::new();
+        let chunk = vec![b'x'; MAX_RAW_LINE_BYTES];
         for _ in 0..3 {
-            lines.push(&vec![b'x'; MAX_RAW_LINE_BYTES], |line| {
-                seen.push(line.len())
-            });
+            lines.push(&chunk, |line| seen.push(line.len()));
         }
         assert!(lines.pending.len() <= MAX_RAW_LINE_BYTES);
         lines.push(b"\nnext\n", |line| seen.push(line.len()));

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 
+mod artifact;
 mod job_log;
 mod signoff;
 
@@ -107,7 +108,7 @@ pub const MAX_ACTION_JOBS: usize = 200;
 pub const MAX_JOB_STEPS: usize = 100;
 /// Largest number of workflow artifacts returned by `actions_artifacts_list`.
 pub const MAX_ARTIFACTS: usize = 100;
-/// Largest workflow artifact download accepted and returned (base64 in the JSON response).
+/// Largest part of a workflow artifact returned by one call (base64 in the JSON response).
 pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 1024 * 1024;
 /// Largest number of tags returned by `tags_list`.
 pub const MAX_TAGS: usize = 100;
@@ -392,10 +393,16 @@ pub enum GithubOp {
     /// Read one Actions job's log as text: a bounded tail, optionally filtered by a pattern.
     #[serde(rename = "actions_job_logs")]
     ActionsJobLogs,
+    /// List the files in a workflow artifact, or read one of them.
+    #[serde(rename = "actions_artifact_file_get")]
+    ActionsArtifactFileGet,
+    /// Write one file of a workflow artifact into a workspace.
+    #[serde(rename = "actions_artifact_extract")]
+    ActionsArtifactExtract,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 81] = [
+pub const ALL_OPS: [GithubOp; 83] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -477,6 +484,8 @@ pub const ALL_OPS: [GithubOp; 81] = [
     GithubOp::RulesetsGet,
     GithubOp::BranchProtectionGet,
     GithubOp::ActionsJobLogs,
+    GithubOp::ActionsArtifactFileGet,
+    GithubOp::ActionsArtifactExtract,
 ];
 
 /// Which authority an operation needs.
@@ -576,6 +585,8 @@ impl GithubOp {
             Self::RulesetsGet => "rulesets_get",
             Self::BranchProtectionGet => "branch_protection_get",
             Self::ActionsJobLogs => "actions_job_logs",
+            Self::ActionsArtifactFileGet => "actions_artifact_file_get",
+            Self::ActionsArtifactExtract => "actions_artifact_extract",
         }
     }
 
@@ -626,6 +637,8 @@ impl GithubOp {
             | Self::RulesetsList
             | Self::RulesetsGet
             | Self::BranchProtectionGet
+            | Self::ActionsArtifactExtract
+            | Self::ActionsArtifactFileGet
             | Self::ActionsJobLogs => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
@@ -847,7 +860,8 @@ pub struct GithubRequest {
     /// Commit sha or ref.
     #[serde(default)]
     pub sha: Option<String>,
-    /// Repository-relative path for `repo_contents` (empty/omitted is the repository root).
+    /// Repository-relative path for `repo_contents` (empty/omitted is the repository root), or a
+    /// file inside the artifact for `actions_artifact_file_get` and `actions_artifact_extract`.
     #[serde(default)]
     pub path: Option<String>,
     /// Free-text query for `code_search`.
@@ -907,7 +921,7 @@ pub struct GithubRequest {
     /// Check run id for `checks_annotations_list`.
     #[serde(default)]
     pub check_run_id: Option<u64>,
-    /// Workflow artifact id for `actions_artifact_download`.
+    /// Workflow artifact id for the artifact operations.
     #[serde(default)]
     pub artifact_id: Option<u64>,
     /// Ruleset id for `rulesets_get`.
@@ -925,8 +939,8 @@ pub struct GithubRequest {
     /// Expected head sha for `pulls_update_branch`.
     #[serde(default)]
     pub expected_head_sha: Option<String>,
-    /// Byte cap for `actions_artifact_download` (1..=1048576) and `actions_job_logs`
-    /// (1..=524288).
+    /// Byte cap for `actions_artifact_download` and `actions_artifact_file_get` (1..=1048576), and
+    /// `actions_job_logs` (1..=524288).
     #[serde(default)]
     pub max_bytes: Option<u32>,
     /// Actions job id for `actions_job_logs` (from `actions_runs_jobs_get`).
@@ -947,6 +961,18 @@ pub struct GithubRequest {
     /// Lines kept before and after each `pattern` match (0..=20).
     #[serde(default)]
     pub context_lines: Option<u32>,
+    /// First byte to return from `actions_artifact_download` or `actions_artifact_file_get`.
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Workspace that receives the file of `actions_artifact_extract`.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Workspace path for `actions_artifact_extract`; defaults to `path`.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    /// Workspace revision `actions_artifact_extract` must still find.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 impl GithubRequest {
@@ -1310,12 +1336,10 @@ impl GithubRequest {
                     ));
                 }
             }
-            GithubOp::ActionsArtifactDownload => match self.artifact_id {
-                Some(0) | None => {
-                    return Err(bad("artifact_id is required and must be >= 1".to_owned()));
-                }
-                Some(_) => {}
-            },
+            GithubOp::ActionsArtifactDownload | GithubOp::ActionsArtifactFileGet => {
+                artifact::validate(self)?;
+            }
+            GithubOp::ActionsArtifactExtract => artifact::validate_extract(self)?,
             GithubOp::TagsCreate => {
                 required_text("tag", self.tag.as_deref(), MAX_REF_BYTES)?;
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
@@ -1598,9 +1622,11 @@ pub async fn execute(
         | GithubOp::ActionsRunsCancel => actions_group(&api, req).await,
         GithubOp::ActionsRunsJobsGet
         | GithubOp::ActionsArtifactsList
-        | GithubOp::ActionsArtifactDownload
         | GithubOp::ChecksAnnotationsList => actions_details_group(&api, req).await,
         GithubOp::ActionsJobLogs => job_log::document(&api, req).await,
+        GithubOp::ActionsArtifactDownload => artifact::download(&api, req).await,
+        GithubOp::ActionsArtifactFileGet => artifact::read_file(&api, req).await,
+        GithubOp::ActionsArtifactExtract => artifact::extract_file(&api, req).await,
         GithubOp::WorkflowsList
         | GithubOp::WorkflowsDispatch
         | GithubOp::WorkflowsEnable
@@ -1986,44 +2012,6 @@ impl Api<'_> {
             },
             path,
         ))
-    }
-
-    async fn download_bounded(
-        &self,
-        path: &str,
-        cap: usize,
-    ) -> Result<(Vec<u8>, String, bool), AppError> {
-        let what = "artifact download";
-        let mut response = self.open_download(path, what, None).await?;
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
-        let mut truncated = response
-            .content_length()
-            .is_some_and(|length| length > cap_u64);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| download_failed(what, &err))?
-        {
-            if bytes.len() >= cap {
-                truncated = true;
-                break;
-            }
-            let remaining = cap - bytes.len();
-            if chunk.len() > remaining {
-                bytes.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((bytes, content_type, truncated))
     }
 
     async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
@@ -4401,23 +4389,6 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                 "per_page": per_page,
                 "artifacts": artifacts,
                 "total_count": total,
-                "truncated": truncated,
-            }))
-        }
-        GithubOp::ActionsArtifactDownload => {
-            let artifact_id = need(req.artifact_id, "artifact_id")?;
-            let cap = req.max_bytes.map_or(MAX_ARTIFACT_DOWNLOAD_BYTES, |value| {
-                usize::try_from(value).unwrap_or(MAX_ARTIFACT_DOWNLOAD_BYTES)
-            });
-            let path = format!("/repos/{repo}/actions/artifacts/{artifact_id}/zip");
-            let (bytes, content_type, truncated) = api.download_bounded(&path, cap).await?;
-            Ok(json!({
-                "repo": repo,
-                "artifact_id": artifact_id,
-                "encoding": "base64",
-                "content_type": content_type,
-                "bytes": bytes.len(),
-                "content": base64_encode(&bytes),
                 "truncated": truncated,
             }))
         }

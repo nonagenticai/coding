@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Workflow artifacts can be read in full over the GitHub gateway. `actions_artifact_download` takes
+  an `offset` and returns `next_offset` and `total_bytes`, so an archive over 1 MiB can be paged;
+  `actions_artifact_file_get` lists an artifact's files or returns one of them; and
+  `actions_artifact_extract` writes one file into a workspace. Archives over 32 MiB, files over
+  16 MiB, symbolic links, encrypted entries and paths that escape are refused.
 - GitHub gateway `actions_job_logs`: one Actions job's log as plain text. Returns the newest lines
   (`tail_lines`), or the lines matching a literal or regular-expression `pattern` with context,
   searched over the whole log. Known credential shapes are redacted before the pattern is applied,

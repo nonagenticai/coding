@@ -451,7 +451,7 @@ fn max_bytes() -> FieldDescriptor {
     FieldDescriptor::integer(
         "max_bytes",
         "Max bytes",
-        "Byte cap for the bounded artifact download (1..=1048576).",
+        "Byte cap for the returned part (1..=1048576).",
         1,
         1_048_576,
     )
@@ -465,6 +465,15 @@ fn log_max_bytes() -> FieldDescriptor {
         1,
         524_288,
     )
+}
+
+fn artifact_path() -> FieldDescriptor {
+    FieldDescriptor::path(
+        "path",
+        "File path",
+        "Path of the file inside the artifact, as listed.",
+    )
+    .limits(build::string_limits(512))
 }
 
 fn path_field() -> FieldDescriptor {
@@ -537,6 +546,44 @@ fn context_lines() -> FieldDescriptor {
         "Lines kept before and after each match (0..=20).",
         0,
         20,
+    )
+}
+
+fn offset() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "offset",
+        "Offset",
+        "First byte to return (default 0); continue with next_offset.",
+        0,
+        i64::MAX,
+    )
+}
+
+fn workspace_id() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "workspace_id",
+        "Workspace id",
+        "Workspace that receives the file.",
+    )
+    .limits(build::string_limits(64))
+}
+
+fn workspace_path() -> FieldDescriptor {
+    FieldDescriptor::path(
+        "workspace_path",
+        "Workspace path",
+        "Workspace-relative path to write; defaults to path.",
+    )
+    .limits(build::string_limits(512))
+}
+
+fn expected_revision() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "expected_revision",
+        "Expected revision",
+        "Refuse the write unless the workspace is still at this revision.",
+        0,
+        i64::MAX,
     )
 }
 
@@ -779,9 +826,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::ChecksAnnotationsList => vec![repo().required(), check_run_id(), sha()],
         GithubOp::ActionsRunsJobsGet => vec![repo().required(), run_id().required()],
         GithubOp::ActionsArtifactsList => vec![repo().required(), run_id(), page(), per_page()],
-        GithubOp::ActionsArtifactDownload => {
-            vec![repo().required(), artifact_id().required(), max_bytes()]
-        }
+        GithubOp::ActionsArtifactDownload => vec![
+            repo().required(),
+            artifact_id().required(),
+            offset(),
+            max_bytes(),
+        ],
         GithubOp::TagsCreate => vec![repo().required(), tag().required(), sha().required()],
         GithubOp::ReleasesCreate => vec![
             repo().required(),
@@ -803,6 +853,21 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             ignore_case(),
             context_lines(),
             log_max_bytes(),
+        ],
+        GithubOp::ActionsArtifactFileGet => vec![
+            repo().required(),
+            artifact_id().required(),
+            artifact_path(),
+            offset(),
+            max_bytes(),
+        ],
+        GithubOp::ActionsArtifactExtract => vec![
+            repo().required(),
+            artifact_id().required(),
+            artifact_path().required(),
+            workspace_id().required(),
+            workspace_path(),
+            expected_revision(),
         ],
     }
 }
@@ -890,6 +955,8 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::RulesetsGet => "Get ruleset",
         GithubOp::BranchProtectionGet => "Get branch protection",
         GithubOp::ActionsJobLogs => "Read workflow job log",
+        GithubOp::ActionsArtifactFileGet => "Read workflow artifact file",
+        GithubOp::ActionsArtifactExtract => "Extract workflow artifact file",
     }
 }
 
@@ -1071,8 +1138,9 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Lists workflow artifacts for an Actions run or the repository, bounded."
         }
         GithubOp::ActionsArtifactDownload => {
-            "Downloads one workflow artifact as base64, byte-capped and reporting truncated when \
-             clipped."
+            "Downloads one part of a workflow artifact's zip archive as base64 (at most 1 MiB); \
+             continue at next_offset while truncated. To read a file in the archive use \
+             actions_artifact_file_get."
         }
         GithubOp::TagsList => "Lists repository tags, bounded and paged.",
         GithubOp::TagsCreate => "Creates a tag ref at a commit sha and returns the read-back ref.",
@@ -1093,6 +1161,12 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::ActionsJobLogs => {
             "Reads one Actions job's log as plain text: the newest lines, or the lines matching a literal or regular-expression pattern with context. The whole log is searched, not only the tail. Credentials are redacted and omitted or clipped lines are counted. Get job ids and conclusions from actions_runs_jobs_get."
+        }
+        GithubOp::ActionsArtifactFileGet => {
+            "Lists the files inside a workflow artifact, or with path returns one of them: text as is, other content as base64, continuing at next_offset while truncated. Archives over 32 MiB and files over 16 MiB are refused."
+        }
+        GithubOp::ActionsArtifactExtract => {
+            "Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read."
         }
     }
 }
@@ -1217,6 +1291,10 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         regex: build::boolean(values, "regex"),
         ignore_case: build::boolean(values, "ignore_case"),
         context_lines: build::u32_field(values, "context_lines")?,
+        offset: build::u64_field(values, "offset")?,
+        workspace_id: build::string(values, "workspace_id"),
+        workspace_path: build::string(values, "workspace_path"),
+        expected_revision: build::i64_field(values, "expected_revision")?,
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -1325,6 +1403,8 @@ gateway_ops! {
     RulesetsGet => build_rulesets_get,
     BranchProtectionGet => build_branch_protection_get,
     ActionsJobLogs => build_actions_job_logs,
+    ActionsArtifactFileGet => build_actions_artifact_file_get,
+    ActionsArtifactExtract => build_actions_artifact_extract,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {
@@ -1342,7 +1422,7 @@ fn entry(op: GithubOp) -> ActionEntry {
     if op != GithubOp::ReposList {
         entry = entry.requires_repo();
     }
-    if op.access() != GithubAccess::Read {
+    if op.access() != GithubAccess::Read || op == GithubOp::ActionsArtifactExtract {
         entry = entry.destructive();
     }
     entry

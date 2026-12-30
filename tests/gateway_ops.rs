@@ -22,6 +22,9 @@ use coding::github_app::GitHubApp;
 use coding::github_gateway::{self, GithubAllowlists, GithubRequest};
 use coding::workspace::base64_encode;
 
+#[path = "support/stored_zip.rs"]
+mod stored_zip;
+
 const REPO: &str = "acme/app";
 const TOKEN: &str = "ghs_gateway";
 const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1928,5 +1931,132 @@ async fn job_logs_come_back_as_filtered_redacted_text() {
         "github_permission_denied",
         false,
     );
+    assert!(mock.take_requests().is_empty(), "refused before any call");
+}
+
+const ARTIFACT_ZIP: &str = "/repos/acme/app/actions/artifacts/77/zip";
+
+#[tokio::test]
+async fn an_artifact_is_downloaded_in_parts() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route(
+        "GET",
+        ARTIFACT_ZIP,
+        Reply::bytes(206, "application/zip", b"cdef".to_vec())
+            .header("content-range", "bytes 2-5/10"),
+    );
+    let part = |offset: u64| {
+        json!({
+            "op": "actions_artifact_download", "repo": REPO, "artifact_id": 77,
+            "offset": offset, "max_bytes": 4
+        })
+    };
+    let (value, requests) = run_ok(&mock, &base, part(2)).await;
+    let sent = requests
+        .iter()
+        .find(|request| request.path == ARTIFACT_ZIP)
+        .expect("download request");
+    assert_eq!(sent.headers["range"], "bytes=2-5");
+    assert_eq!(value["content"], base64_encode(b"cdef"));
+    assert_eq!(value["offset"], 2);
+    assert_eq!(value["next_offset"], 6);
+    assert_eq!(value["total_bytes"], 10);
+    assert_eq!(value["truncated"], true);
+
+    // A different range than asked for is never returned as if it were the right one.
+    let error = invoke(&mock, &base, part(4))
+        .await
+        .expect_err("a mismatched range is refused");
+    assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", true);
+
+    // A storage host that ignores ranges sends everything; the offset still holds.
+    mock.route(
+        "GET",
+        ARTIFACT_ZIP,
+        Reply::bytes(200, "application/zip", b"abcdefghij".to_vec()),
+    );
+    let (value, _) = run_ok(&mock, &base, part(8)).await;
+    assert_eq!(value["content"], base64_encode(b"ij"));
+    assert_eq!(value["next_offset"], Value::Null);
+    assert_eq!(value["truncated"], false);
+
+    let past_the_end = [
+        Reply::bytes(200, "application/zip", b"abc".to_vec()),
+        Reply::empty(416),
+    ];
+    for reply in past_the_end {
+        mock.route("GET", ARTIFACT_ZIP, reply);
+        let error = invoke(&mock, &base, part(8))
+            .await
+            .expect_err("an offset past the end is refused");
+        assert!(
+            matches!(&error, AppError::BadRequest(message) if message.contains("past the end")),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_artifact_lists_its_files_and_returns_one() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    let archive = stored_zip::stored_zip(&[
+        ("reports/junit.xml", b"<testsuite/>"),
+        ("core.bin", &[0xff, 0x00, 0xfe]),
+    ]);
+    mock.route(
+        "GET",
+        ARTIFACT_ZIP,
+        Reply::bytes(200, "application/zip", archive),
+    );
+    let read = |extra: &Value| {
+        let mut body = json!({
+            "op": "actions_artifact_file_get", "repo": REPO, "artifact_id": 77
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    let (value, _) = run_ok(&mock, &base, read(&json!({}))).await;
+    assert_eq!(
+        value["files"],
+        json!([
+            {"path": "reports/junit.xml", "bytes": 12},
+            {"path": "core.bin", "bytes": 3}
+        ])
+    );
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        read(&json!({"path": "reports/junit.xml", "offset": 1, "max_bytes": 4})),
+    )
+    .await;
+    assert_eq!(value["content"], "test");
+    assert_eq!(value["encoding"], "utf-8");
+    assert_eq!(value["next_offset"], 5);
+    assert_eq!(value["total_bytes"], 12);
+    assert_eq!(value["truncated"], true);
+    let (value, _) = run_ok(&mock, &base, read(&json!({"path": "core.bin"}))).await;
+    assert_eq!(value["encoding"], "base64");
+    assert_eq!(value["content"], base64_encode(&[0xff, 0x00, 0xfe]));
+    assert_eq!(value["truncated"], false);
+
+    let error = invoke(&mock, &base, read(&json!({"path": "absent"})))
+        .await
+        .expect_err("a missing file is an error");
+    assert_coded(
+        error,
+        StatusCode::NOT_FOUND,
+        "artifact_file_not_found",
+        false,
+    );
+    mock.take_requests();
+    let error = invoke(&mock, &base, read(&json!({"path": "../secret"})))
+        .await
+        .expect_err("a traversal path is refused");
+    assert!(matches!(error, AppError::BadRequest(_)), "{error:?}");
     assert!(mock.take_requests().is_empty(), "refused before any call");
 }
