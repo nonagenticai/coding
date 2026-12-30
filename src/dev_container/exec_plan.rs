@@ -267,19 +267,44 @@ fi
 /// Bash function `group_alive <pgid>`, shared by the stop and status scripts.
 macro_rules! group_alive {
     () => {
-        r#"# A zombie still answers `kill -0`; it is gone all the same, and stays when PID 1 does not reap it.
+        r#"# Sets `state` and `group` from one stat file: `gone` if it vanished, `?` if it says nothing usable.
+read_stat() {
+  local line="" fields
+  state="?"
+  group=""
+  IFS= read -r -d '' line 2>/dev/null <"$1"
+  if [ -z "$line" ]; then
+    [ -e "$1" ] || state=gone
+    return
+  fi
+  fields=(${line##*) })
+  case "${fields[2]}" in ""|*[!0-9]*) return ;; esac
+  case "${fields[0]}" in [A-Za-z]) state="${fields[0]}"; group="${fields[2]}" ;; esac
+}
+# A zombie still answers `kill -0`; it is gone all the same, and stays when PID 1 does not reap it.
+# The stat of a process shows its main thread only, so every other thread must be dead too. In doubt
+# the group is alive.
 group_alive() {
   kill -0 -- "-$1" 2>/dev/null || kill -0 "$1" 2>/dev/null || return 1
   [ -r /proc/self/stat ] || return 0
-  local stat line fields
-  for stat in /proc/[0-9]*/stat; do
-    line=""
-    IFS= read -r -d '' line 2>/dev/null <"$stat"
-    fields=(${line##*) })
-    case "${fields[0]}" in ""|Z|X) continue ;; esac
-    if [ "${fields[2]}" = "$1" ] || [ "$stat" = "/proc/$1/stat" ]; then return 0; fi
+  local state group process thread zombies=""
+  for process in /proc/[0-9]*; do
+    read_stat "$process/stat"
+    case "$state" in gone) continue ;; "?") return 0 ;; esac
+    [ "$group" = "$1" ] || [ "$process" = "/proc/$1" ] || continue
+    case "$state" in Z|X) ;; *) return 0 ;; esac
+    for thread in "$process"/task/*/stat; do
+      read_stat "$thread"
+      case "$state" in
+        Z|X) ;;
+        gone) [ -e "$process/stat" ] && return 0 ;;
+        *) return 0 ;;
+      esac
+    done
+    zombies=1
   done
-  return 1
+  [ -z "$zombies" ] || return 1
+  kill -0 -- "-$1" 2>/dev/null || kill -0 "$1" 2>/dev/null
 }
 "#
     };
@@ -325,7 +350,12 @@ done
 if group_alive "$pid"; then
   forced=true
   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-  sleep 0.1
+  i=0
+  while [ "$i" -lt 10 ]; do
+    sleep 0.1
+    if ! group_alive "$pid"; then break; fi
+    i=$((i + 1))
+  done
 fi
 gone=true
 if group_alive "$pid"; then gone=false; fi
@@ -1437,5 +1467,71 @@ mod tests {
         assert_eq!(stopped["process_group_gone"], true, "{stopped}");
         assert_eq!(stopped["forced"], false, "{stopped}");
         assert_eq!(after["status"], "exited", "{after}");
+    }
+
+    /// `/proc/<pid>/stat` shows a zombie as soon as the main thread has exited, also while another
+    /// thread still runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_without_its_main_thread_is_alive_and_stopped() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        const SOURCE: &str = "#include <pthread.h>\n#include <signal.h>\n#include <unistd.h>\n\
+            static void *run(void *arg) { for (;;) pause(); return arg; }\n\
+            int main(void) { pthread_t thread; signal(SIGTERM, SIG_IGN);\n\
+            if (pthread_create(&thread, 0, run, 0)) return 1; pthread_exit(0); }\n";
+
+        let run_dir = std::env::temp_dir().join(format!("coding-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let source = run_dir.join("threads.c");
+        let program = run_dir.join("threads");
+        std::fs::write(&source, SOURCE).expect("source");
+        // Rust itself links with `cc`, so it is there wherever this test was built.
+        let built = std::process::Command::new("cc")
+            .arg("-pthread")
+            .arg(&source)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .expect("run cc");
+        assert!(built.success(), "cc: {built}");
+        let mut child = std::process::Command::new(&program)
+            .process_group(0)
+            .spawn()
+            .expect("spawn the program");
+        let pid = child.id();
+        std::fs::write(run_dir.join("pid"), pid.to_string()).expect("pid file");
+        let stat = format!("/proc/{pid}/stat");
+        let mut main_exited = false;
+        for _ in 0..500 {
+            main_exited = std::fs::read_to_string(&stat).is_ok_and(|text| text.contains(") Z "));
+            if main_exited {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let run_dir_text = run_dir.to_str().expect("utf-8 run dir");
+        let run = |argv: Vec<String>| {
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .expect("run the script");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("one JSON line")
+        };
+        let before = run(status_argv(run_dir_text));
+        let stopped = run(stop_argv(run_dir_text));
+        let ended = child.try_wait().expect("child status");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&run_dir);
+        assert!(main_exited, "the main thread never exited");
+        assert_eq!(before["status"], "running", "{before}");
+        assert_eq!(stopped["forced"], true, "{stopped}");
+        assert_eq!(stopped["process_group_gone"], true, "{stopped}");
+        assert_eq!(
+            ended.and_then(|status| status.signal()),
+            Some(9),
+            "the stop script killed it"
+        );
     }
 }

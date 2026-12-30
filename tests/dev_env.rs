@@ -2782,9 +2782,28 @@ where
     }
 }
 
-/// Whether every process that `keep` accepts, given its pid and group, is a zombie. PID 1 of a job
-/// Pod does not reap orphans, and a zombie still answers `kill -0`. `false` without `/proc`.
+/// State and group of one `/proc` stat file: `None` when it is gone, an empty state when it exists
+/// but cannot be read or parsed.
+fn u11_stat(path: &std::path::Path) -> Option<(String, i32)> {
+    let unknown = (String::new(), 0);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return path.exists().then_some(unknown);
+    };
+    // After the name in brackets: state, parent, group.
+    let mut fields = text
+        .rsplit_once(") ")
+        .map_or("", |(_, rest)| rest)
+        .split(' ');
+    let state = fields.next().unwrap_or_default().to_owned();
+    let group = fields.nth(1).and_then(|group| group.parse().ok());
+    Some(group.map_or(unknown, |group| (state, group)))
+}
+
+/// Whether every process that `keep` accepts, given its pid and group, is dead: PID 1 of a job Pod
+/// does not reap orphans, and a zombie still answers `kill -0`. The stat of a process shows its main
+/// thread only, so each thread must be dead. `false` in doubt and without `/proc`.
 fn u11_only_zombies(keep: impl Fn(i32, i32) -> bool) -> bool {
+    let dead = |state: &str| matches!(state, "Z" | "X");
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return false;
     };
@@ -2797,22 +2816,32 @@ fn u11_only_zombies(keep: impl Fn(i32, i32) -> bool) -> bool {
         else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+        let stat = entry.path().join("stat");
+        let Some((state, group)) = u11_stat(&stat) else {
             continue;
         };
-        // After the name in brackets: state, parent, group.
-        let mut fields = stat
-            .rsplit_once(") ")
-            .map_or("", |(_, rest)| rest)
-            .split(' ');
-        let state = fields.next().unwrap_or_default();
-        let group = fields.nth(1).and_then(|group| group.parse().ok());
-        if group.is_some_and(|group| keep(pid, group)) {
-            if state != "Z" {
+        if state.is_empty() {
+            return false;
+        }
+        if !keep(pid, group) {
+            continue;
+        }
+        if !dead(&state) {
+            return false;
+        }
+        let Ok(threads) = std::fs::read_dir(entry.path().join("task")) else {
+            if stat.exists() {
                 return false;
             }
-            found = true;
+            continue;
+        };
+        for thread in threads.flatten() {
+            let thread = u11_stat(&thread.path().join("stat"));
+            if !thread.map_or_else(|| !stat.exists(), |(state, _)| dead(&state)) {
+                return false;
+            }
         }
+        found = true;
     }
     found
 }
