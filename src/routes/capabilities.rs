@@ -52,6 +52,11 @@ pub struct RunnerCapabilities {
     pub analyze_exhaustive: bool,
     pub crate_map: bool,
     pub dependency_upgrade: bool,
+    /// Profiles whose trees `dependency_upgrade` supports (outdated lookup, in-range apply and
+    /// `mode: latest`). C/C++, Java and C# answer `unsupported`.
+    pub dependency_upgrade_profiles: &'static [&'static str],
+    /// `dependency_upgrade` modes this build understands (`in_range` default, `latest`).
+    pub dependency_upgrade_modes: &'static [&'static str],
     pub sbom: bool,
     pub sbom_vulns: bool,
     pub image_scan: bool,
@@ -446,6 +451,8 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     analyze_exhaustive: true,
     crate_map: true,
     dependency_upgrade: true,
+    dependency_upgrade_profiles: &["rust", "python", "js", "go"],
+    dependency_upgrade_modes: &["in_range", "latest"],
     sbom: true,
     sbom_vulns: true,
     image_scan: true,
@@ -1228,6 +1235,15 @@ mod tests {
         assert!(doc.runner_capabilities.repo_file_refs);
         assert!(doc.runner_capabilities.java);
         assert!(doc.runner_capabilities.csharp);
+        assert!(doc.runner_capabilities.dependency_upgrade);
+        assert_eq!(
+            doc.runner_capabilities.dependency_upgrade_profiles,
+            &["rust", "python", "js", "go"]
+        );
+        assert_eq!(
+            doc.runner_capabilities.dependency_upgrade_modes,
+            &["in_range", "latest"]
+        );
         assert!(rust.test_types.contains(&"unit"));
         assert!(rust.test_types.contains(&"integration"));
         assert!(rust.test_types.contains(&"doc"));

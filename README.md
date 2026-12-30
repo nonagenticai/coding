@@ -207,7 +207,10 @@ jacocoTestReport`, where the runner-owned init script enables the XML report) an
 (`ctest -N`; a Makefile-only C tree answers `unsupported` at run) and C# (`dotnet test
 --list-tests`); JS and Java answer `unsupported`. `format`
 covers all profiles (Java runs `google-java-format --replace`, C# `dotnet format`); `lock` covers
-Rust, Python, JS and Go.
+Rust, Python, JS and Go. `dependency_upgrade` covers Rust (`Cargo.lock`), Python (`uv.lock`),
+JavaScript/TypeScript (`package-lock.json`/`pnpm-lock.yaml`/`bun.lock` — npm, pnpm and bun, no
+yarn) and Go (`go.mod`) for the outdated lookup and both `in_range` and `mode: latest` apply;
+C/C++, Java and C# answer `unsupported` with an explicit reason.
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
 several toolchains must choose with `--profile rust|python|js|go|c|java|csharp`, and a tree
@@ -219,9 +222,11 @@ existed. The runner checks the same marker again against the materialised tree a
 The Python plan mirrors the estate's Python CI command for command — including `ty check src`, the
 archetype's scope: checking the whole project reports diagnostics in `tests/` that CI never sees,
 and a gate stricter than CI blocks a push CI would accept. Two limits today: the image carries
-CPython 3.14 only (a repository pinning another version fails with uv's own message), and
-`--kind build` is `unsupported` for Python because the Python archetype has no build gate to
-mirror.
+CPython 3.12, 3.13 and 3.14 with `UV_PYTHON_DOWNLOADS=never` (a repository pinning another
+version fails with uv's own message), and `--kind build` is `unsupported` for Python because the
+Python archetype has no build gate to mirror. A project pin such as `requires-python =
+">=3.12,<3.13"` is respected and never changed by `dependency_upgrade mode: latest`; migrating
+it is an explicit workspace edit.
 
 ### Multi-source jobs (the unified run)
 

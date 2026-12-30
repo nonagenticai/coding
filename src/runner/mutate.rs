@@ -24,13 +24,18 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::domain::{JobOptions, PathOptions, ResultFiles};
+use crate::domain::{JobOptions, PathOptions, ResultFiles, UpgradeMode};
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
-use crate::runner::result::{ChangedFile, Check, CheckStatus, FilesArtifact, Status};
+use crate::runner::result::{
+    ChangedFile, Check, CheckStatus, FilesArtifact, Finding, Findings, Status,
+};
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
-use crate::runner::upgrade::Ecosystem as UpgradeEcosystem;
+use crate::runner::upgrade::{
+    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, OutdatedCrate, OutdatedPackage,
+    PythonOutdated, RustOutdated,
+};
 use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
 /// The check name a `format` or `lock` job reports.
@@ -551,12 +556,217 @@ fn upgrade_plan<'a>(
             },
             env: python_env(),
         },
+        UpgradeEcosystem::Js(manager) => UpgradePlan {
+            program: tools.program(manager.as_str()),
+            steps: if packages.is_empty() {
+                vec![vec!["update"]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["update", package.as_str()])
+                    .collect()
+            },
+            env: js_env(),
+        },
+        UpgradeEcosystem::Go => {
+            let mut steps: Vec<Vec<&'a str>> = if packages.is_empty() {
+                vec![vec!["get", "-u", "./..."]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["get", "-u", package.as_str()])
+                    .collect()
+            };
+            steps.push(vec!["mod", "tidy"]);
+            UpgradePlan {
+                program: tools.go,
+                steps,
+                env: go_env(),
+            }
+        }
     }
+}
+
+/// A failed step of an upgrade command sequence.
+enum StepFailure {
+    TimedOut(String),
+    Cancelled(String),
+    Failed { reason: String, tail: String },
+}
+
+/// Run each argv step in order with the same program and environment; stop at the first failed,
+/// timed-out or cancelled step.
+async fn run_command_steps<S: AsRef<str>>(
+    program: &str,
+    steps: &[Vec<S>],
+    env: &[(&'static str, &'static str)],
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<(), StepFailure> {
+    for step in steps {
+        let mut arg_refs: Vec<&str> = Vec::with_capacity(step.len());
+        for arg in step {
+            arg_refs.push(arg.as_ref());
+        }
+        let outcome = match run_child(
+            Mode::Capture,
+            program,
+            &arg_refs,
+            &ChildCtx {
+                dir,
+                target_dir,
+                env,
+                no_cache: false,
+            },
+            deadline,
+            cancel,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Err(StepFailure::Failed {
+                    reason: format!("`{program} {}` could not start: {err}", arg_refs.join(" ")),
+                    tail: String::new(),
+                });
+            }
+        };
+        match outcome.stop {
+            Stop::TimedOut => {
+                return Err(StepFailure::TimedOut(
+                    "the job deadline was reached during the dependency upgrade".to_owned(),
+                ));
+            }
+            Stop::Cancelled => {
+                return Err(StepFailure::Cancelled(
+                    "the job was cancelled during the dependency upgrade".to_owned(),
+                ));
+            }
+            Stop::Exited { .. } => {}
+        }
+        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+            return Err(StepFailure::Failed {
+                reason: format!(
+                    "`{program} {}` exited {}: {}",
+                    arg_refs.join(" "),
+                    exit_text(outcome.stop),
+                    first_line(&outcome.stderr)
+                ),
+                tail: outcome.stderr,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Map a failed command step to the job outcome.
+fn step_failure_outcome(source: Option<&str>, started: Instant, failure: StepFailure) -> Outcome {
+    match failure {
+        StepFailure::TimedOut(summary) => Outcome::TimedOut(summary),
+        StepFailure::Cancelled(summary) => Outcome::Cancelled(summary),
+        StepFailure::Failed { reason, tail } => Outcome::Changed {
+            checks: vec![failed(source, "upgrade", reason, &tail, started)],
+            files: Vec::new(),
+            summary: "the upgrade command failed".to_owned(),
+            status: Status::Failed,
+        },
+    }
+}
+
+/// Map a failed outdated lookup to the job outcome.
+fn lookup_failure_outcome(
+    source: Option<&str>,
+    started: Instant,
+    reason: String,
+    tail: &str,
+) -> Outcome {
+    Outcome::Changed {
+        checks: vec![failed(source, "upgrade", reason, tail, started)],
+        files: Vec::new(),
+        summary: "the upgrade lookup failed".to_owned(),
+        status: Status::Failed,
+    }
+}
+
+/// Snapshot the changed files after an upgrade flow and build the succeeded outcome.
+fn finish_upgrade_outcome(
+    source: Option<&str>,
+    dir: &Path,
+    before: &BTreeMap<String, (String, u64)>,
+    root: Option<&str>,
+    selection: &PathSelection,
+    started: Instant,
+    findings: Option<Vec<Finding>>,
+) -> Outcome {
+    let after = snapshot(dir);
+    let files = match collect_changed(dir, before, &after, root, selection) {
+        Ok(files) => files,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+    };
+    let count = files.len();
+    let (summary, check_findings) = findings.map_or_else(
+        || {
+            let summary = match source {
+                Some(name) => format!("{count} file(s) changed by upgrade in source {name:?}"),
+                None => format!("{count} file(s) changed by upgrade"),
+            };
+            (summary, None)
+        },
+        |items| {
+            let outdated_count = items.len();
+            let summary = match source {
+                Some(name) => format!(
+                    "{count} file(s) changed by upgrade in source {name:?}; {outdated_count} \
+                     outdated dependencies"
+                ),
+                None => format!(
+                    "{count} file(s) changed by upgrade; {outdated_count} outdated dependencies"
+                ),
+            };
+            (summary, Some(Findings::bounded(items)))
+        },
+    );
+    Outcome::Changed {
+        checks: vec![Check {
+            source: source.map(str::to_owned),
+            name: "upgrade".to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: elapsed_millis(started),
+            output_tail: None,
+            findings: check_findings,
+            reason: None,
+        }],
+        files,
+        summary,
+        status: Status::Succeeded,
+    }
+}
+
+/// Whether the tree carries a JavaScript lockfile the runner image has a manager for.
+fn js_has_supported_lockfile(dir: &Path) -> bool {
+    [
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "bun.lockb",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
 }
 
 /// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
 /// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
-/// through the same gzip+base64 channel as `format`/`lock`.
+/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest`, every outdated
+/// direct dependency is moved to its newest stable release: manifest version constraints are
+/// rewritten, the lockfile is refreshed, and the outdated list is reported as check findings
+/// beside the changed files. Supported ecosystems: Rust (`Cargo.lock`), Python (`uv.lock`),
+/// JavaScript/TypeScript (`npm`/`pnpm`/`bun` lockfiles) and Go (`go.mod`); C/C++, Java and C#
+/// answer `unsupported`.
 // reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
@@ -565,6 +775,7 @@ pub async fn run_upgrade(
     dir: &Path,
     source: Option<&str>,
     packages: &[String],
+    mode: UpgradeMode,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
@@ -583,23 +794,81 @@ pub async fn run_upgrade(
             let manager = crate::runner::security::python_manager(dir);
             if manager != "uv" {
                 return Outcome::Unsupported(format!(
-                    "dependency_upgrade apply has no command for {manager} projects: only uv.lock \
-                     and Cargo.lock upgrades are implemented"
+                    "dependency_upgrade apply has no command for {manager} projects: Python \
+                     dependency_upgrade supports uv.lock projects only"
                 ));
             }
             UpgradeEcosystem::Python
         }
-        MutateEcosystem::Js(_)
-        | MutateEcosystem::Go
-        | MutateEcosystem::C(_)
-        | MutateEcosystem::Java
-        | MutateEcosystem::CSharp => {
-            return Outcome::Unsupported(format!(
-                "dependency_upgrade apply has no command for this tree: detected {}",
-                describe_tree(dir)
-            ));
+        MutateEcosystem::Js(manager) => {
+            if !js_has_supported_lockfile(dir) {
+                if dir.join("yarn.lock").is_file() {
+                    return Outcome::Unsupported(
+                        "dependency_upgrade has no command for Yarn projects: yarn is not \
+                         installed in the runner image (only npm, pnpm and bun are available)"
+                            .to_owned(),
+                    );
+                }
+                return Outcome::Unsupported(
+                    "dependency_upgrade needs a resolved package-lock.json, pnpm-lock.yaml or \
+                     bun.lock for JavaScript/TypeScript trees"
+                        .to_owned(),
+                );
+            }
+            UpgradeEcosystem::Js(manager)
+        }
+        MutateEcosystem::Go => UpgradeEcosystem::Go,
+        MutateEcosystem::C(_) => {
+            return Outcome::Unsupported(
+                "dependency_upgrade is not supported for C/C++ trees: the runner image has no \
+                 package manager or lockfile for C/C++"
+                    .to_owned(),
+            );
+        }
+        MutateEcosystem::Java => {
+            return Outcome::Unsupported(
+                "dependency_upgrade is not supported for Java trees: the runner image has Maven \
+                 3.9.9 and Gradle 8.10.2 but no allowlisted outdated/update task"
+                    .to_owned(),
+            );
+        }
+        MutateEcosystem::CSharp => {
+            return Outcome::Unsupported(
+                "dependency_upgrade is not supported for C# trees: the runner image has .NET SDK \
+                 8.0.404 and no allowlisted outdated/package-update command"
+                    .to_owned(),
+            );
         }
     };
+    if mode == UpgradeMode::Latest {
+        return match upgrade_ecosystem {
+            UpgradeEcosystem::Rust => {
+                run_latest_rust_upgrade(
+                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
+                )
+                .await
+            }
+            UpgradeEcosystem::Python => {
+                run_latest_python_upgrade(
+                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
+                )
+                .await
+            }
+            UpgradeEcosystem::Js(manager) => {
+                run_latest_js_upgrade(
+                    tools, manager, dir, source, packages, root, options, target_dir, deadline,
+                    cancel,
+                )
+                .await
+            }
+            UpgradeEcosystem::Go => {
+                run_latest_go_upgrade(
+                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
+                )
+                .await
+            }
+        };
+    }
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -612,92 +881,276 @@ pub async fn run_upgrade(
 
     let before = snapshot(dir);
     let started = Instant::now();
-    for args in &commands {
-        let outcome = match run_child(
-            Mode::Capture,
-            program,
-            args,
-            &ChildCtx {
-                dir,
-                target_dir,
-                env: &env,
-                no_cache: false,
-            },
-            deadline,
-            cancel,
-        )
-        .await
+    if let Err(failure) =
+        run_command_steps(program, &commands, &env, dir, target_dir, deadline, cancel).await
+    {
+        return step_failure_outcome(source, started, failure);
+    }
+    finish_upgrade_outcome(source, dir, &before, root, &selection, started, None)
+}
+
+/// Apply `dependency_upgrade` in `latest` mode for a Rust workspace: look up every outdated
+/// direct crates.io dependency, rewrite each manifest constraint to its newest stable release,
+/// run `cargo update` (or `cargo update -p <crate>` for a named subset), and return the outdated
+/// list as findings plus the changed files (manifests and lockfile).
+// reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+async fn run_latest_rust_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
+    };
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let entries = match crate::runner::upgrade::rust_outdated(
+        tools, dir, target_dir, deadline, cancel, packages,
+    )
+    .await
+    {
+        RustOutdated::Completed(entries) => entries,
+        RustOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
+        RustOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
+        RustOutdated::Failed { reason, tail } => {
+            return lookup_failure_outcome(source, started, reason, &tail);
+        }
+    };
+    if !entries.is_empty() {
+        if let Err(reason) = crate::runner::upgrade::rewrite_manifests_for_latest(dir, &entries) {
+            return failed_outcome(source, "upgrade", reason, started);
+        }
+        let steps: Vec<Vec<&str>> = if packages.is_empty() {
+            vec![vec!["update"]]
+        } else {
+            entries
+                .iter()
+                .map(|entry| vec!["update", "-p", entry.name.as_str()])
+                .collect()
+        };
+        if let Err(failure) =
+            run_command_steps(tools.cargo, &steps, &[], dir, target_dir, deadline, cancel).await
         {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                return failed_outcome(
-                    source,
-                    "upgrade",
-                    format!("`{program} {}` could not start: {err}", args.join(" ")),
-                    started,
-                );
+            return step_failure_outcome(source, started, failure);
+        }
+    }
+    let findings = entries
+        .iter()
+        .map(OutdatedCrate::finding)
+        .collect::<Vec<Finding>>();
+    finish_upgrade_outcome(
+        source,
+        dir,
+        &before,
+        root,
+        &selection,
+        started,
+        Some(findings),
+    )
+}
+
+/// Apply `dependency_upgrade` in `latest` mode for a Python (`uv.lock`) tree: look up every
+/// outdated direct dependency via `uv tree --outdated`, rewrite the `pyproject.toml` /
+/// `requirements*.txt` constraints to `>=<latest>`, refresh the lockfile with
+/// `uv lock --upgrade` (or `--upgrade-package` for a named subset), and return findings plus
+/// the changed manifests and lockfile. Toolchain pins are never modified.
+// reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+async fn run_latest_python_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
+    };
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let entries =
+        match crate::runner::upgrade::python_outdated(tools, dir, target_dir, deadline, cancel)
+            .await
+        {
+            PythonOutdated::Completed(entries) => entries,
+            PythonOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
+            PythonOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
+            PythonOutdated::Failed { reason, tail } => {
+                return lookup_failure_outcome(source, started, reason, &tail);
             }
         };
-        match outcome.stop {
-            Stop::TimedOut => {
-                return Outcome::TimedOut(
-                    "the job deadline was reached during the dependency upgrade".to_owned(),
-                );
-            }
-            Stop::Cancelled => {
-                return Outcome::Cancelled(
-                    "the job was cancelled during the dependency upgrade".to_owned(),
-                );
-            }
-            Stop::Exited { .. } => {}
-        }
-        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
-            return Outcome::Changed {
-                checks: vec![failed(
-                    source,
-                    "upgrade",
-                    format!(
-                        "`{program} {}` exited {}: {}",
-                        args.join(" "),
-                        exit_text(outcome.stop),
-                        first_line(&outcome.stderr)
-                    ),
-                    &outcome.stderr,
-                    started,
-                )],
-                files: Vec::new(),
-                summary: "the upgrade command failed".to_owned(),
-                status: Status::Failed,
-            };
-        }
-    }
-
-    let after = snapshot(dir);
-    let files = match collect_changed(dir, &before, &after, root, &selection) {
-        Ok(files) => files,
+    let selected = match crate::runner::upgrade::rewrite_python_manifests_for_latest(
+        dir, &entries, packages,
+    ) {
+        Ok(selected) => selected,
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };
-    let count = files.len();
-    let summary = match source {
-        Some(name) => format!("{count} file(s) changed by upgrade in source {name:?}"),
-        None => format!("{count} file(s) changed by upgrade"),
-    };
-    Outcome::Changed {
-        checks: vec![Check {
-            source: source.map(str::to_owned),
-            name: "upgrade".to_owned(),
-            status: CheckStatus::Passed,
-            exit_code: Some(0),
-            signal: None,
-            duration_ms: elapsed_millis(started),
-            output_tail: None,
-            findings: None,
-            reason: None,
-        }],
-        files,
-        summary,
-        status: Status::Succeeded,
+    if !selected.is_empty() {
+        let steps: Vec<Vec<&str>> = if packages.is_empty() {
+            vec![vec!["lock", "--upgrade"]]
+        } else {
+            selected
+                .iter()
+                .map(|entry| vec!["lock", "--upgrade-package", entry.name.as_str()])
+                .collect()
+        };
+        let env = python_env();
+        if let Err(failure) =
+            run_command_steps(tools.uv, &steps, &env, dir, target_dir, deadline, cancel).await
+        {
+            return step_failure_outcome(source, started, failure);
+        }
     }
+    let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
+    finish_upgrade_outcome(
+        source,
+        dir,
+        &before,
+        root,
+        &selection,
+        started,
+        Some(findings),
+    )
+}
+
+/// Apply `dependency_upgrade` in `latest` mode for a JavaScript/TypeScript tree: look up every
+/// outdated direct dependency with the tree's manager, rewrite the `package.json` constraints to
+/// `^<latest>`, refresh the lockfile with `<pm> install`, and return findings plus the changed
+/// `package.json` manifest(s) and lockfile.
+// reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+async fn run_latest_js_upgrade(
+    tools: &Tools,
+    manager: JsManager,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
+    };
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let entries = match crate::runner::upgrade::js_outdated(
+        tools, manager, dir, target_dir, deadline, cancel,
+    )
+    .await
+    {
+        JsOutdated::Completed(entries) => entries,
+        JsOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
+        JsOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
+        JsOutdated::Failed { reason, tail } => {
+            return lookup_failure_outcome(source, started, reason, &tail);
+        }
+    };
+    let selected =
+        match crate::runner::upgrade::rewrite_js_manifests_for_latest(dir, &entries, packages) {
+            Ok(selected) => selected,
+            Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+        };
+    if !selected.is_empty() {
+        let program = tools.program(manager.as_str());
+        let steps: Vec<Vec<&str>> = vec![vec!["install"]];
+        let env = js_env();
+        if let Err(failure) =
+            run_command_steps(program, &steps, &env, dir, target_dir, deadline, cancel).await
+        {
+            return step_failure_outcome(source, started, failure);
+        }
+    }
+    let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
+    finish_upgrade_outcome(
+        source,
+        dir,
+        &before,
+        root,
+        &selection,
+        started,
+        Some(findings),
+    )
+}
+
+/// Apply `dependency_upgrade` in `latest` mode for a Go module tree: look up every outdated
+/// direct module via `go list -m -u -json all`, run `go get <module>@latest` for each selected
+/// module, then `go mod tidy`, and return findings plus the changed `go.mod`/`go.sum`.
+// reason: lookup → module selection → go get/tidy → snapshot diff is one linear flow.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+async fn run_latest_go_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
+    };
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let (outdated, direct) =
+        match crate::runner::upgrade::go_outdated(tools, dir, target_dir, deadline, cancel).await {
+            GoOutdated::Completed { outdated, direct } => (outdated, direct),
+            GoOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
+            GoOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
+            GoOutdated::Failed { reason, tail } => {
+                return lookup_failure_outcome(source, started, reason, &tail);
+            }
+        };
+    let selected = match crate::runner::upgrade::select_go_outdated(&outdated, &direct, packages) {
+        Ok(selected) => selected,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+    };
+    if !selected.is_empty() {
+        let mut steps: Vec<Vec<String>> = selected
+            .iter()
+            .map(|entry| vec!["get".to_owned(), format!("{}@latest", entry.name)])
+            .collect();
+        steps.push(vec!["mod".to_owned(), "tidy".to_owned()]);
+        let env = go_env();
+        if let Err(failure) =
+            run_command_steps(tools.go, &steps, &env, dir, target_dir, deadline, cancel).await
+        {
+            return step_failure_outcome(source, started, failure);
+        }
+    }
+    let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
+    finish_upgrade_outcome(
+        source,
+        dir,
+        &before,
+        root,
+        &selection,
+        started,
+        Some(findings),
+    )
 }
 
 /// `(path → (sha256, size))` for every regular file under `dir`, skipping the build/VCS/env
@@ -828,7 +1281,7 @@ pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// The environment every JS package-manager step runs with: caches under `/tmp`.
-fn js_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn js_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("XDG_CACHE_HOME", "/tmp/.cache"),
@@ -840,7 +1293,7 @@ fn js_env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// The environment every Go step runs with: writable caches under `/tmp`, local toolchain only.
-fn go_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn go_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("GOCACHE", "/tmp/go-cache"),
@@ -851,17 +1304,21 @@ fn go_env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// The environment `clang-format` runs with.
-fn c_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn c_env() -> Vec<(&'static str, &'static str)> {
     vec![("HOME", "/tmp")]
 }
 
-/// The environment `google-java-format` runs with.
-fn java_env() -> Vec<(&'static str, &'static str)> {
-    vec![("HOME", "/tmp"), ("MAVEN_OPTS", "-Duser.home=/tmp")]
+/// The environment Java build tools and `google-java-format` run with: writable `/tmp` caches.
+pub(crate) fn java_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("MAVEN_OPTS", "-Duser.home=/tmp"),
+        ("GRADLE_USER_HOME", "/tmp/gradle"),
+    ]
 }
 
-/// The environment `dotnet format` runs with: writable `HOME` and `NUGET_PACKAGES` caches under `/tmp`.
-fn csharp_env() -> Vec<(&'static str, &'static str)> {
+/// The environment `dotnet` steps run with: writable `HOME` and `NUGET_PACKAGES` caches under `/tmp`.
+pub(crate) fn csharp_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("DOTNET_CLI_HOME", "/tmp"),
@@ -869,6 +1326,20 @@ fn csharp_env() -> Vec<(&'static str, &'static str)> {
         ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
         ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
     ]
+}
+
+/// The child environment for the bounded `command` kind, matching the plan steps' writable
+/// caches under `/tmp` so a package manager or build tool never writes to a read-only `HOME`.
+pub(crate) fn command_env(program: &str) -> Vec<(&'static str, &'static str)> {
+    match program {
+        "uv" | "ruff" | "python" | "python3" | "pytest" => python_env(),
+        "node" | "bun" | "npm" | "pnpm" => js_env(),
+        "go" | "gofmt" => go_env(),
+        "java" | "mvn" | "gradle" => java_env(),
+        "dotnet" => csharp_env(),
+        "clang-format" | "cmake" | "make" | "ctest" => c_env(),
+        _ => Vec::new(),
+    }
 }
 
 /// Detect a tree's ecosystem from its manifest markers (never from a lockfile the job creates).

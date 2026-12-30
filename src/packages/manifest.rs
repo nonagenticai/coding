@@ -44,6 +44,23 @@ pub fn path_skipped(path: &str) -> bool {
         .any(|component| SKIP_DIRS.contains(&component))
 }
 
+/// Whether the workspace tree carries a lockfile named `name` that [`scan_workspace`] would
+/// consider: outside skipped directories and within the manifest depth cap.
+#[must_use]
+pub fn has_lockfile(tree: &Tree, name: &str) -> bool {
+    tree.keys().any(|path| {
+        path.rsplit('/').next() == Some(name)
+            && !path_skipped(path)
+            && path.matches('/').count() <= MAX_MANIFEST_DEPTH
+    })
+}
+
+/// Whether the workspace tree carries a `yarn.lock` outside skipped directories.
+#[must_use]
+pub fn has_yarn_lock(tree: &Tree) -> bool {
+    has_lockfile(tree, "yarn.lock")
+}
+
 /// A dependency ecosystem recognized by package operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -224,6 +241,21 @@ fn rebuild_requirement(parts: &RequirementParts, constraint: &str) -> String {
         "{}{}{}{}",
         parts.name, parts.extras, constraint, parts.marker
     )
+}
+
+/// The normalized dependency name of one requirement entry when it is a registry requirement
+/// (not a direct URL or path reference).
+#[must_use]
+pub fn requirement_registry_name(text: &str) -> Option<String> {
+    let parts = parse_requirement_parts(text)?;
+    if parts
+        .constraint
+        .as_deref()
+        .is_some_and(|constraint| constraint.starts_with('@') || constraint.contains("://"))
+    {
+        return None;
+    }
+    Some(normalized_name(&parts.name))
 }
 
 fn parse_requirement_entry(
@@ -825,6 +857,57 @@ fn cargo_dependency_section(header: &str) -> bool {
         || header == "build-dependencies"
         || header == "workspace.dependencies"
         || header.ends_with(".dependencies")
+        || header.ends_with(".dev-dependencies")
+        || header.ends_with(".build-dependencies")
+}
+
+/// The dependency name of a `[dependencies.<name>]`, `[workspace.dependencies.<name>]` or
+/// `[target.<cfg>.dependencies.<name>]` subtable header.
+fn cargo_dependency_subtable(header: &str) -> Option<&str> {
+    let direct = [
+        "dependencies.",
+        "dev-dependencies.",
+        "build-dependencies.",
+        "workspace.dependencies.",
+    ]
+    .into_iter()
+    .find_map(|prefix| header.strip_prefix(prefix));
+    if let Some(rest) = direct {
+        return Some(rest);
+    }
+    if !header.starts_with("target.") {
+        return None;
+    }
+    [
+        ".dependencies.",
+        ".dev-dependencies.",
+        ".build-dependencies.",
+    ]
+    .into_iter()
+    .find_map(|marker| {
+        header
+            .find(marker)
+            .map(|index| &header[index + marker.len()..])
+    })
+}
+
+/// Record each dependency key in a Cargo dependency table with its declared version, if any.
+fn record_cargo_dependency_table(
+    table: &toml::map::Map<String, toml::Value>,
+    existing: &mut BTreeMap<String, Option<String>>,
+) {
+    for (name, spec) in table {
+        existing.insert(
+            name.clone(),
+            match spec {
+                toml::Value::String(version) => Some(version.clone()),
+                other => other
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+            },
+        );
+    }
 }
 
 /// Update constraints for existing packages in a Cargo.toml, preserving the file layout.
@@ -841,24 +924,9 @@ pub fn cargo_update_constraints(
     let value: toml::Value =
         toml::from_str(content).map_err(|error| format!("{path} is not valid TOML: {error}"))?;
     let mut existing: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (table_name, _) in [
-        ("dependencies", "direct"),
-        ("dev-dependencies", "dev"),
-        ("build-dependencies", "build"),
-    ] {
+    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(table) = value.get(table_name).and_then(toml::Value::as_table) {
-            for (name, spec) in table {
-                existing.insert(
-                    name.clone(),
-                    match spec {
-                        toml::Value::String(version) => Some(version.clone()),
-                        other => other
-                            .get("version")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned),
-                    },
-                );
-            }
+            record_cargo_dependency_table(table, &mut existing);
         }
     }
     if let Some(table) = value
@@ -866,17 +934,15 @@ pub fn cargo_update_constraints(
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table)
     {
-        for (name, spec) in table {
-            existing.insert(
-                name.clone(),
-                match spec {
-                    toml::Value::String(version) => Some(version.clone()),
-                    other => other
-                        .get("version")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            );
+        record_cargo_dependency_table(table, &mut existing);
+    }
+    if let Some(targets_table) = value.get("target").and_then(toml::Value::as_table) {
+        for target in targets_table.values() {
+            for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = target.get(table_name).and_then(toml::Value::as_table) {
+                    record_cargo_dependency_table(table, &mut existing);
+                }
+            }
         }
     }
     let mut matched = Vec::new();
@@ -901,17 +967,9 @@ pub fn cargo_update_constraints(
         let trimmed = line.trim();
         let replacement = if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let header = trimmed.trim_start_matches('[').trim_end_matches(']');
-            if let Some(rest) = header
-                .strip_prefix("dependencies.")
-                .or_else(|| header.strip_prefix("dev-dependencies."))
-                .or_else(|| header.strip_prefix("build-dependencies."))
-            {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else if let Some(rest) = header.strip_prefix("workspace.dependencies.") {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else {
-                subtable = None;
-            }
+            subtable = cargo_dependency_subtable(header)
+                .filter(|rest| targets.contains_key(*rest))
+                .map(str::to_owned);
             header.clone_into(&mut section);
             None
         } else if cargo_dependency_section(&section) {
@@ -1084,6 +1142,96 @@ pub fn pyproject_update_constraints(
     }
     toml::from_str::<toml::Value>(&out)
         .map_err(|error| format!("{path}: rewritten manifest is not valid TOML: {error}"))?;
+    Ok((Some(out), matched_names, missing))
+}
+
+/// Update constraints for existing packages in a `requirements*.txt` file.
+///
+/// Each requirement line keeps its name, extras, environment marker and trailing comment; options
+/// (`-r`, `-e`, `--index-url`, ...), comments, blank lines and direct-URL requirements (`name @
+/// url`) are left untouched.
+///
+/// # Errors
+///
+/// An invalid replacement constraint.
+pub fn requirements_update_constraints(
+    _path: &str,
+    content: &str,
+    updates: &[(String, String)],
+) -> ManifestUpdateResult {
+    for (_, constraint) in updates {
+        if !valid_constraint(constraint) {
+            return Err(format!("invalid constraint {constraint:?}"));
+        }
+    }
+    let targets: BTreeMap<String, String> = updates
+        .iter()
+        .map(|(name, constraint)| (normalized_name(name), constraint.clone()))
+        .collect();
+    let mut matched: BTreeMap<String, String> = BTreeMap::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            lines.push(raw.to_owned());
+            continue;
+        }
+        let (code, comment) = match raw.split_once('#') {
+            Some((code, rest)) => (code, Some(format!("#{rest}"))),
+            None => (raw, None),
+        };
+        if code.contains("://") || code.contains('@') {
+            // A direct-URL requirement (`name @ url`) is not a registry constraint to rewrite.
+            lines.push(raw.to_owned());
+            continue;
+        }
+        let code_trimmed = code.trim_end();
+        let Some(parts) = parse_requirement_parts(code_trimmed) else {
+            lines.push(raw.to_owned());
+            continue;
+        };
+        let norm = normalized_name(&parts.name);
+        let Some(constraint) = targets.get(&norm) else {
+            lines.push(raw.to_owned());
+            continue;
+        };
+        if parts
+            .constraint
+            .as_deref()
+            .is_some_and(|value| value.starts_with('@'))
+        {
+            lines.push(raw.to_owned());
+            continue;
+        }
+        let leading = &raw[..raw.len() - raw.trim_start().len()];
+        let trailing = &code[code_trimmed.len()..];
+        let mut line = format!(
+            "{leading}{}{trailing}",
+            rebuild_requirement(&parts, constraint)
+        );
+        if let Some(comment) = comment {
+            line.push_str(&comment);
+        }
+        lines.push(line);
+        matched.insert(norm, constraint.clone());
+    }
+    let matched_names: Vec<String> = updates
+        .iter()
+        .filter(|(name, _)| matched.contains_key(&normalized_name(name)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let missing: Vec<String> = updates
+        .iter()
+        .filter(|(name, _)| !matched.contains_key(&normalized_name(name)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if matched_names.is_empty() {
+        return Ok((None, matched_names, missing));
+    }
+    let mut out = lines.join("\n");
+    if content.ends_with('\n') {
+        out.push('\n');
+    }
     Ok((Some(out), matched_names, missing))
 }
 
@@ -1873,22 +2021,34 @@ mod tests {
 
     #[test]
     fn cargo_constraint_update_add_remove_validate_toml() {
-        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n";
+        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n[target.'cfg(unix)'.dependencies.clap]\nversion = \"4\"\n";
         let (updated, matched, missing) = cargo_update_constraints(
             "Cargo.toml",
             content,
             &[
                 ("serde".to_owned(), "2".to_owned()),
                 ("tokio".to_owned(), "1.40".to_owned()),
+                ("libc".to_owned(), "0.3".to_owned()),
+                ("clap".to_owned(), "4.5".to_owned()),
                 ("nope".to_owned(), "1".to_owned()),
             ],
         )
         .expect("update");
-        assert_eq!(matched, vec!["serde".to_owned(), "tokio".to_owned()]);
+        assert_eq!(
+            matched,
+            vec![
+                "serde".to_owned(),
+                "tokio".to_owned(),
+                "libc".to_owned(),
+                "clap".to_owned()
+            ]
+        );
         assert_eq!(missing, vec!["nope".to_owned()]);
         let updated = updated.expect("changed");
         assert!(updated.contains("serde = \"2\""));
         assert!(updated.contains("tokio = { version = \"1.40\", features = [\"full\"] }"));
+        assert!(updated.contains("libc = \"0.3\""), "{updated}");
+        assert!(updated.contains("version = \"4.5\""), "{updated}");
         let added = add_manifest_dependency(
             Ecosystem::Rust,
             "Cargo.toml",
@@ -1958,6 +2118,61 @@ mod tests {
         .expect("poetry update");
         assert_eq!(matched, vec!["requests".to_owned()]);
         assert!(poetry_out.expect("changed").contains("requests = \"^3.0\""));
+    }
+
+    #[test]
+    fn requirements_constraint_update_keeps_markers_comments_and_skips_direct_urls() {
+        let content = concat!(
+            "# pinned runtime deps\n",
+            "-r other.txt\n",
+            "fastapi==0.110.0  # web framework\n",
+            "pytest[dev]>=8.0; python_version >= \"3.12\"\n",
+            "gitdep @ git+https://example.invalid/repo.git\n",
+            "requests_oauthlib>=1.0\n",
+        );
+        let (updated, matched, missing) = requirements_update_constraints(
+            "requirements.txt",
+            content,
+            &[
+                ("fastapi".to_owned(), ">=0.115.0".to_owned()),
+                ("pytest".to_owned(), ">=8.3.0".to_owned()),
+                ("requests-oauthlib".to_owned(), ">=2.0.0".to_owned()),
+                ("absent".to_owned(), ">=1".to_owned()),
+            ],
+        )
+        .expect("update");
+        assert_eq!(
+            matched,
+            vec![
+                "fastapi".to_owned(),
+                "pytest".to_owned(),
+                "requests-oauthlib".to_owned()
+            ]
+        );
+        assert_eq!(missing, vec!["absent".to_owned()]);
+        let updated = updated.expect("changed");
+        assert!(updated.contains("# pinned runtime deps"), "{updated}");
+        assert!(updated.contains("-r other.txt"), "{updated}");
+        assert!(
+            updated.contains("fastapi>=0.115.0  # web framework"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("pytest[dev]>=8.3.0; python_version >= \"3.12\""),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("gitdep @ git+https://example.invalid/repo.git"),
+            "direct-URL requirement is untouched: {updated}"
+        );
+        assert!(updated.contains("requests_oauthlib>=2.0.0"), "{updated}");
+        assert!(updated.ends_with('\n'));
+        assert!(
+            requirements_update_constraints("requirements.txt", content, &[])
+                .expect("empty")
+                .0
+                .is_none()
+        );
     }
 
     #[test]

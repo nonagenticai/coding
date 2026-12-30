@@ -812,13 +812,18 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         ),
         json!({
             "name": "run_upgrade",
-            "description": "Run dependency_upgrade on a workspace (lookup, or apply within constraints) and wait up to 45 seconds.",
+            "description": "Run dependency_upgrade on a workspace (outdated lookup, an in-range lockfile rewrite with apply, or apply with mode latest to bump every outdated direct dependency of Rust, Python uv, JavaScript/TypeScript npm/pnpm/bun or Go and rewrite manifest constraints; C/C++, Java and C# answer unsupported) and wait up to 45 seconds.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": workspace,
                     "apply": {"type": "boolean"},
                     "packages": {"type": "array", "items": {"type": "string"}},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["in_range", "latest", "all", "major"],
+                        "description": "in_range (default) refreshes the lockfile within manifest constraints; latest (aliases all/major) bumps every outdated direct dependency to its newest stable release, rewriting manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go; C/C++, Java and C# answer unsupported)."
+                    },
                     "profile": {"type": "string"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
@@ -3339,6 +3344,39 @@ const RUN_KEYS: &[&str] = &[
     "input",
 ];
 
+/// `run_upgrade` accepts `RUN_KEYS` plus the dependency-upgrade `mode`; keeping it separate means
+/// gate and report helpers still refuse `mode` as an unknown argument.
+const RUN_UPGRADE_KEYS: &[&str] = &[
+    "workspace",
+    "source",
+    "sources",
+    "root",
+    "options",
+    "skip_doc_tests",
+    "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
+    "profile",
+    "changes",
+    "expected_revision",
+    "evaluate_kind",
+    "target",
+    "evaluate",
+    "apply",
+    "packages",
+    "mode",
+    "upgrade",
+    "image",
+    "read",
+    "report",
+    "kind",
+    "timeout_seconds",
+    "wait_seconds",
+    "idempotency_key",
+    "input",
+];
+
 fn base_input(map: &Map<String, Value>) -> Result<Map<String, Value>, AdapterError> {
     match map.get("input") {
         None | Some(Value::Null) => Ok(Map::new()),
@@ -3493,8 +3531,8 @@ async fn run_gate(
 }
 
 /// Keys that only the test/gate run helpers apply through `apply_options`. `run_report` and
-/// `run_upgrade` share `RUN_KEYS` for the workspace/source/profile args but never apply options,
-/// so accepting these keys would silently ignore them; they are refused with a clear error.
+/// `run_upgrade` share the workspace/source/profile args but never apply options, so accepting
+/// these keys would silently ignore them; they are refused with a clear error.
 const GATE_ONLY_KEYS: &[&str] = &[
     "skip_doc_tests",
     "test_filter",
@@ -3519,7 +3557,7 @@ async fn prepare_run_upgrade(
     ctx: &Context,
     map: &Map<String, Value>,
 ) -> Result<JobSpec, AdapterError> {
-    check_keys(map, RUN_KEYS)?;
+    check_keys(map, RUN_UPGRADE_KEYS)?;
     reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
@@ -3536,6 +3574,14 @@ async fn prepare_run_upgrade(
     }
     if let Some(packages) = opt_str_array(map, "packages")? {
         upgrade.insert("packages".to_owned(), json!(packages));
+    }
+    if let Some(mode) = opt_str(map, "mode")? {
+        if !matches!(mode, "in_range" | "latest" | "all" | "major") {
+            return Err(AdapterError::invalid_argument(format!(
+                "mode must be in_range or latest, got {mode:?}"
+            )));
+        }
+        upgrade.insert("mode".to_owned(), json!(mode));
     }
     if !upgrade.is_empty() {
         input.insert("upgrade".to_owned(), Value::Object(upgrade));

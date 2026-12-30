@@ -355,8 +355,8 @@ round-robin across ecosystems (per-language accounting in `candidates_by_languag
 
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
 against the compiled-in crate table), `dependency_upgrade` (newest release of each direct
-dependency), `sbom` (syft, `CycloneDX`) and `image_scan` (trivy over `input.image`, OS packages
-only). A tree without the marker a kind needs gets a check `unavailable` or an `unsupported`
+dependency for Rust/Python/JavaScript/Go, with C/C++/Java/C# answering `unsupported`), `sbom`
+(syft, `CycloneDX`) and `image_scan` (trivy over `input.image`, OS packages only). A tree without the marker a kind needs gets a check `unavailable` or an `unsupported`
 job — never an empty pass.
 
 The capabilities are flags on the worker and are raised only with the image that carries them:

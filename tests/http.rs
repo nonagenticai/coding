@@ -228,6 +228,15 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert_eq!(runner["analyze_exhaustive"], true);
+    assert_eq!(runner["dependency_upgrade"], true);
+    assert_eq!(
+        runner["dependency_upgrade_profiles"],
+        serde_json::json!(["rust", "python", "js", "go"])
+    );
+    assert_eq!(
+        runner["dependency_upgrade_modes"],
+        serde_json::json!(["in_range", "latest"])
+    );
     assert!(runner["profiles"].is_array());
     assert_eq!(
         doc["duplication_modes"],
@@ -2662,7 +2671,7 @@ async fn actions_routes_require_a_tenant_header() {
     assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
 }
 
-#[allow(clippy::similar_names)] // reason: repeated built request values in one scenario.
+#[allow(clippy::similar_names, clippy::too_many_lines)] // reason: repeated built request values across the catalog scenarios.
 #[tokio::test]
 async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests() {
     const TENANT: &str = "actions-test";
@@ -2745,6 +2754,40 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     let built = body_json(response).await;
     assert_eq!(built["path"], "/api/workspaces/status");
     assert_eq!(built["body"]["id"], "ws-1");
+
+    // The job catalog exposes the dependency-upgrade mode; latest is the incompatible bump.
+    let response = app(state())
+        .oneshot(build(
+            "job.dependency_upgrade",
+            serde_json::json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "apply": true,
+                "mode": "latest"
+            }),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let built = body_json(response).await;
+    assert_eq!(built["path"], "/api/jobs");
+    assert_eq!(built["body"]["kind"], "dependency_upgrade");
+    assert_eq!(built["body"]["input"]["upgrade"]["apply"], true);
+    assert_eq!(built["body"]["input"]["upgrade"]["mode"], "latest");
+    let response = app(state())
+        .oneshot(build(
+            "job.dependency_upgrade",
+            serde_json::json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "mode": "publish"
+            }),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["error"]["code"],
+        "invalid_action_fields"
+    );
 
     let response = app(state())
         .oneshot(build("job.nope", serde_json::json!({})))

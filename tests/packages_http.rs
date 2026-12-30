@@ -337,7 +337,7 @@ async fn status_install_and_in_range_upgrade_are_honest() {
     assert_eq!(stale_body["error"]["code"], "revision_conflict");
     assert_eq!(stale_body["error"]["details"]["current_revision"], revision);
 
-    // JavaScript-only workspace: in-range downgrade is unavailable with a reason, not "up to date".
+    // JavaScript-only workspace: in-range upgrade submits dependency_upgrade for the js profile.
     let (js_id, js_rev) = create_workspace(
         &db.pool,
         TENANT,
@@ -354,11 +354,34 @@ async fn status_install_and_in_range_upgrade_are_honest() {
         json!({"workspace_id": js_id, "expected_revision": js_rev}),
     )
     .await;
-    assert_eq!(js_upgrade.status(), StatusCode::OK);
+    assert_eq!(js_upgrade.status(), StatusCode::ACCEPTED);
     let js_body = body_json(js_upgrade).await;
-    assert_eq!(js_body["state"], "unavailable");
-    assert!(js_body["reason"].as_str().unwrap().contains("Rust"));
-    assert!(js_body["job"].is_null());
+    assert_eq!(js_body["state"], "submitted");
+    assert_eq!(js_body["ecosystem"], "javascript");
+    assert_eq!(js_body["job"]["kind"], "dependency_upgrade");
+    assert_eq!(js_body["job"]["status"], "queued");
+
+    // A Yarn lockfile only: unavailable with an honest reason, not "up to date".
+    let (js_yarn_id, js_yarn_rev) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("package.json", PACKAGE_JSON),
+            ("yarn.lock", "# yarn lockfile v1\n"),
+        ],
+    )
+    .await;
+    let js_yarn = post_json(
+        &state,
+        TENANT,
+        "/api/packages/upgrade/in-range",
+        json!({"workspace_id": js_yarn_id, "expected_revision": js_yarn_rev}),
+    )
+    .await;
+    assert_eq!(js_yarn.status(), StatusCode::OK);
+    let js_yarn_body = body_json(js_yarn).await;
+    assert_eq!(js_yarn_body["state"], "unavailable");
+    assert!(js_yarn_body["reason"].as_str().unwrap().contains("yarn"));
 
     // Yarn is recognised but not on the command allowlist: unavailable with a reason.
     let (yarn_id, _) = create_workspace(

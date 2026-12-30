@@ -12,7 +12,7 @@ use crate::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, CommandServices, CommandSpec, EvaluateSpec,
     GithubOperation, GithubSpec, IntelligenceDiagram, IntelligenceSpec, JobKind, NamedSource,
     OutputSpec, ParityAuthMode, ParityBehaviourSpec, ParitySchemaSpec, ParitySpec, Profile,
-    ReadSpec, RepoCreateSpec, UpgradeSpec,
+    ReadSpec, RepoCreateSpec, UpgradeMode, UpgradeSpec,
 };
 
 const JOB_ENDPOINT: Endpoint = Endpoint {
@@ -21,6 +21,7 @@ const JOB_ENDPOINT: Endpoint = Endpoint {
 };
 const PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
 const EVALUATE_KINDS: &[&str] = &["check", "test", "lint", "build"];
+const UPGRADE_MODES: &[&str] = &["in_range", "latest", "all", "major"];
 const ANALYZE_FAMILIES: &[&str] = &[
     "structure",
     "complexity",
@@ -322,9 +323,20 @@ fn build_github_op(values: &Map<String, Value>) -> Result<ActionRequest, ActionE
 
 fn build_upgrade(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     build::job_request(JobKind::DependencyUpgrade, values, |input| {
+        let mode = match build::string(values, "mode").as_deref() {
+            None | Some("in_range") => UpgradeMode::InRange,
+            Some("latest" | "all" | "major") => UpgradeMode::Latest,
+            Some(other) => {
+                return Err(ActionError::field(
+                    "mode",
+                    format!("unknown upgrade mode {other:?}; use in_range or latest"),
+                ));
+            }
+        };
         input.upgrade = Some(UpgradeSpec {
             apply: build::boolean(values, "apply").unwrap_or(false),
             packages: build::string_list(values, "packages"),
+            mode,
         });
         Ok(())
     })
@@ -770,14 +782,21 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             JobKind::DependencyUpgrade,
             "Upgrade dependencies",
-            "Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.",
+            "Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest) when apply is set; supported for Rust, Python (uv), JavaScript/TypeScript (npm/pnpm/bun) and Go, with C/C++, Java and C# answering unsupported. Changed files are returned with the outdated list as findings.",
             vec![
                 source(),
                 profile(),
                 timeout_seconds(),
                 idempotency_key(),
-                FieldDescriptor::boolean("apply", "Apply", "Rewrite the lockfile and return changed files."),
+                FieldDescriptor::boolean("apply", "Apply", "Rewrite manifests/lockfile as needed and return changed files."),
                 FieldDescriptor::list("packages", "Packages", "Restrict to these direct dependency names; empty means all outdated."),
+                FieldDescriptor::choice(
+                    "mode",
+                    "Mode",
+                    "in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go).",
+                    UPGRADE_MODES,
+                )
+                .default_value(json!("in_range")),
             ],
             build_upgrade,
         )
