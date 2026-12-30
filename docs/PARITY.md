@@ -225,7 +225,7 @@ None of the gaps in the 2026-12-14 audit remain open:
    (`src/runner/exec.rs`, `src/runner/mutate.rs`).
 4. **`github_op` options are implemented.** `OutputSpec` carries `repo`, `base`, `branch_prefix`,
    `title`, `body`, `branch`, `commit_message`, `draft`, `mark_ready`, `include`, `exclude`,
-   `root` and `prune`, and `src/deliver.rs` honours them (including multiple outputs).
+   `root`, `prune`, `allow_moved_base` and `expected_head`, and `src/deliver.rs` honours them (including multiple outputs).
 5. **`/api/health/ready` exists** (`src/routes/health.rs`).
 
 ## Recommendations from the 2026-12-14 audit

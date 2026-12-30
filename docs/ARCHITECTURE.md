@@ -760,7 +760,8 @@ the JSON body):
 - **projects**: `POST /api/projects` (create), `/api/projects/list`, `/get`, `/delete`,
   `/add_repo`, `/remove_repo`, `/graph`, `/stats`, `/architecture`.
 - **git / PR validation**: `POST /api/git/status`, `/api/git/diff`, `/api/git/commit`,
-  `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`;
+  `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`, `/api/git/merge`,
+  `/api/git/rebase`, `/api/git/continue`, `/api/git/abort`;
   `POST /api/validation/pr` (deterministic diff, symbol-outline AST diff and public API breaking
   changes, logic-safety checks, context security/performance/maintainability analyzers,
   test-coverage correlation and documentation-sync checks; no model call, `semantic_review`
@@ -1094,6 +1095,15 @@ existing open PR for the branch has its title/body updated only when they differ
 cross-repo atomicity claim. `output` also carries `branch` (explicit branch under `branch_prefix`,
 reused across deliveries so one branch/PR serves a lane), `commit_message` and `draft`. Upload and
 inline sources keep the original overlay behaviour.
+
+An existing delivery branch is never replaced. The commit's parent is the branch head, its tree
+overlays the head's tree, and the ref moves without `force` (`output_branch_moved` when someone
+else moved it first). `workspace_deliveries` records which workspace revision a branch last
+received, so the next delivery applies only what changed in the workspace since then: a file only
+the branch changed keeps the branch's version (`branch_changes_kept`), a file both changed is
+refused (`output_branch_conflict`) unless `output.expected_head` names the current head. The same
+content again creates no commit. With `output.allow_moved_base` a moved base is accepted when no
+file changed both in the workspace and upstream.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.

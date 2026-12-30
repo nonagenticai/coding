@@ -251,7 +251,10 @@ run.
   to the repo root), `prune` (opt-in deletions limited to the recorded import base), and
   `mark_ready`; an existing open PR has its title/body updated only when changed and an
   already-ready PR is a no-op. `outputs[]` delivers several repositories in one job. A workspace
-  delivery whose base branch moved is refused (`workspace_base_stale`) before any write.
+  delivery whose base branch moved is refused (`workspace_base_stale`) before any write, unless
+  `allow_moved_base` is set and no file changed on both sides. `output_branch_conflict` and
+  `output_branch_moved` mean the delivery branch has commits the workspace does not know: fetch and
+  merge the branch, or deliver with `expected_head` set to the head you have reviewed.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.

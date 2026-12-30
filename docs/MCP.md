@@ -412,6 +412,24 @@ workspace's current revision fetched once from `/api/workspaces/status`. The suc
 response revision is recorded. Each mutation also gets
 a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in the journal.
 
+### Workspace git
+
+The workspace git routes are catalog actions (`git.status` … `git.push`), also exposed as generated
+tools. To keep a branch in sync with GitHub:
+
+1. `git.fetch` `{repo, ref: "main", branch: "origin-main"}` stores the real commit in a branch of
+   its own. The branch being worked on does not change.
+2. `git.merge` `{from: "origin-main"}` brings it in. The merge commit has the upstream commit as a
+   parent. `git.rebase` `{onto: "origin-main"}` replays the branch's commits instead; use it only
+   for commits that were never pushed.
+3. On `409 merge_conflict`, `details.conflicts` lists the files. Edit them with the normal file
+   tools, then call `git.continue`, or `git.abort` to go back.
+4. `git.push`. It is refused with `non_fast_forward` when the remote branch has commits this branch
+   does not contain: fetch that branch and merge it the same way. A push never forces.
+
+`git.commit` accepts `committer` and `trailers`; sign off with
+`trailers: ["Signed-off-by: Name <email>"]`. `git.diff` accepts `paths`.
+
 ### Jobs
 
 | tool | coding route |
@@ -576,13 +594,22 @@ A Rust toolchain and dependency bump, end to end:
 
 - `deliver` submits `kind: github_op` with the workspace as `source` and an `output` spec
   (`repo`, `title`, optional `body`, `base`, `branch`, `branch_prefix`, `commit_message`,
-  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`), then waits bounded to 45 s.
+  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`, `allow_moved_base`,
+  `expected_head`), then waits bounded to 45 s.
   `root` is a validated workspace-relative directory whose contents become the repository root;
   files outside it are not delivered and the path is refused if it escapes the workspace.
   `prune` (default `false`) deletes paths that were imported from the repository base and are
   absent from the delivered subtree — it is limited to base-recorded paths and requires a
   recorded workspace base (`workspace_base_missing` otherwise); without it delivery is
   overlay-only (add/modify, no deletions).
+  A `branch` that exists keeps its commits: the delivery adds one commit on top of its head and
+  applies only what the workspace changed. A repeat with nothing new leaves the branch alone
+  (`branch_updated: false`). A file changed both in the workspace and on the branch is refused with
+  `output_branch_conflict`, and a branch that moves during the delivery with
+  `output_branch_moved`. `expected_head` pins the head SHA the branch must have; with it, a
+  conflicting file takes the workspace's version.
+  `allow_moved_base` (default `false`) delivers although the base branch moved past the workspace
+  base, as long as no file changed on both sides; otherwise `workspace_base_stale`.
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
 

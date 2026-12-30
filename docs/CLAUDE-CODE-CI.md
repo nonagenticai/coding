@@ -305,7 +305,7 @@ recommended header `fixed,github,workspace,execution,sessions,dev_env`; registra
    `dev_env.reopen` move edits between the container and the workspace (pinned revision).
 5. **Deliver** — `deliver` (or `job_submit` kind `github_op`) creates the branch and PR from the
    workspace; pass `branch` (the `github_op` job input uses `output.branch`) to keep one branch
-   + PR per unit.
+   + PR per unit. A later delivery adds a commit to it; commits already there are kept.
 6. **CI** — read the PR and checks via `github_call` (`pulls_get`, `pulls_checks`,
    `pulls_commits_list`) or a `ci_wait` job (`job_submit` kind `ci_wait`, then `job_wait`);
    comment/review via `pulls_comment`/`pulls_review`.

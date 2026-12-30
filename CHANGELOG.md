@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Actions `git.merge`, `git.rebase`, `git.continue` and `git.abort`, so an agent with only MCP tools
+  can merge a fetched `main`, resolve conflicts and push.
+- `git.commit` action: `committer` and `trailers` (for example a `Signed-off-by:` line).
+- `deliver` and `job.github_op`: `allow_moved_base` (default false) and `expected_head`.
 - `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
   (source archive, changed files, report artifact, builder archive), each checked with its per-job
   token. The deployment points the worker's `CODING_API_URL` at it.
@@ -52,6 +56,14 @@ All notable changes to this project are documented here. The format follows
   `relation: diverged` with `merge_required`, or refuses with `workspace_git_dirty`.
 - A fetch into a branch that is not checked out no longer advances the base a delivery compares
   with, which let a delivery revert the upstream change.
+- A `github_op` delivery onto an existing branch adds a commit on top of its head. It used to
+  replace the branch with one commit on the base, dropping the claim marker and earlier commits.
+  A file changed on both sides is refused (`output_branch_conflict`), a branch that moved meanwhile
+  too (`output_branch_moved`), and a repeated delivery creates no new commit.
+- `allow_moved_base` no longer refuses a delivery because upstream changed a file the workspace
+  carries but did not change.
+- `POST /api/git/diff` compares content hashes and loads only the changed files that `paths`
+  selects, in bounded batches, instead of both whole trees.
 - Workspace merge, rebase, continue and abort load only the files changed on both sides instead of
   three whole trees.
 - A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
