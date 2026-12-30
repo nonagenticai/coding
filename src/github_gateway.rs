@@ -28,6 +28,7 @@ use utoipa::ToSchema;
 
 mod artifact;
 mod comments;
+mod foreign_repos;
 mod job_log;
 mod projects;
 mod search;
@@ -1578,8 +1579,18 @@ pub fn is_protected_branch(branch: &str, default_branch: Option<&str>) -> bool {
 /// `github_permission_denied` for an allowlist/default-branch refusal or a
 /// GitHub 401/403, 404 `github_not_found`, `503 github_not_configured` without the App, and
 /// `github_api_error` for other upstream failures (retryable on 5xx, 429 and transport errors).
-#[allow(clippy::too_many_lines)] // reason: one linear request pipeline plus the closed op dispatch.
 pub async fn execute(
+    github_app: Option<&GitHubApp>,
+    lists: &GithubAllowlists<'_>,
+    req: &GithubRequest,
+) -> Result<Value, AppError> {
+    let mut answer = dispatch(github_app, lists, req).await?;
+    foreign_repos::hide(&mut answer, &req.repo, lists.source);
+    Ok(answer)
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear request pipeline plus the closed op dispatch.
+async fn dispatch(
     github_app: Option<&GitHubApp>,
     lists: &GithubAllowlists<'_>,
     req: &GithubRequest,

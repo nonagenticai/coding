@@ -419,6 +419,10 @@ Issue operations stay in `repo`: an issue that was transferred to another reposi
 `github_not_found`, and an issue document leaves out a parent in another repository and GitHub's
 sub-issue totals, which count children in every repository.
 
+In pull requests, workflow runs and check runs, `head.repo`, `base.repo` and `head_repository` are
+null for a repository that is neither `repo` nor on the source allowlist, such as a fork, and for a
+deleted fork. The refs and SHAs stay.
+
 The project operations need the GitHub App's organization permission "Projects": read to list, read
 and write to set a field. Without it they answer `github_not_found` or `github_permission_denied`
 and name the permission.
