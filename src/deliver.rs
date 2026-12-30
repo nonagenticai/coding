@@ -24,10 +24,13 @@ use sqlx::PgPool;
 
 use crate::domain::{InlineFile, JobError, JobInput, JobKind, OutputSpec, Source};
 use crate::github_app::GitHubApp;
+use crate::github_gateway::is_protected_branch;
 use crate::limits;
 use crate::source_archive;
 use crate::store::JobClaim;
 use crate::workspace::{PathFilter, Tree as WorkspaceTree};
+use crate::workspace_git::lineage::Descent;
+use crate::workspace_git::state;
 use crate::workspace_store;
 
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
@@ -120,6 +123,7 @@ pub async fn execute_with_allowlist(
     let mut workspace_usage: Option<Value> = None;
     let mut workspace_id: Option<String> = None;
     let mut workspace_revision: Option<i64> = None;
+    let mut descent: Option<Descent> = None;
     match &input.source {
         Some(Source::Upload { id, .. }) => {
             let blob = fetch_upload(pool, &claim, id).await?;
@@ -133,6 +137,12 @@ pub async fn execute_with_allowlist(
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
                 .await
                 .map_err(deliver_app_error)?;
+            refuse_unfinished_operation(pool, &claim.tenant_id, id, meta.revision).await?;
+            descent = Some(
+                Descent::load(pool, &claim.tenant_id, id, meta.revision)
+                    .await
+                    .map_err(deliver_app_error)?,
+            );
             if let Some(expected) = *revision
                 && expected != meta.revision
             {
@@ -195,6 +205,7 @@ pub async fn execute_with_allowlist(
             claim: &claim,
             workspace_id: workspace_id.as_deref(),
             workspace_revision,
+            descent: descent.as_ref(),
             workspace_source,
             roots: workspace_roots.as_deref(),
             dir: &dir,
@@ -208,6 +219,53 @@ pub async fn execute_with_allowlist(
     Ok(combine_results(&results, workspace_usage.as_ref()))
 }
 
+/// The delivered files as git tree leaves.
+fn file_entries(files: &[TreeFile]) -> Result<branch::Entries, JobError> {
+    let mut entries = branch::Entries::new();
+    for file in files {
+        let data = read_delivered_file(file)?;
+        entries.insert(
+            file.relative.clone(),
+            branch::Entry {
+                sha: git_blob_sha1(&data),
+                mode: delivery_git_mode(file).to_owned(),
+                kind: "blob".to_owned(),
+            },
+        );
+    }
+    Ok(entries)
+}
+
+/// Refuse a workspace in the middle of a merge or rebase: its files hold conflict markers or only
+/// part of the replayed commits.
+async fn refuse_unfinished_operation(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    snapshot: i64,
+) -> Result<(), JobError> {
+    state::ensure_no_operation(pool, tenant, workspace_id)
+        .await
+        .map_err(deliver_app_error)?;
+    // An operation that was aborted since the snapshot has moved the revision.
+    let now = workspace_store::get(pool, tenant, workspace_id)
+        .await
+        .map_err(deliver_app_error)?
+        .revision;
+    if now == snapshot {
+        return Ok(());
+    }
+    Err(JobError {
+        code: "revision_conflict".to_owned(),
+        message: format!(
+            "workspace {workspace_id} moved from revision {snapshot} to {now} while its files \
+             were read; nothing was delivered"
+        ),
+        details: Some(json!({"current_revision": now})),
+        retryable: true,
+    })
+}
+
 /// Shared state for delivering one output target.
 struct DeliveryContext<'a> {
     pool: &'a PgPool,
@@ -215,6 +273,8 @@ struct DeliveryContext<'a> {
     workspace_id: Option<&'a str>,
     /// The workspace revision being delivered.
     workspace_revision: Option<i64>,
+    /// What the delivered files descend from.
+    descent: Option<&'a Descent>,
     workspace_source: bool,
     /// The workspace's roots when the source is a workspace; `None` for upload/inline sources.
     roots: Option<&'a [workspace_store::WorkspaceRoot]>,
@@ -296,6 +356,22 @@ async fn deliver_one(
         });
     }
 
+    let branch_name = output
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, context.claim.id));
+    if is_protected_branch(&branch_name, visible.body["default_branch"].as_str()) {
+        return Err(JobError {
+            code: "output_branch_protected".to_owned(),
+            message: format!(
+                "branch {branch_name} is a protected or the default branch of {repo}; deliver to \
+                 a branch of its own and merge it through a pull request"
+            ),
+            details: Some(json!({"repo": repo, "branch": branch_name})),
+            retryable: false,
+        });
+    }
+
     let base_path = format!("/repos/{repo}/git/ref/heads/{}", output.base);
     ensure_time(context.deadline)?;
     let base_ref = github(
@@ -345,6 +421,28 @@ async fn deliver_one(
         .await
         .map_err(deliver_app_error)?;
         if let Some(base) = &stored {
+            if let Some(descent) = context.descent
+                && let Some(taken_in) = base.revision
+                && !descent.holds_revision(taken_in)
+                && !descent.holds_commit(&base.commit)
+            {
+                return Err(JobError {
+                    code: "workspace_base_not_in_files".to_owned(),
+                    message: format!(
+                        "the workspace files are from before base {} of {repo} was taken in (a \
+                         restore or a branch switch), so this delivery would undo its changes; \
+                         nothing was written. Merge that commit into the current branch, or \
+                         restore a later revision, and deliver again",
+                        base.commit
+                    ),
+                    details: Some(json!({
+                        "workspace_base": base.commit,
+                        "taken_in_at_revision": taken_in,
+                        "delivered_revision": context.workspace_revision,
+                    })),
+                    retryable: false,
+                });
+            }
             if base.commit != base_sha {
                 if !output.allow_moved_base {
                     return Err(JobError {
@@ -396,12 +494,13 @@ async fn deliver_one(
     // The branch: an explicit `output.branch` keeps one branch/PR across iterative deliveries;
     // otherwise `<prefix>/<job id>`. An existing branch is the parent of this delivery, so its
     // tree is what the entries overlay.
-    let branch_name = output
-        .branch
-        .clone()
-        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, context.claim.id));
     let existing = branch::head(context, &repo, &branch_name).await?;
     let must_have_landed = branch::check_expected_head(output, &branch_name, existing.as_ref())?;
+    if let Some(head) = &existing
+        && output.expected_head.is_none()
+    {
+        branch::refuse_rewound(context, &repo, &branch_name, &head.sha).await?;
+    }
     let target_tree = existing
         .as_ref()
         .map_or_else(|| base_tree.clone(), |head| head.tree.clone());
@@ -433,18 +532,7 @@ async fn deliver_one(
         let target = branch_entries.as_ref().unwrap_or(&base_entries);
         let origin = recorded_entries.as_ref().unwrap_or(&base_entries);
 
-        let mut delivered = branch::Entries::new();
-        for file in &files {
-            let data = read_delivered_file(file)?;
-            delivered.insert(
-                file.relative.clone(),
-                branch::Entry {
-                    sha: git_blob_sha1(&data),
-                    mode: delivery_git_mode(file).to_owned(),
-                    kind: "blob".to_owned(),
-                },
-            );
-        }
+        let delivered = file_entries(&files)?;
         // `tracked` is empty unless the delivery prunes.
         let mut absent: BTreeSet<String> = tracked
             .iter()
@@ -552,6 +640,21 @@ async fn deliver_one(
             return Err(invalid(
                 "the output tree has no files after include/exclude filtering".to_owned(),
             ));
+        }
+        if let Some(head) = &existing
+            && output.expected_head.is_none()
+        {
+            // No record says which of these files the branch already had from this source.
+            let target = branch::tree_entries(context, &repo, &head.tree).await?;
+            let plan = branch::plan(&file_entries(&files)?, &BTreeSet::new(), None, &target);
+            if !plan.conflicts.is_empty() {
+                return Err(branch::conflict(
+                    &repo,
+                    &branch_name,
+                    &head.sha,
+                    &plan.conflicts,
+                ));
+            }
         }
         kept_count = files.len();
         let mut total_bytes = 0u64;

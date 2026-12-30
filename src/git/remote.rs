@@ -22,6 +22,7 @@ use crate::github_gateway::is_protected_branch;
 use crate::workspace_store;
 
 use super::ancestry::History;
+use super::remote_heads;
 use super::state::{
     self, CommitRow, GitPushRequest, TreeSource, branch_not_found, check_expected, ensure_state,
     get_branch, get_commit, validate_branch_name, validate_commit_message, validate_ref_name,
@@ -369,6 +370,83 @@ fn non_fast_forward_error(
     }))
 }
 
+/// A remote branch compared with the head the workspace last saw there.
+struct Rewind<'a> {
+    repo: &'a str,
+    branch: &'a str,
+    seen: &'a str,
+    /// `None` when the branch was deleted.
+    remote_head: Option<&'a str>,
+    default_branch: &'a str,
+    local_head: &'a str,
+}
+
+/// Refuse a push that would bring back commits somebody removed from the remote branch.
+async fn refuse_rewound(
+    rest: &Rest<'_>,
+    history: &History,
+    rewind: &Rewind<'_>,
+) -> Result<(), AppError> {
+    let kept = rewind
+        .remote_head
+        .map(|head| history.ancestors(head))
+        .unwrap_or_default();
+    if kept.contains(rewind.seen) {
+        return Ok(());
+    }
+    let local = history.ancestors(rewind.local_head);
+    let returning: Vec<String> = history
+        .ancestors(rewind.seen)
+        .into_iter()
+        .filter(|id| !kept.contains(id) && local.contains(id))
+        .collect();
+    if returning.is_empty() {
+        return Ok(());
+    }
+    // The local graph can miss a connection, so GitHub decides. A deleted branch is fine once
+    // its commits are on the default branch.
+    let holder = rewind.remote_head.unwrap_or(rewind.default_branch);
+    let path = format!(
+        "/repos/{}/compare/{}...{}?per_page=1&page=2",
+        rewind.repo,
+        rewind.seen,
+        encode_path(holder)
+    );
+    let (status, body) = rest.send(Method::GET, &path, None).await?;
+    if status.is_success() {
+        if body["merge_base_commit"]["sha"] == rewind.seen {
+            return Ok(());
+        }
+    } else if status != StatusCode::NOT_FOUND {
+        return Err(map_http_failure(status, &body, &path));
+    }
+    let what = if rewind.remote_head.is_some() {
+        "was reset to an older commit"
+    } else {
+        "was deleted"
+    };
+    Err(AppError::coded(
+        StatusCode::CONFLICT,
+        "remote_branch_rewound",
+        format!(
+            "branch {:?} on {} {what} after this workspace last saw it at {}; this push would \
+             bring the removed commits back, so nothing was pushed",
+            rewind.branch, rewind.repo, rewind.seen
+        ),
+    )
+    .with_details(json!({
+        "repo": rewind.repo,
+        "branch": rewind.branch,
+        "last_seen_head": rewind.seen,
+        "remote_head": rewind.remote_head,
+        "returning_commits": returning.iter().take(20).collect::<Vec<_>>(),
+        "recovery_hint": "find out why the commits were removed. To continue without them, create \
+                          a workspace branch from a commit the remote still has (POST \
+                          /api/git/branch, from), switch to it, make only the wanted changes \
+                          again and push that branch",
+    })))
+}
+
 #[allow(clippy::too_many_arguments)] // reason: records the branch's pushed remote state.
 async fn record_pushed(
     pool: &sqlx::PgPool,
@@ -518,6 +596,7 @@ pub async fn push(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
+    state::ensure_no_operation(pool, tenant, &meta.id).await?;
     let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     let branch = get_branch(pool, tenant, &meta.id, &branch_name)
         .await?
@@ -645,6 +724,32 @@ pub async fn push(
              its head",
         ));
     }
+    let recorded_branch = branch.base_ref.as_deref() == Some(remote_branch.as_str());
+    let seen = remote_heads::seen(pool, tenant, &meta.id, &req.repo, &remote_branch)
+        .await?
+        .or_else(|| {
+            // Pushed or fetched before the heads were recorded.
+            branch
+                .pushed_commit
+                .clone()
+                .filter(|_| branch_name == remote_branch)
+                .or_else(|| recorded_base.filter(|_| recorded_branch).map(str::to_owned))
+        });
+    if let Some(seen) = seen.as_deref() {
+        refuse_rewound(
+            &rest,
+            &history,
+            &Rewind {
+                repo: &req.repo,
+                branch: &remote_branch,
+                seen,
+                remote_head: remote_head.as_deref(),
+                default_branch: &default_branch,
+                local_head: &head_commit.commit_id,
+            },
+        )
+        .await?;
+    }
     let base_ref_value = req
         .base
         .clone()
@@ -668,6 +773,8 @@ pub async fn push(
             &base_commit,
         )
         .await?;
+        let head = &head_commit.commit_id;
+        remote_heads::saw(pool, tenant, &meta.id, &req.repo, &remote_branch, head).await?;
         return Ok(json!({
             "workspace_id": meta.id,
             "repo": req.repo,
@@ -1099,6 +1206,15 @@ pub async fn push(
         &req.repo,
         &base_ref_value,
         &base_commit_sha,
+    )
+    .await?;
+    remote_heads::saw(
+        pool,
+        tenant,
+        &meta.id,
+        &req.repo,
+        &remote_branch,
+        &pushed_commit,
     )
     .await?;
 

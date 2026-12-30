@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::domain::{JobError, OutputSpec};
 use crate::workspace::PathFilter;
-use crate::workspace_git::state;
+use crate::workspace_git::{remote_heads, state};
 
 use super::{
     DeliveryContext, Github, deliver_app_error, ensure_time, github, github_failed, invalid,
@@ -75,7 +75,7 @@ impl Plan {
 }
 
 /// Three-way comparison of the delivered files with `target`. `known` is the state both sides
-/// started from; without one every differing file is written.
+/// started from; without one every file that replaces another version is a conflict.
 pub(super) fn plan(
     delivered: &Entries,
     absent: &BTreeSet<String>,
@@ -97,6 +97,8 @@ pub(super) fn plan(
             if before != current {
                 plan.conflicts.push(path.clone());
             }
+        } else if current.is_some() {
+            plan.conflicts.push(path.clone());
         }
         plan.write.insert(path.clone());
     }
@@ -311,7 +313,8 @@ pub(super) fn conflict(repo: &str, branch: &str, head: &str, paths: &[String]) -
         code: "output_branch_conflict".to_owned(),
         message: format!(
             "{} path(s) changed both in the workspace and on branch {branch} of {repo}; nothing \
-             was written. Fetch the branch into the workspace, merge it and deliver again, or set \
+             was written. Fetch the branch into the workspace, merge it (do not rebase: that drops \
+             the branch's own commits) and deliver again, or set \
              expected_head to {head} to put the workspace's version on top",
             paths.len()
         ),
@@ -340,10 +343,14 @@ pub(super) async fn reference(
     };
     let tenant = &context.claim.tenant_id;
     let root = output.root.as_deref().unwrap_or("");
+    let Some(descent) = context.descent else {
+        return Ok(None);
+    };
     if root.is_empty()
-        && let Some(revision) = state::merged_revision(context.pool, tenant, workspace_id, head)
-            .await
-            .map_err(deliver_app_error)?
+        && let Some(revision) =
+            state::merged_revision(context.pool, tenant, workspace_id, head, descent)
+                .await
+                .map_err(deliver_app_error)?
         && let Some(carried) = revision_entries(context, workspace_id, revision, root).await?
     {
         return Ok(Some(Reference {
@@ -367,6 +374,11 @@ pub(super) async fn reference(
     let Some((commit, revision, include, exclude)) = last else {
         return Ok(None);
     };
+    if !descent.holds_revision(revision) {
+        // The files were restored or checked out from before that delivery, so they say nothing
+        // about what it published.
+        return Ok(None);
+    }
     if !contains(context, &output.repo, head, &commit).await? {
         // The branch was deleted or rewritten since: what was delivered is not on it any more.
         return Ok(None);
@@ -388,6 +400,45 @@ pub(super) async fn reference(
         entries,
         held: paths,
     }))
+}
+
+/// Refuse a branch that no longer contains the head this workspace last saw on it: somebody
+/// removed commits, and the workspace still has their changes.
+pub(super) async fn refuse_rewound(
+    context: &DeliveryContext<'_>,
+    repo: &str,
+    branch: &str,
+    head: &str,
+) -> Result<(), JobError> {
+    let Some(workspace_id) = context.workspace_id else {
+        return Ok(());
+    };
+    let tenant = &context.claim.tenant_id;
+    let seen = remote_heads::seen(context.pool, tenant, workspace_id, repo, branch)
+        .await
+        .map_err(deliver_app_error)?;
+    let Some(seen) = seen else {
+        return Ok(());
+    };
+    if contains(context, repo, head, &seen).await? {
+        return Ok(());
+    }
+    Err(JobError {
+        code: "output_branch_rewound".to_owned(),
+        message: format!(
+            "branch {branch} of {repo} no longer contains {seen}, the head this workspace last \
+             saw there: commits were removed, and this delivery could bring their changes back. \
+             Nothing was written. Check why, take the removed changes out of the workspace, and \
+             set expected_head to {head} to deliver on top of the branch as it is"
+        ),
+        details: Some(json!({
+            "repo": repo,
+            "branch": branch,
+            "last_seen_head": seen,
+            "branch_head": head,
+        })),
+        retryable: false,
+    })
 }
 
 /// Whether `ancestor` is part of the history of `head`.
@@ -548,7 +599,17 @@ pub(super) async fn record(
     .execute(context.pool)
     .await
     .map_err(|error| deliver_app_error(error.into()))?;
-    Ok(())
+    let tenant = &context.claim.tenant_id;
+    remote_heads::saw(
+        context.pool,
+        tenant,
+        workspace_id,
+        &output.repo,
+        branch,
+        commit,
+    )
+    .await
+    .map_err(deliver_app_error)
 }
 
 /// Tree entries that delete `paths` from `target`.
@@ -621,12 +682,13 @@ mod tests {
     }
 
     #[test]
-    fn without_a_known_state_every_difference_is_written() {
+    fn without_a_known_state_replacing_another_version_is_a_conflict() {
         let files = tree(&[("a", "2"), ("b", "1")]);
         let target = tree(&[("a", "1"), ("b", "1"), ("c", "1")]);
         let plan = plan(&files, &BTreeSet::new(), None, &target);
         assert_eq!(plan.write, set(&["a"]));
-        assert!(plan.conflicts.is_empty() && plan.delete.is_empty());
+        assert_eq!(plan.conflicts, ["a"]);
+        assert!(plan.delete.is_empty());
     }
 
     #[test]

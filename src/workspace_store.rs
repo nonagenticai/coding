@@ -22,6 +22,7 @@ use crate::workspace::{
     EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_bounded_ops, apply_ops, is_binary,
     op_paths, path_under_root, sha256_hex, validate_path,
 };
+use crate::workspace_git::lineage;
 
 /// Metadata of one workspace as the API returns it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -607,6 +608,8 @@ pub struct WorkspaceBase {
     pub root: String,
     pub git_ref: Option<String>,
     pub commit: String,
+    /// The workspace revision that took the commit in (`None` = recorded before this was kept).
+    pub revision: Option<i64>,
 }
 
 /// Insert (or refresh) the base record for one repository/root pair.
@@ -615,13 +618,15 @@ async fn insert_base(
     tenant: &str,
     workspace_id: &str,
     base: &ImportBase<'_>,
+    revision: i64,
 ) -> Result<(), AppError> {
     sqlx::query(
         r"
-        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit)
-        VALUES ($1, $2::uuid, $3, $4, $5, $6)
+        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit, revision)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
         ON CONFLICT (workspace_id, repo, root) DO UPDATE
-          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now()
+          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now(),
+              revision = EXCLUDED.revision
         ",
     )
     .bind(tenant)
@@ -630,6 +635,7 @@ async fn insert_base(
     .bind(base.root)
     .bind(base.git_ref)
     .bind(base.commit)
+    .bind(revision)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
@@ -678,7 +684,7 @@ pub async fn base_for(
 ) -> Result<Option<WorkspaceBase>, AppError> {
     sqlx::query_as(
         r"
-        SELECT repo, root, git_ref, commit FROM workspace_bases
+        SELECT repo, root, git_ref, commit, revision FROM workspace_bases
         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = $4
         ",
     )
@@ -930,7 +936,7 @@ pub async fn create_with_read_only(
             root: "",
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, &id, &stored).await?;
+        insert_base(&mut tx, tenant, &id, &stored, 0).await?;
     }
     upsert_root(
         &mut tx,
@@ -1097,7 +1103,7 @@ pub async fn create_from_stream(
             root: "",
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, &id, &stored).await?;
+        insert_base(&mut tx, tenant, &id, &stored, 0).await?;
     }
     upsert_root(
         &mut tx,
@@ -1496,6 +1502,12 @@ pub async fn restore(
     .fetch_one(&mut *tx)
     .await?;
     record_revision(&mut tx, tenant, id, revision, "restore").await?;
+    if filter.is_none() {
+        // The files are those of an older revision again: what later revisions took in from Git
+        // is gone from them, whatever the branch and the recorded base say.
+        let follows = Some(target_revision.unwrap_or(0));
+        lineage::jump(&mut tx, tenant, id, revision, follows, None).await?;
+    }
     tx.commit().await?;
     Ok(RestoreResult {
         revision,
@@ -2573,7 +2585,7 @@ pub async fn import_with_root(
     if let Some(base) = base
         && !paths.is_empty()
     {
-        insert_base(&mut tx, tenant, id, base).await?;
+        insert_base(&mut tx, tenant, id, base, revision).await?;
     }
     if let Some(root) = root_meta {
         upsert_root(
@@ -2801,7 +2813,7 @@ pub async fn import_from_stream(
             root: base.root,
             entries: &entries,
         };
-        insert_base(&mut tx, tenant, id, &stored).await?;
+        insert_base(&mut tx, tenant, id, &stored, revision).await?;
     }
     if let Some(root) = root_meta {
         upsert_root(

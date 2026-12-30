@@ -1,0 +1,58 @@
+-- What a workspace really took in from Git, and what GitHub's branches last held.
+--
+-- A push and a delivery write on top of live branches and may only change what the workspace
+-- changed, so the service has to know three things it did not record before.
+--
+-- Bound the wait for locks: these statements lock `workspaces` and `workspace_bases`, and every
+-- later query on those tables queues behind the wait.
+SET LOCAL lock_timeout = '10s';
+
+-- The descent of the working files. A revision normally follows the one before it. A row says
+-- otherwise: `follows` is the revision whose files it continues (NULL = none, the tree was only
+-- stored, or starts anew), and `commit_id` a commit whose files went into it. A branch pointer
+-- does not say this: moving one changes no file.
+CREATE TABLE workspace_git_lineage (
+    tenant_id    text NOT NULL,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    revision     bigint NOT NULL CHECK (revision >= 0),
+    follows      bigint CHECK (follows >= 0 AND follows < revision),
+    commit_id    text CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    PRIMARY KEY (workspace_id, revision)
+);
+
+CREATE INDEX workspace_git_lineage_tenant_idx
+    ON workspace_git_lineage (tenant_id, workspace_id);
+
+-- The workspace revision that took the base in. A restore to an older revision leaves the pin
+-- behind, and a delivery must not compare with a base its files never held. NULL = recorded
+-- before this column existed.
+ALTER TABLE workspace_bases ADD COLUMN revision bigint;
+
+-- The head of a remote branch when the workspace last saw it. If the branch no longer contains
+-- that commit, somebody rewound it on purpose, and a push must not bring the removed commits back.
+CREATE TABLE workspace_git_remotes (
+    tenant_id    text NOT NULL,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    repo         text NOT NULL,
+    branch       text NOT NULL,
+    commit_id    text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, repo, branch)
+);
+
+CREATE INDEX workspace_git_remotes_tenant_idx
+    ON workspace_git_remotes (tenant_id, workspace_id);
+
+-- Whether the files stored for an imported commit are that commit's tree. `differs` lists the
+-- paths that are missing or different (submodules, files over the size limit, export attributes);
+-- an empty array means the import is exact. A commit without a row has not been checked.
+CREATE TABLE workspace_git_import_checks (
+    tenant_id    text NOT NULL,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    commit_id    text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    differs      text[] NOT NULL DEFAULT '{}',
+    PRIMARY KEY (workspace_id, commit_id)
+);
+
+CREATE INDEX workspace_git_import_checks_tenant_idx
+    ON workspace_git_import_checks (tenant_id, workspace_id);

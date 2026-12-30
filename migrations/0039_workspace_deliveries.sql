@@ -5,6 +5,10 @@
 -- is the workspace revision that `commit` carried; the difference between it and the current
 -- revision is what the next delivery applies. `include`/`exclude` are that delivery's filters: a
 -- path they left out was not delivered.
+-- Bound the wait for locks: while this statement queues behind a running transaction, every
+-- later query on `workspaces` queues behind it.
+SET LOCAL lock_timeout = '10s';
+
 CREATE TABLE workspace_deliveries (
     tenant_id    text NOT NULL,
     workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,

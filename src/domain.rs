@@ -2964,6 +2964,11 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
                 "output.branch {branch:?} must start with {expected_prefix:?} followed by a name"
             )));
         }
+        if crate::github_gateway::is_protected_branch(branch, None) {
+            return Err(InputError::new(format!(
+                "output.branch {branch:?} is a protected branch; deliver to a branch of its own"
+            )));
+        }
         if *branch == output.base {
             return Err(InputError::new(format!(
                 "output.branch {branch:?} is the base branch; a delivery needs a branch of its own"

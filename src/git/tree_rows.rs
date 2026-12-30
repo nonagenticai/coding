@@ -19,6 +19,7 @@ use crate::workspace::{
 use crate::workspace_git::{TarballItem, TarballStream};
 use crate::workspace_store::{self, WorkspaceRoot};
 
+use super::lineage;
 use super::merge::{self, ConflictEntry, TooManyConflicts};
 use super::state::{
     TreeSource, revision_conflict, revision_not_found, workspace_not_found, ws_error,
@@ -651,6 +652,8 @@ pub(crate) async fn snapshot_tx(
         .await?;
     }
     record_working_tx(tx, tenant, workspace_id, revision + 1, "snapshot").await?;
+    lineage::jump(tx, tenant, workspace_id, revision, None, None).await?;
+    lineage::jump(tx, tenant, workspace_id, revision + 1, Some(current), None).await?;
     Ok(revision)
 }
 

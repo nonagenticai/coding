@@ -25,15 +25,16 @@ use super::state::{
     validate_branch_name, validate_ref_name, validate_repo, workspace_git_dirty,
 };
 use super::tree_rows::{self, RowTree, TreeChange};
+use super::{lineage, remote_heads};
 
 /// Most compare requests one fetch may send. A workspace needs one per upstream line it builds on.
 const MAX_COMPARES: usize = 32;
 
 /// The commit a branch stands on and the revision that holds its tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Tip {
-    commit: String,
-    revision: i64,
+pub(super) struct Tip {
+    pub(super) commit: String,
+    pub(super) revision: i64,
     /// The branch has no commit of its own yet and stands on the commit the workspace was
     /// created from.
     unborn: bool,
@@ -67,7 +68,7 @@ impl Relation {
     }
 }
 
-fn branch_tip(
+pub(super) fn branch_tip(
     branch: Option<&BranchRow>,
     creation: Option<&str>,
     commits: &BTreeMap<String, CommitRow>,
@@ -331,7 +332,7 @@ async fn store_merge_base(
     Ok(())
 }
 
-async fn working_is_dirty(
+pub(super) async fn working_is_dirty(
     conn: &mut sqlx::PgConnection,
     tenant: &str,
     workspace_id: &str,
@@ -414,6 +415,7 @@ struct Recorded {
 /// Everything [`record`] needs that was decided before the download.
 struct Plan<'a> {
     meta: &'a WorkspaceMeta,
+    current_branch: &'a str,
     commit: &'a UpstreamCommit,
     origin: Origin<'a>,
     relation: Relation,
@@ -460,7 +462,8 @@ async fn record(
         out.skipped = skipped;
         fetched_tree = Some(tree);
     }
-    let mut revision = tree_rows::lock_workspace_tx(&mut tx, tenant, id, expected).await?;
+    let mut revision =
+        state::lock_checkout_tx(&mut tx, tenant, id, expected, plan.current_branch, None).await?;
     let wanted = if plan.checkout {
         match (fetched_tree.as_ref(), plan.stored) {
             (Some(tree), _) => Some(tree.clone()),
@@ -486,6 +489,22 @@ async fn record(
         if !change.is_empty() {
             (revision, _) =
                 tree_rows::materialize_tx(&mut tx, tenant, id, &wanted, "import", None).await?;
+        }
+        let commit = if plan.checkout {
+            Some(plan.commit.sha.as_str())
+        } else {
+            plan.target.and_then(|branch| branch.head_commit.as_deref())
+        };
+        if plan.switch && !change.is_empty() {
+            // The files of the branch that was left are gone.
+            let follows = if plan.checkout {
+                plan.stored
+            } else {
+                plan.checkout_head
+            };
+            lineage::jump(&mut tx, tenant, id, revision, follows, commit).await?;
+        } else if let Some(commit) = commit {
+            lineage::took_in(&mut tx, tenant, id, revision, commit).await?;
         }
         out.checked_out = Some(change);
         if plan.checkout && out.revision.is_none() {
@@ -676,6 +695,7 @@ pub async fn fetch(
     let row = commits.get(&fetched.sha);
     let plan = Plan {
         meta: &meta,
+        current_branch: &current_branch,
         commit: &fetched,
         origin,
         relation,
@@ -691,6 +711,14 @@ pub async fn fetch(
         switch: switched && !is_current,
     };
     let recorded = record(pool, tenant, &upstream, &plan, expected).await?;
+    // A branch that was rewound keeps its old record: the push has to notice.
+    let remote = req.git_ref.trim_start_matches("refs/heads/");
+    if !is_commit_sha(remote) {
+        let seen = remote_heads::seen(pool, tenant, &meta.id, &req.repo, remote).await?;
+        if seen.is_none_or(|seen| history.is_ancestor(&seen, &fetched.sha)) {
+            remote_heads::saw(pool, tenant, &meta.id, &req.repo, remote, &fetched.sha).await?;
+        }
+    }
 
     let after = workspace_store::get(pool, tenant, &meta.id).await?;
     let status_value = state::status(

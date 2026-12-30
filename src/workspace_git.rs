@@ -16,6 +16,15 @@ pub mod remote;
 #[path = "git/fetch.rs"]
 pub mod fetch;
 
+#[path = "git/lineage.rs"]
+pub(crate) mod lineage;
+
+#[path = "git/remote_heads.rs"]
+pub(crate) mod remote_heads;
+
+#[path = "git/switch.rs"]
+mod switch;
+
 #[path = "git/ancestry.rs"]
 pub(crate) mod ancestry;
 
