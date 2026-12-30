@@ -591,11 +591,11 @@ async fn store_primitives_and_job_sources_refuse_a_creating_workspace() {
     let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
         .await
         .expect("accept");
-    let snapshot =
-        match workspace_store::SnapshotStream::open(pool, TENANT, &accepted.workspace_id).await {
-            Ok(_) => panic!("creating snapshot"),
-            Err(error) => error,
-        };
+    let Err(snapshot) =
+        workspace_store::SnapshotStream::open(pool, TENANT, &accepted.workspace_id).await
+    else {
+        panic!("creating snapshot");
+    };
     assert_eq!(snapshot.code(), "workspace_not_ready");
     let apply = workspace_store::apply(pool, TENANT, &accepted.workspace_id, None, &[])
         .await
