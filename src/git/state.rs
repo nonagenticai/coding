@@ -2095,9 +2095,11 @@ pub async fn status(
         .cloned()
         .unwrap_or(Value::Bool(false));
     let operation = operation_status(pool, tenant, &meta.id).await?;
+    let import_check = super::import_check::status(pool, tenant, &meta.id).await?;
     Ok(json!({
         "workspace_id": meta.id,
         "revision": meta.revision,
+        "import_check": import_check,
         "current_branch": current_branch,
         "branch": branch_info,
         "branches": branches,

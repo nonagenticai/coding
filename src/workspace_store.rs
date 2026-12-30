@@ -1015,7 +1015,7 @@ pub async fn create_from_stream(
     base: NewWorkspaceBase<'_>,
     read_only: bool,
     mut stream: mpsc::Receiver<Result<StreamItem, AppError>>,
-) -> Result<WorkspaceMeta, AppError> {
+) -> Result<(WorkspaceMeta, Vec<SkippedEntry>), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
     let (id, initial_revision): (String, i64) = sqlx::query_as(
@@ -1036,6 +1036,7 @@ pub async fn create_from_stream(
     let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::new();
     let mut total_bytes: u64 = 0;
     let mut batch = BlobBatch::new();
+    let mut skipped: Vec<SkippedEntry> = Vec::new();
     let mut finished = false;
     while let Some(item) = stream.recv().await {
         match item? {
@@ -1067,7 +1068,10 @@ pub async fn create_from_stream(
                     binary,
                 ));
             }
-            StreamItem::Finished { .. } => {
+            StreamItem::Finished {
+                skipped: streamed, ..
+            } => {
+                skipped = streamed;
                 finished = true;
                 break;
             }
@@ -1147,7 +1151,7 @@ pub async fn create_from_stream(
     record_revision(&mut tx, tenant, &id, 0, "base").await?;
     record_revision(&mut tx, tenant, &id, initial_revision, "create").await?;
     tx.commit().await?;
-    get(pool, tenant, &id).await
+    Ok((get(pool, tenant, &id).await?, skipped))
 }
 
 /// Insert one immutable revision manifest from the workspace's current `workspace_files`, inside

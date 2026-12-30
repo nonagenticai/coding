@@ -43,15 +43,16 @@ CREATE TABLE workspace_git_remotes (
 CREATE INDEX workspace_git_remotes_tenant_idx
     ON workspace_git_remotes (tenant_id, workspace_id);
 
--- Whether the files stored for an imported commit are that commit's tree. `differs` lists the
--- paths that are missing or different (submodules, files over the size limit, export attributes);
--- an empty array means the import is exact. A commit without a row has not been checked.
+-- Whether the files that an import stored at `revision` are those of its commit. `differs` lists
+-- the paths that are missing or different (submodules, files over the size limit, export
+-- attributes), at most 50; an empty array means the import is exact. No row = not checked.
 CREATE TABLE workspace_git_import_checks (
     tenant_id    text NOT NULL,
     workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    revision     bigint NOT NULL,
     commit_id    text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
     differs      text[] NOT NULL DEFAULT '{}',
-    PRIMARY KEY (workspace_id, commit_id)
+    PRIMARY KEY (workspace_id, revision, commit_id)
 );
 
 CREATE INDEX workspace_git_import_checks_tenant_idx

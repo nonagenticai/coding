@@ -30,7 +30,7 @@ use crate::source_archive;
 use crate::store::JobClaim;
 use crate::workspace::{PathFilter, Tree as WorkspaceTree};
 use crate::workspace_git::lineage::Descent;
-use crate::workspace_git::state;
+use crate::workspace_git::{UpstreamRepo, import_check, state};
 use crate::workspace_store;
 
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
@@ -370,6 +370,18 @@ async fn deliver_one(
             details: Some(json!({"repo": repo, "branch": branch_name})),
             retryable: false,
         });
+    }
+
+    if let Some(workspace_id) = context.workspace_id {
+        let upstream = UpstreamRepo::with_token(context.client, context.api, context.token, &repo);
+        import_check::ensure_exact(
+            context.pool,
+            &context.claim.tenant_id,
+            workspace_id,
+            &upstream,
+        )
+        .await
+        .map_err(deliver_app_error)?;
     }
 
     let base_path = format!("/repos/{repo}/git/ref/heads/{}", output.base);

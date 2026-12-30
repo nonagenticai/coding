@@ -19,15 +19,16 @@ use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::github_gateway::is_protected_branch;
+use crate::workspace_git::UpstreamRepo;
 use crate::workspace_store;
 
 use super::ancestry::History;
-use super::remote_heads;
 use super::state::{
     self, CommitRow, GitPushRequest, TreeSource, branch_not_found, check_expected, ensure_state,
     get_branch, get_commit, validate_branch_name, validate_commit_message, validate_ref_name,
     validate_repo,
 };
+use super::{import_check, remote_heads};
 
 /// Largest remote tree listing accepted while preparing a push.
 const MAX_REMOTE_TREE_ENTRIES: usize = 50_000;
@@ -370,6 +371,57 @@ fn non_fast_forward_error(
     }))
 }
 
+/// Refuse a history that starts in this workspace when the repository has files the workspace
+/// never held. It would delete them, although nobody here did.
+async fn refuse_unseen_deletions(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+    base_entries: &BTreeMap<String, BaseTreeEntry>,
+) -> Result<(), AppError> {
+    let paths: Vec<&str> = base_entries.keys().map(String::as_str).collect();
+    let unseen: Vec<String> = sqlx::query_scalar(
+        r"
+        SELECT wanted.path FROM unnest($4::text[]) AS wanted(path)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM workspace_revision_files f
+            WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision <= $3
+              AND f.path = wanted.path
+        )
+        ORDER BY wanted.path
+        LIMIT 50
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .bind(&paths)
+    .fetch_all(pool)
+    .await?;
+    if unseen.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::coded(
+        StatusCode::CONFLICT,
+        "workspace_import_incomplete",
+        format!(
+            "nothing was pushed: the repository has files that workspace {workspace_id} never \
+             held, and this push would delete them: {}",
+            unseen
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )
+    .with_details(json!({
+        "paths": unseen,
+        "hint": "open a workspace from the repository (from git) and make the change there",
+    })))
+}
+
 /// A remote branch compared with the head the workspace last saw there.
 struct Rewind<'a> {
     repo: &'a str,
@@ -689,6 +741,9 @@ pub async fn push(
         ));
     }
 
+    let upstream = UpstreamRepo::with_token(&client, &api, &token, &req.repo);
+    import_check::ensure_exact(pool, tenant, &meta.id, &upstream).await?;
+
     let ref_path = format!(
         "/repos/{}/git/ref/heads/{}",
         req.repo,
@@ -933,6 +988,11 @@ pub async fn push(
     let blob_path = format!("/repos/{}/git/blobs", req.repo);
     let trees_path = format!("/repos/{}/git/trees", req.repo);
     let commits_path = format!("/repos/{}/git/commits", req.repo);
+    if let Some(first) = chain.first()
+        && state::commit_parents(first).is_empty()
+    {
+        refuse_unseen_deletions(pool, tenant, &meta.id, first.revision, &base_entries).await?;
+    }
     for commit in &chain {
         let meta_rows = state::load_tree_meta(
             pool,

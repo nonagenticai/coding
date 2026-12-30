@@ -19,6 +19,9 @@ pub mod fetch;
 #[path = "git/lineage.rs"]
 pub(crate) mod lineage;
 
+#[path = "git/import_check.rs"]
+pub mod import_check;
+
 #[path = "git/remote_heads.rs"]
 pub(crate) mod remote_heads;
 
@@ -37,7 +40,7 @@ pub mod merge;
 #[path = "git/pr_validation.rs"]
 pub mod pr_validation;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::time::Duration;
 
@@ -812,7 +815,15 @@ pub(crate) fn is_commit_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// One file, symlink or submodule in the tree of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedLeaf {
+    pub(crate) mode: String,
+    pub(crate) sha: String,
+}
+
 /// An authenticated, allowlisted read session on one source repository.
+#[derive(Clone)]
 pub struct UpstreamRepo {
     client: reqwest::Client,
     api: String,
@@ -865,6 +876,98 @@ impl UpstreamRepo {
             token,
             repo: repo.to_owned(),
         })
+    }
+
+    /// A read session on `repo` for a caller that already holds a token for it.
+    pub(crate) fn with_token(client: &reqwest::Client, api: &str, token: &str, repo: &str) -> Self {
+        Self {
+            client: client.clone(),
+            api: api.to_owned(),
+            token: token.to_owned(),
+            repo: repo.to_owned(),
+        }
+    }
+
+    pub(crate) fn is_repo(&self, repo: &str) -> bool {
+        self.repo.eq_ignore_ascii_case(repo)
+    }
+
+    /// GET one JSON document below the repository.
+    async fn read_json(&self, path: &str, what: &str) -> Result<Value, AppError> {
+        api_deadline(
+            async {
+                let response = self
+                    .client
+                    .get(format!("{}/repos/{}/{path}", self.api, self.repo))
+                    .bearer_auth(&self.token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "coding")
+                    .send()
+                    .await
+                    .map_err(|err| git_unavailable(format!("could not read {what}: {err}")))?;
+                if !response.status().is_success() {
+                    return Err(refused(&Refusal::read(response).await, what));
+                }
+                response.json().await.map_err(|err| {
+                    git_unavailable(format!("GitHub returned an unreadable {what}: {err}"))
+                })
+            },
+            what,
+        )
+        .await
+    }
+
+    /// The tree id of one commit.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn tree_of(&self, commit: &str) -> Result<String, AppError> {
+        let what = format!("commit {commit} of {}", self.repo);
+        let body = self
+            .read_json(&format!("git/commits/{commit}"), &what)
+            .await?;
+        body["tree"]["sha"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| git_unavailable(format!("GitHub returned no tree for {what}")))
+    }
+
+    /// Every file, symlink and submodule of a tree by path, and whether GitHub cut the list.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`]; an incomplete entry is never left out silently.
+    pub(crate) async fn leaves(
+        &self,
+        tree: &str,
+    ) -> Result<(BTreeMap<String, ListedLeaf>, bool), AppError> {
+        let what = format!("tree {tree} of {}", self.repo);
+        let body = self
+            .read_json(&format!("git/trees/{tree}?recursive=1"), &what)
+            .await?;
+        let incomplete = || git_unavailable(format!("GitHub returned an incomplete {what}"));
+        let mut leaves = BTreeMap::new();
+        for item in body["tree"].as_array().ok_or_else(incomplete)? {
+            if item["type"] == "tree" {
+                continue;
+            }
+            let (Some(path), Some(mode), Some(sha)) = (
+                item["path"].as_str(),
+                item["mode"].as_str(),
+                item["sha"].as_str(),
+            ) else {
+                return Err(incomplete());
+            };
+            leaves.insert(
+                path.to_owned(),
+                ListedLeaf {
+                    mode: mode.to_owned(),
+                    sha: sha.to_owned(),
+                },
+            );
+        }
+        Ok((leaves, body["truncated"].as_bool().unwrap_or(false)))
     }
 
     /// Resolve a ref (or commit id) to its commit, real parents included.
@@ -970,6 +1073,7 @@ impl UpstreamRepo {
             let _ = tx.send(terminal).await;
         });
         Ok(TarballStream {
+            upstream: self.clone(),
             commit: commit.to_owned(),
             receiver,
             task,
@@ -1060,6 +1164,8 @@ pub enum TarballItem {
 /// time and then one terminal item ([`TarballItem::Finished`] or an error), and `task` drives
 /// the background download and parse to completion.
 pub struct TarballStream {
+    /// The repository session it came from, to compare the stored files with the commit.
+    pub upstream: UpstreamRepo,
     /// The commit the tarball was fetched at.
     pub commit: String,
     /// Landed files and the terminal item, one at a time.

@@ -25,7 +25,7 @@ use super::state::{
     validate_branch_name, validate_ref_name, validate_repo, workspace_git_dirty,
 };
 use super::tree_rows::{self, RowTree, TreeChange};
-use super::{lineage, remote_heads};
+use super::{import_check, lineage, remote_heads};
 
 /// Most compare requests one fetch may send. A workspace needs one per upstream line it builds on.
 const MAX_COMPARES: usize = 32;
@@ -711,6 +711,7 @@ pub async fn fetch(
         switch: switched && !is_current,
     };
     let recorded = record(pool, tenant, &upstream, &plan, expected).await?;
+    let imported = import_check::after_import(pool, tenant, &meta.id, &upstream).await?;
     // A branch that was rewound keeps its old record: the push has to notice.
     let remote = req.git_ref.trim_start_matches("refs/heads/");
     if !is_commit_sha(remote) {
@@ -765,6 +766,7 @@ pub async fn fetch(
         "files": after.files,
         "bytes": after.bytes,
         "skipped": recorded.skipped,
+        "import_check": imported,
         "status": status_value,
     }))
 }
