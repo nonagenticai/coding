@@ -389,7 +389,7 @@ mod tests {
         let mut theirs = tree(&[("a.txt", "1\n2\n3\n4\nfive\n")]);
         theirs.get_mut("a.txt").expect("file").executable = true;
         let outcome = merge_trees(&base, &ours, &theirs, "main").expect("merge");
-        assert!(outcome.conflicts.is_empty());
+        assert_eq!(outcome.conflicts.len(), 0);
         assert!(!outcome.truncated);
         let merged = &outcome.tree["a.txt"];
         assert_eq!(merged.data, b"one\n2\n3\n4\nfive\n");
