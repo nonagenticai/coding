@@ -2621,8 +2621,8 @@ fn js_constraints(
     Ok(constraints)
 }
 
-/// The versions of `name` that the root and the workspace members use in an npm lockfile; copies
-/// nested under another package are transitive.
+/// The versions of `name` that the root and the workspace members which declare it use in an npm
+/// lockfile. Any other copy is transitive, also one that npm put in a member's own `node_modules`.
 fn npm_direct_versions(lock: &Value, name: &str) -> BTreeSet<String> {
     let version = |body: &Value| {
         body.get("version")
@@ -2630,15 +2630,27 @@ fn npm_direct_versions(lock: &Value, name: &str) -> BTreeSet<String> {
             .map(str::to_owned)
     };
     if let Some(packages) = lock.get("packages").and_then(Value::as_object) {
-        let suffix = format!("node_modules/{name}");
         return packages
             .iter()
-            .filter(|(path, _)| {
-                path.strip_suffix(&suffix).is_some_and(|owner| {
-                    owner.is_empty() || (owner.ends_with('/') && !owner.contains("node_modules/"))
+            .filter(|(path, body)| {
+                !path.split('/').any(|part| part == "node_modules")
+                    && JS_SECTIONS.iter().any(|section| {
+                        body.get(section)
+                            .and_then(|table| table.get(name))
+                            .is_some()
+                    })
+            })
+            .filter_map(|(member, _)| {
+                // The copy node resolves: the nearest `node_modules` at or above the member.
+                std::iter::successors(Some(member.as_str()), |dir| {
+                    (!dir.is_empty()).then(|| dir.rsplit_once('/').map_or("", |(above, _)| above))
+                })
+                .find_map(|dir| {
+                    let separator = if dir.is_empty() { "" } else { "/" };
+                    packages.get(&format!("{dir}{separator}node_modules/{name}"))
                 })
             })
-            .filter_map(|(_, body)| version(body))
+            .filter_map(version)
             .collect();
     }
     lock.get("dependencies")
@@ -4168,6 +4180,8 @@ mod tests {
             );
             // 3.0.0 and 4.0.0 are nested copies that `is-odd` uses.
             assert_eq!(npm_direct_versions(&lock, "is-number"), set(&["6.0.0"]));
+            // Hoisted to the root, but only a dependency of a dependency.
+            assert!(npm_direct_versions(&lock, "is-buffer").is_empty());
         }
         for (text, semver) in [
             (
