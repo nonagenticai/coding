@@ -91,9 +91,10 @@ async fn status_reports_monotonic_progress_and_refuses_operations_until_ready() 
         &[],
     );
     bench.remote.set_ref("main", &commit);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let accepted =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     let id = accepted.workspace_id;
     let status = bench.ok("/api/workspaces/status", json!({"id": id})).await;
     assert_eq!(status["state"], "creating", "{status}");
@@ -227,7 +228,7 @@ async fn a_failed_ingest_marks_the_workspace_failed_and_a_stale_lease_can_be_rec
     bench.remote.set_ref("main", &commit);
     let source = create_source(&commit);
     bench.remote.set_download_down(true);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &source)
+    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &source, None)
         .await
         .expect("accept");
     let id = accepted.workspace_id;
@@ -252,7 +253,7 @@ async fn a_failed_ingest_marks_the_workspace_failed_and_a_stale_lease_can_be_rec
     assert_eq!(code, StatusCode::NOT_FOUND);
 
     bench.remote.set_download_down(false);
-    let recovered = workspace_store::accept_git_create(pool, TENANT, None, &source)
+    let recovered = workspace_store::accept_git_create(pool, TENANT, None, &source, None)
         .await
         .expect("accept recovery");
     let rid = recovered.workspace_id;
@@ -345,10 +346,11 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
         replace: false,
         expected_revision: None,
     };
-    let (ingest_id, revision, _files, _bytes) =
-        workspace_store::accept_git_import(pool, TENANT, &workspace, &source)
-            .await
-            .expect("accept import");
+    let accepted = workspace_store::accept_git_import(pool, TENANT, &workspace, &source, None)
+        .await
+        .expect("accept import");
+    let ingest_id = accepted.ingest_id;
+    let revision = accepted.revision;
     let (code, body) = bench
         .post(
             "/api/workspaces/read",
@@ -387,10 +389,11 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
         ..source
     };
     bench.remote.set_download_down(true);
-    let (failed_ingest, ..) =
-        workspace_store::accept_git_import(pool, TENANT, &workspace, &failed_source)
+    let failed_ingest =
+        workspace_store::accept_git_import(pool, TENANT, &workspace, &failed_source, None)
             .await
-            .expect("accept failed import");
+            .expect("accept failed import")
+            .ingest_id;
     run_ingest(&bench.state, TENANT, &failed_ingest)
         .await
         .expect("run failed import");
@@ -422,9 +425,10 @@ async fn a_live_lease_claim_is_single_worker() {
     let pool = &bench.state.pool;
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let accepted =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     let first = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
         .await
         .expect("claim");
@@ -454,9 +458,10 @@ async fn gc_keeps_a_blob_referenced_only_by_an_active_ingest() {
     let pool = &bench.state.pool;
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let accepted =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     let claimed = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
         .await
         .expect("claim")
@@ -503,9 +508,10 @@ async fn status_list_and_delete_stay_allowed_while_creating() {
     let pool = &bench.state.pool;
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let accepted =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     let status = bench
         .ok(
             "/api/workspaces/status",
@@ -546,9 +552,10 @@ async fn ingest_attempt_cap_fails_and_orphan_sweeper_fails_creating_workspaces()
     let pool = &bench.state.pool;
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
-    let capped = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let capped =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     sqlx::query("UPDATE workspace_ingests SET attempts = $2 WHERE id = $1::uuid")
         .bind(&capped.ingest_id)
         .bind(workspace_store::MAX_INGEST_ATTEMPTS)
@@ -565,9 +572,10 @@ async fn ingest_attempt_cap_fails_and_orphan_sweeper_fails_creating_workspaces()
     assert_eq!(failed["error_code"], "workspace_ingest_failed", "{failed}");
     assert_eq!(failed["ingest"]["state"], "failed", "{failed}");
 
-    let orphan = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let orphan =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     sqlx::query("DELETE FROM workspace_ingests WHERE workspace_id = $1::uuid")
         .bind(&orphan.workspace_id)
         .execute(pool)
@@ -592,9 +600,10 @@ async fn store_primitives_and_job_sources_refuse_a_creating_workspace() {
     let pool = &bench.state.pool;
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
-    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
-        .await
-        .expect("accept");
+    let accepted =
+        workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit), None)
+            .await
+            .expect("accept");
     let Err(snapshot) =
         workspace_store::SnapshotStream::open(pool, TENANT, &accepted.workspace_id).await
     else {

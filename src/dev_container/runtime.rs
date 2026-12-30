@@ -2103,7 +2103,8 @@ async fn read_container_tree(
 ///
 /// # Errors
 ///
-/// `dev_env_not_found` (404), `revision_conflict` (409) without writing when the workspace moved,
+/// `dev_env_not_found` (404), `workspace_not_ready` (409) when the workspace is not ready,
+/// `revision_conflict` (409) without writing when the workspace moved,
 /// `dev_container_not_running` (409), `dev_container_expired` (410), `workspace_too_large` (413)
 /// and `dev_container_sync_failed` (502).
 #[allow(clippy::too_many_lines)] // reason: diff, cap accounting and optional apply read as one flow.
@@ -2119,6 +2120,7 @@ pub async fn sync(
         req.workspace_id.as_deref(),
     )
     .await?;
+    workspace_store::ensure_ready(&state.pool, tenant, &row.workspace_id).await?;
     let meta = workspace_store::get(&state.pool, tenant, &row.workspace_id).await?;
     let current_revision = meta.revision;
     let expected = match req.expected_revision {

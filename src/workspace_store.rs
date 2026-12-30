@@ -1476,8 +1476,8 @@ pub struct RestoreResult {
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `revision_not_found` (404), `revision_conflict` (409),
-/// `path_invalid` (400), or a database error.
+/// `workspace_not_found` (404), `workspace_not_ready` (409), `revision_not_found` (404),
+/// `revision_conflict` (409), `path_invalid` (400), or a database error.
 #[allow(clippy::too_many_lines)] // reason: one transaction computing the target/current delta.
 pub async fn restore(
     pool: &PgPool,
@@ -1509,17 +1509,21 @@ pub async fn restore(
     }
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT revision, state FROM workspaces \
+         WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
     .bind(tenant)
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| map_uuid(error, "workspace", id))?;
-    let Some((current_revision,)) = locked else {
+    let Some((current_revision, state)) = locked else {
         return Err(workspace_not_found(id));
     };
+    if state != "ready" {
+        return Err(workspace_not_ready(id, &state));
+    }
     if let Some(expected) = expected_revision
         && expected != current_revision
     {
@@ -2569,8 +2573,9 @@ pub struct ImportOutcome {
 ///
 /// # Errors
 ///
-/// `workspace_not_found`, `revision_conflict` (409), `path_invalid` / `workspace_invalid`,
-/// `workspace_too_large` (413), and `AppError::Database` when Postgres fails.
+/// `workspace_not_found`, `workspace_not_ready` (409), `revision_conflict` (409),
+/// `path_invalid` / `workspace_invalid`, `workspace_too_large` (413), and `AppError::Database`
+/// when Postgres fails.
 #[allow(clippy::too_many_lines)] // reason: one transaction; every step must stay in this order.
 pub async fn import(
     pool: &PgPool,
@@ -2636,17 +2641,21 @@ pub async fn import_with_root(
 
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT revision, state FROM workspaces \
+         WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
     .bind(tenant)
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| map_uuid(error, "workspace", id))?;
-    let Some((current_revision,)) = locked else {
+    let Some((current_revision, state)) = locked else {
         return Err(workspace_not_found(id));
     };
+    if state != "ready" {
+        return Err(workspace_not_ready(id, &state));
+    }
     if let Some(expected) = expected_revision
         && expected != current_revision
     {
@@ -2833,17 +2842,21 @@ pub async fn import_from_stream(
 ) -> Result<(ImportOutcome, Vec<SkippedEntry>), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT revision, state FROM workspaces \
+         WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
     .bind(tenant)
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| map_uuid(error, "workspace", id))?;
-    let Some((current_revision,)) = locked else {
+    let Some((current_revision, state)) = locked else {
         return Err(workspace_not_found(id));
     };
+    if state != "ready" {
+        return Err(workspace_not_ready(id, &state));
+    }
     if let Some(expected) = expected_revision
         && expected != current_revision
     {
@@ -3366,6 +3379,23 @@ pub struct IngestFile {
 pub struct AcceptedIngest {
     pub workspace_id: String,
     pub ingest_id: String,
+    /// `true` when this call inserted the workspace and its ingest; `false` when an earlier
+    /// request with the same `Idempotency-Key` had already accepted them.
+    pub created: bool,
+}
+
+/// A workspace import whose accept-then-ingest has been recorded.
+pub struct AcceptedImport {
+    pub ingest_id: String,
+    pub revision: i64,
+    pub files: i64,
+    pub bytes: i64,
+    /// `true` when this call inserted the ingest and moved the workspace to `creating`; `false`
+    /// when an earlier request with the same `Idempotency-Key` had already accepted it.
+    pub created: bool,
+    /// The workspace state at acceptance: `creating` for a fresh accept, or the current state
+    /// when the key is replayed.
+    pub state: String,
 }
 
 /// Refuse an operation on a workspace that is not `ready`.
@@ -3419,6 +3449,10 @@ pub async fn state(pool: &PgPool, tenant: &str, id: &str) -> Result<Option<Strin
 
 /// Record a git-sourced workspace create and its queued ingest in one transaction.
 ///
+/// When `idempotency_key` is supplied and an ingest with the same tenant and key already
+/// exists, the existing workspace and ingest are returned (`created = false`) instead of
+/// creating a second workspace.
+///
 /// # Errors
 ///
 /// `AppError::Database` when Postgres fails.
@@ -3427,10 +3461,21 @@ pub async fn accept_git_create(
     tenant: &str,
     name: Option<&str>,
     source: &IngestSource,
+    idempotency_key: Option<&str>,
 ) -> Result<AcceptedIngest, AppError> {
     let source_text = serde_json::to_string(source)
         .map_err(|error| AppError::BadRequest(format!("invalid ingest source: {error}")))?;
     let mut tx = pool.begin().await?;
+    if let Some(key) = idempotency_key
+        && let Some((workspace_id, ingest_id)) = existing_keyed_ingest(&mut tx, tenant, key).await?
+    {
+        tx.commit().await?;
+        return Ok(AcceptedIngest {
+            workspace_id,
+            ingest_id,
+            created: false,
+        });
+    }
     let (workspace_id,): (String,) = sqlx::query_as(
         r"
         INSERT INTO workspaces (tenant_id, name, base_kind, base_repo, base_ref, base_commit, state)
@@ -3445,40 +3490,114 @@ pub async fn accept_git_create(
     .bind(&source.commit)
     .fetch_one(&mut *tx)
     .await?;
-    let (ingest_id,): (String,) = sqlx::query_as(
+    let inserted: Option<(String,)> = sqlx::query_as(
         r"
-        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source)
-        VALUES ($1, $2::uuid, 'create', $3::text::jsonb)
+        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source, idempotency_key)
+        VALUES ($1, $2::uuid, 'create', $3::text::jsonb, $4)
+        ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
         RETURNING id::text
         ",
     )
     .bind(tenant)
     .bind(&workspace_id)
     .bind(&source_text)
-    .fetch_one(&mut *tx)
+    .bind(idempotency_key)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((ingest_id,)) = inserted else {
+        // A concurrent request with the same key committed first: drop the workspace row we
+        // just inserted and return the winning workspace and ingest.
+        tx.rollback().await?;
+        let Some(key) = idempotency_key else {
+            return Err(AppError::Unavailable(
+                "the workspace ingest could not be recorded".to_owned(),
+            ));
+        };
+        let Some((workspace_id, ingest_id)) = existing_keyed_ingest_pool(pool, tenant, key).await?
+        else {
+            return Err(AppError::Unavailable(
+                "the workspace ingest could not be recorded".to_owned(),
+            ));
+        };
+        return Ok(AcceptedIngest {
+            workspace_id,
+            ingest_id,
+            created: false,
+        });
+    };
     tx.commit().await?;
     Ok(AcceptedIngest {
         workspace_id,
         ingest_id,
+        created: true,
     })
+}
+
+/// The `(workspace_id, ingest_id)` already recorded under `(tenant, idempotency_key)`, if any.
+async fn existing_keyed_ingest(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    key: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT workspace_id::text, id::text FROM workspace_ingests \
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+/// The `(workspace_id, ingest_id)` already recorded under `(tenant, idempotency_key)`, if any.
+async fn existing_keyed_ingest_pool(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT workspace_id::text, id::text FROM workspace_ingests \
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
 }
 
 /// Record a git-sourced import of a ready workspace and its queued ingest in one transaction.
 /// Returns the ingest id, the workspace revision, and its file and byte counts at acceptance.
 ///
+/// When `idempotency_key` is supplied and an ingest with the same tenant and key already
+/// exists for this workspace, the existing ingest is returned (`created = false`) even though
+/// the workspace is already `creating`; a key that names a different workspace is `409
+/// idempotency_conflict`.
+///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `workspace_not_ready` (409), `revision_conflict` (409).
+/// `workspace_not_found` (404), `workspace_not_ready` (409), `revision_conflict` (409),
+/// `idempotency_conflict` (409).
+#[allow(clippy::too_many_lines)] // reason: one transaction covering key replay, validation and accept.
 pub async fn accept_git_import(
     pool: &PgPool,
     tenant: &str,
     workspace_id: &str,
     source: &IngestSource,
-) -> Result<(String, i64, i64, i64), AppError> {
+    idempotency_key: Option<&str>,
+) -> Result<AcceptedImport, AppError> {
     let source_text = serde_json::to_string(source)
         .map_err(|error| AppError::BadRequest(format!("invalid ingest source: {error}")))?;
     let mut tx = pool.begin().await?;
+    if let Some(key) = idempotency_key
+        && let Some((existing_workspace, ingest_id)) =
+            existing_keyed_ingest(&mut tx, tenant, key).await?
+    {
+        tx.commit().await?;
+        return replay_keyed_import(pool, tenant, workspace_id, existing_workspace, ingest_id)
+            .await;
+    }
     let locked: Option<(i64, String)> = sqlx::query_as(
         "SELECT revision, state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
@@ -3516,18 +3635,37 @@ pub async fn accept_git_import(
     .bind(workspace_id)
     .fetch_one(&mut *tx)
     .await?;
-    let (ingest_id,): (String,) = sqlx::query_as(
+    let inserted: Option<(String,)> = sqlx::query_as(
         r"
-        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source)
-        VALUES ($1, $2::uuid, 'import', $3::text::jsonb)
+        INSERT INTO workspace_ingests (tenant_id, workspace_id, kind, source, idempotency_key)
+        VALUES ($1, $2::uuid, 'import', $3::text::jsonb, $4)
+        ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
         RETURNING id::text
         ",
     )
     .bind(tenant)
     .bind(workspace_id)
     .bind(&source_text)
-    .fetch_one(&mut *tx)
+    .bind(idempotency_key)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((ingest_id,)) = inserted else {
+        tx.rollback().await?;
+        let Some(key) = idempotency_key else {
+            return Err(AppError::Unavailable(
+                "the workspace ingest could not be recorded".to_owned(),
+            ));
+        };
+        let Some((existing_workspace, ingest_id)) =
+            existing_keyed_ingest_pool(pool, tenant, key).await?
+        else {
+            return Err(AppError::Unavailable(
+                "the workspace ingest could not be recorded".to_owned(),
+            ));
+        };
+        return replay_keyed_import(pool, tenant, workspace_id, existing_workspace, ingest_id)
+            .await;
+    };
     sqlx::query(
         r"
         UPDATE workspaces
@@ -3540,7 +3678,67 @@ pub async fn accept_git_import(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok((ingest_id, revision, files, bytes))
+    Ok(AcceptedImport {
+        ingest_id,
+        revision,
+        files,
+        bytes,
+        created: true,
+        state: "creating".to_owned(),
+    })
+}
+
+/// Return the already-accepted import for a replayed `Idempotency-Key`.
+async fn replay_keyed_import(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    existing_workspace: String,
+    ingest_id: String,
+) -> Result<AcceptedImport, AppError> {
+    if existing_workspace != workspace_id {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "this Idempotency-Key already names an import into a different workspace".to_owned(),
+        ));
+    }
+    let (revision, files, bytes, state) =
+        import_acceptance_state(pool, tenant, workspace_id).await?;
+    Ok(AcceptedImport {
+        ingest_id,
+        revision,
+        files,
+        bytes,
+        created: false,
+        state,
+    })
+}
+
+/// The current acceptance view of a workspace: revision, file count, byte count and state.
+async fn import_acceptance_state(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<(i64, i64, i64, String), AppError> {
+    let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
+        r"
+        SELECT w.revision,
+               (SELECT count(*) FROM workspace_files f
+                WHERE f.tenant_id = w.tenant_id AND f.workspace_id = w.id),
+               COALESCE((SELECT sum(f.size) FROM workspace_files f
+                         WHERE f.tenant_id = w.tenant_id AND f.workspace_id = w.id), 0)::bigint,
+               w.state
+        FROM workspaces w
+        WHERE w.id = $2::uuid AND w.tenant_id = $1
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    row.ok_or_else(|| workspace_not_found(workspace_id))
 }
 
 /// Claim a queued or lease-expired ingest row for this worker.
@@ -4286,7 +4484,12 @@ pub async fn due_ingests(pool: &PgPool) -> Result<Vec<DueIngest>, AppError> {
         .collect())
 }
 
-/// Fail workspaces stuck in `creating` with no queued or running ingest row.
+/// Recover workspaces stuck in `creating` with no queued or running ingest row.
+///
+/// A creating workspace whose latest ingest is an `import` still holds its old tree and
+/// revision (the import had not finalized), so it is restored to `ready` with the error fields
+/// cleared. A creating workspace whose latest ingest is a `create` — or which has no ingest
+/// row at all — is marked `failed` with `workspace_ingest_lost`.
 ///
 /// # Errors
 ///
@@ -4294,16 +4497,29 @@ pub async fn due_ingests(pool: &PgPool) -> Result<Vec<DueIngest>, AppError> {
 pub async fn fail_orphaned_creating_workspaces(pool: &PgPool) -> Result<u64, AppError> {
     let updated = sqlx::query(
         r"
+        WITH orphan AS (
+            SELECT w.id,
+                   (SELECT i.kind FROM workspace_ingests i
+                    WHERE i.workspace_id = w.id AND i.tenant_id = w.tenant_id
+                    ORDER BY i.created_at DESC, i.id DESC
+                    LIMIT 1) AS kind
+            FROM workspaces w
+            WHERE w.state = 'creating'
+              AND NOT EXISTS (
+                  SELECT 1 FROM workspace_ingests i
+                  WHERE i.workspace_id = w.id AND i.state IN ('queued', 'running')
+              )
+        )
         UPDATE workspaces w
-        SET state = 'failed',
-            error_code = 'workspace_ingest_lost',
-            error_message = 'the workspace ingest record is missing; create the workspace again',
+        SET state = CASE WHEN o.kind = 'import' THEN 'ready' ELSE 'failed' END,
+            error_code = CASE WHEN o.kind = 'import' THEN NULL ELSE 'workspace_ingest_lost' END,
+            error_message = CASE
+                WHEN o.kind = 'import' THEN NULL
+                ELSE 'the workspace ingest record is missing; create the workspace again'
+            END,
             updated_at = now()
-        WHERE w.state = 'creating'
-          AND NOT EXISTS (
-              SELECT 1 FROM workspace_ingests i
-              WHERE i.workspace_id = w.id AND i.state IN ('queued', 'running')
-          )
+        FROM orphan o
+        WHERE w.id = o.id
         ",
     )
     .execute(pool)
