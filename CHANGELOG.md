@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- GitHub gateway `issues_comments_list`: the conversation comments of an issue or pull request, by
+  page.
 - Actions `git.merge`, `git.rebase`, `git.continue` and `git.abort`, so an agent with only MCP tools
   can merge a fetched `main`, resolve conflicts and push.
 - `git.commit` action: `committer` and `trailers` (for example a `Signed-off-by:` line).
@@ -85,6 +87,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- GitHub gateway issue operations no longer reach another repository through a link. A transferred
+  issue was followed to its new repository, for reads and writes; it is now `github_not_found`.
+  Issue documents leave out a parent in another repository and GitHub's sub-issue totals.
+- GitHub gateway `code_search` accepted a caller's own `repo:`, `org:` and `user:` qualifiers and
+  returned GitHub's unfiltered `total_count`, which could count matches in repositories outside the
+  allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page
+  shows that it counts the requested repository. Unquoted text with a colon or parentheses is
+  refused; quote it.
 - `POST /api/git/fetch` keeps the fetched commit's real SHA and parents, so a merge or rebase onto
   it can be pushed as a fast-forward. It used to record a synthetic commit, and a push was refused
   for good once the remote branch had moved, for example after a branch claim. A fetch no longer

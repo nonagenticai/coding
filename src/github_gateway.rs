@@ -433,10 +433,13 @@ pub enum GithubOp {
     /// Delete an issue or pull request comment this App wrote.
     #[serde(rename = "issues_comment_delete")]
     IssuesCommentDelete,
+    /// List the conversation comments of one issue or pull request.
+    #[serde(rename = "issues_comments_list")]
+    IssuesCommentsList,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 93] = [
+pub const ALL_OPS: [GithubOp; 94] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -530,6 +533,7 @@ pub const ALL_OPS: [GithubOp; 93] = [
     GithubOp::ProjectsItemFieldSet,
     GithubOp::IssuesCommentEdit,
     GithubOp::IssuesCommentDelete,
+    GithubOp::IssuesCommentsList,
 ];
 
 /// Which authority an operation needs.
@@ -641,6 +645,7 @@ impl GithubOp {
             Self::ProjectsItemFieldSet => "projects_item_field_set",
             Self::IssuesCommentEdit => "issues_comment_edit",
             Self::IssuesCommentDelete => "issues_comment_delete",
+            Self::IssuesCommentsList => "issues_comments_list",
         }
     }
 
@@ -691,6 +696,7 @@ impl GithubOp {
             | Self::RulesetsList
             | Self::RulesetsGet
             | Self::BranchProtectionGet
+            | Self::IssuesCommentsList
             | Self::ProjectsItemsList
             | Self::PullsSearch
             | Self::IssuesSearch
@@ -1406,9 +1412,14 @@ impl GithubRequest {
             GithubOp::IssuesSubIssuesList
             | GithubOp::IssuesSubIssuesAdd
             | GithubOp::IssuesSubIssuesRemove => sub_issues::validate(self)?,
-            GithubOp::IssuesSearch | GithubOp::PullsSearch => search::validate(self)?,
+            GithubOp::CodeSearch | GithubOp::IssuesSearch | GithubOp::PullsSearch => {
+                search::validate(self)?;
+            }
             GithubOp::ProjectsItemsList => projects::validate_list(self)?,
             GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
+            GithubOp::IssuesCommentsList => {
+                need(self.issue_number, "issue_number")?;
+            }
             GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
                 comments::validate(self)?;
             }
@@ -1460,9 +1471,6 @@ impl GithubRequest {
                 if self.sha.is_some() && self.git_ref.is_some() {
                     return Err(bad("repo_tree takes sha or ref, not both".to_owned()));
                 }
-            }
-            GithubOp::CodeSearch => {
-                required_text("query", self.query.as_deref(), MAX_CODE_QUERY_BYTES)?;
             }
         }
         Ok(())
@@ -1608,7 +1616,7 @@ pub async fn execute(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(same_repository_redirects())
         .build()
         .map_err(|err| {
             AppError::coded_retryable(
@@ -1657,7 +1665,9 @@ pub async fn execute(
         | GithubOp::IssuesAssigneesRemove
         | GithubOp::IssuesMilestonesList
         | GithubOp::IssuesMilestonesCreate
-        | GithubOp::IssuesReopen => issues_group(&api, req).await,
+        | GithubOp::IssuesReopen => issues_group(&api, req)
+            .await
+            .map(|answer| sub_issues::without_foreign_links(answer, &req.repo)),
         GithubOp::BranchesList
         | GithubOp::BranchesGet
         | GithubOp::BranchesCreate
@@ -1713,9 +1723,11 @@ pub async fn execute(
         GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => {
             sub_issues::change(&api, req).await
         }
+        GithubOp::CodeSearch => search::code(&api, req).await,
         GithubOp::IssuesSearch | GithubOp::PullsSearch => search::document(&api, req).await,
         GithubOp::ProjectsItemsList => projects::list(&api, req).await,
         GithubOp::ProjectsItemFieldSet => projects::set_field(&api, req).await,
+        GithubOp::IssuesCommentsList => comments::list(&api, req).await,
         GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
             comments::change(&api, req).await
         }
@@ -1729,9 +1741,7 @@ pub async fn execute(
         | GithubOp::WorkflowsDisable => workflows_group(&api, req).await,
         GithubOp::ReposGet => repos_get_group(&api, req).await,
         GithubOp::ReposList => repos_list_group(&api, req, lists).await,
-        GithubOp::RepoTree | GithubOp::RepoContents | GithubOp::CodeSearch => {
-            repo_content_group(&api, req).await
-        }
+        GithubOp::RepoTree | GithubOp::RepoContents => repo_content_group(&api, req).await,
         GithubOp::TagsList
         | GithubOp::TagsCreate
         | GithubOp::ReleasesList
@@ -1742,8 +1752,8 @@ pub async fn execute(
     }
 }
 
-/// `repo_tree`, `repo_contents` and `code_search`: bounded reads over one allowlisted repository.
-#[allow(clippy::too_many_lines)] // reason: three flat read operations over the same API.
+/// `repo_tree` and `repo_contents`: bounded reads over one allowlisted repository.
+#[allow(clippy::too_many_lines)] // reason: two flat read operations over the same API.
 async fn repo_content_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
     let repo = req.repo.as_str();
     match req.op {
@@ -1860,57 +1870,6 @@ async fn repo_content_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value,
                     "GitHub returned an unexpected contents document".to_owned(),
                 )),
             }
-        }
-        GithubOp::CodeSearch => {
-            let query = req
-                .query
-                .as_deref()
-                .ok_or_else(|| bad("code_search requires query".to_owned()))?;
-            let per_page = req.per_page.unwrap_or(30).min(MAX_PER_PAGE);
-            let page = req.page.unwrap_or(1);
-            let scoped = format!("{query} repo:{repo}");
-            let pairs = [
-                ("q", scoped),
-                ("per_page", per_page.to_string()),
-                ("page", page.to_string()),
-            ];
-            let path = format!("/search/code{}", query_string(&pairs));
-            let body = api.expect_ok(Method::GET, &path, None).await?;
-            let total_count = body.get("total_count").and_then(Value::as_u64).unwrap_or(0);
-            let items = array_field(&body, "items");
-            let mut results: Vec<Value> = Vec::with_capacity(items.len().min(MAX_SEARCH_ITEMS));
-            for item in items.iter().take(MAX_SEARCH_ITEMS) {
-                let full_name = item
-                    .get("repository")
-                    .and_then(|repository| repository.get("full_name"))
-                    .and_then(Value::as_str);
-                if let Some(name) = full_name
-                    && !name.eq_ignore_ascii_case(repo)
-                {
-                    continue;
-                }
-                results.push(json!({
-                    "path": item.get("path").cloned().unwrap_or(Value::Null),
-                    "name": item.get("name").cloned().unwrap_or(Value::Null),
-                    "sha": item.get("sha").cloned().unwrap_or(Value::Null),
-                    "repository": full_name,
-                    "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
-                    "text_matches": item
-                        .get("text_matches")
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                }));
-            }
-            Ok(json!({
-                "repo": repo,
-                "query": query,
-                "total_count": total_count,
-                "items": results,
-                "page": page,
-                "per_page": per_page,
-                "truncated": total_count > u64::try_from(results.len()).unwrap_or(u64::MAX)
-                    || items.len() > MAX_SEARCH_ITEMS,
-            }))
         }
         _ => Err(unexpected_op(req.op)),
     }
@@ -2146,6 +2105,30 @@ impl Api<'_> {
     }
 }
 
+/// Follow redirects, except from an issue: GitHub redirects a transferred issue to its new
+/// repository, which the caller's allowlist may not hold.
+fn same_repository_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from_issue = attempt
+            .previous()
+            .first()
+            .is_some_and(|url| is_issue_path(url.path()));
+        if from_issue {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::limited(5).redirect(attempt)
+        }
+    })
+}
+
+/// Whether an API path is below `/repos/{owner}/{name}/issues/`.
+fn is_issue_path(path: &str) -> bool {
+    path.split_once("/repos/").is_some_and(|(_, rest)| {
+        let mut parts = rest.split('/').skip(2);
+        parts.next() == Some("issues") && parts.next().is_some()
+    })
+}
+
 /// A transport failure while requesting or reading `what`.
 fn download_failed(what: &str, err: &reqwest::Error) -> AppError {
     AppError::coded_retryable(
@@ -2216,6 +2199,15 @@ fn map_failure(response: &ApiResponse, path: &str) -> AppError {
             StatusCode::NOT_FOUND,
             "github_not_found",
             format!("GitHub answered 404 for {path}: {snippet}"),
+        ),
+        // The answer names the new location, so it is not repeated.
+        status if status.is_redirection() => AppError::coded(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            format!(
+                "GitHub redirected {path}: the issue was transferred to another repository, or \
+                 the repository was renamed"
+            ),
         ),
         StatusCode::TOO_MANY_REQUESTS => AppError::coded_retryable(
             StatusCode::TOO_MANY_REQUESTS,

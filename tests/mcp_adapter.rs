@@ -249,6 +249,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "projects_item_field_set",
         "issues_comment_edit",
         "issues_comment_delete",
+        "issues_comments_list",
         "commits_compare",
         "pulls_get",
         "pulls_files",

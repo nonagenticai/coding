@@ -6,7 +6,7 @@
 // The contract test parses this fixture with `parseActionCatalog` and drives the typed form model
 // and widgets over every entry and every field kind.
 //
-// Generated from `coding::action_catalog::catalog()` at the U8 integration, and extended with the later gateway and git operations (324 actions).
+// Generated from `coding::action_catalog::catalog()` at the U8 integration, and extended with the later gateway and git operations (325 actions).
 
 export const FIXTURE_VERSION = '1';
 
@@ -9733,7 +9733,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Download workflow run logs',
 			description:
-				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). The archive is not redacted; use actions_job_logs to read a log. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -12073,7 +12073,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'List sub-issues',
 			description:
-				'Lists the sub-issues of an issue in their order, with number, title, state and repository. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+				'Lists the sub-issues of an issue that are in repo, in their order, with number, title and state. Children in other repositories are left out. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -12687,6 +12687,71 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			],
 		},
 		{
+			id: 'github.gateway.issues_comments_list',
+			group: 'github',
+			title: 'List issue comments',
+			description:
+				'Lists the conversation comments of an issue or pull request, oldest first, with id, author, times and body. A page returns at most 256 KiB of comment text; shortened bodies are marked, and per_page 1 returns any comment whole. For a pull request, pass its number as issue_number. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_comments_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
 			id: 'github.gateway.repo_tree',
 			group: 'github',
 			title: 'Repository tree',
@@ -12803,7 +12868,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Code search',
 			description:
-				'Searches code inside one allowlisted repository with a bounded query and page size; results from other repositories are filtered out.',
+				'Searches code inside one allowlisted repository with bounded results. Other scope qualifiers and boolean operators are refused, and total_count is null when the page has no match. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -12820,7 +12885,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'repo',
 					title: 'Repository',
-					description: 'Allowlisted source repository.',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
 					kind: 'repo',
 					required: true,
 					limits: {
@@ -12830,7 +12896,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'query',
 					title: 'Query',
-					description: 'Free-text GitHub code search query scoped to the repository.',
+					description:
+						'Words, quoted phrases and the qualifiers extension, filename, in, language, path and size. Quote text that contains a colon or parentheses.',
 					kind: 'string',
 					required: true,
 					limits: {
@@ -12840,7 +12907,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'page',
 					title: 'Page',
-					description: '1-based page number.',
+					description: '1-based page number (at most 10000).',
 					kind: 'integer',
 					required: false,
 					limits: {
