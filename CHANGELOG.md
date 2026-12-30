@@ -98,13 +98,14 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - Cancelling a dev-container command, and reading the state of a background one, treat a process group
-  of which only zombies are left as gone. Where PID 1 does not reap orphans, a cancel waited five
-  seconds and answered `process_group_gone: false`.
+  as gone when every thread of its processes is dead, zombies included. Where PID 1 does not reap
+  orphans, a cancel waited five seconds and answered `process_group_gone: false`.
 - The throwaway Postgres of a job starts whatever the length of its scratch path: it no longer opens a
   Unix socket, whose path is limited to 107 bytes.
 - An npm workspace upgrade no longer takes a transitive copy in a member's own `node_modules` for the
-  member's direct version.
-- `coding-runner --work-dir <dir>` runs a job outside `/tmp`. The service's own tests use it: they
+  member's direct version. A member whose copy the lockfile lacks is shown as `unknown`.
+- `coding-runner --work-dir <dir>` runs a job outside `/tmp`; it refuses `/`, a relative path and a
+  symbolic link. The service's own tests use it: they
   emptied `/tmp/src`, which in a coding job is the checkout under test.
 - `POST /api/git/merge` and `/rebase` no longer report a conflict for a text file that both sides
   changed on different lines. It was listed with empty `hunks`, although its content was already merged,
