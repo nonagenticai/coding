@@ -1190,8 +1190,11 @@ or commit without bash: `commits_files` (changed files + patches for one commit,
 `pulls_commits_list` (paged commit list with `next` and bounded messages), and `commits_compare`
 (bounded commit list plus file/patch caps). Patches are capped at `MAX_PATCH_BYTES` (4 KiB) per
 file and `MAX_TOTAL_PATCH_BYTES` (128 KiB) per response, lists at `MAX_DIFF_FILES` /
-`MAX_COMMITS_LIST` (100), and commit summaries at `MAX_COMMIT_SUMMARY_BYTES` (4 KiB); clipped
-fields carry `patch_truncated` and the response carries `truncated`. Reads require
+`MAX_COMMITS_LIST` (100); a clipped patch carries `patch_truncated` and the response `truncated`.
+A commit message in a list is cut at `MAX_COMMIT_SUMMARY_BYTES` (256) and marked
+`message_truncated`; `commits_get` returns all of it. `actions_runs_list`, `pulls_checks`,
+`commits_checks` and `pulls_list` leave out the objects GitHub nests in every row
+(`actions_runs_get` and `pulls_get` return them for one run or pull request). Reads require
 `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, and merge/workflow control
 `CODING_GITHUB_ADMIN_REPOS`. The token is minted per repository owner and never handed to a Pod;
 unknown ops and fields are refused.

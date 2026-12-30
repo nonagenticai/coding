@@ -102,6 +102,14 @@ All notable changes to this project are documented here. The format follows
   minutes although nearly all of it was stored already. (#323)
 - `409 idempotency_in_flight` is `retryable: true` with `Retry-After`, also as an MCP tool error: wait
   and send the same request with the same key again. Every other conflict stays not retryable. (#323)
+- GitHub list answers no longer exceed what an agent's client accepts. `actions_runs_list`,
+  `pulls_checks` and `commits_checks` return the fields of a run or check without the nested
+  repository, app, commit and pull request objects; the link of a check is `url`. `pulls_list` names
+  the head and base repository instead of repeating them. `actions_runs_get` and `pulls_get` still
+  return everything. (#323)
+- Commit messages are cut to 256 bytes, with `message_truncated: true`, in commit lists and in the
+  answers of commit, fetch, merge and rebase. `git.status` returns the whole message of the head, and
+  `commits_get` that of any commit on GitHub. (#323)
 - `git.fetch` into another branch, `git.status` of another branch and the branch list no longer call
   the files modified because that branch differs: `dirty` and `working_tree` describe the checked-out
   branch. (#323)

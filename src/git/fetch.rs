@@ -19,10 +19,10 @@ use crate::workspace_store::{self, WorkspaceMeta};
 
 use super::ancestry::{History, record_facts};
 use super::state::{
-    self, BranchRow, CommitRow, GitFetchRequest, GitStatusRequest, MAX_AUTHOR_BYTES,
-    MAX_COMMIT_MESSAGE_BYTES, TreeSource, check_expected, clip_chars, commit_not_found,
-    commit_parents, creation_base, ensure_no_operation, ensure_state, get_branch, load_commits,
-    validate_branch_name, validate_ref_name, validate_repo, workspace_git_dirty,
+    self, BranchRow, CommitRow, GitFetchRequest, MAX_AUTHOR_BYTES, MAX_COMMIT_MESSAGE_BYTES,
+    TreeSource, check_expected, clip_chars, commit_not_found, commit_parents, creation_base,
+    ensure_no_operation, ensure_state, get_branch, load_commits, validate_branch_name,
+    validate_ref_name, validate_repo, workspace_git_dirty,
 };
 use super::tree_rows::{self, RowTree, TreeChange};
 use super::{import_check, lineage, remote_heads};
@@ -689,15 +689,7 @@ pub async fn fetch(
     let imported = import_check::after_import(pool, tenant, &meta.id, &upstream).await?;
 
     let after = workspace_store::get(pool, tenant, &meta.id).await?;
-    let status_value = state::status(
-        pool,
-        tenant,
-        &GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
+    let status_value = state::status_value(pool, tenant, &meta.id, &branch_name).await?;
     let checked_out = recorded.checked_out.is_some();
     let revision = if checked_out {
         after.revision

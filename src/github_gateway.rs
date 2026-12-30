@@ -87,8 +87,9 @@ pub const MAX_PATCH_BYTES: usize = 4_096;
 pub const MAX_TOTAL_PATCH_BYTES: usize = 128 * 1024;
 /// Largest commit list returned by `pulls_commits_list` or `commits_compare`.
 pub const MAX_COMMITS_LIST: usize = 100;
-/// Largest commit message kept in a bounded commit summary.
-pub const MAX_COMMIT_SUMMARY_BYTES: usize = 4_096;
+/// Largest commit message kept where commits are listed or repeated in another answer. Reading one
+/// commit (`commits_get`, or the head in `POST /api/git/status`) returns the whole message.
+pub const MAX_COMMIT_SUMMARY_BYTES: usize = 256;
 /// Largest code-search query accepted.
 pub const MAX_CODE_QUERY_BYTES: usize = 256;
 /// Largest number of tree entries returned by `repo_tree`.
@@ -2762,17 +2763,11 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             let (files, files_truncated, _) =
                 project_files(array_field(&compared, "files"), MAX_DIFF_FILES);
             let commit_items = array_field(&compared, "commits");
-            let mut truncated = files_truncated || commit_items.len() > MAX_COMMITS_LIST;
+            let truncated = files_truncated || commit_items.len() > MAX_COMMITS_LIST;
             let commits: Vec<Value> = commit_items
                 .iter()
                 .take(MAX_COMMITS_LIST)
-                .map(|item| {
-                    let (commit, message_truncated) = project_commit(item);
-                    if message_truncated {
-                        truncated = true;
-                    }
-                    commit
-                })
+                .map(project_commit)
                 .collect();
             Ok(json!({
                 "repo": repo,
@@ -2917,8 +2912,11 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             if let Some(object) = summary.as_object_mut() {
                 object.insert("repo".to_owned(), json!(repo));
                 object.insert("sha".to_owned(), json!(sha));
-                object.insert("checks".to_owned(), Value::Array(check_runs));
-                object.insert("combined_status".to_owned(), combined);
+                object.insert(
+                    "checks".to_owned(),
+                    check_runs.iter().map(check_row).collect(),
+                );
+                object.insert("combined_status".to_owned(), status_rows(&combined));
             }
             Ok(summary)
         }
@@ -3069,7 +3067,11 @@ async fn pulls_group(
             }
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/pulls{}", query_string(&pairs));
-            api.expect_ok(Method::GET, &path, None).await
+            let mut pulls = api.expect_ok(Method::GET, &path, None).await?;
+            for pull in pulls.as_array_mut().into_iter().flatten() {
+                name_repositories(pull);
+            }
+            Ok(pulls)
         }
         GithubOp::PullsListFiles => {
             let number = need(req.pull_number, "pull_number")?;
@@ -3086,17 +3088,11 @@ async fn pulls_group(
                 format!("/repos/{repo}/pulls/{number}/commits?per_page={per_page}&page={page}");
             let body = api.expect_ok(Method::GET, &path, None).await?;
             let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
-            let mut truncated = items.len() > MAX_COMMITS_LIST;
+            let truncated = items.len() > MAX_COMMITS_LIST;
             let commits: Vec<Value> = items
                 .iter()
                 .take(MAX_COMMITS_LIST)
-                .map(|item| {
-                    let (commit, message_truncated) = project_commit(item);
-                    if message_truncated {
-                        truncated = true;
-                    }
-                    commit
-                })
+                .map(project_commit)
                 .collect();
             let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
             let next = (items.len() >= per_page_usize && page < MAX_PAGE)
@@ -3183,8 +3179,11 @@ async fn pulls_group(
             if let Some(object) = summary.as_object_mut() {
                 object.insert("pr_number".to_owned(), json!(number));
                 object.insert("head_sha".to_owned(), json!(head_sha));
-                object.insert("checks".to_owned(), Value::Array(check_runs));
-                object.insert("combined_status".to_owned(), combined);
+                object.insert(
+                    "checks".to_owned(),
+                    check_runs.iter().map(check_row).collect(),
+                );
+                object.insert("combined_status".to_owned(), status_rows(&combined));
             }
             Ok(summary)
         }
@@ -3238,7 +3237,12 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             }
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/actions/runs{}", query_string(&pairs));
-            api.expect_ok(Method::GET, &path, None).await
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let rows: Vec<Value> = array_field(&body, "workflow_runs")
+                .iter()
+                .map(run_row)
+                .collect();
+            Ok(json!({"total_count": body["total_count"], "workflow_runs": rows}))
         }
         GithubOp::ActionsRunsGet => {
             let run_id = need(req.run_id, "run_id")?;
@@ -5001,21 +5005,7 @@ pub(crate) async fn ci_snapshot(
 
     let (check_runs, combined) = fetch_checks(&api, repo, &head_sha).await?;
     let check_summary = evaluate_checks(&check_runs, &combined, None, &[]);
-    let projected_checks: Vec<Value> = check_runs
-        .iter()
-        .take(MAX_CI_RUNS)
-        .map(|run| {
-            json!({
-                "id": run.get("id").cloned().unwrap_or(Value::Null),
-                "name": run.get("name").cloned().unwrap_or(Value::Null),
-                "status": run.get("status").cloned().unwrap_or(Value::Null),
-                "conclusion": run.get("conclusion").cloned().unwrap_or(Value::Null),
-                "started_at": run.get("started_at").cloned().unwrap_or(Value::Null),
-                "completed_at": run.get("completed_at").cloned().unwrap_or(Value::Null),
-                "url": run.get("html_url").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
+    let projected_checks: Vec<Value> = check_runs.iter().take(MAX_CI_RUNS).map(check_row).collect();
 
     let pairs: Vec<(&str, String)> = vec![
         ("head_sha", head_sha.clone()),
@@ -5350,6 +5340,95 @@ fn clip_text(text: &str, max: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+/// Shorten the `message` of one commit in an answer that is not about that commit alone, and mark
+/// it with `message_truncated`.
+pub(crate) fn shorten_message(commit: &mut Value) {
+    let Some(message) = commit["message"].as_str() else {
+        return;
+    };
+    let (short, truncated) = clip_text(message, MAX_COMMIT_SUMMARY_BYTES);
+    if truncated {
+        commit["message"] = json!(short);
+        commit["message_truncated"] = json!(true);
+    }
+}
+
+/// The named fields of a GitHub object; one GitHub did not send is null.
+fn pick(item: &Value, fields: &[&str]) -> Map<String, Value> {
+    fields
+        .iter()
+        .map(|field| ((*field).to_owned(), item[*field].clone()))
+        .collect()
+}
+
+/// One row of `actions_runs_list`. GitHub's own row repeats the whole repository twice, the head
+/// commit and every pull request of the head; `actions_runs_get` returns all of it for one run.
+fn run_row(run: &Value) -> Value {
+    let mut row = pick(
+        run,
+        &[
+            "id",
+            "name",
+            "workflow_id",
+            "run_number",
+            "run_attempt",
+            "event",
+            "status",
+            "conclusion",
+            "head_sha",
+            "head_branch",
+            "html_url",
+            "created_at",
+            "run_started_at",
+            "updated_at",
+        ],
+    );
+    // GitHub fills the title with the first line of the commit message, however long.
+    let (title, _) = clip_text(
+        run["display_title"].as_str().unwrap_or_default(),
+        MAX_COMMIT_SUMMARY_BYTES,
+    );
+    row.insert("display_title".to_owned(), json!(title));
+    Value::Object(row)
+}
+
+/// One check run in a checks answer.
+fn check_row(run: &Value) -> Value {
+    let mut row = pick(
+        run,
+        &[
+            "id",
+            "name",
+            "status",
+            "conclusion",
+            "started_at",
+            "completed_at",
+        ],
+    );
+    row.insert("url".to_owned(), run["html_url"].clone());
+    Value::Object(row)
+}
+
+/// The combined commit status without the repository object GitHub adds to it.
+fn status_rows(combined: &Value) -> Value {
+    let statuses: Vec<Map<String, Value>> = array_field(combined, "statuses")
+        .iter()
+        .map(|status| pick(status, &["context", "state", "description", "target_url"]))
+        .collect();
+    json!({"state": combined["state"], "statuses": statuses})
+}
+
+/// Reduce the repository objects of one listed pull request to their names.
+fn name_repositories(pull: &mut Value) {
+    for side in ["/head/repo", "/base/repo"] {
+        if let Some(repository) = pull.pointer_mut(side)
+            && repository.is_object()
+        {
+            *repository = Value::Object(pick(repository, &["full_name"]));
+        }
+    }
+}
+
 /// Borrow a JSON array field, or an empty slice when the field is absent or not an array.
 fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
@@ -5405,14 +5484,13 @@ fn project_files(items: &[Value], max_files: usize) -> (Vec<Value>, bool, usize)
     (files, truncated, total)
 }
 
-/// Project one GitHub commit entry into a bounded summary. Returns `(commit, message_truncated)`.
-fn project_commit(item: &Value) -> (Value, bool) {
+/// Project one GitHub commit entry into a bounded summary.
+fn project_commit(item: &Value) -> Value {
     let raw_message = item
         .get("commit")
         .and_then(|commit| commit.get("message"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (message, truncated) = clip_text(raw_message, MAX_COMMIT_SUMMARY_BYTES);
     let author = item
         .get("commit")
         .and_then(|commit| commit.get("author"))
@@ -5422,22 +5500,21 @@ fn project_commit(item: &Value) -> (Value, bool) {
     if let Some(items) = item.get("parents").and_then(Value::as_array) {
         parents.extend(items.iter().filter_map(|parent| parent.get("sha").cloned()));
     }
-    (
-        json!({
-            "sha": item.get("sha").cloned().unwrap_or(Value::Null),
-            "message": message,
-            "author": author.get("name").cloned().unwrap_or(Value::Null),
-            "author_login": item
-                .get("author")
-                .and_then(|author| author.get("login"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            "date": author.get("date").cloned().unwrap_or(Value::Null),
-            "parents": parents,
-            "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
-        }),
-        truncated,
-    )
+    let mut commit = json!({
+        "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+        "message": raw_message,
+        "author": author.get("name").cloned().unwrap_or(Value::Null),
+        "author_login": item
+            .get("author")
+            .and_then(|author| author.get("login"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "date": author.get("date").cloned().unwrap_or(Value::Null),
+        "parents": parents,
+        "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
+    });
+    shorten_message(&mut commit);
+    commit
 }
 
 fn strip_pull_requests(value: Value) -> Value {

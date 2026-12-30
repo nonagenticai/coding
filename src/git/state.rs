@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 
 use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
+use crate::github_gateway::shorten_message;
 use crate::workspace::{
     DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, merge_diff, sha256_hex, validate_path,
 };
@@ -1383,6 +1384,13 @@ pub(crate) fn commit_json(row: &CommitRow) -> Value {
     })
 }
 
+/// [`commit_json`] with a shortened message, for answers that are not about reading that commit.
+fn commit_summary_json(row: &CommitRow) -> Value {
+    let mut commit = commit_json(row);
+    shorten_message(&mut commit);
+    commit
+}
+
 async fn working_meta(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -2041,6 +2049,9 @@ async fn dirty_for_branch(
 
 /// `POST /api/git/status`: branch, head, working-tree dirtiness, remote base and push state.
 ///
+/// `dirty` and `working_tree` compare the files with the checked-out branch, also when another
+/// branch is asked for.
+///
 /// # Errors
 ///
 /// `workspace_not_found` (404), `branch_not_found` (404), `git_invalid` (400) or a database error.
@@ -2049,9 +2060,6 @@ pub async fn status(
     pool: &sqlx::PgPool,
     tenant: &str,
     req: &GitStatusRequest,
-/// `dirty` and `working_tree` compare the files with the checked-out branch, also when another
-/// branch is asked for.
-///
 ) -> Result<Value, AppError> {
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -2121,7 +2129,7 @@ pub async fn status(
         "working_tree": working_tree,
         "pushed": pushed,
         "operation": operation,
-        "commits": commits.iter().map(commit_json).collect::<Vec<_>>(),
+        "commits": commits.iter().map(commit_summary_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -2421,24 +2429,16 @@ pub async fn commit(
     .await?;
     tx.commit().await?;
 
-    let status_value = status(
-        pool,
-        tenant,
-        &GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
+    let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
         .await?
-        .map(|row| commit_json(&row));
+        .map(|row| commit_summary_json(&row));
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
         "commit": commit_value,
         "revision": revision,
-        "status": status_value,
+        "status": status_out,
         "pushed": false,
     }))
 }
@@ -2502,15 +2502,7 @@ pub async fn restore(
     {
         return Err(branch_not_found(&branch_name));
     }
-    let status_value = status(
-        pool,
-        tenant,
-        &GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
+    let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let outcome_value = serde_json::to_value(&outcome)
         .map_err(|_| AppError::Unavailable("restore result could not be serialised".to_owned()))?;
     Ok(json!({
@@ -2518,7 +2510,7 @@ pub async fn restore(
         "branch": branch_name,
         "target_revision": req.revision,
         "result": outcome_value,
-        "status": status_value,
+        "status": status_out,
     }))
 }
 
@@ -2819,13 +2811,14 @@ pub(crate) fn workspace_git_dirty(workspace_id: &str, action: &str) -> AppError 
     )
 }
 
-async fn status_value(
+/// The status part of another answer: [`status`] with the head's message shortened too.
+pub(super) async fn status_value(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
     branch: &str,
 ) -> Result<Value, AppError> {
-    status(
+    let mut value = status(
         pool,
         tenant,
         &GitStatusRequest {
@@ -2833,7 +2826,9 @@ async fn status_value(
             branch: Some(branch.to_owned()),
         },
     )
-    .await
+    .await?;
+    shorten_message(&mut value["head"]);
+    Ok(value)
 }
 
 /// `POST /api/git/merge`: merge a fetched base branch/commit into a workspace branch.
@@ -2979,7 +2974,7 @@ pub async fn merge(
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &source_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         return Ok(json!({
             "workspace_id": meta.id,
             "branch": branch_name,
@@ -3164,7 +3159,7 @@ pub async fn merge(
     let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
         .await?
-        .map(|row| commit_json(&row));
+        .map(|row| commit_summary_json(&row));
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
@@ -3405,7 +3400,7 @@ pub async fn rebase(
     if head_commit_id == onto_commit_id {
         let head = get_commit(pool, tenant, &meta.id, &head_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         return Ok(json!({
             "workspace_id": meta.id,
@@ -3479,7 +3474,7 @@ pub async fn rebase(
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &onto_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         return Ok(json!({
             "workspace_id": meta.id,
             "branch": branch_name,
@@ -3601,7 +3596,7 @@ pub async fn rebase(
             let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                 .await?
-                .map(|row| commit_json(&row));
+                .map(|row| commit_summary_json(&row));
             let new_parents = commit_value
                 .as_ref()
                 .and_then(|value| value.get("parents").cloned())
@@ -3823,7 +3818,7 @@ pub async fn continue_operation(
             let status_out = status_value(pool, tenant, &meta.id, &merge_state.branch).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                 .await?
-                .map(|row| commit_json(&row));
+                .map(|row| commit_summary_json(&row));
             let previous = branch.head_commit;
             Ok(json!({
                 "workspace_id": meta.id,
@@ -3897,7 +3892,7 @@ pub async fn continue_operation(
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &rebase_state.current_head)
                     .await?
-                    .map(|row| commit_json(&row));
+                    .map(|row| commit_summary_json(&row));
                 return Ok(json!({
                     "workspace_id": meta.id,
                     "branch": rebase_state.branch,
@@ -4002,7 +3997,7 @@ pub async fn continue_operation(
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                     .await?
-                    .map(|row| commit_json(&row));
+                    .map(|row| commit_summary_json(&row));
                 return Ok(json!({
                     "workspace_id": meta.id,
                     "branch": rebase_state.branch,
@@ -4065,7 +4060,7 @@ pub async fn continue_operation(
                         status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                     let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                         .await?
-                        .map(|row| commit_json(&row));
+                        .map(|row| commit_summary_json(&row));
                     Ok(json!({
                         "workspace_id": meta.id,
                         "branch": rebase_state.branch,

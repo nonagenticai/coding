@@ -507,3 +507,38 @@ async fn a_fetch_into_another_branch_reports_the_checked_out_files() {
     }
     bench.finish().await;
 }
+
+/// @verify=BD-6
+#[tokio::test]
+async fn only_reading_a_commit_returns_its_whole_message() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let long = format!("two\n\n{}", "the reason, at length\n".repeat(200));
+    let tip = remote.seed_commit(&long, &[("a.txt", "a2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    for commit in [&fetched["status"]["head"], &fetched["status"]["commits"][0]] {
+        assert_eq!(commit["commit_id"], tip.as_str());
+        assert_eq!(commit["message_truncated"], true);
+        assert!(long.starts_with(commit["message"].as_str().expect("message")));
+    }
+    let status = bench.status(&workspace).await;
+    assert_eq!(status["head"]["message"], long.as_str());
+    assert!(status["head"]["message_truncated"].is_null());
+    assert_eq!(status["commits"][0]["message_truncated"], true);
+
+    bench.write(&workspace, "a.txt", "a3\n").await;
+    let committed = bench
+        .ok(
+            "/api/git/commit",
+            json!({"workspace_id": workspace, "message": long}),
+        )
+        .await;
+    assert_eq!(committed["commit"]["message_truncated"], true);
+    assert!(committed.to_string().len() < 8 * 1024, "{committed}");
+    bench.finish().await;
+}

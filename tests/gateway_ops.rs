@@ -2272,6 +2272,131 @@ async fn a_transferred_issue_is_not_followed() {
     }
 }
 
+/// An object as large as the ones GitHub nests in each row, under the names GitHub uses.
+fn bulky(name: &str) -> Value {
+    let mut object = json!({"full_name": name, "html_url": format!("https://github.com/{name}")});
+    for index in 0..45 {
+        object[format!("field_{index}_url")] = json!(format!(
+            "https://api.github.com/repos/{name}/field_{index}{{/id}}"
+        ));
+    }
+    object
+}
+
+/// @verify=BD-6
+#[tokio::test]
+async fn list_answers_stay_small_enough_for_an_agent() {
+    const ROWS: usize = 30;
+    const FORTY_KIB: usize = 40 * 1024;
+
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    let message = "why this change was made, at length\n".repeat(200);
+    let repo = bulky(REPO);
+    let pull = json!({
+        "number": 7,
+        "head": {"sha": SHA40, "ref": "topic", "repo": repo},
+        "base": {"sha": SHA40, "ref": "main", "repo": repo}
+    });
+    let time = "2026-12-30T11:00:31Z";
+    let run = json!({
+        "id": 9, "name": "ci", "display_title": message, "event": "push", "status": "completed",
+        "conclusion": "success", "head_sha": SHA40, "head_branch": "topic", "run_attempt": 2,
+        "run_number": 5, "workflow_id": 3, "html_url": "https://github.com/acme/app/actions/runs/9",
+        "created_at": time, "updated_at": time, "run_started_at": time,
+        "actor": bulky("someone"), "triggering_actor": bulky("someone"),
+        "head_commit": {"id": SHA40, "message": message},
+        "repository": repo, "head_repository": repo, "pull_requests": vec![pull.clone(); 10]
+    });
+    let check = json!({
+        "id": 4, "name": "ci", "status": "completed", "conclusion": "success",
+        "html_url": "https://github.com/acme/app/runs/4", "started_at": time, "completed_at": time,
+        "output": {"summary": message}, "app": bulky("app"), "pull_requests": [pull]
+    });
+    let commit = json!({
+        "sha": SHA40, "commit": {"message": message, "author": {"name": "A", "date": time}},
+        "author": bulky("someone"), "parents": [{"sha": SHA40}],
+        "html_url": "https://github.com/acme/app/commit/1"
+    });
+    for (path, reply) in [
+        (
+            "/actions/runs".to_owned(),
+            json!({"total_count": 900, "workflow_runs": vec![run.clone(); ROWS]}),
+        ),
+        ("/pulls".to_owned(), json!(vec![pull.clone(); ROWS])),
+        ("/pulls/7".to_owned(), pull.clone()),
+        ("/pulls/7/commits".to_owned(), json!(vec![commit; ROWS])),
+        (
+            format!("/commits/{SHA40}/check-runs"),
+            json!({"total_count": ROWS, "check_runs": vec![check; ROWS]}),
+        ),
+        (
+            format!("/commits/{SHA40}/status"),
+            json!({
+                "state": "success", "repository": repo,
+                "statuses": [{"context": "lint", "state": "success", "creator": bulky("bot")}]
+            }),
+        ),
+    ] {
+        let path = format!("/repos/acme/app{path}");
+        mock.route("GET", &path, Reply::json(200, reply));
+    }
+    let call = async |op: &str, extra: Value| {
+        let mut body = extra;
+        body["op"] = json!(op);
+        body["repo"] = json!(REPO);
+        let (value, _) = run_ok(&mock, &base, body).await;
+        let size = value.to_string().len();
+        assert!(size < FORTY_KIB, "{op} answered {size} bytes");
+        value
+    };
+
+    let runs = call("actions_runs_list", json!({})).await;
+    assert_eq!(runs["total_count"], 900);
+    assert_eq!(runs["workflow_runs"].as_array().map(Vec::len), Some(ROWS));
+    let row = &runs["workflow_runs"][0];
+    for field in [
+        "id",
+        "name",
+        "event",
+        "status",
+        "conclusion",
+        "head_sha",
+        "head_branch",
+        "run_attempt",
+        "run_number",
+        "workflow_id",
+        "html_url",
+        "created_at",
+        "updated_at",
+        "run_started_at",
+    ] {
+        assert_eq!(row[field], run[field], "{field}");
+    }
+
+    let number = json!({"pull_number": 7});
+    let checks = call("pulls_checks", number.clone()).await;
+    assert_eq!(checks["verdict"], "passed");
+    assert_eq!(checks["checks"].as_array().map(Vec::len), Some(ROWS));
+    assert_eq!(
+        checks["checks"][0],
+        json!({
+            "id": 4, "name": "ci", "status": "completed", "conclusion": "success",
+            "started_at": time, "completed_at": time, "url": "https://github.com/acme/app/runs/4"
+        })
+    );
+    assert_eq!(checks["combined_status"]["state"], "success");
+    assert_eq!(checks["combined_status"]["statuses"][0]["context"], "lint");
+    call("commits_checks", json!({"sha": SHA40})).await;
+
+    let pulls = call("pulls_list", json!({})).await;
+    assert_eq!(pulls[0]["head"]["repo"], json!({"full_name": REPO}));
+    let commits = call("pulls_commits_list", number).await;
+    let short = commits["commits"][0]["message"].as_str().expect("message");
+    assert!(message.starts_with(short));
+    assert_eq!(commits["commits"][0]["message_truncated"], true);
+}
+
 #[tokio::test]
 async fn a_fork_outside_the_allowlist_is_not_described() {
     let mock = Mock::new();
@@ -2339,6 +2464,12 @@ async fn a_fork_outside_the_allowlist_is_not_described() {
             }
         };
         let expected = pull(&shown(&home), &full(REPO));
+        let named = |repository: Value| {
+            repository["full_name"]
+                .as_str()
+                .map_or(Value::Null, |name| json!({"full_name": name}))
+        };
+        let listed = pull(&named(shown(&home)), &named(full(REPO)));
         let embedded = pull(&shown(&fork), &short(REPO));
         let call = async |op: &str, extra: Value| {
             let mut body = extra;
@@ -2349,17 +2480,16 @@ async fn a_fork_outside_the_allowlist_is_not_described() {
             value
         };
         assert_eq!(call("pulls_get", json!({"pull_number": 7})).await, expected);
-        assert_eq!(call("pulls_list", json!({})).await, json!([expected]));
+        assert_eq!(call("pulls_list", json!({})).await, json!([listed]));
         let list = call("actions_runs_list", json!({})).await;
         let one = call("actions_runs_get", json!({"run_id": 9})).await;
-        for answer in [&list["workflow_runs"][0], &one] {
-            assert_eq!(answer["head_sha"], SHA40);
-            assert_eq!(answer["head_repository"], shown(&home));
-            assert_eq!(answer["pull_requests"], json!([embedded]));
-        }
+        assert_eq!(list["workflow_runs"][0]["head_sha"], SHA40);
+        assert_eq!(one["head_sha"], SHA40);
+        assert_eq!(one["head_repository"], shown(&home));
+        assert_eq!(one["pull_requests"], json!([embedded]));
         let checks = call("pulls_checks", json!({"pull_number": 7})).await;
         assert_eq!(checks["head_sha"], SHA40);
-        assert_eq!(checks["checks"][0]["pull_requests"], json!([embedded]));
+        assert_eq!(checks["checks"][0]["name"], "ci");
     }
 }
 
