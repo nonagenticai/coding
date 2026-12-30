@@ -3257,7 +3257,14 @@ async fn run_named_upgrade(
         ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
-    exec::run_in_with(tools, &request, &mut cancel, work.source()).await
+    // Boxed: the future is over clippy's size limit once a caller holds it.
+    Box::pin(exec::run_in_with(
+        tools,
+        &request,
+        &mut cancel,
+        work.source(),
+    ))
+    .await
 }
 
 /// A named request either returns exactly `files` and says for each package what became of it, or
