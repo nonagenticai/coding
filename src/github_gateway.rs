@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 
+mod job_log;
 mod signoff;
 
 use self::signoff::create_signed_off_commit;
@@ -388,10 +389,13 @@ pub enum GithubOp {
     /// Read branch protection with required checks, approvals and merge settings.
     #[serde(rename = "branch_protection_get")]
     BranchProtectionGet,
+    /// Read one Actions job's log as text: a bounded tail, optionally filtered by a pattern.
+    #[serde(rename = "actions_job_logs")]
+    ActionsJobLogs,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 80] = [
+pub const ALL_OPS: [GithubOp; 81] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -472,6 +476,7 @@ pub const ALL_OPS: [GithubOp; 80] = [
     GithubOp::RulesetsList,
     GithubOp::RulesetsGet,
     GithubOp::BranchProtectionGet,
+    GithubOp::ActionsJobLogs,
 ];
 
 /// Which authority an operation needs.
@@ -570,6 +575,7 @@ impl GithubOp {
             Self::RulesetsList => "rulesets_list",
             Self::RulesetsGet => "rulesets_get",
             Self::BranchProtectionGet => "branch_protection_get",
+            Self::ActionsJobLogs => "actions_job_logs",
         }
     }
 
@@ -619,7 +625,8 @@ impl GithubOp {
             | Self::ReleasesList
             | Self::RulesetsList
             | Self::RulesetsGet
-            | Self::BranchProtectionGet => GithubAccess::Read,
+            | Self::BranchProtectionGet
+            | Self::ActionsJobLogs => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
             | Self::ActionsRunsCancel
@@ -918,9 +925,28 @@ pub struct GithubRequest {
     /// Expected head sha for `pulls_update_branch`.
     #[serde(default)]
     pub expected_head_sha: Option<String>,
-    /// Byte cap for `actions_artifact_download` (1..=1048576).
+    /// Byte cap for `actions_artifact_download` (1..=1048576) and `actions_job_logs`
+    /// (1..=524288).
     #[serde(default)]
     pub max_bytes: Option<u32>,
+    /// Actions job id for `actions_job_logs` (from `actions_runs_jobs_get`).
+    #[serde(default)]
+    pub job_id: Option<u64>,
+    /// Newest log lines to return from `actions_job_logs` (1..=2000, default 200).
+    #[serde(default)]
+    pub tail_lines: Option<u32>,
+    /// Text (or regular expression with `regex`) a log line must contain.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Treat `pattern` as a regular expression instead of literal text.
+    #[serde(default)]
+    pub regex: Option<bool>,
+    /// Match `pattern` without regard to case.
+    #[serde(default)]
+    pub ignore_case: Option<bool>,
+    /// Lines kept before and after each `pattern` match (0..=20).
+    #[serde(default)]
+    pub context_lines: Option<u32>,
 }
 
 impl GithubRequest {
@@ -956,6 +982,7 @@ impl GithubRequest {
             return Err(bad("run_id must be >= 1".to_owned()));
         }
         for (field, value) in [
+            ("job_id", self.job_id),
             ("comment_id", self.comment_id),
             ("check_run_id", self.check_run_id),
             ("artifact_id", self.artifact_id),
@@ -1274,6 +1301,7 @@ impl GithubRequest {
                     return Err(bad("run_id is required and must be >= 1".to_owned()));
                 }
             }
+            GithubOp::ActionsJobLogs => job_log::validate(self)?,
             GithubOp::ChecksAnnotationsList => {
                 if self.check_run_id.is_some() == self.sha.is_some() {
                     return Err(bad(
@@ -1572,6 +1600,7 @@ pub async fn execute(
         | GithubOp::ActionsArtifactsList
         | GithubOp::ActionsArtifactDownload
         | GithubOp::ChecksAnnotationsList => actions_details_group(&api, req).await,
+        GithubOp::ActionsJobLogs => job_log::document(&api, req).await,
         GithubOp::WorkflowsList
         | GithubOp::WorkflowsDispatch
         | GithubOp::WorkflowsEnable
@@ -1906,55 +1935,66 @@ impl Api<'_> {
         Ok(response.body)
     }
 
-    async fn download_bounded(
+    /// Open a download: follow GitHub's redirect to the storage host and return the response once
+    /// it is a success. `range` is a `Range` header value.
+    async fn open_download(
         &self,
         path: &str,
-        cap: usize,
-    ) -> Result<(Vec<u8>, String, bool), AppError> {
+        what: &str,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, AppError> {
         let url = format!("{}{path}", self.base);
-        let mut response = self
+        let mut request = self
             .client
             .get(url)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
             .header("user-agent", "coding-github-gateway")
-            .bearer_auth(self.token)
+            .bearer_auth(self.token);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        let response = request
             .send()
             .await
-            .map_err(|err| {
-                AppError::coded_retryable(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("the artifact download request failed: {err}"),
-                )
-            })?;
+            .map_err(|err| download_failed(what, &err))?;
         let status = response.status();
-        if !status.is_success() {
-            let exhausted = status == StatusCode::FORBIDDEN
-                && response
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|value| value.to_str().ok())
-                    == Some("0");
-            let retry_after =
-                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
-            let text = response.text().await.unwrap_or_default();
-            let body = if text.trim().is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_str(&text).unwrap_or(Value::String(text))
-            };
-            let rate_limited = status == StatusCode::FORBIDDEN
-                && (exhausted || retry_after || indicates_rate_limit(&body));
-            return Err(map_failure(
-                &ApiResponse {
-                    status,
-                    body,
-                    rate_limited,
-                },
-                path,
-            ));
+        if status.is_success() {
+            return Ok(response);
         }
+        let exhausted = status == StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                == Some("0");
+        let retry_after =
+            status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
+        let text = response.text().await.unwrap_or_default();
+        let body = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        let rate_limited = status == StatusCode::FORBIDDEN
+            && (exhausted || retry_after || indicates_rate_limit(&body));
+        Err(map_failure(
+            &ApiResponse {
+                status,
+                body,
+                rate_limited,
+            },
+            path,
+        ))
+    }
+
+    async fn download_bounded(
+        &self,
+        path: &str,
+        cap: usize,
+    ) -> Result<(Vec<u8>, String, bool), AppError> {
+        let what = "artifact download";
+        let mut response = self.open_download(path, what, None).await?;
         let content_type = response
             .headers()
             .get("content-type")
@@ -1966,13 +2006,11 @@ impl Api<'_> {
             .content_length()
             .is_some_and(|length| length > cap_u64);
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| {
-            AppError::coded_retryable(
-                StatusCode::BAD_GATEWAY,
-                "github_api_error",
-                format!("the artifact download could not be read: {err}"),
-            )
-        })? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| download_failed(what, &err))?
+        {
             if bytes.len() >= cap {
                 truncated = true;
                 break;
@@ -1989,50 +2027,8 @@ impl Api<'_> {
     }
 
     async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
-        let url = format!("{}{path}", self.base);
-        let response = self
-            .client
-            .get(url)
-            .header("accept", "application/vnd.github+json")
-            .header("x-github-api-version", "2022-11-28")
-            .header("user-agent", "coding-github-gateway")
-            .bearer_auth(self.token)
-            .send()
-            .await
-            .map_err(|err| {
-                AppError::coded_retryable(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("the GitHub log request failed: {err}"),
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let exhausted = status == StatusCode::FORBIDDEN
-                && response
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|value| value.to_str().ok())
-                    == Some("0");
-            let retry_after =
-                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
-            let text = response.text().await.unwrap_or_default();
-            let body = if text.trim().is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_str(&text).unwrap_or(Value::String(text))
-            };
-            let rate_limited = status == StatusCode::FORBIDDEN
-                && (exhausted || retry_after || indicates_rate_limit(&body));
-            return Err(map_failure(
-                &ApiResponse {
-                    status,
-                    body,
-                    rate_limited,
-                },
-                path,
-            ));
-        }
+        let what = "action log";
+        let response = self.open_download(path, what, None).await?;
         let content_type = response
             .headers()
             .get("content-type")
@@ -2048,13 +2044,10 @@ impl Api<'_> {
                 format!("the action log is {length} bytes, over the {MAX_LOG_BYTES}-byte cap"),
             ));
         }
-        let bytes = response.bytes().await.map_err(|err| {
-            AppError::coded_retryable(
-                StatusCode::BAD_GATEWAY,
-                "github_api_error",
-                format!("the action log could not be read: {err}"),
-            )
-        })?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| download_failed(what, &err))?;
         if bytes.len() > MAX_LOG_BYTES {
             return Err(AppError::coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -2066,6 +2059,29 @@ impl Api<'_> {
             ));
         }
         Ok((bytes.to_vec(), content_type))
+    }
+}
+
+/// A transport failure while requesting or reading `what`.
+fn download_failed(what: &str, err: &reqwest::Error) -> AppError {
+    AppError::coded_retryable(
+        StatusCode::BAD_GATEWAY,
+        "github_api_error",
+        // The redirect target is a pre-signed storage URL: never echo it.
+        format!("the {what} could not be read: {}", without_url(err)),
+    )
+}
+
+/// The error's kind without the request URL.
+fn without_url(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "the request timed out"
+    } else if err.is_connect() {
+        "the connection failed"
+    } else if err.is_redirect() {
+        "too many redirects"
+    } else {
+        "the transfer failed"
     }
 }
 

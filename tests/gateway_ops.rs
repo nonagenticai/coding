@@ -1834,3 +1834,99 @@ async fn github_error_statuses_map_to_service_envelopes() {
     assert_eq!(requests.len(), 1);
     assert_request(&requests[0], "GET", "/repos/acme/app/actions/runs/99/logs");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Reading CI without `gh`
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn job_logs_come_back_as_filtered_redacted_text() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    // GitHub answers with a redirect to a pre-signed URL.
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/jobs/77/logs",
+        Reply::empty(302).header("location", "/signed/job-77.txt"),
+    );
+    let log = format!(
+        "2026-12-30T10:00:00.0000000Z compiling\n\
+         2026-12-30T10:00:01.0000000Z error[E0308]: mismatched types\n\
+         2026-12-30T10:00:02.0000000Z   --> src/lib.rs:4:5\n\
+         2026-12-30T10:00:03.0000000Z using {TOKEN} for upload\n"
+    );
+    mock.route(
+        "GET",
+        "/signed/job-77.txt",
+        Reply::bytes(200, "text/plain", log.into_bytes()),
+    );
+
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "actions_job_logs", "repo": REPO, "job_id": 77,
+            "pattern": "error[", "context_lines": 1
+        }),
+    )
+    .await;
+    assert_eq!(
+        value["content"],
+        "1-compiling\n2:error[E0308]: mismatched types\n3-  --> src/lib.rs:4:5\n"
+    );
+    assert_eq!(value["job_id"], 77);
+    assert_eq!(value["matches"], 1);
+    assert_eq!(value["total_lines"], 4);
+    assert_eq!(value["truncated"], false);
+    assert_eq!(value["scan_truncated"], false);
+
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_job_logs", "repo": REPO, "job_id": 77, "tail_lines": 1}),
+    )
+    .await;
+    assert_eq!(value["content"], "4:using [redacted] for upload\n");
+    assert_eq!(value["redactions"], 1);
+    assert_eq!(value["omitted_lines"], 3);
+    assert_eq!(value["truncated"], true);
+
+    // A credential cannot be probed for with a pattern.
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_job_logs", "repo": REPO, "job_id": 77, "pattern": TOKEN}),
+    )
+    .await;
+    assert_eq!(value["matches"], 0);
+
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/jobs/78/logs",
+        Reply::json(404, json!({"message": "Not Found"})),
+    );
+    let error = invoke(
+        &mock,
+        &base,
+        json!({"op": "actions_job_logs", "repo": REPO, "job_id": 78}),
+    )
+    .await
+    .expect_err("a job without a log is an error, not an empty log");
+    assert_coded(error, StatusCode::NOT_FOUND, "github_not_found", false);
+
+    mock.take_requests();
+    let error = invoke(
+        &mock,
+        &base,
+        json!({"op": "actions_job_logs", "repo": "other/repo", "job_id": 77}),
+    )
+    .await
+    .expect_err("a repository off the source allowlist is refused");
+    assert_coded(
+        error,
+        StatusCode::FORBIDDEN,
+        "github_permission_denied",
+        false,
+    );
+    assert!(mock.take_requests().is_empty(), "refused before any call");
+}

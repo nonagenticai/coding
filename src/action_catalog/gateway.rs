@@ -457,6 +457,16 @@ fn max_bytes() -> FieldDescriptor {
     )
 }
 
+fn log_max_bytes() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "max_bytes",
+        "Max bytes",
+        "Byte cap for the returned log text (1..=524288, default 65536); the oldest lines drop first.",
+        1,
+        524_288,
+    )
+}
+
 fn path_field() -> FieldDescriptor {
     FieldDescriptor::path(
         "path",
@@ -473,6 +483,61 @@ fn query_field() -> FieldDescriptor {
         "Free-text GitHub code search query scoped to the repository.",
     )
     .limits(build::string_limits(256))
+}
+
+fn job_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "job_id",
+        "Job id",
+        "Actions job id from actions_runs_jobs_get (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn tail_lines() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "tail_lines",
+        "Tail lines",
+        "Newest selected log lines to return (1..=2000, default 200).",
+        1,
+        2_000,
+    )
+}
+
+fn pattern() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "pattern",
+        "Pattern",
+        "Keep only log lines containing this text, plus context_lines around each match.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn regex() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "regex",
+        "Regular expression",
+        "Treat pattern as a regular expression instead of literal text.",
+    )
+}
+
+fn ignore_case() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "ignore_case",
+        "Ignore case",
+        "Match pattern without regard to case.",
+    )
+}
+
+fn context_lines() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "context_lines",
+        "Context lines",
+        "Lines kept before and after each match (0..=20).",
+        0,
+        20,
+    )
 }
 
 #[allow(clippy::too_many_lines)] // reason: one flat required/optional field table per operation.
@@ -729,6 +794,16 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         ],
         GithubOp::RulesetsGet => vec![repo().required(), ruleset_id().required()],
         GithubOp::BranchProtectionGet => vec![repo().required(), branch().required()],
+        GithubOp::ActionsJobLogs => vec![
+            repo().required(),
+            job_id().required(),
+            tail_lines(),
+            pattern(),
+            regex(),
+            ignore_case(),
+            context_lines(),
+            log_max_bytes(),
+        ],
     }
 }
 
@@ -814,6 +889,7 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::RulesetsList => "List rulesets",
         GithubOp::RulesetsGet => "Get ruleset",
         GithubOp::BranchProtectionGet => "Get branch protection",
+        GithubOp::ActionsJobLogs => "Read workflow job log",
     }
 }
 
@@ -1015,6 +1091,9 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Reads branch protection with required checks, required approvals, allowed merge \
              methods and auto-merge setting."
         }
+        GithubOp::ActionsJobLogs => {
+            "Reads one Actions job's log as plain text: the newest lines, or the lines matching a literal or regular-expression pattern with context. The whole log is searched, not only the tail. Credentials are redacted and omitted or clipped lines are counted. Get job ids and conclusions from actions_runs_jobs_get."
+        }
     }
 }
 
@@ -1132,6 +1211,12 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         target_commitish: build::string(values, "target_commitish"),
         expected_head_sha: build::string(values, "expected_head_sha"),
         max_bytes: build::u32_field(values, "max_bytes")?,
+        job_id: build::u64_field(values, "job_id")?,
+        tail_lines: build::u32_field(values, "tail_lines")?,
+        pattern: build::string(values, "pattern"),
+        regex: build::boolean(values, "regex"),
+        ignore_case: build::boolean(values, "ignore_case"),
+        context_lines: build::u32_field(values, "context_lines")?,
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -1239,6 +1324,7 @@ gateway_ops! {
     RulesetsList => build_rulesets_list,
     RulesetsGet => build_rulesets_get,
     BranchProtectionGet => build_branch_protection_get,
+    ActionsJobLogs => build_actions_job_logs,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {

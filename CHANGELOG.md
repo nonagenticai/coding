@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- GitHub gateway `actions_job_logs`: one Actions job's log as plain text. Returns the newest lines
+  (`tail_lines`), or the lines matching a literal or regular-expression `pattern` with context,
+  searched over the whole log. Known credential shapes are redacted before the pattern is applied,
+  and omitted, shortened or unread text is reported.
 - `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
   (source archive, changed files, report artifact, builder archive), each checked with its per-job
   token. The deployment points the worker's `CODING_API_URL` at it.
