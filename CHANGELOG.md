@@ -97,6 +97,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `POST /api/git/merge` and `/rebase` no longer report a conflict for a text file that both sides
+  changed on different lines. It was listed with empty `hunks`, although its content was already merged,
+  and `continue` asked for another change to it.
 - `CODING_WORKER_CONCURRENCY` caps heavy jobs over all workers. A new worker no longer starts a second
   compile while the Pod of a dead worker's job still runs: it takes that job over first. A lapsed
   job that is cancelled or out of attempts ends only after its Pod is deleted.
