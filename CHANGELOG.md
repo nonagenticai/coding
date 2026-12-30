@@ -150,8 +150,11 @@ All notable changes to this project are documented here. The format follows
   first, so `current`, dev dependencies and workspace members are reported. An npm workspace package
   used by several members is no longer skipped, pnpm and bun cover members, and a bun project that
   is up to date no longer fails.
-- `dependency_upgrade` refuses a named package that is not a direct dependency, and fails when a
-  named or `latest` bump did not move the locked version, instead of reporting success.
+- `dependency_upgrade` with `packages` reports each package in its own check: `bumped`, `no_change`
+  with the current version and the reason, or failed. A package that is not a direct dependency, is
+  replaced in `go.mod`, or did not move without a confirmed reason fails the job, and no files are
+  returned.
+- The Python `dependency_upgrade` lookup covers dependencies that apply only to other platforms.
 - A package name or version starting with `-`, and a constraint carrying an option, is refused: it
   reached the package manager as a flag, so `--latest` rewrote versions.
 - `POST /api/packages/upgrade/in-range` sends `ecosystem` to the runner only when the caller names

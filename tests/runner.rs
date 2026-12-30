@@ -3241,65 +3241,112 @@ fn upgrade_fixture(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-/// Run an in-range apply for one named package.
+/// Run an apply for the named packages.
 async fn run_named_upgrade(
     tools: &coding::runner::security::Tools,
     source: Source,
     work: &WorkDir,
-    package: &str,
+    mode: coding::domain::UpgradeMode,
+    packages: &[&str],
 ) -> coding::runner::result::RunnerResult {
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
-        packages: vec![package.to_owned()],
-        ..coding::domain::UpgradeSpec::default()
+        packages: packages.iter().map(|name| (*name).to_owned()).collect(),
+        mode,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     exec::run_in_with(tools, &request, &mut cancel, work.source()).await
 }
 
-/// A named bump either returns exactly `files`, or fails with `refusal` and returns nothing.
+/// A named request either returns exactly `files` and says for each package what became of it, or
+/// fails with the expected reason and returns nothing.
 fn assert_named_upgrade(
     result: &coding::runner::result::RunnerResult,
-    package: &str,
-    refusal: Option<&str>,
+    expected: Result<&[(&str, &str)], &str>,
     files: &[&str],
 ) {
     let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
-    if let Some(refusal) = refusal {
-        assert_eq!(result.status, Status::Failed, "{package}: {result:?}");
-        let reason = result.checks[0].reason.as_deref().unwrap_or("");
-        assert!(reason.contains(refusal), "{package}: {reason}");
-        assert!(paths.is_empty(), "{package}: {paths:?}");
-    } else {
-        assert_eq!(result.status, Status::Succeeded, "{package}: {result:?}");
-        assert_eq!(paths, files, "{package}");
+    match expected {
+        Err(refusal) => {
+            assert_eq!(result.status, Status::Failed, "{refusal}: {result:?}");
+            let reason = result.checks[0].reason.as_deref().unwrap_or("");
+            assert!(reason.contains(refusal), "{refusal}: {reason}");
+            assert!(paths.is_empty(), "{refusal}: {paths:?}");
+        }
+        Ok(packages) => {
+            assert_eq!(result.status, Status::Succeeded, "{packages:?}: {result:?}");
+            assert_eq!(paths, files, "{packages:?}");
+            assert_eq!(result.checks.len(), packages.len() + 1, "{result:?}");
+            for (package, outcome) in packages {
+                let reason =
+                    package_reason(result, package, coding::runner::result::CheckStatus::Passed);
+                assert!(reason.starts_with(outcome), "{package}: {reason}");
+            }
+        }
     }
+}
+
+/// The reason of the check for one named package, which must have `status`.
+fn package_reason<'a>(
+    result: &'a coding::runner::result::RunnerResult,
+    package: &str,
+    status: coding::runner::result::CheckStatus,
+) -> &'a str {
+    let name = format!("upgrade {package}");
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .unwrap_or_else(|| panic!("no check for {package}: {result:?}"));
+    assert_eq!(check.status, status, "{package}: {result:?}");
+    check.reason.as_deref().unwrap_or("")
 }
 
 #[tokio::test]
 async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
-    // The manifest, both lockfiles and the exit codes are uv 0.13.7's: `idna` is pinned, so uv
-    // exits 0 and leaves the lockfile alone, as it does for a package nothing declares.
+    // The manifest, both lockfiles, the tree and the exit codes are uv 0.13.7's: `idna` is pinned,
+    // so uv exits 0 and leaves the lockfile alone, as it does for a package nothing declares.
     let updated = upgrade_fixture("python/lock-updated.toml");
-    for (package, calls, refusal) in [
-        ("requests", 1, None),
-        ("idna", 1, Some("did not move `idna` (3.4)")),
-        ("left-pad", 0, Some("`left-pad` is not a direct")),
+    let tree = upgrade_fixture("python/tree.txt");
+    let bumped = ("requests", "bumped: 2.31.0 -> 2.34.2");
+    let pinned = (
+        "idna",
+        "no_change: `idna` stays at 3.4: the project's constraints and resolver settings keep it \
+         there; the newest release is 3.22",
+    );
+    for (packages, calls, expected, files) in [
+        (vec!["requests"], 1, Ok(vec![bumped]), vec!["uv.lock"]),
+        (vec!["idna"], 2, Ok(vec![pinned]), vec![]),
+        (
+            vec!["requests", "idna"],
+            3,
+            Ok(vec![bumped, pinned]),
+            vec!["uv.lock"],
+        ),
+        (
+            vec!["left-pad"],
+            0,
+            Err("`left-pad` is not a direct"),
+            vec![],
+        ),
         // Locked, but only because `requests` needs it.
-        ("urllib3", 0, Some("`urllib3` is not a direct")),
+        (vec!["urllib3"], 0, Err("`urllib3` is not a direct"), vec![]),
     ] {
-        let work = WorkDir::new(&format!("upgrade-apply-python-{package}"));
+        let work = WorkDir::new(&format!("upgrade-apply-python-{}", packages.join("-")));
         let log = work.source().join("uv-lines");
         let body = format!(
             r#"printf '%s\n' "$*" >> '{log}'
 case "$*" in
   "lock --upgrade-package requests") cp '{updated}' uv.lock ;;
   "lock --upgrade-package "*) ;;
+  "tree "*) cat '{tree}' ;;
   *) exit 9 ;;
 esac"#,
             log = log.display(),
             updated = updated.display(),
+            tree = tree.display(),
         );
         let tools = report_tools(work.source(), &body, "exit 1");
         let source = inline_source(&[
@@ -3309,10 +3356,25 @@ esac"#,
             ),
             ("uv.lock", include_str!("fixtures/upgrade/python/lock.toml")),
         ]);
-        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let result = run_named_upgrade(
+            &tools,
+            source,
+            &work,
+            coding::domain::UpgradeMode::InRange,
+            &packages,
+        )
+        .await;
         let invocations = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(invocations.lines().count(), calls, "{package}: {result:?}");
-        assert_named_upgrade(&result, package, refusal, &["uv.lock"]);
+        assert_eq!(
+            invocations.lines().count(),
+            calls,
+            "{packages:?}: {result:?}"
+        );
+        assert_named_upgrade(
+            &result,
+            expected.as_deref().map_err(|reason| *reason),
+            &files,
+        );
     }
 
     // A failing update is a failed check with no files.
@@ -3534,6 +3596,7 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
         invocations.lines().collect::<Vec<_>>(),
         vec![
             "metadata --locked --no-deps --format-version 1",
+            "metadata --locked --no-deps --format-version 1",
             "update -p serde@1.0.200"
         ]
     );
@@ -3642,6 +3705,44 @@ async fn dependency_upgrade_names_the_direct_version_of_a_crate_locked_twice() {
             let reason = result.checks[0].reason.as_deref().unwrap_or("");
             assert!(reason.contains("`syn` is not a direct"), "{reason}");
         }
+    }
+}
+
+/// A crate that cannot move is `no_change` with the reason: `latest` finds nothing newer in the
+/// index, and in range cargo resolves the crate again and keeps it.
+#[tokio::test]
+async fn dependency_upgrade_reports_an_unmoved_crate_as_no_change() {
+    use coding::domain::UpgradeMode::{InRange, Latest};
+    const CURRENT: &str = "{\"name\":\"serde\",\"vers\":\"1.0.200\",\"yanked\":false}\n";
+    let newest = "no_change: `serde` stays at 1.0.200: it is already the newest release";
+    let kept = "no_change: `serde` stays at 1.0.200: the project's constraints and resolver \
+                settings keep it there; the newest release is 2.0.1";
+    for (mode, index, reason) in [
+        (Latest, CURRENT, newest),
+        (InRange, CURRENT, newest),
+        (InRange, SERDE_INDEX, kept),
+    ] {
+        let work = WorkDir::new("upgrade-rust-no-change");
+        let log = work.source().join("cargo-lines");
+        let mut tools = latest_cargo_tool(work.source(), &log);
+        let metadata = tools.cargo;
+        tools.cargo = fake_tool(
+            &work.source().join(".tools"),
+            "cargo-unmoved",
+            &format!("if [ \"$1\" = update ]; then exit 0; fi\nexec '{metadata}' \"$@\""),
+        );
+        tools.crates_index = serve_crates_index(&[("se/rd/serde", index)]).await;
+        let source = inline_source(&[
+            ("Cargo.toml", LATEST_CARGO_TOML),
+            ("Cargo.lock", LATEST_CARGO_LOCK),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &["serde"]).await;
+        assert_named_upgrade(&result, Ok(&[("serde", reason)]), &[]);
+        assert!(
+            result.summary.contains("no_change: serde 1.0.200"),
+            "{}",
+            result.summary
+        );
     }
 }
 
@@ -3856,7 +3957,7 @@ async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_re
     assert_eq!(
         invocations.lines().collect::<Vec<_>>(),
         vec![
-            "tree --outdated --depth 1 --all-groups --frozen --color never --no-progress",
+            "tree --outdated --depth 1 --all-groups --frozen --universal --color never --no-progress",
             "lock --upgrade"
         ]
     );
@@ -3952,7 +4053,7 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
     assert_eq!(
         invocations.lines().collect::<Vec<_>>(),
         vec![
-            "tree --outdated --depth 1 --all-groups --frozen --color never --no-progress",
+            "tree --outdated --depth 1 --all-groups --frozen --universal --color never --no-progress",
             "lock --upgrade-package fastapi"
         ]
     );
@@ -3991,15 +4092,16 @@ const JS_PACKAGE_JSON: &str = include_str!("fixtures/upgrade/npm/manifest.json")
 const JS_PACKAGE_LOCK: &str = include_str!("fixtures/upgrade/npm/lock.json");
 const NPM_CI: &str = "ci --ignore-scripts --no-audit --no-fund";
 
-/// npm as captured: `outdated` has no `current` and omits the dev dependency until `ci` ran, and
-/// `update` exits 0 without a change when the constraint allows nothing newer.
+/// npm as captured: `outdated` has no `current` and omits the dev dependency until `ci` ran, it
+/// lists `semver` until that is updated, and `update` exits 0 without a change when the constraint allows nothing newer.
 fn npm_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
 case "$*" in
   "{NPM_CI}") mkdir node_modules ;;
   "outdated --json")
-    if [ -d node_modules ]; then cat '{fixtures}/outdated.json'; else cat '{fixtures}/outdated-not-installed.json'; fi
+    if cmp -s package-lock.json '{fixtures}/lock-updated.json'; then cat '{fixtures}/outdated-updated.json'
+    elif [ -d node_modules ]; then cat '{fixtures}/outdated.json'; else cat '{fixtures}/outdated-not-installed.json'; fi
     exit 1 ;;
   "install") cp '{fixtures}/lock-latest.json' package-lock.json ;;
   "update" | "update -- semver") cp '{fixtures}/lock-updated.json' package-lock.json ;;
@@ -4156,23 +4258,133 @@ async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
 
 #[tokio::test]
 async fn dependency_upgrade_apply_in_range_js_runs_manager_update() {
-    for (package, calls, refusal) in [
-        ("semver", "update -- semver", None),
-        // npm exits 0 for both of these and changes nothing.
-        ("ms", "update -- ms", Some("did not move `ms` (2.0.0)")),
-        ("left-pad", "", Some("`left-pad` is not a direct")),
+    let bumped = ("semver", "bumped: 7.0.0 -> 7.8.6");
+    let pinned = (
+        "ms",
+        "no_change: `ms` stays at 2.0.0: the declared range allows no newer release",
+    );
+    for (packages, updates, looked_up, expected, files) in [
+        (
+            vec!["semver"],
+            vec!["update -- semver"],
+            false,
+            Ok(vec![bumped]),
+            vec!["package-lock.json"],
+        ),
+        // npm exits 0 and changes nothing.
+        (
+            vec!["ms"],
+            vec!["update -- ms"],
+            true,
+            Ok(vec![pinned]),
+            vec![],
+        ),
+        (
+            vec!["semver", "ms"],
+            vec!["update -- ms", "update -- semver"],
+            true,
+            Ok(vec![bumped, pinned]),
+            vec!["package-lock.json"],
+        ),
+        (
+            vec!["left-pad"],
+            vec![],
+            false,
+            Err("`left-pad` is not a direct"),
+            vec![],
+        ),
     ] {
-        let work = WorkDir::new(&format!("upgrade-apply-js-{package}"));
+        let work = WorkDir::new(&format!("upgrade-apply-js-{}", packages.join("-")));
         let log = work.source().join("npm-lines");
         let tools = npm_latest_tool(work.source(), &log);
         let source = inline_source(&[
             ("package.json", JS_PACKAGE_JSON),
             ("package-lock.json", JS_PACKAGE_LOCK),
         ]);
-        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let result = run_named_upgrade(
+            &tools,
+            source,
+            &work,
+            coding::domain::UpgradeMode::InRange,
+            &packages,
+        )
+        .await;
         let invocations = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(invocations.trim_end(), calls, "{package}: {result:?}");
-        assert_named_upgrade(&result, package, refusal, &["package-lock.json"]);
+        let mut calls = updates;
+        if looked_up {
+            calls.extend([NPM_CI, "outdated --json"]);
+        }
+        assert_eq!(
+            invocations.lines().collect::<Vec<_>>(),
+            calls,
+            "{packages:?}: {result:?}"
+        );
+        assert_named_upgrade(
+            &result,
+            expected.as_deref().map_err(|reason| *reason),
+            &files,
+        );
+    }
+}
+
+/// One package that cannot be upgraded fails the request, and the others say that nothing of them
+/// was returned.
+#[tokio::test]
+async fn dependency_upgrade_returns_nothing_when_one_named_package_fails() {
+    let files = [
+        ("package.json", JS_PACKAGE_JSON),
+        ("package-lock.json", JS_PACKAGE_LOCK),
+    ];
+    let in_range = coding::domain::UpgradeMode::InRange;
+
+    // Undeclared: refused before npm runs.
+    let work = WorkDir::new("upgrade-js-one-undeclared");
+    let log = work.source().join("npm-lines");
+    let tools = npm_latest_tool(work.source(), &log);
+    let packages = ["semver", "left-pad", "nope"];
+    let result = run_named_upgrade(&tools, inline_source(&files), &work, in_range, &packages).await;
+    assert_named_upgrade(&result, Err("`left-pad` is not a direct"), &[]);
+    assert!(!log.exists(), "npm must not run: {result:?}");
+    for package in ["left-pad", "nope"] {
+        let reason = package_reason(
+            &result,
+            package,
+            coding::runner::result::CheckStatus::Failed,
+        );
+        assert!(reason.contains("is not a direct"), "{reason}");
+    }
+    let reason = package_reason(
+        &result,
+        "semver",
+        coding::runner::result::CheckStatus::Unavailable,
+    );
+    assert!(reason.starts_with("not upgraded"), "{reason}");
+
+    // `npm update` moves nothing although its own report says that a newer release is allowed.
+    for (outdated, refusal) in [
+        (
+            "cat \"$FIXTURES/outdated.json\"; exit 1",
+            "although 7.8.6 is allowed",
+        ),
+        (
+            "echo offline >&2; exit 1",
+            "could not confirm why `semver` did not move",
+        ),
+    ] {
+        let work = WorkDir::new("upgrade-js-unmoved");
+        let body = format!(
+            r#"FIXTURES='{fixtures}'
+case "$*" in
+  "update -- "* | "{NPM_CI}") ;;
+  "outdated --json") {outdated} ;;
+  *) exit 9 ;;
+esac"#,
+            fixtures = upgrade_fixture("npm").display(),
+        );
+        let tools = js_workspace_tool(work.source(), "npm", &body);
+        let result =
+            run_named_upgrade(&tools, inline_source(&files), &work, in_range, &["semver"]).await;
+        assert_named_upgrade(&result, Err(refusal), &[]);
     }
 }
 
@@ -4206,7 +4418,7 @@ async fn dependency_upgrade_with_a_text_bun_lockfile_is_not_a_success() {
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
-    assert_named_upgrade(&result, "bun.lock", Some("does not read the text"), &[]);
+    assert_named_upgrade(&result, Err("does not read the text"), &[]);
 }
 
 /// A dependency that only a workspace member declares, with each manager's own workspace argv.
@@ -4279,8 +4491,11 @@ esac"#,
 
         let work = WorkDir::new(&format!("upgrade-ws-apply-{manager}"));
         let tools = js_workspace_tool(work.source(), manager, &body);
-        let result = run_named_upgrade(&tools, inline_source(&files), &work, "semver").await;
-        assert_named_upgrade(&result, manager, None, &[lockfile]);
+        let in_range = coding::domain::UpgradeMode::InRange;
+        let result =
+            run_named_upgrade(&tools, inline_source(&files), &work, in_range, &["semver"]).await;
+        let bumped = [("semver", "bumped: 7.0.0 -> 7.8.6")];
+        assert_named_upgrade(&result, Ok(&bumped), &[lockfile]);
     }
 }
 
@@ -4290,7 +4505,7 @@ fn go_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "list" ]; then
-  cat '{fixtures}/list.json'
+  if cmp -s go.mod '{fixtures}/mod-latest.txt'; then cat '{fixtures}/list-latest.json'; else cat '{fixtures}/list.json'; fi
   exit 0
 fi
 if [ "$1" = "get" ]; then
@@ -4349,6 +4564,44 @@ async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
     );
 }
 
+/// Both modes on a module that is already current, and a module under `replace`.
+#[tokio::test]
+async fn dependency_upgrade_reports_a_current_go_module_and_refuses_a_replaced_one() {
+    use coding::domain::UpgradeMode::{InRange, Latest};
+    const COBRA: &str = "github.com/spf13/cobra";
+    const CURRENT: &str = include_str!("fixtures/upgrade/go/mod-latest.txt");
+    for (mode, calls) in [
+        (Latest, "list -m -u -json all"),
+        (
+            InRange,
+            "get -u -- github.com/spf13/cobra\nmod tidy\nlist -m -u -json all",
+        ),
+    ] {
+        let work = WorkDir::new("upgrade-go-current");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let source = inline_source(&[
+            ("go.mod", CURRENT),
+            ("go.sum", "github.com/pkg/errors v0.9.1 h1:x\n"),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &[COBRA]).await;
+        let outcome = "no_change: `github.com/spf13/cobra` stays at v1.10.2: it is already the \
+                       newest release";
+        assert_named_upgrade(&result, Ok(&[(COBRA, outcome)]), &[]);
+        let invocations = std::fs::read_to_string(&log).expect("go invocations");
+        assert_eq!(invocations.trim_end(), calls);
+
+        let work = WorkDir::new("upgrade-go-replaced");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let replaced = format!("{GO_MOD_FIXTURE}\nreplace {COBRA} => ../cobra\n");
+        let source = inline_source(&[("go.mod", replaced.as_str())]);
+        let result = run_named_upgrade(&tools, source, &work, mode, &[COBRA]).await;
+        assert_named_upgrade(&result, Err("under a `replace` directive"), &[]);
+        assert!(!log.exists(), "go must not run: {result:?}");
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one journey over in-range apply, selection and failure.
 async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
@@ -4380,24 +4633,33 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
 
     // Named in range: an undeclared module is refused before Go could add it, and a flag is not a
     // module.
-    for (package, calls, refusal) in [
+    let in_range = coding::domain::UpgradeMode::InRange;
+    for (package, calls, expected) in [
         (
             "github.com/pkg/errors",
             "get -u -- github.com/pkg/errors\nmod tidy",
-            None,
+            Ok("bumped: v0.8.0 -> v0.9.1"),
         ),
-        ("github.com/google/uuid", "", Some("is not a direct")),
-        ("github.com/spf13/pflag", "", Some("is not a direct")),
-        ("-t", "", Some("is not a direct")),
+        ("github.com/google/uuid", "", Err("is not a direct")),
+        ("github.com/spf13/pflag", "", Err("is not a direct")),
+        ("-t", "", Err("is not a direct")),
     ] {
         let work = WorkDir::new("upgrade-range-go-named");
         let log = work.source().join("go-lines");
         let tools = go_latest_tool(work.source(), &log);
         let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
-        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let result = run_named_upgrade(&tools, source, &work, in_range, &[package]).await;
         let invocations = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(invocations.trim_end(), calls, "{package}: {result:?}");
-        assert_named_upgrade(&result, package, refusal, &["go.mod", "go.sum"]);
+        let expected = expected.map(|outcome| [(package, outcome)]);
+        assert_named_upgrade(
+            &result,
+            expected
+                .as_ref()
+                .map(|one| &one[..])
+                .map_err(|reason| *reason),
+            &["go.mod", "go.sum"],
+        );
     }
 
     // Selection: only the named direct module is bumped; an unknown module fails.

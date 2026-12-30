@@ -3,8 +3,8 @@
 //!
 //! One check, `outdated`, per ecosystem:
 //!
-//! * **Python** runs `uv tree --outdated --depth 1 --all-groups --frozen` and reads the
-//!   `(latest: v…)` annotations off its stdout.
+//! * **Python** runs `uv tree --outdated --depth 1 --all-groups --frozen --universal` and reads
+//!   the `(latest: v…)` annotations off its stdout.
 //! * **Rust** runs `cargo metadata --locked --no-deps` for the workspace's direct dependencies,
 //!   reads the versions `Cargo.lock` resolved, and asks the crates.io sparse index for each
 //!   package's newest release.
@@ -31,7 +31,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::domain::UpgradeEcosystem;
+use crate::domain::{UpgradeEcosystem, UpgradeMode};
 use crate::routes::packages::engine::manifest as manifest_helpers;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
@@ -323,6 +323,13 @@ struct DirectCrate {
     keys: Vec<String>,
 }
 
+impl DirectCrate {
+    /// Whether `requested` is the crate name or an alias a manifest gives it.
+    fn is_named(&self, requested: &str) -> bool {
+        self.name == requested || self.keys.iter().any(|key| key == requested)
+    }
+}
+
 /// Why a Rust dependency lookup stopped before it had an answer.
 pub enum LookupStop {
     /// The job deadline was reached.
@@ -366,8 +373,12 @@ pub enum RustOutdated {
 
 /// What the Python outdated lookup produced for one tree.
 pub enum PythonOutdated {
-    /// The lookup completed; `entries` is empty when every direct dependency is current.
-    Completed(Vec<OutdatedPackage>),
+    /// The lookup completed; `outdated` is empty when every direct dependency is current and
+    /// `listed` names every package uv reported on.
+    Completed {
+        outdated: Vec<OutdatedPackage>,
+        listed: BTreeSet<String>,
+    },
     /// The job deadline was reached.
     TimedOut(String),
     /// SIGTERM arrived (the Pod is being deleted).
@@ -436,8 +447,8 @@ async fn python(
 ) -> Verdict {
     let started = Instant::now();
     match python_outdated(tools, dir, target_dir, deadline, cancel).await {
-        PythonOutdated::Completed(entries) => {
-            let items = entries.iter().map(OutdatedPackage::finding).collect();
+        PythonOutdated::Completed { outdated, .. } => {
+            let items = outdated.iter().map(OutdatedPackage::finding).collect();
             Verdict::Checks(vec![passed(source, items, started)])
         }
         PythonOutdated::TimedOut(reason) => Verdict::TimedOut(reason),
@@ -477,6 +488,8 @@ pub async fn python_outdated(
             "1",
             "--all-groups",
             "--frozen",
+            // Without it uv leaves out the dependencies of other platforms.
+            "--universal",
             "--color",
             "never",
             "--no-progress",
@@ -530,7 +543,10 @@ pub async fn python_outdated(
         };
     }
     match parse_uv_tree_entries(&outcome.stdout) {
-        Ok(entries) => PythonOutdated::Completed(entries),
+        Ok(outdated) => PythonOutdated::Completed {
+            outdated,
+            listed: uv_tree_names(&outcome.stdout),
+        },
         Err(reason) => PythonOutdated::Failed {
             reason,
             tail: outcome.stderr,
@@ -583,7 +599,17 @@ pub async fn js_outdated(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> JsOutdated {
-    match js_lookup(tools, manager, dir, target_dir, deadline, cancel).await {
+    match js_lookup(
+        tools,
+        manager,
+        dir,
+        target_dir,
+        deadline,
+        cancel,
+        UpgradeMode::Latest,
+    )
+    .await
+    {
         Ok(entries) => JsOutdated::Completed(entries),
         Err(LookupStop::TimedOut(summary)) => JsOutdated::TimedOut(summary),
         Err(LookupStop::Cancelled(summary)) => JsOutdated::Cancelled(summary),
@@ -602,14 +628,32 @@ fn js_install_args(manager: JsManager) -> Option<&'static [&'static str]> {
 }
 
 /// The `outdated` argv that covers the root and every workspace member. npm covers the members of
-/// an installed tree by itself.
-fn js_outdated_args(manager: JsManager, dir: &Path) -> Result<&'static [&'static str], String> {
-    Ok(match manager {
-        JsManager::Pnpm if is_pnpm_workspace(dir) => &["outdated", "--json", "--recursive"],
-        JsManager::Npm | JsManager::Pnpm => &["outdated", "--json"],
-        JsManager::Bun if package_json_workspaces(dir)?.is_some() => &["outdated", "--filter=*"],
-        JsManager::Bun => &["outdated"],
-    })
+/// an installed tree by itself. pnpm reports the newest release within the range only with
+/// `--compatible`; npm and bun print it beside the newest release.
+fn js_outdated_args(
+    manager: JsManager,
+    dir: &Path,
+    mode: UpgradeMode,
+) -> Result<Vec<&'static str>, String> {
+    let mut args = vec!["outdated"];
+    match manager {
+        JsManager::Npm => args.push("--json"),
+        JsManager::Pnpm => {
+            args.push("--json");
+            if is_pnpm_workspace(dir) {
+                args.push("--recursive");
+            }
+            if mode == UpgradeMode::InRange {
+                args.push("--compatible");
+            }
+        }
+        JsManager::Bun => {
+            if package_json_workspaces(dir)?.is_some() {
+                args.push("--filter=*");
+            }
+        }
+    }
+    Ok(args)
 }
 
 fn is_pnpm_workspace(dir: &Path) -> bool {
@@ -664,6 +708,8 @@ fn lookup_exit(program: &str, args: &[&str], outcome: crate::runner::exec::Outco
     }
 }
 
+/// The declared packages with a newer release: any stable one for `Latest`, one that the declared
+/// range allows for `InRange`.
 async fn js_lookup(
     tools: &Tools,
     manager: JsManager,
@@ -671,6 +717,7 @@ async fn js_lookup(
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    mode: UpgradeMode,
 ) -> Result<Vec<OutdatedPackage>, LookupStop> {
     let declared = js_declared_dependencies(dir).map_err(LookupStop::failed)?;
     let lock = js_lockfile(dir, manager);
@@ -684,8 +731,8 @@ async fn js_lookup(
             return Err(lookup_exit(program, args, outcome));
         }
     }
-    let args = js_outdated_args(manager, dir).map_err(LookupStop::failed)?;
-    let outcome = lookup_command(program, args, &env, dir, target_dir, deadline, cancel).await?;
+    let args = js_outdated_args(manager, dir, mode).map_err(LookupStop::failed)?;
+    let outcome = lookup_command(program, &args, &env, dir, target_dir, deadline, cancel).await?;
     if lock.as_deref().and_then(sha256_of) != before {
         return Err(LookupStop::failed(
             "the lookup mutated the lockfile".to_owned(),
@@ -700,18 +747,18 @@ async fn js_lookup(
         _ => false,
     };
     if !completed {
-        return Err(lookup_exit(program, args, outcome));
+        return Err(lookup_exit(program, &args, outcome));
     }
     let parsed = match manager {
-        JsManager::Bun => parse_bun_outdated(&outcome.stdout),
+        JsManager::Bun => parse_bun_outdated(&outcome.stdout, mode),
         JsManager::Npm => {
             let lock_text = lock
                 .as_deref()
                 .and_then(|path| std::fs::read_to_string(path).ok())
                 .unwrap_or_default();
-            parse_js_outdated_json(manager, &outcome.stdout, &declared, &lock_text)
+            parse_js_outdated_json(manager, mode, &outcome.stdout, &declared, &lock_text)
         }
-        JsManager::Pnpm => parse_js_outdated_json(manager, &outcome.stdout, &declared, ""),
+        JsManager::Pnpm => parse_js_outdated_json(manager, mode, &outcome.stdout, &declared, ""),
     };
     let parsed = parsed.map_err(|reason| LookupStop::Failed {
         reason,
@@ -908,8 +955,9 @@ async fn rust(
 ///
 /// `packages` restricts the lookup to those direct dependency names (published crate name or a
 /// `Cargo.toml` alias); empty means every direct dependency. A requested name that is not a
-/// direct crates.io dependency is a `Failed` outcome, never a silent empty result. Only the
-/// selected dependencies are queried from the sparse index.
+/// direct crates.io dependency is a `Failed` outcome, never a silent empty result; one without an
+/// entry in a completed lookup has no newer release. Only the selected dependencies are queried
+/// from the sparse index.
 ///
 /// # Errors / Failures
 ///
@@ -977,13 +1025,7 @@ pub async fn rust_outdated(
                 latest,
                 keys: dependency.keys,
             }),
-            Lookup::Latest(None) if packages.is_empty() => {}
-            Lookup::Latest(None) => {
-                return RustOutdated::Failed {
-                    reason: nothing_newer(&dependency.name),
-                    tail: String::new(),
-                };
-            }
+            Lookup::Latest(None) => {}
             Lookup::Deadline => {
                 return RustOutdated::TimedOut(
                     "the job deadline was reached during the dependency lookup".to_owned(),
@@ -1058,10 +1100,29 @@ async fn rust_direct(
     direct_dependencies_with_keys(&outcome.stdout, &lock_text).map_err(LookupStop::failed)
 }
 
-/// The refusal of a named package that has no newer release: a requested bump that cannot happen
-/// is never a success.
-fn nothing_newer(name: &str) -> String {
-    format!("`{name}` has no newer release than the locked one, so nothing was upgraded")
+/// What became of one package an upgrade was asked to move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageResult {
+    pub name: String,
+    pub change: PackageChange,
+}
+
+/// The change of one [`PackageResult`]. `NoChange` needs evidence that nothing newer applies; an
+/// unmoved package without it is `Failed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageChange {
+    Bumped { from: String, to: String },
+    NoChange { current: String, reason: String },
+    Failed(String),
+}
+
+impl PackageResult {
+    fn failed(name: &str, reason: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            change: PackageChange::Failed(reason),
+        }
+    }
 }
 
 /// The versions a lockfile holds for the workspace's direct dependencies.
@@ -1074,6 +1135,10 @@ pub struct LockedVersions {
 }
 
 impl LockedVersions {
+    fn text(&self, name: &str) -> String {
+        self.versions.get(name).map_or_default(joined)
+    }
+
     fn select(names: &[String], versions: impl Fn(&str) -> BTreeSet<String>) -> Self {
         Self {
             versions: names
@@ -1085,7 +1150,12 @@ impl LockedVersions {
     }
 }
 
-/// A named in-range request, checked against the declared direct dependencies.
+fn joined(versions: &BTreeSet<String>) -> String {
+    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
+    versions.join(", ")
+}
+
+/// A named request, checked against the declared direct dependencies.
 #[derive(Debug, Default)]
 pub struct NamedUpgrade {
     /// The package names the lockfile uses.
@@ -1094,16 +1164,19 @@ pub struct NamedUpgrade {
     pub specs: Vec<String>,
     /// What the lockfile holds for `names` before the update.
     pub locked: LockedVersions,
+    /// The requested packages that cannot be upgraded. With any of them nothing may run.
+    pub refused: Vec<PackageResult>,
 }
 
-/// Resolve the named packages of an in-range upgrade. Every manager exits 0 for a name the
-/// workspace does not declare (bun and Go even add it), so an undeclared name is refused here.
+/// Resolve the named packages of an upgrade. Every manager exits 0 for a name the workspace does
+/// not declare (bun and Go even add it), so an undeclared name is refused here. So is a Go module
+/// under a `replace` directive: its required version does not decide what is built.
 /// A crate locked at several versions is ambiguous by name for `cargo update -p`, so it is named
 /// `name@version` for every version a direct dependency resolves to.
 ///
 /// # Errors
 ///
-/// The lookup stopped, a manifest or lockfile is unreadable, or a name is not a direct dependency.
+/// The lookup stopped, or a manifest or lockfile is unreadable.
 pub async fn named_upgrade(
     tools: &Tools,
     ecosystem: Ecosystem,
@@ -1125,31 +1198,52 @@ pub async fn named_upgrade(
         _ => go_mod_direct(dir).map(|modules| modules.into_keys().collect()),
     }
     .map_err(LookupStop::failed)?;
+    let replaced = if ecosystem == Ecosystem::Go {
+        go_mod_replaced(dir).map_err(LookupStop::failed)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut named = NamedUpgrade::default();
     let mut names = BTreeSet::new();
-    for package in packages {
+    for package in packages.iter().collect::<BTreeSet<_>>() {
         let name = if ecosystem == Ecosystem::Python {
             manifest_helpers::normalized_name(package)
         } else {
             package.clone()
         };
         if !declared.contains(&name) {
-            return Err(LookupStop::failed(format!(
-                "`{package}` is not a direct registry dependency of this project, so nothing was \
-                 upgraded"
-            )));
+            named.refused.push(PackageResult::failed(
+                package,
+                format!("`{package}` is not a direct registry dependency of this project"),
+            ));
+        } else if replaced.contains(&name) {
+            named.refused.push(PackageResult::failed(
+                package,
+                format!(
+                    "`{package}` is under a `replace` directive in go.mod, which decides what is \
+                     built; change that directive instead"
+                ),
+            ));
+        } else {
+            names.insert(name);
         }
-        names.insert(name);
     }
-    let names: Vec<String> = names.into_iter().collect();
-    let locked = locked_direct(
-        tools, ecosystem, dir, target_dir, deadline, cancel, &names, None,
-    )
-    .await?;
-    Ok(NamedUpgrade {
-        specs: names.clone(),
-        names,
-        locked,
-    })
+    named.names = names.into_iter().collect();
+    named.specs.clone_from(&named.names);
+    if named.refused.is_empty() {
+        named.locked = locked_direct(
+            tools,
+            ecosystem,
+            dir,
+            target_dir,
+            deadline,
+            cancel,
+            &named.names,
+            None,
+        )
+        .await?;
+    }
+    Ok(named)
 }
 
 async fn named_crates(
@@ -1166,7 +1260,20 @@ async fn named_crates(
         .and_then(|text| locked_versions(&text))
         .map_err(LookupStop::failed)?;
     let mut named = NamedUpgrade::default();
-    for dependency in select_direct(direct, packages).map_err(LookupStop::failed)? {
+    let (known, unknown): (Vec<String>, Vec<String>) = packages
+        .iter()
+        .cloned()
+        .partition(|package| direct.iter().any(|dependency| dependency.is_named(package)));
+    named.refused = unknown
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|package| PackageResult::failed(package, not_a_direct_crate(package)))
+        .collect();
+    if known.is_empty() {
+        return Ok(named);
+    }
+    for dependency in select_direct(direct, &known).map_err(LookupStop::failed)? {
         if all
             .get(&dependency.name)
             .is_some_and(|versions| versions.len() > 1)
@@ -1310,51 +1417,67 @@ async fn js_locked_direct(
 const BUN_TEXT_LOCK: &str = "the runner's bun does not read the text `bun.lock`: it wrote a separate \
                              `bun.lockb` and left `bun.lock` as it was, so nothing was upgraded";
 
-/// Fail unless `Cargo.lock` holds the newest release of every upgraded crate. An older copy that a
-/// transitive dependency still needs may stay beside it.
+/// What a `latest` bump did to every crate in `entries`: `Failed` unless `Cargo.lock` holds the
+/// newest release. An older copy that a transitive dependency still needs may stay beside it.
 ///
 /// # Errors
 ///
-/// `Cargo.lock` is unreadable or misses one of the releases.
-pub fn verify_latest_crates(dir: &Path, entries: &[OutdatedCrate]) -> Result<(), String> {
+/// `Cargo.lock` is unreadable.
+pub fn latest_crate_results(
+    dir: &Path,
+    entries: &[OutdatedCrate],
+) -> Result<Vec<PackageResult>, String> {
     let text = std::fs::read_to_string(dir.join("Cargo.lock"))
         .map_err(|err| format!("Cargo.lock could not be read: {err}"))?;
     let locked = locked_versions(&text)?;
-    for entry in entries {
-        let reached = locked.get(&entry.name).is_some_and(|versions| {
-            versions.iter().any(|version| {
-                let version = version.to_string();
-                version == entry.latest || newer_available(&entry.latest, &version)
-            })
-        });
-        if !reached {
-            return Err(format!(
-                "`cargo update` succeeded but Cargo.lock does not hold `{}` {}; nothing was returned",
-                entry.name, entry.latest
-            ));
-        }
-    }
-    Ok(())
+    Ok(entries
+        .iter()
+        .map(|entry| {
+            let reached = locked.get(&entry.name).and_then(|versions| {
+                versions.iter().map(ToString::to_string).find(|version| {
+                    *version == entry.latest || newer_available(&entry.latest, version)
+                })
+            });
+            match reached {
+                Some(to) => PackageResult {
+                    name: entry.name.clone(),
+                    change: PackageChange::Bumped {
+                        from: entry.current.clone(),
+                        to,
+                    },
+                },
+                None => PackageResult::failed(
+                    &entry.name,
+                    format!(
+                        "`cargo update` succeeded but Cargo.lock does not hold `{}` {}",
+                        entry.name, entry.latest
+                    ),
+                ),
+            }
+        })
+        .collect())
 }
 
-/// Fail unless the update moved the locked version of every package in `names`. Package managers
-/// exit 0 when a constraint allows nothing newer, and a bump that did not happen is not a success.
+/// What the update commands did to every package in `names`, compared with `before`. Package
+/// managers exit 0 when they move nothing, so an unmoved package is `NoChange` only when a lookup
+/// confirms that an in-range update has nothing newer to offer, and `Failed` otherwise.
 ///
 /// # Errors
 ///
-/// The lookup stopped, or a package is still at the version `before` holds.
+/// The lookup stopped, or a manifest or lockfile is unreadable.
 // reason: the tree, limits, cancellation and the state to compare are separate inputs.
 #[allow(clippy::too_many_arguments)]
-pub async fn verify_moved(
+pub async fn package_results(
     tools: &Tools,
     ecosystem: Ecosystem,
     dir: &Path,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    mode: UpgradeMode,
     names: &[String],
     before: &LockedVersions,
-) -> Result<(), LookupStop> {
+) -> Result<Vec<PackageResult>, LookupStop> {
     let after = locked_direct(
         tools,
         ecosystem,
@@ -1373,34 +1496,249 @@ pub async fn verify_moved(
         return Err(LookupStop::failed(BUN_TEXT_LOCK.to_owned()));
     }
     let none = BTreeSet::new();
-    let unmoved: Vec<String> = names
-        .iter()
-        .filter_map(|name| {
-            let old = before.versions.get(name).unwrap_or(&none);
-            let new = after.versions.get(name).unwrap_or(&none);
-            // Cargo.lock also lists the copies that transitive dependencies use, so there the
-            // direct version going away is the proof: cargo keeps one version per compatible range.
-            let moved = !new.is_empty()
-                && if ecosystem == Ecosystem::Rust {
-                    old.is_empty() || !old.is_subset(new)
-                } else {
-                    old != new
-                };
-            (!moved).then(|| {
-                let held: Vec<&str> = new.iter().map(String::as_str).collect();
-                format!("`{name}` ({})", held.join(", "))
-            })
-        })
-        .collect();
-    if unmoved.is_empty() {
-        return Ok(());
+    let mut results = Vec::new();
+    let mut unmoved = Vec::new();
+    for name in names {
+        let old = before.versions.get(name).unwrap_or(&none);
+        let new = after.versions.get(name).unwrap_or(&none);
+        // Cargo.lock also lists the copies that transitive dependencies use, so there the direct
+        // version going away is the proof: cargo keeps one version per compatible range.
+        let moved = if ecosystem == Ecosystem::Rust {
+            old.is_empty() || !old.is_subset(new)
+        } else {
+            old != new
+        };
+        if new.is_empty() {
+            results.push(PackageResult::failed(
+                name,
+                format!("the lockfile holds no version of `{name}` after the upgrade command"),
+            ));
+        } else if moved {
+            results.push(PackageResult {
+                name: name.clone(),
+                change: PackageChange::Bumped {
+                    from: if old.is_empty() {
+                        "not locked".to_owned()
+                    } else {
+                        joined(old)
+                    },
+                    to: moved_to(ecosystem, old, new),
+                },
+            });
+        } else if mode == UpgradeMode::Latest {
+            results.push(PackageResult::failed(
+                name,
+                format!(
+                    "the upgrade command succeeded but did not move `{name}` ({})",
+                    joined(old)
+                ),
+            ));
+        } else {
+            unmoved.push(name.clone());
+        }
     }
-    Err(LookupStop::failed(format!(
-        "the upgrade command succeeded but did not move {}: the declared constraint allows no \
-         newer release. Change the constraint, use mode `latest`, or leave the package out; \
-         nothing was returned",
-        unmoved.join(", ")
-    )))
+    if !unmoved.is_empty() {
+        results.extend(
+            explain_unmoved(
+                tools, ecosystem, dir, target_dir, deadline, cancel, &unmoved, before,
+            )
+            .await?,
+        );
+    }
+    Ok(results)
+}
+
+/// The versions a moved package is locked at now. Of the copies in `Cargo.lock`, those in the range
+/// of an `old` version are the direct ones.
+fn moved_to(ecosystem: Ecosystem, old: &BTreeSet<String>, new: &BTreeSet<String>) -> String {
+    let direct: BTreeSet<String> = new
+        .iter()
+        .filter(|version| {
+            ecosystem != Ecosystem::Rust
+                || old.iter().any(|old| {
+                    VersionReq::parse(old).is_ok_and(|range| {
+                        Version::parse(version).is_ok_and(|version| range.matches(&version))
+                    })
+                })
+        })
+        .cloned()
+        .collect();
+    joined(if direct.is_empty() { new } else { &direct })
+}
+
+/// The direct dependencies with a newer release that an in-range update could take (for cargo and
+/// uv: any newer release), and the names the lookup reported on when it says so.
+async fn in_range_lookup(
+    tools: &Tools,
+    ecosystem: Ecosystem,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+    names: &[String],
+) -> Result<(Vec<OutdatedPackage>, Option<BTreeSet<String>>), LookupStop> {
+    match ecosystem {
+        Ecosystem::Rust => {
+            match rust_outdated(tools, dir, target_dir, deadline, cancel, names).await {
+                RustOutdated::Completed(entries) => {
+                    let entries = entries.into_iter().map(|entry| OutdatedPackage {
+                        name: entry.name,
+                        current: entry.current,
+                        latest: entry.latest,
+                    });
+                    Ok((entries.collect(), None))
+                }
+                RustOutdated::TimedOut(summary) => Err(LookupStop::TimedOut(summary)),
+                RustOutdated::Cancelled(summary) => Err(LookupStop::Cancelled(summary)),
+                RustOutdated::Failed { reason, tail } => Err(LookupStop::Failed { reason, tail }),
+            }
+        }
+        Ecosystem::Python => {
+            match python_outdated(tools, dir, target_dir, deadline, cancel).await {
+                PythonOutdated::Completed { outdated, listed } => Ok((outdated, Some(listed))),
+                PythonOutdated::TimedOut(summary) => Err(LookupStop::TimedOut(summary)),
+                PythonOutdated::Cancelled(summary) => Err(LookupStop::Cancelled(summary)),
+                PythonOutdated::Failed { reason, tail } => Err(LookupStop::Failed { reason, tail }),
+            }
+        }
+        Ecosystem::Js(manager) => js_lookup(
+            tools,
+            manager,
+            dir,
+            target_dir,
+            deadline,
+            cancel,
+            UpgradeMode::InRange,
+        )
+        .await
+        .map(|entries| (entries, None)),
+        Ecosystem::Go => match go_outdated(tools, dir, target_dir, deadline, cancel).await {
+            GoOutdated::Completed { outdated, direct } => {
+                Ok((outdated, Some(direct.into_iter().collect())))
+            }
+            GoOutdated::TimedOut(summary) => Err(LookupStop::TimedOut(summary)),
+            GoOutdated::Cancelled(summary) => Err(LookupStop::Cancelled(summary)),
+            GoOutdated::Failed { reason, tail } => Err(LookupStop::Failed { reason, tail }),
+        },
+    }
+}
+
+/// Look up why an in-range update left `names` alone. npm, pnpm, bun and Go say whether a newer
+/// release applies. cargo and uv resolved the package again and kept it, which is the answer; their
+/// lookup adds what the newest release is.
+// reason: the same inputs as its caller.
+#[allow(clippy::too_many_arguments)]
+async fn explain_unmoved(
+    tools: &Tools,
+    ecosystem: Ecosystem,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+    names: &[String],
+    before: &LockedVersions,
+) -> Result<Vec<PackageResult>, LookupStop> {
+    let lookup = in_range_lookup(tools, ecosystem, dir, target_dir, deadline, cancel, names).await;
+    let (newer, listed) = match lookup {
+        Ok(completed) => completed,
+        Err(LookupStop::Failed { reason, .. }) => {
+            return Ok(names
+                .iter()
+                .map(|name| {
+                    PackageResult::failed(
+                        name,
+                        format!("could not confirm why `{name}` did not move: {reason}"),
+                    )
+                })
+                .collect());
+        }
+        Err(stop) => return Err(stop),
+    };
+    let resolved_again = matches!(ecosystem, Ecosystem::Rust | Ecosystem::Python);
+    Ok(names
+        .iter()
+        .map(
+            |name| match newer.iter().find(|entry| entry.name == *name) {
+                None if matches!(ecosystem, Ecosystem::Js(_)) => unchanged(
+                    name,
+                    before,
+                    listed.as_ref(),
+                    "the declared range allows no newer release".to_owned(),
+                ),
+                None => unchanged(name, before, listed.as_ref(), NEWEST.to_owned()),
+                Some(entry) if resolved_again => unchanged(
+                    name,
+                    before,
+                    listed.as_ref(),
+                    format!(
+                        "the project's constraints and resolver settings keep it there; the \
+                         newest release is {}",
+                        entry.latest
+                    ),
+                ),
+                Some(entry) => PackageResult::failed(
+                    name,
+                    format!(
+                        "the upgrade command succeeded but left `{name}` at {}, although {} is \
+                         allowed",
+                        before.text(name),
+                        entry.latest
+                    ),
+                ),
+            },
+        )
+        .collect())
+}
+
+const NEWEST: &str = "it is already the newest release";
+
+/// `NoChange` for a package that a completed lookup has nothing newer for, or `Failed` when the
+/// lookup does not list it or the lockfile does not hold it.
+fn unchanged(
+    name: &str,
+    locked: &LockedVersions,
+    listed: Option<&BTreeSet<String>>,
+    reason: String,
+) -> PackageResult {
+    let current = locked.text(name);
+    if current.is_empty() || listed.is_some_and(|listed| !listed.contains(name)) {
+        return PackageResult::failed(
+            name,
+            format!(
+                "could not confirm that `{name}` has no newer release: the {} does not list it",
+                if current.is_empty() {
+                    "lockfile"
+                } else {
+                    "lookup"
+                }
+            ),
+        );
+    }
+    PackageResult {
+        name: name.to_owned(),
+        change: PackageChange::NoChange { current, reason },
+    }
+}
+
+/// The results of the named packages that a completed `latest` lookup reports no newer release for:
+/// those without an entry in `outdated`. `listed` names every package the lookup reported on, when
+/// it says so.
+#[must_use]
+pub fn already_newest(
+    named: &NamedUpgrade,
+    outdated: &[&str],
+    listed: Option<&BTreeSet<String>>,
+) -> Vec<PackageResult> {
+    named
+        .names
+        .iter()
+        .filter(|name| !outdated.contains(&name.as_str()))
+        .map(|name| unchanged(name, &named.locked, listed, NEWEST.to_owned()))
+        .collect()
+}
+
+fn not_a_direct_crate(name: &str) -> String {
+    format!("`{name}` is not a direct crates.io dependency of this workspace")
 }
 
 /// Restrict direct dependencies to the named packages, refusing an unknown name.
@@ -1414,16 +1752,11 @@ fn select_direct(
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     for requested in packages {
-        let Some(found) = direct.iter().find(|dependency| {
-            dependency.name.as_str() == requested.as_str()
-                || dependency
-                    .keys
-                    .iter()
-                    .any(|key| key.as_str() == requested.as_str())
-        }) else {
-            return Err(format!(
-                "`{requested}` is not a direct crates.io dependency of this workspace"
-            ));
+        let Some(found) = direct
+            .iter()
+            .find(|dependency| dependency.is_named(requested))
+        else {
+            return Err(not_a_direct_crate(requested));
         };
         // The crate name and its alias select the same dependency once.
         if seen.insert(found.name.as_str()) {
@@ -1556,6 +1889,18 @@ fn parse_uv_tree_entries(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
             .map(|entry| entry.package.clone()),
     );
     Ok(items)
+}
+
+/// Every package `uv tree` prints, outdated or not.
+fn uv_tree_names(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start_matches(['│', '├', '└', '─', '╰', '╭', ' ', '\t']);
+            let (name, _) = line.split_once(" v")?;
+            Some(name.split('[').next().unwrap_or(name).to_owned())
+        })
+        .collect()
 }
 
 /// Parse `uv tree --outdated` stdout into findings (used by the unit tests).
@@ -2069,14 +2414,6 @@ fn select_python_entries(
         .cloned()
         .collect();
     selected.sort_by(|left, right| left.name.cmp(&right.name));
-    for name in requested {
-        if !selected
-            .iter()
-            .any(|entry| manifest_helpers::normalized_name(&entry.name) == name)
-        {
-            return Err(nothing_newer(&name));
-        }
-    }
     Ok(selected)
 }
 
@@ -2545,12 +2882,6 @@ pub fn rewrite_js_manifests_for_latest(
         .cloned()
         .collect();
     selected.sort_by(|left, right| left.name.cmp(&right.name));
-    if let Some(name) = requested
-        .iter()
-        .find(|name| !selected.iter().any(|entry| entry.name == **name))
-    {
-        return Err(nothing_newer(name));
-    }
     if selected.is_empty() {
         return Ok(selected);
     }
@@ -2611,7 +2942,7 @@ fn newer_available(current: &str, latest: &str) -> bool {
 }
 
 /// Parse `npm outdated --json` / `pnpm outdated --json` stdout into the outdated packages among
-/// `declared`: an object keyed by package, whose value is one entry or, in an npm workspace, a
+/// `declared` (for npm `InRange`, those whose `wanted` is newer): an object keyed by package, whose value is one entry or, in an npm workspace, a
 /// list with one entry per dependent.
 ///
 /// An entry without `current` is a package that is not installed, such as an optional dependency
@@ -2624,6 +2955,7 @@ fn newer_available(current: &str, latest: &str) -> bool {
 /// cannot be read: it is never skipped, because a missing entry means "up to date".
 fn parse_js_outdated_json(
     manager: JsManager,
+    mode: UpgradeMode,
     stdout: &str,
     declared: &BTreeSet<String>,
     npm_lock: &str,
@@ -2663,6 +2995,11 @@ fn parse_js_outdated_json(
                 }
             })
     };
+    let target = if manager == JsManager::Npm && mode == UpgradeMode::InRange {
+        "wanted"
+    } else {
+        "latest"
+    };
     let mut entries = Vec::new();
     for (name, body) in map.iter().filter(|(name, _)| declared.contains(*name)) {
         let bodies = body
@@ -2683,9 +3020,9 @@ fn parse_js_outdated_json(
                     locked(name)
                 }
             });
-            let (Some(current), Some(latest)) = (current, field("latest")) else {
+            let (Some(current), Some(latest)) = (current, field(target)) else {
                 return Err(format!(
-                    "`{program} outdated --json` returned no current or latest version for \
+                    "`{program} outdated --json` returned no current or {target} version for \
                      `{name}`"
                 ));
             };
@@ -2724,7 +3061,7 @@ fn strip_ansi(text: &str) -> String {
 /// packages. Bun has no JSON output mode; the header names the columns so an extra Workspace
 /// column is tolerated, and `(dev)`, `(peer)` and `(optional)` suffixes are stripped from package
 /// names. When nothing is outdated bun prints its version banner and no table.
-fn parse_bun_outdated(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
+fn parse_bun_outdated(stdout: &str, mode: UpgradeMode) -> Result<Vec<OutdatedPackage>, String> {
     let clean = strip_ansi(stdout);
     let banner_only = clean.lines().all(|line| {
         let line = line.trim();
@@ -2733,6 +3070,10 @@ fn parse_bun_outdated(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
     if banner_only {
         return Ok(Vec::new());
     }
+    let target = match mode {
+        UpgradeMode::InRange => "Update",
+        UpgradeMode::Latest => "Latest",
+    };
     let mut columns: Option<(usize, usize, usize)> = None;
     let mut entries = Vec::new();
     for raw in clean.lines() {
@@ -2764,7 +3105,7 @@ fn parse_bun_outdated(stdout: &str) -> Result<Vec<OutdatedPackage>, String> {
                     .position(|cell| cell.eq_ignore_ascii_case("Current")),
                 cells
                     .iter()
-                    .position(|cell| cell.eq_ignore_ascii_case("Latest")),
+                    .position(|cell| cell.eq_ignore_ascii_case(target)),
             );
             if let (Some(package), Some(current), Some(latest)) = header {
                 columns = Some((package, current, latest));
@@ -2904,8 +3245,6 @@ pub fn select_go_outdated(
                 .find(|entry| entry.name.as_str() == requested.as_str())
             {
                 selected.push(entry.clone());
-            } else {
-                return Err(nothing_newer(requested));
             }
         }
     }
@@ -2918,21 +3257,24 @@ pub fn select_go_outdated(
     Ok(selected)
 }
 
-/// The direct requirements of the root `go.mod` and their versions.
-fn go_mod_direct(dir: &Path) -> Result<BTreeMap<String, String>, String> {
-    let text = read_manifest("go.mod", &dir.join("go.mod"))?;
-    let mut modules = BTreeMap::new();
+/// The fields and the comment of every `directive` entry in a `go.mod`, from its single lines and
+/// its blocks.
+fn go_mod_entries<'a>(text: &'a str, directive: &str) -> Vec<(Vec<&'a str>, &'a str)> {
+    let mut entries = Vec::new();
     let mut block = false;
     for raw in text.lines() {
         let (line, comment) = raw.split_once("//").unwrap_or((raw, ""));
         let line = line.trim();
-        let requirement = if block {
+        let entry = if block {
             if line == ")" {
                 block = false;
                 continue;
             }
             line
-        } else if let Some(rest) = line.strip_prefix("require") {
+        } else if let Some(rest) = line
+            .strip_prefix(directive)
+            .filter(|rest| rest.starts_with([' ', '\t', '(']))
+        {
             let rest = rest.trim();
             if rest == "(" {
                 block = true;
@@ -2942,14 +3284,47 @@ fn go_mod_direct(dir: &Path) -> Result<BTreeMap<String, String>, String> {
         } else {
             continue;
         };
-        let mut tokens = requirement.split_whitespace();
-        if let (Some(path), Some(version)) = (tokens.next(), tokens.next())
-            && comment.trim() != "indirect"
-        {
-            modules.insert(path.trim_matches('"').to_owned(), version.to_owned());
-        }
+        let fields = entry
+            .split_whitespace()
+            .map(|field| field.trim_matches('"'))
+            .collect();
+        entries.push((fields, comment.trim()));
     }
-    Ok(modules)
+    entries
+}
+
+/// The direct requirements of the root `go.mod` and their versions.
+fn go_mod_direct(dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let text = read_manifest("go.mod", &dir.join("go.mod"))?;
+    Ok(go_mod_entries(&text, "require")
+        .into_iter()
+        .filter(|(_, comment)| *comment != "indirect")
+        .filter_map(|(fields, _)| match fields.as_slice() {
+            [path, version, ..] => Some(((*path).to_owned(), (*version).to_owned())),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The direct requirements that a `replace` directive in the root `go.mod` applies to. A directive
+/// with a version applies to that version only.
+fn go_mod_replaced(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let text = read_manifest("go.mod", &dir.join("go.mod"))?;
+    let direct = go_mod_direct(dir)?;
+    Ok(go_mod_entries(&text, "replace")
+        .into_iter()
+        .filter_map(|(fields, _)| match fields.as_slice() {
+            [path, "=>", ..] => Some((*path).to_owned()),
+            [path, version, "=>", ..]
+                if direct
+                    .get(*path)
+                    .is_some_and(|required| required == version) =>
+            {
+                Some((*path).to_owned())
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// The `Cargo.lock` shape this report reads.
@@ -3535,7 +3910,7 @@ mod tests {
     fn npm_outdated_json_is_read_as_npm_prints_it() {
         let direct = declared(&["is-number", "is-odd", "ms", "semver", "@esbuild/linux-x64"]);
         let parse = |json: &str, lock: &str| {
-            parse_js_outdated_json(JsManager::Npm, json, &direct, lock)
+            parse_js_outdated_json(JsManager::Npm, UpgradeMode::Latest, json, &direct, lock)
                 .map(|entries| merge_js_entries(entries, &direct))
         };
         let installed = parse(
@@ -3608,7 +3983,8 @@ mod tests {
             include_str!("../../tests/fixtures/upgrade/pnpm-workspace/outdated-not-installed.json"),
         ] {
             let entries =
-                parse_js_outdated_json(JsManager::Pnpm, json, &direct, "").expect("pnpm json");
+                parse_js_outdated_json(JsManager::Pnpm, UpgradeMode::Latest, json, &direct, "")
+                    .expect("pnpm json");
             let entries = merge_js_entries(entries, &direct);
             assert_eq!(
                 versions(&entries),
@@ -3622,12 +3998,119 @@ mod tests {
         }
     }
 
+    /// What an in-range update could still move, as npm 11.21, pnpm 9.15.3 (`--compatible`, before
+    /// and after an update) and bun 1.1.38 print it.
+    #[test]
+    fn in_range_reports_name_only_what_the_declared_range_allows() {
+        let direct = declared(&["is-number", "is-odd", "ms", "semver"]);
+        let json = |manager, text: &str| {
+            parse_js_outdated_json(manager, UpgradeMode::InRange, text, &direct, "").expect("json")
+        };
+        let semver = vec![("semver", "7.0.0", "7.8.6")];
+        for (entries, expected) in [
+            (
+                json(
+                    JsManager::Npm,
+                    include_str!("../../tests/fixtures/upgrade/npm/outdated.json"),
+                ),
+                semver.clone(),
+            ),
+            (
+                json(
+                    JsManager::Npm,
+                    include_str!("../../tests/fixtures/upgrade/npm/outdated-updated.json"),
+                ),
+                Vec::new(),
+            ),
+            (
+                json(
+                    JsManager::Pnpm,
+                    include_str!(
+                        "../../tests/fixtures/upgrade/pnpm-workspace/outdated-compatible.json"
+                    ),
+                ),
+                semver.clone(),
+            ),
+            (
+                json(
+                    JsManager::Pnpm,
+                    include_str!(
+                        "../../tests/fixtures/upgrade/pnpm-workspace/outdated-compatible-updated.json"
+                    ),
+                ),
+                Vec::new(),
+            ),
+            (
+                parse_bun_outdated(
+                    include_str!("../../tests/fixtures/upgrade/bun-workspace/outdated.txt"),
+                    UpgradeMode::InRange,
+                )
+                .expect("bun table"),
+                semver,
+            ),
+        ] {
+            assert_eq!(versions(&entries), expected);
+        }
+    }
+
+    /// A package the lookup does not mention is not confirmed as current.
+    #[test]
+    fn an_unlisted_package_is_not_reported_as_no_change() {
+        let tree = include_str!("../../tests/fixtures/upgrade/python/tree.txt");
+        let listed = uv_tree_names(tree);
+        assert_eq!(
+            listed,
+            declared(&["idna", "iniconfig", "requests", "sample"])
+        );
+        let names = ["colorama".to_owned(), "idna".to_owned()];
+        let named = NamedUpgrade {
+            locked: LockedVersions::select(&names, |_| declared(&["1.0"])),
+            names: names.to_vec(),
+            ..NamedUpgrade::default()
+        };
+        let results = already_newest(&named, &[], Some(&listed));
+        assert!(
+            matches!(&results[0].change, PackageChange::Failed(reason) if reason.contains("could not confirm")),
+            "{results:?}"
+        );
+        assert!(
+            matches!(&results[1].change, PackageChange::NoChange { current, .. } if current == "1.0"),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn go_mod_replace_directives_name_the_modules_they_apply_to() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-replace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("go.mod"),
+            "module example.com/sample\n\nrequire example.com/one v1.0.0\n\nrequire (\n\texample.com/two v1.0.0\n\texample.com/three v1.0.0\n\texample.com/four v1.0.0 // indirect\n)\n\nreplace example.com/one => ../one\n\nreplace (\n\texample.com/two v1.0.0 => example.com/fork v1.2.0\n\texample.com/three v0.9.0 => ../three\n)\n",
+        )
+        .expect("go.mod");
+        let direct: Vec<String> = go_mod_direct(&dir).expect("direct").into_keys().collect();
+        assert_eq!(
+            direct,
+            ["example.com/one", "example.com/three", "example.com/two"]
+        );
+        assert_eq!(
+            go_mod_replaced(&dir),
+            Ok(declared(&["example.com/one", "example.com/two"]))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Captured from bun 1.1.38.
     #[test]
     fn bun_outdated_tables_are_read_as_bun_prints_them() {
         let direct = declared(&["is-number", "is-odd", "ms", "semver", "@esbuild/linux-x64"]);
         let parse = |table: &str| {
-            parse_bun_outdated(table).map(|entries| merge_js_entries(entries, &direct))
+            parse_bun_outdated(table, UpgradeMode::Latest)
+                .map(|entries| merge_js_entries(entries, &direct))
         };
         let workspace = parse(include_str!(
             "../../tests/fixtures/upgrade/bun-workspace/outdated.txt"
@@ -3806,12 +4289,16 @@ mod tests {
             vec!["update --recursive -- ms"]
         );
         assert_eq!(
-            js_outdated_args(JsManager::Pnpm, &dir),
-            Ok(&["outdated", "--json", "--recursive"][..])
+            js_outdated_args(JsManager::Pnpm, &dir, UpgradeMode::Latest),
+            Ok(vec!["outdated", "--json", "--recursive"])
         );
         assert_eq!(
-            js_outdated_args(JsManager::Bun, &dir),
-            Ok(&["outdated", "--filter=*"][..])
+            js_outdated_args(JsManager::Pnpm, &dir, UpgradeMode::InRange),
+            Ok(vec!["outdated", "--json", "--recursive", "--compatible"])
+        );
+        assert_eq!(
+            js_outdated_args(JsManager::Bun, &dir, UpgradeMode::InRange),
+            Ok(vec!["outdated", "--filter=*"])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3927,10 +4414,10 @@ mod tests {
         let error = select_go_outdated(&outdated, &direct, &["example.com/nope".to_owned()])
             .expect_err("unknown");
         assert!(error.contains("example.com/nope"), "{error}");
-        // Direct but already current: a requested bump that cannot happen is refused.
-        let error = select_go_outdated(&outdated, &direct, &["github.com/spf13/pflag".to_owned()])
-            .expect_err("nothing newer");
-        assert!(error.contains("no newer release"), "{error}");
+        // Direct but already current: nothing to run.
+        let selected =
+            select_go_outdated(&outdated, &direct, &["github.com/spf13/pflag".to_owned()]);
+        assert_eq!(selected, Ok(Vec::new()));
         assert!(!valid_go_module_path("-t"));
         assert!(valid_go_module_path("golang.org/x/sync"));
         assert!(!valid_go_module_path("../escape"));

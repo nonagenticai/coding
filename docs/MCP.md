@@ -545,18 +545,26 @@ Every language profile is bumped through the same workspace edit, job and delive
 | profile / ecosystem | outdated lookup | `apply: true` `in_range` | `apply: true` `mode: "latest"` | runner image toolchain (fixed) |
 |---|---|---|---|---|
 | `rust` (`Cargo.lock`) | `cargo metadata` + crates.io sparse index | `cargo update [-p <crate>]` | rewrite `Cargo.toml` constraints to newest stable + `cargo update` | Rust as pinned in this repository's `rust-toolchain.toml` (`RUSTUP_TOOLCHAIN`; ignores the target repo's `rust-toolchain.toml`) |
-| `python` (`uv.lock`) | `uv tree --outdated --depth 1 --all-groups --frozen` | `uv lock --upgrade[-package <pkg>]` | rewrite `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` + `uv lock --upgrade[-package <pkg>]` | uv 0.13.7; CPython **3.12, 3.13, 3.14** (`UV_PYTHON_DOWNLOADS=never`) |
+| `python` (`uv.lock`) | `uv tree --outdated --depth 1 --all-groups --frozen --universal` | `uv lock --upgrade[-package <pkg>]` | rewrite `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` + `uv lock --upgrade[-package <pkg>]` | uv 0.13.7; CPython **3.12, 3.13, 3.14** (`UV_PYTHON_DOWNLOADS=never`) |
 | `js` / TypeScript (npm/pnpm/bun lockfile) | `npm ci` + `npm outdated --json`, `pnpm install --frozen-lockfile` + `pnpm outdated --json [--recursive]`, `bun outdated [--filter=*]` table | `npm update [-- <pkg>]`, `pnpm update [--recursive] [-- <pkg>]`, `bun update [--cwd <member>] [-- <pkg>]` | rewrite `package.json` constraints to `^<latest>` + `<pm> install` | Node **26.15.1** + npm, pnpm 9.15.3, bun 1.1.38 (**no yarn**) |
 | `go` (`go.mod`) | `go list -m -u -json all` (direct modules) | `go get -u ./...` (or `go get -u -- <module>`) + `go mod tidy` | `go get -- <module>@latest` per outdated direct module + `go mod tidy` | Go **1.23.4** with `GOTOOLCHAIN=local` (no toolchain download) |
 | `java` (Maven/Gradle) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | JDK 21.0.5, Maven 3.9.9, Gradle 8.10.2 |
 | `csharp` (.NET) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | .NET SDK 8.0.404 |
 | `c` (CMake/Make) | `unsupported` (no package manager/lockfile) | `unsupported` | `unsupported` | cmake/make/clang-format only |
 
-A named package must be a direct dependency, and a bump that did not happen is never a success:
-the job fails, and returns no files, when `in_range` leaves a named package at its locked version
-(its constraint allows nothing newer), when `latest` finds no newer release of a named package, or
-when the lockfile did not move although the tool exited 0. Without `packages`, `in_range` with
-nothing to change succeeds with no files.
+With `packages`, the result has one more check per package, `upgrade <package>`, whose reason says
+what became of it:
+
+- `bumped: <from> -> <to>`;
+- ``no_change: `<package>` stays at <version>: <why>``: the declared range or the resolver allows
+  nothing newer, or it is already the newest release. The job succeeds, and its summary names these
+  packages. This is reported only when a lookup confirms it;
+- a failed check: the package is not a direct dependency, is a Go module under a `replace`
+  directive, did not move although a newer release is allowed, or could not be confirmed.
+
+One failed package fails the job and no files are returned; the checks of the other packages are
+then `unavailable`, or `no_change`. Without `packages`, `latest` fails when a package it rewrote did
+not move, and `in_range` with nothing to change succeeds with no files.
 
 Details and limits per language:
 

@@ -34,9 +34,9 @@ use crate::runner::result::{
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
 use crate::runner::upgrade::{
-    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, LookupStop, OutdatedCrate,
-    OutdatedPackage, PythonOutdated, RustOutdated, js_update_steps, locked_direct, named_upgrade,
-    verify_latest_crates, verify_moved,
+    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, LookupStop, NamedUpgrade, OutdatedCrate,
+    OutdatedPackage, PackageChange, PackageResult, PythonOutdated, RustOutdated, already_newest,
+    js_update_steps, latest_crate_results, locked_direct, named_upgrade, package_results,
 };
 use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
@@ -901,6 +901,102 @@ fn finish_upgrade_outcome(
     }
 }
 
+/// Add what became of each package to a finished upgrade. One failed package fails the job, and
+/// then no files are returned. A named request also gets one check per package, `upgrade <name>`,
+/// whose reason starts with `bumped:` or `no_change:` when it passed.
+fn report_packages(
+    outcome: Outcome,
+    source: Option<&str>,
+    started: Instant,
+    named: &NamedUpgrade,
+    results: &[PackageResult],
+) -> Outcome {
+    let (mut checks, mut files, mut summary, mut status) = match outcome {
+        Outcome::Changed {
+            checks,
+            files,
+            summary,
+            status,
+        } => (checks, files, summary, status),
+        stopped => return stopped,
+    };
+    let failures: Vec<&str> = results
+        .iter()
+        .filter_map(|result| match &result.change {
+            PackageChange::Failed(reason) => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !failures.is_empty() {
+        let reason = format!("{}; nothing was upgraded", failures.join("; "));
+        checks = vec![failed(source, "upgrade", reason, "", started)];
+        files = Vec::new();
+        "the upgrade failed".clone_into(&mut summary);
+        status = Status::Failed;
+    }
+    if named.names.is_empty() && named.refused.is_empty() {
+        return Outcome::Changed {
+            checks,
+            files,
+            summary,
+            status,
+        };
+    }
+    let returned = status == Status::Succeeded;
+    let check = |name: &str, status: CheckStatus, reason: String| Check {
+        source: source.map(str::to_owned),
+        name: format!("upgrade {name}"),
+        status,
+        exit_code: None,
+        signal: None,
+        duration_ms: elapsed_millis(started),
+        output_tail: None,
+        findings: None,
+        reason: Some(reason),
+    };
+    let mut unchanged = Vec::new();
+    for result in results {
+        let name = result.name.as_str();
+        checks.push(match &result.change {
+            PackageChange::Bumped { from, to } if returned => {
+                check(name, CheckStatus::Passed, format!("bumped: {from} -> {to}"))
+            }
+            PackageChange::Bumped { from, to } => check(
+                name,
+                CheckStatus::Unavailable,
+                format!("not returned, because the upgrade failed: {from} -> {to}"),
+            ),
+            PackageChange::NoChange { current, reason } => {
+                unchanged.push(format!("{name} {current}"));
+                check(
+                    name,
+                    CheckStatus::Passed,
+                    format!("no_change: `{name}` stays at {current}: {reason}"),
+                )
+            }
+            PackageChange::Failed(reason) => check(name, CheckStatus::Failed, reason.clone()),
+        });
+    }
+    for name in &named.names {
+        if !results.iter().any(|result| result.name == *name) {
+            checks.push(check(
+                name,
+                CheckStatus::Unavailable,
+                "not upgraded, because the upgrade failed".to_owned(),
+            ));
+        }
+    }
+    if returned && !unchanged.is_empty() {
+        summary = format!("{summary}; no_change: {}", unchanged.join(", "));
+    }
+    Outcome::Changed {
+        checks,
+        files,
+        summary,
+        status,
+    }
+}
+
 /// Whether the tree carries a JavaScript lockfile the runner image has a manager for.
 fn js_has_supported_lockfile(dir: &Path) -> bool {
     [
@@ -1010,39 +1106,6 @@ pub async fn run_upgrade(
         Ok(ecosystem) => ecosystem,
         Err(reason) => return Outcome::Unsupported(reason),
     };
-    if mode == UpgradeMode::Latest {
-        return match upgrade_ecosystem {
-            UpgradeEcosystem::Rust => {
-                run_latest_rust_upgrade(
-                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
-                )
-                .await
-            }
-            UpgradeEcosystem::Python => {
-                run_latest_python_upgrade(
-                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
-                )
-                .await
-            }
-            UpgradeEcosystem::Js(manager) => {
-                run_latest_js_upgrade(
-                    tools, manager, dir, source, packages, root, options, target_dir, deadline,
-                    cancel,
-                )
-                .await
-            }
-            UpgradeEcosystem::Go => {
-                run_latest_go_upgrade(
-                    tools, dir, source, packages, root, options, target_dir, deadline, cancel,
-                )
-                .await
-            }
-        };
-    }
-    let selection = match PathSelection::compile(options.paths.as_ref()) {
-        Ok(selection) => selection,
-        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
-    };
     let started = Instant::now();
     let named = match named_upgrade(
         tools,
@@ -1058,6 +1121,116 @@ pub async fn run_upgrade(
         Ok(named) => named,
         Err(stop) => return lookup_stop_outcome(source, started, stop),
     };
+    if !named.refused.is_empty() {
+        let refused = failed_outcome(source, "upgrade", String::new(), started);
+        return report_packages(refused, source, started, &named, &named.refused);
+    }
+    let mut results = Vec::new();
+    let outcome = match (mode, upgrade_ecosystem) {
+        (UpgradeMode::InRange, _) => {
+            run_in_range_upgrade(
+                tools,
+                upgrade_ecosystem,
+                dir,
+                source,
+                &named,
+                root,
+                options,
+                target_dir,
+                deadline,
+                cancel,
+                &mut results,
+            )
+            .await
+        }
+        (UpgradeMode::Latest, UpgradeEcosystem::Rust) => {
+            run_latest_rust_upgrade(
+                tools,
+                dir,
+                source,
+                &named,
+                root,
+                options,
+                target_dir,
+                deadline,
+                cancel,
+                &mut results,
+            )
+            .await
+        }
+        (UpgradeMode::Latest, UpgradeEcosystem::Python) => {
+            run_latest_python_upgrade(
+                tools,
+                dir,
+                source,
+                &named,
+                root,
+                options,
+                target_dir,
+                deadline,
+                cancel,
+                &mut results,
+            )
+            .await
+        }
+        (UpgradeMode::Latest, UpgradeEcosystem::Js(manager)) => {
+            run_latest_js_upgrade(
+                tools,
+                manager,
+                dir,
+                source,
+                &named,
+                root,
+                options,
+                target_dir,
+                deadline,
+                cancel,
+                &mut results,
+            )
+            .await
+        }
+        (UpgradeMode::Latest, UpgradeEcosystem::Go) => {
+            run_latest_go_upgrade(
+                tools,
+                dir,
+                source,
+                &named,
+                root,
+                options,
+                target_dir,
+                deadline,
+                cancel,
+                &mut results,
+            )
+            .await
+        }
+    };
+    report_packages(outcome, source, started, &named, &results)
+}
+
+/// Apply `dependency_upgrade` within the manifests' constraints: run the ecosystem's update command
+/// for the whole tree or the named packages, and record what became of each named one.
+// reason: the tree, request, limits and cancellation are separate inputs.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+async fn run_in_range_upgrade(
+    tools: &Tools,
+    upgrade_ecosystem: UpgradeEcosystem,
+    dir: &Path,
+    source: Option<&str>,
+    named: &NamedUpgrade,
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+    results: &mut Vec<PackageResult>,
+) -> Outcome {
+    let started = Instant::now();
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+    };
     let UpgradePlan {
         program,
         steps: commands,
@@ -1066,26 +1239,27 @@ pub async fn run_upgrade(
         Ok(plan) => plan,
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };
-
     let before = snapshot(dir);
     if let Err(failure) =
         run_command_steps(program, &commands, &env, dir, target_dir, deadline, cancel).await
     {
         return step_failure_outcome(source, started, failure);
     }
-    if let Err(stop) = verify_moved(
+    match package_results(
         tools,
         upgrade_ecosystem,
         dir,
         target_dir,
         deadline,
         cancel,
+        UpgradeMode::InRange,
         &named.names,
         &named.locked,
     )
     .await
     {
-        return lookup_stop_outcome(source, started, stop);
+        Ok(found) => results.extend(found),
+        Err(stop) => return lookup_stop_outcome(source, started, stop),
     }
     finish_upgrade_outcome(source, dir, &before, root, &selection, started, None)
 }
@@ -1101,13 +1275,15 @@ async fn run_latest_rust_upgrade(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
-    packages: &[String],
+    named: &NamedUpgrade,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    results: &mut Vec<PackageResult>,
 ) -> Outcome {
+    let packages = named.names.as_slice();
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -1126,6 +1302,8 @@ async fn run_latest_rust_upgrade(
             return lookup_failure_outcome(source, started, reason, &tail);
         }
     };
+    let outdated: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    results.extend(already_newest(named, &outdated, None));
     if !entries.is_empty() {
         if let Err(reason) = crate::runner::upgrade::rewrite_manifests_for_latest(dir, &entries) {
             return failed_outcome(source, "upgrade", reason, started);
@@ -1144,8 +1322,9 @@ async fn run_latest_rust_upgrade(
         {
             return step_failure_outcome(source, started, failure);
         }
-        if let Err(reason) = verify_latest_crates(dir, &entries) {
-            return failed_outcome(source, "upgrade", reason, started);
+        match latest_crate_results(dir, &entries) {
+            Ok(found) => results.extend(found),
+            Err(reason) => return failed_outcome(source, "upgrade", reason, started),
         }
     }
     let findings = entries
@@ -1175,24 +1354,26 @@ async fn run_latest_python_upgrade(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
-    packages: &[String],
+    named: &NamedUpgrade,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    results: &mut Vec<PackageResult>,
 ) -> Outcome {
+    let packages = named.names.as_slice();
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
     };
     let before = snapshot(dir);
     let started = Instant::now();
-    let entries =
+    let (entries, listed) =
         match crate::runner::upgrade::python_outdated(tools, dir, target_dir, deadline, cancel)
             .await
         {
-            PythonOutdated::Completed(entries) => entries,
+            PythonOutdated::Completed { outdated, listed } => (outdated, listed),
             PythonOutdated::TimedOut(summary) => return Outcome::TimedOut(summary),
             PythonOutdated::Cancelled(summary) => return Outcome::Cancelled(summary),
             PythonOutdated::Failed { reason, tail } => {
@@ -1221,6 +1402,8 @@ async fn run_latest_python_upgrade(
         Ok(selected) => selected,
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };
+    let outdated: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+    results.extend(already_newest(named, &outdated, Some(&listed)));
     if !selected.is_empty() {
         let steps: Vec<Vec<&str>> = if packages.is_empty() {
             vec![vec!["lock", "--upgrade"]]
@@ -1237,19 +1420,21 @@ async fn run_latest_python_upgrade(
             return step_failure_outcome(source, started, failure);
         }
         let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
-        if let Err(stop) = verify_moved(
+        match package_results(
             tools,
             UpgradeEcosystem::Python,
             dir,
             target_dir,
             deadline,
             cancel,
+            UpgradeMode::Latest,
             &names,
             &locked,
         )
         .await
         {
-            return lookup_stop_outcome(source, started, stop);
+            Ok(found) => results.extend(found),
+            Err(stop) => return lookup_stop_outcome(source, started, stop),
         }
     }
     let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
@@ -1276,13 +1461,15 @@ async fn run_latest_js_upgrade(
     manager: JsManager,
     dir: &Path,
     source: Option<&str>,
-    packages: &[String],
+    named: &NamedUpgrade,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    results: &mut Vec<PackageResult>,
 ) -> Outcome {
+    let packages = named.names.as_slice();
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -1322,6 +1509,8 @@ async fn run_latest_js_upgrade(
             Ok(selected) => selected,
             Err(reason) => return failed_outcome(source, "upgrade", reason, started),
         };
+    let outdated: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+    results.extend(already_newest(named, &outdated, None));
     if !selected.is_empty() {
         let program = tools.program(manager.as_str());
         let steps: Vec<Vec<&str>> = vec![vec!["install"]];
@@ -1332,19 +1521,21 @@ async fn run_latest_js_upgrade(
             return step_failure_outcome(source, started, failure);
         }
         let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
-        if let Err(stop) = verify_moved(
+        match package_results(
             tools,
             UpgradeEcosystem::Js(manager),
             dir,
             target_dir,
             deadline,
             cancel,
+            UpgradeMode::Latest,
             &names,
             &locked,
         )
         .await
         {
-            return lookup_stop_outcome(source, started, stop);
+            Ok(found) => results.extend(found),
+            Err(stop) => return lookup_stop_outcome(source, started, stop),
         }
     }
     let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
@@ -1369,13 +1560,15 @@ async fn run_latest_go_upgrade(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
-    packages: &[String],
+    named: &NamedUpgrade,
     root: Option<&str>,
     options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    results: &mut Vec<PackageResult>,
 ) -> Outcome {
+    let packages = named.names.as_slice();
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -1411,6 +1604,9 @@ async fn run_latest_go_upgrade(
         Ok(selected) => selected,
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };
+    let newer: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+    let listed = direct.into_iter().collect();
+    results.extend(already_newest(named, &newer, Some(&listed)));
     if !selected.is_empty() {
         let mut steps: Vec<Vec<String>> = selected
             .iter()
@@ -1430,19 +1626,21 @@ async fn run_latest_go_upgrade(
             return step_failure_outcome(source, started, failure);
         }
         let names: Vec<String> = selected.iter().map(|entry| entry.name.clone()).collect();
-        if let Err(stop) = verify_moved(
+        match package_results(
             tools,
             UpgradeEcosystem::Go,
             dir,
             target_dir,
             deadline,
             cancel,
+            UpgradeMode::Latest,
             &names,
             &locked,
         )
         .await
         {
-            return lookup_stop_outcome(source, started, stop);
+            Ok(found) => results.extend(found),
+            Err(stop) => return lookup_stop_outcome(source, started, stop),
         }
     }
     let findings: Vec<Finding> = selected.iter().map(OutdatedPackage::finding).collect();
