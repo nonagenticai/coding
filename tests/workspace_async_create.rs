@@ -82,9 +82,11 @@ async fn git_create_accepts_then_ingests_in_the_background() {
 async fn status_reports_monotonic_progress_and_refuses_operations_until_ready() {
     let bench = Bench::new().await;
     let pool = &bench.state.pool;
-    let commit = bench
-        .remote
-        .seed_commit("base", &[("a.txt", "alpha\n"), ("b.txt", "bravo-bravo\n")], &[]);
+    let commit = bench.remote.seed_commit(
+        "base",
+        &[("a.txt", "alpha\n"), ("b.txt", "bravo-bravo\n")],
+        &[],
+    );
     bench.remote.set_ref("main", &commit);
     let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
         .await
@@ -174,11 +176,19 @@ async fn idempotency_key_replays_the_accepted_create_without_a_second_ingest() {
     bench.remote.set_ref("main", &commit);
     let body = json!({"name": "idem-async", "from": {"kind": "git", "repo": REPO, "ref": "main"}});
     let (status, first) = bench
-        .post_headers("/api/workspaces", &[("idempotency-key", "key-async-1")], body.clone())
+        .post_headers(
+            "/api/workspaces",
+            &[("idempotency-key", "key-async-1")],
+            body.clone(),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{first}");
     let (replay_status, replay) = bench
-        .post_headers("/api/workspaces", &[("idempotency-key", "key-async-1")], body)
+        .post_headers(
+            "/api/workspaces",
+            &[("idempotency-key", "key-async-1")],
+            body,
+        )
         .await;
     assert_eq!(replay_status, StatusCode::CREATED, "{replay}");
     assert_eq!(replay["id"], first["id"]);
@@ -288,19 +298,24 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
     assert_eq!(imported["revision"], revision_before, "{imported}");
     let ready = bench.wait_ready(&workspace).await;
     assert_eq!(ready["revision"], revision_before + 1, "{ready}");
-    assert_eq!(bench.read(&workspace, "src/a.txt").await.as_deref(), Some("one\n"));
+    assert_eq!(
+        bench.read(&workspace, "src/a.txt").await.as_deref(),
+        Some("one\n")
+    );
     assert_eq!(
         bench.read(&workspace, "src/sub/b.txt").await.as_deref(),
         Some("bee\n")
     );
-    assert_eq!(bench.read(&workspace, "keep.txt").await.as_deref(), Some("keep\n"));
+    assert_eq!(
+        bench.read(&workspace, "keep.txt").await.as_deref(),
+        Some("keep\n")
+    );
 
     // Accept directly (no background task) to observe the creating state deterministically.
-    let next = bench.remote.seed_commit(
-        "next",
-        &[("a.txt", "two\n"), ("c.txt", "sea\n")],
-        &[&base],
-    );
+    let next =
+        bench
+            .remote
+            .seed_commit("next", &[("a.txt", "two\n"), ("c.txt", "sea\n")], &[&base]);
     bench.remote.set_ref("main", &next);
     let source = workspace_store::IngestSource {
         repo: REPO.to_owned(),
@@ -318,7 +333,10 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
             .await
             .expect("accept import");
     let (code, body) = bench
-        .post("/api/workspaces/read", json!({"id": workspace, "path": "keep.txt"}))
+        .post(
+            "/api/workspaces/read",
+            json!({"id": workspace, "path": "keep.txt"}),
+        )
         .await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "workspace_not_ready", "{body}");
@@ -327,9 +345,18 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
         .expect("run import");
     let ready = bench.wait_ready(&workspace).await;
     assert_eq!(ready["revision"], revision + 1, "{ready}");
-    assert_eq!(bench.read(&workspace, "extra/c.txt").await.as_deref(), Some("sea\n"));
-    assert_eq!(bench.read(&workspace, "extra/a.txt").await.as_deref(), Some("two\n"));
-    assert_eq!(bench.read(&workspace, "keep.txt").await.as_deref(), Some("keep\n"));
+    assert_eq!(
+        bench.read(&workspace, "extra/c.txt").await.as_deref(),
+        Some("sea\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "extra/a.txt").await.as_deref(),
+        Some("two\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "keep.txt").await.as_deref(),
+        Some("keep\n")
+    );
 
     let broken = bench
         .remote
@@ -356,8 +383,17 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
     assert_eq!(status["state"], "ready", "{status}");
     assert_eq!(status["revision"], revision_before_failure, "{status}");
     assert_eq!(status["ingest"]["state"], "failed", "{status}");
-    assert!(status["ingest"]["error_code"].as_str().is_some(), "{status}");
-    assert_eq!(bench.read(&workspace, "extra/a.txt").await.as_deref(), Some("two\n"));
-    assert_eq!(bench.read(&workspace, "keep.txt").await.as_deref(), Some("keep\n"));
+    assert!(
+        status["ingest"]["error_code"].as_str().is_some(),
+        "{status}"
+    );
+    assert_eq!(
+        bench.read(&workspace, "extra/a.txt").await.as_deref(),
+        Some("two\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "keep.txt").await.as_deref(),
+        Some("keep\n")
+    );
     bench.finish().await;
 }

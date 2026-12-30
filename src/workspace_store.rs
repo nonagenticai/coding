@@ -3348,14 +3348,13 @@ pub fn workspace_not_ready(workspace_id: &str, state: &str) -> AppError {
 ///
 /// `workspace_not_found` (404), `workspace_not_ready` (409), `AppError::Database`.
 pub async fn ensure_ready(pool: &PgPool, tenant: &str, id: &str) -> Result<(), AppError> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1",
-    )
-    .bind(tenant)
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| map_uuid(error, "workspace", id))?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1")
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| map_uuid(error, "workspace", id))?;
     match row {
         None => Err(workspace_not_found(id)),
         Some((state,)) if state == "ready" => Ok(()),

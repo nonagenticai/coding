@@ -380,8 +380,7 @@ async fn open_upstream_for_tenant(
         Ok(upstream) => Ok(upstream),
         Err(error) => {
             let (outcome, code) = crate::tenant_github::classify_error(&error);
-            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code)
-                .await;
+            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code).await;
             Err(error)
         }
     }
@@ -410,8 +409,7 @@ async fn audit_git_outcome<T>(
         }
         Err(error) => {
             let (outcome, code) = crate::tenant_github::classify_error(&error);
-            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code)
-                .await;
+            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code).await;
             Err(error)
         }
     }
@@ -632,11 +630,7 @@ fn spawn_ingest(state: AppState, tenant: String, ingest_id: String) {
 /// # Errors
 ///
 /// `AppError::Database` when a query fails before the ingest can record its own failure.
-pub async fn run_ingest(
-    state: &AppState,
-    tenant: &str,
-    ingest_id: &str,
-) -> Result<(), AppError> {
+pub async fn run_ingest(state: &AppState, tenant: &str, ingest_id: &str) -> Result<(), AppError> {
     let Some(ingest) = workspace_store::claim_ingest(&state.pool, tenant, ingest_id).await? else {
         return Ok(());
     };
@@ -687,8 +681,8 @@ async fn run_ingest_inner(
     tenant: &str,
     ingest: &workspace_store::IngestRow,
 ) -> Result<(), AppError> {
-    let source: workspace_store::IngestSource = serde_json::from_str(&ingest.source)
-        .map_err(|error| {
+    let source: workspace_store::IngestSource =
+        serde_json::from_str(&ingest.source).map_err(|error| {
             AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "workspace_invalid",
@@ -816,8 +810,7 @@ async fn run_ingest_inner(
         ));
     }
     if !batch.is_empty() {
-        let active =
-            workspace_store::stage_files(&state.pool, tenant, &ingest.id, batch).await?;
+        let active = workspace_store::stage_files(&state.pool, tenant, &ingest.id, batch).await?;
         if !active {
             return Ok(());
         }
@@ -856,8 +849,7 @@ async fn run_ingest_inner(
             }
         }
         if let Err(error) =
-            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream)
-                .await
+            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream).await
         {
             tracing::warn!(error = %error, workspace = %ingest.workspace_id, "the import check failed");
         }
@@ -889,8 +881,7 @@ async fn run_ingest_inner(
         )
         .await?;
         if let Err(error) =
-            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream)
-                .await
+            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream).await
         {
             tracing::warn!(error = %error, workspace = %ingest.workspace_id, "the import check failed");
         }
