@@ -1487,7 +1487,11 @@ async fn actions_workflow_and_repo_reads_build_and_parse_requests() {
         }),
     )
     .await;
-    assert_eq!(value, json!({"rerun": true, "repo": REPO, "run_id": 99}));
+    // `failed_only` tells this answer from the one of `actions_runs_rerun_failed`.
+    assert_eq!(
+        value,
+        json!({"rerun": true, "repo": REPO, "run_id": 99, "failed_only": false})
+    );
     assert_eq!(requests.len(), 2);
     assert_request(&requests[0], "GET", "/repos/acme/app");
     assert_request(
