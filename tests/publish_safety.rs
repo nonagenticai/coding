@@ -556,6 +556,41 @@ async fn a_delivery_does_not_bring_back_commits_it_was_opened_on() {
     }
 }
 
+/// An import that cannot be placed in the branch's history changes nothing, and the head of the one
+/// that succeeds is on record.
+#[tokio::test]
+async fn an_import_is_not_applied_without_its_branch_record() {
+    let bench = Bench::new().await;
+    let (_, marker) = claimed_lane(&bench);
+    let workspace = bench.open(LANE).await;
+    other_session(&bench, &marker);
+    let before = revision(&bench, &workspace).await;
+    let import = json!({
+        "id": workspace,
+        "from": {"kind": "git", "repo": REPO, "ref": LANE},
+        "replace": true,
+    });
+    bench.remote.set_compare_down(true);
+    let (status, failed) = bench.post("/api/workspaces/import", import.clone()).await;
+    assert!(!status.is_success(), "{failed}");
+    assert_eq!(revision(&bench, &workspace).await, before);
+    assert_eq!(bench.read(&workspace, "theirs.txt").await, None);
+
+    bench.remote.set_compare_down(false);
+    bench.ok("/api/workspaces/import", import).await;
+    assert_eq!(
+        bench.read(&workspace, "theirs.txt").await.as_deref(),
+        Some("new\n")
+    );
+    bench.remote.set_ref(LANE, &marker);
+    let refused = bench
+        .deliver(workspace_source(&workspace), LANE, json!({}))
+        .await
+        .expect_err("the files still hold the removed commit");
+    assert_eq!(refused.code, "output_branch_rewound");
+    bench.finish().await;
+}
+
 #[tokio::test]
 async fn a_deleted_branch_is_not_recreated_with_its_old_content() {
     let bench = Bench::new().await;

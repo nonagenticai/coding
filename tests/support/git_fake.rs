@@ -522,6 +522,7 @@ struct PushRemoteState {
     pull_open: Arc<Mutex<bool>>,
     default_branch: Arc<Mutex<String>>,
     race: Race,
+    compare_down: Arc<Mutex<bool>>,
 }
 
 /// A commit someone else pushes to a branch just before the next ref update.
@@ -543,6 +544,7 @@ pub struct PushRemote {
     objects: Arc<Mutex<RemoteObjects>>,
     default_branch: Arc<Mutex<String>>,
     race: Race,
+    compare_down: Arc<Mutex<bool>>,
 }
 
 impl PushRemote {
@@ -575,6 +577,7 @@ impl PushRemote {
         let objects = Arc::new(Mutex::new(objects));
         let default_branch = Arc::new(Mutex::new("main".to_owned()));
         let race = Race::default();
+        let compare_down = Arc::new(Mutex::new(false));
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
@@ -585,6 +588,7 @@ impl PushRemote {
             pull_open: Arc::new(Mutex::new(false)),
             default_branch: Arc::clone(&default_branch),
             race: Arc::clone(&race),
+            compare_down: Arc::clone(&compare_down),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -603,6 +607,7 @@ impl PushRemote {
                 objects,
                 default_branch,
                 race,
+                compare_down,
             },
             format!("http://{address}"),
         )
@@ -657,6 +662,11 @@ impl PushRemote {
     /// Let someone else move `branch` to `sha` just before the next ref update arrives.
     pub fn race(&self, branch: &str, sha: &str) {
         *self.race.lock().expect("race") = Some((branch.to_owned(), sha.to_owned()));
+    }
+
+    /// Let GitHub fail every compare request, or answer again.
+    pub fn set_compare_down(&self, down: bool) {
+        *self.compare_down.lock().expect("compare") = down;
     }
 
     /// The commit a remote branch points at.
@@ -799,6 +809,9 @@ async fn push_remote_api(
             .strip_prefix(&format!("{repo_prefix}/compare/"))
             .and_then(|range| range.split_once("..."))
     {
+        if *state.compare_down.lock().expect("compare") {
+            return refusal(StatusCode::BAD_GATEWAY, "Server Error");
+        }
         let resolve = |name: &str| {
             let head = state.refs.lock().expect("refs").get(name).cloned();
             head.unwrap_or_else(|| name.to_owned())

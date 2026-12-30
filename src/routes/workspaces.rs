@@ -710,7 +710,11 @@ async fn create_workspace_inner(
             let _ = forward.await;
             let (meta, skipped) = result?;
             let (pool, tenant_id) = (&state.pool, tenant.as_str());
-            remote_heads::saw_import(pool, tenant_id, &meta.id, &upstream, &heads, &commit).await?;
+            // A new workspace has no earlier head to compare with, so GitHub is not asked here.
+            for branch in &heads {
+                remote_heads::saw(pool, tenant_id, &meta.id, upstream.name(), branch, &commit)
+                    .await?;
+            }
             let import_check =
                 import_check::after_import(&state.pool, tenant.as_str(), &meta.id, &upstream)
                     .await?;
@@ -1636,12 +1640,15 @@ pub async fn workspace_import(
                 commit: git_base.as_ref().map(|(_, _, commit)| commit.as_str()),
                 read_only: req.read_only,
             };
-            let heads = match (&upstream, &git_base) {
-                (Some(upstream), Some((_, git_ref, commit))) => {
-                    remote_heads::branches_of(upstream, git_ref, commit).await?
-                }
-                _ => Vec::new(),
-            };
+            // Before the import is stored: GitHub not answering then fails an import that changed
+            // nothing. If the import fails later, the record only makes the next push stricter.
+            if let (Some(upstream), Some((_, git_ref, commit))) = (&upstream, &git_base) {
+                let (pool, tenant_id) = (&run_state.pool, run_tenant.as_str());
+                workspace_store::get(pool, tenant_id, &req.id).await?;
+                let heads = remote_heads::branches_of(upstream, git_ref, commit).await?;
+                remote_heads::saw_import(pool, tenant_id, &req.id, upstream, &heads, commit)
+                    .await?;
+            }
             let result = workspace_store::import_from_stream(
                 &run_state.pool,
                 run_tenant.as_str(),
@@ -1655,11 +1662,6 @@ pub async fn workspace_import(
             .await;
             let _ = forward.await;
             let (outcome, skipped_entries) = result?;
-            if let (Some(upstream), Some((_, _, commit))) = (&upstream, &git_base) {
-                let (pool, tenant_id) = (&run_state.pool, run_tenant.as_str());
-                remote_heads::saw_import(pool, tenant_id, &req.id, upstream, &heads, commit)
-                    .await?;
-            }
             let import_check = match &upstream {
                 Some(upstream) => {
                     import_check::after_import(
