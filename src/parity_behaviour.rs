@@ -1086,6 +1086,7 @@ async fn run_side(
             Mode::Bounded {
                 stdout_cap: MIGRATION_CAPTURE_BYTES,
                 stderr_cap: MIGRATION_CAPTURE_BYTES,
+                stream: false,
             },
             &migrate_program,
             &migrate_args,
@@ -1418,6 +1419,7 @@ async fn run_cli_cases(
             Mode::Bounded {
                 stdout_cap: MAX_CAPTURE_BYTES,
                 stderr_cap: MAX_CAPTURE_BYTES,
+                stream: false,
             },
             &program,
             &rest,

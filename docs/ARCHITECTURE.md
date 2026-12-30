@@ -109,8 +109,7 @@ and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `s
 `progress` events: `phase` (the runner step that started last, `null` until one has), `log_tail`
 (at most 2 KiB, redacted) and `elapsed_seconds` since this worker began to watch the Pod. The first
 comes about 2 s after the Pod starts, later ones at most every 15 s and only when something changed;
-a job keeps its newest 20. A `command` job prints its output only at the end, so it shows no tail
-while it runs. The job view reports
+a job keeps its newest 20. The job view reports
 `cancel_requested`. `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job, and a
 worker-side kind (no Pod, including `github` and the five intelligence kinds) converges its
 cancellation within one 200 ms cancel poll.
@@ -447,7 +446,8 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   interpreter `-c`/`-e` eval flags, `--git` dependency flags and any argument carrying a URL or
   remote scheme are refused at create (`400 invalid_job_input`) and again inside the Pod. Caps: 64
   argv elements, 4 KiB per argument, 16 KiB total; captured stdout ≤ 32 KiB and stderr ≤ 16 KiB
-  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result).
+  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result); the whole output is in
+  the job's `runner_log` artifact (the last 4 MiB of the log).
 - The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
   that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
   the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The whole output of a `command` job goes to the Pod log and so to its `runner_log` artifact; the
+  result still carries the first 32 KiB of stdout and 16 KiB of stderr.
 - A `command` job can run a script of its source tree: `bash <relative path> [literal args]`.
   `bash -c`, absolute paths, `..` and links that leave the tree are refused.
 - The full log of every Pod job is kept as its `runner_log` artifact, not only that of a failed one,

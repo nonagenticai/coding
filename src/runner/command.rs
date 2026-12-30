@@ -36,7 +36,7 @@ pub const MAX_ARGV_LEN: usize = 64;
 pub const MAX_ARG_BYTES: usize = 4096;
 /// The most bytes the whole argv may occupy.
 pub const MAX_ARGV_TOTAL_BYTES: usize = 16 * 1024;
-/// Captured stdout cap carried in the result.
+/// Captured stdout cap carried in the result. The whole output is in the job's `runner_log`.
 pub const MAX_STDOUT_BYTES: usize = 32 * 1024;
 /// Captured stderr cap carried in the result.
 pub const MAX_STDERR_BYTES: usize = 16 * 1024;
@@ -934,11 +934,18 @@ pub async fn run_unit(
     let before = spec.mutates.then(|| mutate::snapshot(dir));
     let program = spec.argv[0].as_str();
     let args: Vec<&str> = spec.argv[1..].iter().map(String::as_str).collect();
+    // The worker reads the job's current phase from this line.
+    println!(
+        "{}{}",
+        crate::log_text::STEP_MARKER,
+        display_argv(&spec.argv)
+    );
     let started = Instant::now();
     let outcome = match run_child(
         Mode::Bounded {
             stdout_cap: MAX_STDOUT_BYTES,
             stderr_cap: MAX_STDERR_BYTES,
+            stream: true,
         },
         program,
         &args,
