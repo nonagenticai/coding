@@ -2684,7 +2684,7 @@ pub async fn merge(
             "strategy": "up_to_date",
             "source": source_label,
             "commit": head.as_ref().map(commit_json),
-            "parents": head.as_ref().map(commit_parents).unwrap_or_default(),
+            "parents": head.as_ref().map_or_default(commit_parents),
             "revision": meta.revision,
             "conflicts": [],
             "status": status_out,

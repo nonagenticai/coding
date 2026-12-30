@@ -1428,15 +1428,12 @@ async fn resolve_upstream(
         })?;
     let parents = body["parents"]
         .as_array()
-        .map(|parents| {
-            parents
-                .iter()
-                .filter_map(|parent| parent["sha"].as_str())
-                .filter(|parent| is_commit_sha(parent))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter_map(|parent| parent["sha"].as_str())
+        .filter(|parent| is_commit_sha(parent))
+        .map(str::to_owned)
+        .collect();
     let commit = &body["commit"];
     Ok(UpstreamCommit {
         sha,
