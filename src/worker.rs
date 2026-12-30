@@ -29,7 +29,7 @@ use crate::sandbox::{
     LOG_BYTE_CAP, PodFailure, PodState, Sandbox, SandboxError, log_was_truncated,
 };
 use crate::source_archive::{self, PackFile};
-use crate::store::{self, JobClaim, LeaseOwner};
+use crate::store::{self, JobClaim, LeaseOwner, Slot};
 use crate::workspace::{self, Tree};
 use crate::workspace_store;
 use crate::workspace_transfer::{PackedArchive, Published, Transfer};
@@ -1592,20 +1592,26 @@ pub async fn execute_sandbox(
     result
 }
 
-/// [`execute_sandbox`] with the tenant's resolved App and source allowlist supplied by the worker
-/// loop. No installation token is ever placed in the Pod.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
-async fn execute_sandbox_with_context(
+/// The runner Pod of a claimed job, created or adopted.
+struct StartedPod {
+    prepared: Prepared,
+    /// The kind the Pod runs; it differs from the job's for `evaluate`.
+    kind: JobKind,
+    namespace: String,
+    pod: String,
+}
+
+/// Prepare a job's input, then adopt the Pod an earlier attempt left or create a new one.
+#[allow(clippy::too_many_lines)] // reason: one linear probe, prepare, spec and create flow.
+async fn start_pod(
     sandbox: &Sandbox,
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
     transfer: &Transfer,
-    claim: JobClaim,
-) -> Result<Value, JobError> {
-    // Relayed archives stay in memory until this job is done with its Pod.
-    let _held = transfer.hold(&claim.id);
+    claim: &JobClaim,
+) -> Result<StartedPod, JobError> {
     // A retry first checks whether an earlier attempt left a runner Pod it can adopt, before
     // `prepare_input` publishes: a finished Pod needs no archive, so the retry must not pack and
     // publish it again. A Pod that still runs may not have fetched its archive yet: the archive is
@@ -1618,7 +1624,7 @@ async fn execute_sandbox_with_context(
             github_app,
             source_repos,
             transfer,
-            &claim,
+            claim,
         )
         .await
         {
@@ -1638,7 +1644,7 @@ async fn execute_sandbox_with_context(
                     github_app,
                     source_repos,
                     transfer,
-                    &claim,
+                    claim,
                     PrepareMode::Publish,
                 )
                 .await?,
@@ -1653,7 +1659,7 @@ async fn execute_sandbox_with_context(
                 github_app,
                 source_repos,
                 transfer,
-                &claim,
+                claim,
                 PrepareMode::Publish,
             )
             .await?,
@@ -1671,7 +1677,7 @@ async fn execute_sandbox_with_context(
             sandbox,
             pool,
             api_url,
-            &claim,
+            claim,
             spec_kind,
             prepared.input.clone(),
             true,
@@ -1681,7 +1687,7 @@ async fn execute_sandbox_with_context(
         if let Some(cache) = crate::dependency_cache::configured() {
             let workspace_ref = crate::dependency_cache::workspace_ref(
                 pool,
-                &claim,
+                claim,
                 &prepared.workspaces,
             )
             .await
@@ -1690,7 +1696,7 @@ async fn execute_sandbox_with_context(
                 None
             });
             if let Some(offer) =
-                cache.offer(&claim, workspace_ref.as_deref(), spec.to_string().len())
+                cache.offer(claim, workspace_ref.as_deref(), spec.to_string().len())
             {
                 spec["dependency_cache"] = offer;
             }
@@ -1702,6 +1708,59 @@ async fn execute_sandbox_with_context(
             .map_err(|error| sandbox_job_error(&error))?;
         let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
         (pod, pod_namespace)
+    };
+    Ok(StartedPod {
+        prepared,
+        kind: spec_kind,
+        namespace: pod_namespace,
+        pod,
+    })
+}
+
+/// [`execute_sandbox`] with the tenant's resolved App and source allowlist supplied by the worker
+/// loop. No installation token is ever placed in the Pod.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
+async fn execute_sandbox_with_context(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    api_url: Option<&str>,
+    github_app: Option<&GitHubApp>,
+    source_repos: &[String],
+    transfer: &Transfer,
+    claim: JobClaim,
+) -> Result<Value, JobError> {
+    // Relayed archives stay in memory until this job is done with its Pod.
+    let _held = transfer.hold(&claim.id);
+    let started = start_pod(
+        sandbox,
+        pool,
+        api_url,
+        github_app,
+        source_repos,
+        transfer,
+        &claim,
+    )
+    .await;
+    let StartedPod {
+        prepared,
+        kind: spec_kind,
+        namespace: pod_namespace,
+        pod,
+    } = match started {
+        Ok(started) => started,
+        Err(error) => {
+            // The Pod of an earlier attempt, or of a create whose answer was lost, may run. This
+            // job is about to give up its place under the heavy cap, so its Pod goes first.
+            let may_have_pod = claim.attempts > 1 || error.code == "sandbox_error";
+            if may_have_pod && error.code != "sandbox_conflict" {
+                let pod = Sandbox::pod_name(&claim.id);
+                let namespace = sandbox.namespace_for(claim.kind);
+                if !sandbox.delete_until_gone(namespace, &pod).await {
+                    tracing::warn!(job_id = %claim.id, pod = %pod, "sandbox: could not delete the runner pod of a job that did not start");
+                }
+            }
+            return Err(error);
+        }
     };
 
     let mut outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
@@ -2814,7 +2873,11 @@ async fn run_inner(
         "worker started"
     );
 
-    let reaper = tokio::spawn(reap_loop(pool.clone(), settings.reap_interval));
+    let reaper = tokio::spawn(reap_loop(
+        pool.clone(),
+        sandbox.clone(),
+        settings.reap_interval,
+    ));
     // Interactive sessions and dev containers are not job Pods (the sandbox reaper selects
     // `coding.io/job`), so expired session and dev-container Pods, abandoned `opening`/
     // `starting` rows and unverified teardowns need their own sweeps on the worker.
@@ -2856,14 +2919,21 @@ async fn run_inner(
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
     // The light slots come first, so a light job leaves the general slot to whatever else waits.
-    // A general slot still takes the oldest job of any kind. A task holds its permit until it
+    // A general slot takes the oldest job of any kind; the claim itself caps the heavy ones over
+    // all workers, because the Pods of a worker that died still run. A task holds its permit until it
     // ends, however it ends, so a panicked slot is freed too.
     let slots = [
         (
             Arc::new(Semaphore::new(settings.light_concurrency)),
-            Some(LIGHT_KINDS),
+            Slot::Light(LIGHT_KINDS),
         ),
-        (Arc::new(Semaphore::new(settings.concurrency)), None),
+        (
+            Arc::new(Semaphore::new(settings.concurrency)),
+            Slot::General {
+                light: LIGHT_KINDS,
+                heavy_cap: settings.concurrency,
+            },
+        ),
     ];
 
     loop {
@@ -2888,14 +2958,14 @@ async fn run_inner(
         // Both kinds of slot get a turn in every pass, so a steady stream of light jobs cannot keep
         // the general slots from claiming.
         let mut claimed = false;
-        for (permits, kinds) in &slots {
+        for (permits, slot) in &slots {
             let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
                 continue;
             };
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
             // mid-flight can leave its pooled connection unusable.
             if let Some(claim) =
-                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *kinds).await
+                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *slot).await
             {
                 claimed = true;
                 let pool = pool.clone();
@@ -2979,9 +3049,9 @@ async fn claim_or_backoff(
     pool: &PgPool,
     worker_id: &str,
     lease_seconds: i64,
-    kinds: Option<&[JobKind]>,
+    slot: Slot<'_>,
 ) -> Option<JobClaim> {
-    match store::claim_job_of(pool, worker_id, lease_seconds, kinds).await {
+    match store::claim_job_of(pool, worker_id, lease_seconds, slot).await {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error = %error, "claim failed; backing off");
@@ -3262,28 +3332,71 @@ async fn heartbeat_loop(
     }
 }
 
-/// Sweep abandoned leases every `period`. `reap_cancelled` goes first: it turns a
+/// One sweep over the abandoned leases. `reap_cancelled` goes first: it turns a
 /// cancel-requested job whose lease lapsed into a terminal row, which the requeue must never
 /// pick up (`claim_job` skips `cancel_requested` and would strand it queued forever).
-async fn reap_loop(pool: PgPool, period: Duration) {
+///
+/// A job that ends here has nobody left to adopt its Pod, so with a sandbox the Pod is deleted
+/// first; a job whose Pod could not be deleted stays `running` until a later sweep.
+pub async fn reap_leases(pool: &PgPool, sandbox: Option<&Sandbox>) {
+    let pod_gone = match sandbox {
+        None => None,
+        Some(sandbox) => match delete_abandoned_pods(pool, sandbox).await {
+            Ok(ids) => Some(ids),
+            Err(error) => {
+                tracing::warn!(error = %error, "reaper: abandoned pod sweep failed");
+                Some(Vec::new())
+            }
+        },
+    };
+    match store::reap_cancelled(pool, pod_gone.as_deref()).await {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "reaper: expired cancelled jobs marked terminal");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "reaper: cancelled sweep failed"),
+    }
+    match store::reap_expired(pool, pod_gone.as_deref()).await {
+        Ok((requeued, failed)) if requeued + failed > 0 => {
+            tracing::info!(requeued, failed, "reaper: reclaimed abandoned leases");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "reaper: lease sweep failed"),
+    }
+}
+
+/// Delete the Pods of the lapsed jobs that are about to end. Returns the ids of the jobs that have
+/// no Pod any more; a Pod that is still terminating is looked at again in the next sweep.
+async fn delete_abandoned_pods(pool: &PgPool, sandbox: &Sandbox) -> Result<Vec<String>, AppError> {
+    let mut gone = Vec::new();
+    for (id, kind) in store::lapsed_to_end(pool).await? {
+        let kind = JobKind::parse(&kind);
+        let pod = Sandbox::pod_name(&id);
+        // An unknown kind never got a Pod from this build; its lookup in the job namespace is a 404.
+        let namespace = sandbox.namespace_for(kind.unwrap_or(JobKind::Test));
+        if kind.is_some_and(is_worker_side) {
+            gone.push(id);
+            continue;
+        }
+        if let Err(error) = sandbox.delete_in(namespace, &pod).await {
+            tracing::warn!(job_id = %id, pod = %pod, error = %error, "reaper: could not delete an abandoned pod");
+        }
+        if matches!(sandbox.state_in(namespace, &pod).await, Ok(PodState::Gone)) {
+            gone.push(id);
+        } else {
+            tracing::info!(job_id = %id, pod = %pod, "reaper: an abandoned pod is not gone yet; its job stays open");
+        }
+    }
+    Ok(gone)
+}
+
+/// Sweep abandoned leases, and what else has expired, every `period`.
+async fn reap_loop(pool: PgPool, sandbox: Option<Sandbox>, period: Duration) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        match store::reap_cancelled(&pool).await {
-            Ok(count) if count > 0 => {
-                tracing::info!(count, "reaper: expired cancelled jobs marked terminal");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "reaper: cancelled sweep failed"),
-        }
-        match store::reap_expired(&pool).await {
-            Ok((requeued, failed)) if requeued + failed > 0 => {
-                tracing::info!(requeued, failed, "reaper: reclaimed abandoned leases");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "reaper: lease sweep failed"),
-        }
+        reap_leases(&pool, sandbox.as_ref()).await;
         // Uploads are large rows: sweep them on the same tick, behind the lease sweeps so a
         // recovered job never loses the archive its retry still needs.
         match store::reap_sources(&pool, SOURCE_RETENTION_SECONDS).await {

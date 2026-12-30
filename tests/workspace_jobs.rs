@@ -697,7 +697,7 @@ async fn old_pod_fetches_from_the_new_worker(phase: &str) {
         .await
         .expect("expire the lease");
     assert_eq!(
-        store::reap_expired(&db.pool).await.expect("reap"),
+        store::reap_expired(&db.pool, None).await.expect("reap"),
         (1, 0),
         "the job goes back to the queue"
     );
@@ -765,7 +765,7 @@ async fn requeue_after_worker_death(pool: &PgPool) {
         .await
         .expect("expire the lease");
     assert_eq!(
-        store::reap_expired(pool).await.expect("reap"),
+        store::reap_expired(pool, None).await.expect("reap"),
         (1, 0),
         "the job goes back to the queue"
     );

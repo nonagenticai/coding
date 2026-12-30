@@ -97,6 +97,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `CODING_WORKER_CONCURRENCY` caps heavy jobs over all workers. A new worker no longer starts a second
+  compile while the Pod of a dead worker's job still runs: it takes that job over first. A lapsed
+  job that is cancelled or out of attempts ends only after its Pod is deleted.
 - GitHub gateway answers no longer describe a fork outside the allowlist. The repository objects of
   pull requests, workflow runs and check runs (`head.repo`, `base.repo`, `head_repository`) are null
   unless the repository is on `CODING_SOURCE_REPOS` or is the requested one.
