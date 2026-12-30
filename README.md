@@ -344,7 +344,7 @@ Rust 1.101.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) and scanners; no `coding-runner` |
+| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#), scanners, and Chromium plus ffmpeg/ffprobe for browser and film tests; no `coding-runner` |
 | `images/runner/` | the thin per-merge job image: the digest-pinned base + the `coding-runner` binary |
 | `Dockerfile` | the control-plane image |
 | `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`): login, jobs UI, BFF proxy, tests, Dockerfile |

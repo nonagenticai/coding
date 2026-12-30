@@ -169,10 +169,12 @@ pub(crate) enum Mode {
     Report,
     /// Child output is streamed and stdout is also captured (bounded) for structured parsing.
     StreamCapture,
-    /// Child stdout/stderr are captured separately, each bounded from the front.
+    /// Child stdout/stderr are captured separately, each bounded from the front. With `stream`
+    /// the whole output also goes to the Pod log.
     Bounded {
         stdout_cap: usize,
         stderr_cap: usize,
+        stream: bool,
     },
 }
 
@@ -1594,12 +1596,15 @@ pub async fn run_in_with(
                     }
                     env
                 };
+                // The worker reads the job's current phase from this line.
+                println!("{}{label}", crate::log_text::STEP_MARKER);
                 let started = TokioInstant::now();
                 let mut argv: Vec<String> = crate::runner::step_argv_with_race(
                     step,
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
                 );
+                crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a
@@ -4253,19 +4258,20 @@ pub(crate) async fn run_child(
         Mode::Bounded {
             stdout_cap,
             stderr_cap,
+            stream,
         } => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = command.spawn()?;
             let out_buffer = BoundedCapture::new(stdout_cap);
             let err_buffer = BoundedCapture::new(stderr_cap);
-            let out = child
-                .stdout
-                .take()
-                .map(|stdout| tokio::spawn(pump_bounded(stdout, out_buffer.clone())));
-            let err = child
-                .stderr
-                .take()
-                .map(|stderr| tokio::spawn(pump_bounded(stderr, err_buffer.clone())));
+            let out = child.stdout.take().map(|stdout| {
+                let sink = stream.then(tokio::io::stdout);
+                tokio::spawn(pump_bounded(stdout, sink, out_buffer.clone()))
+            });
+            let err = child.stderr.take().map(|stderr| {
+                let sink = stream.then(tokio::io::stderr);
+                tokio::spawn(pump_bounded(stderr, sink, err_buffer.clone()))
+            });
             let stop = tokio::select! {
                 status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
@@ -4514,17 +4520,35 @@ impl BoundedCapture {
     }
 }
 
-/// Drain one child stream into a [`BoundedCapture`] until the pipe closes.
-async fn pump_bounded<R>(mut reader: R, capture: BoundedCapture)
+/// Drain one child stream into a [`BoundedCapture`], and all of it into `sink` when there is one,
+/// until the pipe closes.
+///
+/// Output that ends without a newline gets one in `sink`: the runner's result line follows on the
+/// same stream and must start a line of its own.
+async fn pump_bounded<R, W>(mut reader: R, mut sink: Option<W>, capture: BoundedCapture)
 where
     R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let mut chunk = vec![0u8; 8192];
+    let mut line_open = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => capture.push(&chunk[..read]),
+            Ok(read) => {
+                let bytes = &chunk[..read];
+                capture.push(bytes);
+                if let Some(sink) = sink.as_mut() {
+                    let _ = sink.write_all(bytes).await;
+                    let _ = sink.flush().await;
+                }
+                line_open = !bytes.ends_with(b"\n");
+            }
         }
+    }
+    if line_open && let Some(sink) = sink.as_mut() {
+        let _ = sink.write_all(b"\n").await;
+        let _ = sink.flush().await;
     }
 }
 
@@ -4630,6 +4654,19 @@ mod tests {
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
         OUTPUT_TRUNCATED_MARKER,
     };
+
+    #[tokio::test]
+    async fn bounded_output_is_streamed_whole_and_leaves_the_line_closed() {
+        for (output, streamed) in [("abcdef", "abcdef\n"), ("abc\n", "abc\n"), ("", "")] {
+            let capture = BoundedCapture::new(3);
+            let mut log = Vec::new();
+            pump_bounded(output.as_bytes(), Some(&mut log), capture.clone()).await;
+            assert_eq!(String::from_utf8_lossy(&log), streamed);
+            let (kept, truncated) = capture.snapshot();
+            assert_eq!(kept, output.chars().take(3).collect::<String>());
+            assert_eq!(truncated, output.len() > 3);
+        }
+    }
 
     #[test]
     fn a_fetch_waits_longer_than_a_lease_for_the_next_worker() {

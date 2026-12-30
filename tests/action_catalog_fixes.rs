@@ -438,6 +438,43 @@ fn catalog_builders_reject_server_minted_source_fields() {
 }
 
 #[test]
+fn test_actions_carry_the_suite_run_options() {
+    let source = json!({"kind": "workspace", "id": "ws-1"});
+    for id in ["job.test", "testing.run"] {
+        let entry = action_catalog::find(id).expect(id);
+        let built = entry
+            .build_request(&object(json!({
+                "source": source,
+                "no_fail_fast": true,
+                "partition": "count:2/4",
+                "test_threads": 2
+            })))
+            .expect(id);
+        let options = &built.body["input"]["options"];
+        assert_eq!(options["no_fail_fast"], json!(true), "{id}");
+        assert_eq!(options["partition"], json!("count:2/4"), "{id}");
+        assert_eq!(options["test_threads"], json!(2), "{id}");
+        assert!(
+            entry
+                .build_request(&object(json!({"source": source, "test_threads": 9})))
+                .is_err(),
+            "{id} must bound test_threads"
+        );
+        let plain = entry
+            .build_request(&object(json!({"source": source})))
+            .expect(id);
+        assert!(plain.body["input"].get("options").is_none(), "{id}");
+    }
+    let check = action_catalog::find("job.check").expect("job.check");
+    assert!(
+        check
+            .build_request(&object(json!({"source": source, "partition": "count:1/2"})))
+            .is_err(),
+        "a check cannot be partitioned"
+    );
+}
+
+#[test]
 fn history_record_carries_optional_coverage_percent() {
     let entry = action_catalog::find("testing.history_record").expect("testing.history_record");
     let coverage = field(&entry, "coverage_percent");

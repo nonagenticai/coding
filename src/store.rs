@@ -289,7 +289,9 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
     Job::try_from(row)
 }
 
-/// List jobs for a tenant with an id keyset cursor and optional kind/status and context filters.
+/// List jobs for a tenant, newest first, with optional kind/status, context and workspace filters.
+/// The cursor is the id of the last job already read; jobs queued later never shift a page.
+/// `workspace_id` matches a job whose source, or one of whose sources, is that workspace.
 /// `project_id` and `action_id` match `context->>'project_id'` / `context->>'action_id'`; jobs
 /// without context never match a context filter.
 ///
@@ -299,7 +301,7 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
+/// `AppError::BadRequest` for an `after` that is not one of the tenant's jobs, `AppError::Unavailable` when a stored row
 /// cannot be decoded, and `AppError::Database` when the query fails.
 #[allow(clippy::too_many_arguments)] // reason: one list contract; every filter is its own bind.
 pub async fn list_jobs(
@@ -311,17 +313,38 @@ pub async fn list_jobs(
     status: Option<JobStatus>,
     project_id: Option<&str>,
     action_id: Option<&str>,
+    workspace_id: Option<&str>,
 ) -> Result<(Vec<Job>, bool), AppError> {
+    if let Some(cursor) = after {
+        // Without this an unknown cursor would compare as NULL and read as an empty last page.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $1 AND id::text = lower($2))",
+        )
+        .bind(tenant)
+        .bind(cursor)
+        .fetch_one(pool)
+        .await?;
+        if !known {
+            return Err(AppError::BadRequest(format!(
+                "invalid job cursor: {cursor}"
+            )));
+        }
+    }
     let sql = format!(
         r"
         SELECT {JOB_SUMMARY_COLUMNS} FROM jobs
         WHERE tenant_id = $1
-          AND ($3::uuid IS NULL OR id > $3::uuid)
+          AND ($3::uuid IS NULL OR (queued_at, id) < (
+              SELECT cursor.queued_at, cursor.id FROM jobs cursor WHERE cursor.id = $3::uuid
+          ))
           AND ($4::text IS NULL OR kind = $4)
           AND ($5::text IS NULL OR status = $5)
           AND ($6::text IS NULL OR context->>'project_id' = $6)
           AND ($7::text IS NULL OR context->>'action_id' = $7)
-        ORDER BY id ASC
+          AND ($8::text IS NULL OR workspace_id::text = $8 OR input->'source'->>'id' = $8
+               OR input->'sources' @> jsonb_build_array(
+                   jsonb_build_object('source', jsonb_build_object('id', $8::text))))
+        ORDER BY queued_at DESC, id DESC
         LIMIT $2
         "
     );
@@ -333,16 +356,9 @@ pub async fn list_jobs(
         .bind(status.map(JobStatus::as_str))
         .bind(project_id)
         .bind(action_id)
+        .bind(workspace_id)
         .fetch_all(pool)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref db)
-                if db.code().as_deref() == Some("22P02") && after.is_some() =>
-            {
-                AppError::BadRequest(format!("invalid job cursor: {}", after.unwrap_or_default()))
-            }
-            other => AppError::Database(other),
-        })?;
+        .await?;
     let has_more = rows.len() > limit as usize;
     let jobs: Vec<Job> = rows
         .into_iter()
@@ -468,6 +484,23 @@ pub async fn claim_job(
     worker_id: &str,
     lease_seconds: i64,
 ) -> Result<Option<JobClaim>, AppError> {
+    claim_job_of(pool, worker_id, lease_seconds, None).await
+}
+
+/// [`claim_job`] restricted to `kinds`, oldest first; `None` claims any kind. It is the same
+/// single statement, so a restricted and an unrestricted claim can never take the same row.
+///
+/// # Errors
+///
+/// As [`claim_job`].
+pub async fn claim_job_of(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    kinds: Option<&[JobKind]>,
+) -> Result<Option<JobClaim>, AppError> {
+    let kinds: Option<Vec<&str>> =
+        kinds.map(|kinds| kinds.iter().map(|kind| kind.as_str()).collect());
     let row: Option<ClaimRow> = sqlx::query_as(
         r"
         UPDATE jobs
@@ -481,6 +514,7 @@ pub async fn claim_job(
             SELECT id FROM jobs
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
+              AND ($3::text[] IS NULL OR kind = ANY($3))
             ORDER BY queued_at
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -491,6 +525,7 @@ pub async fn claim_job(
     )
     .bind(worker_id)
     .bind(lease_seconds)
+    .bind(kinds)
     .fetch_optional(pool)
     .await?;
 
@@ -950,6 +985,63 @@ pub async fn append_event(
 ) -> Result<(), AppError> {
     let mut conn = pool.acquire().await?;
     append_event_on(&mut conn, job_id, kind, payload).await
+}
+
+/// The kind of the events [`record_progress`] writes.
+pub const PROGRESS_EVENT: &str = "progress";
+/// How many progress events one job keeps; older ones are deleted.
+const PROGRESS_EVENTS_KEPT: i64 = 20;
+
+/// Append a progress event for a job this claim still runs, and drop its oldest ones.
+///
+/// Returns `false`, writing nothing, when the claim lost the job or the job has ended, so progress
+/// never follows a terminal event. A new event always has the highest `seq`, so a reader's cursor
+/// stays valid when older ones are deleted.
+///
+/// # Errors
+///
+/// `AppError::Database` when a statement fails.
+pub async fn record_progress(
+    pool: &PgPool,
+    owner: &LeaseOwner,
+    job_id: &str,
+    payload: &Value,
+) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    // The row lock keeps a concurrent cancel or completion from allocating the same `seq`.
+    let held: Option<i32> = sqlx::query_scalar(
+        r"
+        SELECT 1 FROM jobs
+        WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
+        FOR UPDATE
+        ",
+    )
+    .bind(job_id)
+    .bind(owner.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if held.is_none() {
+        return Ok(false);
+    }
+    append_event_on(&mut tx, job_id, PROGRESS_EVENT, payload).await?;
+    sqlx::query(
+        r"
+        DELETE FROM job_events
+        WHERE job_id = $1::uuid AND kind = $2 AND seq NOT IN (
+            SELECT seq FROM job_events
+            WHERE job_id = $1::uuid AND kind = $2
+            ORDER BY seq DESC
+            LIMIT $3
+        )
+        ",
+    )
+    .bind(job_id)
+    .bind(PROGRESS_EVENT)
+    .bind(PROGRESS_EVENTS_KEPT)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Events after `after_seq`, oldest first, tenant-scoped through the job.

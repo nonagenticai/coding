@@ -28,10 +28,14 @@
 #   java    Maven or Gradle + google-java-format (the pinned JDK toolchain)
 #   csharp  dotnet build / test / format (the pinned .NET SDK)
 #
+# Media tests (any profile) find ffmpeg, ffprobe and a headless Chromium on PATH, with the DejaVu
+# fonts; `CHROME_BIN` names the browser.
+#
 # No docker, no container runtime, no cluster client: this image only runs cargo, rustfmt,
 # clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun/eslint/prettier/tsc, go/gofmt,
 # cmake/ctest/make/clang-format, java/mvn/gradle/google-java-format, dotnet, betterleaks,
-# cargo-audit, cargo-deny, trivy, syft, grype and git on behalf of one job. Its own dependencies
+# cargo-audit, cargo-deny, trivy, syft, grype, chromium, ffmpeg/ffprobe and git on behalf of one
+# job. Its own dependencies
 # are installed from Debian, rustup, pinned official images and pinned release packages; the
 # job's dependencies come from their public registries over the sandbox's HTTPS egress.
 #
@@ -315,14 +319,29 @@ ARG PYTEST_COV_VERSION
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
 # the estate's harnesses fail closed without TEST_REDIS_URL/REDIS_URL, and a kata Pod has no docker.
+# chromium/ffmpeg (which carries ffprobe): browser and film tests. Debian's own builds, like
+# redis-server above: the suite they come from is this base's, and consumers freeze the exact
+# versions by pinning this image's digest. fonts-dejavu-core: drawtext and libass burn-in name
+# "DejaVu Sans"; without a font ffmpeg fails the filter.
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang-format cmake git perl pkg-config redis-server \
+        build-essential ca-certificates chromium clang-format cmake ffmpeg fonts-dejavu-core \
+        git perl pkg-config redis-server \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
 
+
+# Chromium inside a job Pod. Its own sandbox needs a setuid helper or a user namespace, and the Pod
+# has neither (uid 65532, no capabilities, no_new_privs); the Pod's kata VM is the isolation
+# boundary. The Pod's /dev/shm is 64 MiB, so shared memory goes to the /tmp scratch instead. Debian's
+# launcher sources every file here, so a test that just runs `chromium` gets a browser that starts.
+# hadolint ignore=SC2016
+RUN printf '%s\n' \
+        'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage"' \
+        > /etc/chromium.d/job-pod
+ENV CHROME_BIN=/usr/bin/chromium
 
 # RUSTUP_TOOLCHAIN is pinned so a target repo's rust-toolchain.toml cannot make rustup try to
 # download a toolchain into the read-only RUSTUP_HOME mid-job.
@@ -463,6 +482,24 @@ RUN /opt/cargo/bin/rustc --version \
     && initdb --version \
     && pg_ctl --version \
     && redis-server --version \
+    && chromium --version \
+    && ffprobe -version \
+    && ffmpeg -hide_banner -filters > /tmp/ffmpeg-filters \
+    && for filter in acrossfade adelay afade aformat alimiter amix anullsrc apad aresample \
+        asetpts asplit atempo atrim color colorchannelmixer concat crop drawbox drawtext eq fade \
+        format fps gblur highpass loudnorm minterpolate overlay pad palettegen scale scdet \
+        setpts setsar sidechaincompress silencedetect sine split subtitles testsrc tpad trim \
+        unsharp volume xfade zoompan; do \
+        grep -q " $filter " /tmp/ffmpeg-filters \
+            || { echo "ffmpeg lacks the $filter filter" >&2; exit 1; }; \
+    done \
+    && ffmpeg -hide_banner -encoders > /tmp/ffmpeg-encoders \
+    && for encoder in aac flac libmp3lame libx264 mov_text pcm_s16le png; do \
+        grep -q " $encoder " /tmp/ffmpeg-encoders \
+            || { echo "ffmpeg lacks the $encoder encoder" >&2; exit 1; }; \
+    done \
+    && rm /tmp/ffmpeg-filters /tmp/ffmpeg-encoders \
+    && fc-list | grep -q 'DejaVu Sans' \
     && sccache --version \
     && cargo-nextest --version \
     && betterleaks --version \

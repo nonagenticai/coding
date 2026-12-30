@@ -124,6 +124,7 @@ fn test_job_fields(force: Option<&str>) -> Vec<FieldDescriptor> {
                 "Build args",
                 "Extra allowlisted build-tool arguments.",
             ));
+            fields.extend(build::test_run_fields(false));
         }
         Some("list_tests") => {
             fields.push(FieldDescriptor::boolean(
@@ -165,6 +166,7 @@ fn test_job_fields(force: Option<&str>) -> Vec<FieldDescriptor> {
                 "Build args",
                 "Extra allowlisted build-tool arguments for java/csharp/go.",
             ));
+            fields.extend(build::test_run_fields(true));
         }
     }
     fields

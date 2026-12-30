@@ -22,6 +22,7 @@ use tokio::sync::Semaphore;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::log_text;
 use crate::routes::sessions::engine::kube::SessionKube;
 use crate::runner::result::SOURCE_UNAVAILABLE;
 use crate::sandbox::{
@@ -55,8 +56,11 @@ pub struct WorkerSettings {
     /// `coding.io/reap-at` annotation (an older build). A Pod created by this version is reaped
     /// by its own job deadline instead, so a long job is never killed by this fallback.
     pub pod_deadline_seconds: u64,
-    /// How many jobs this process runs at once. Each slot has its own fencing token.
+    /// How many jobs of any kind this process runs at once. Each slot has its own fencing token.
     pub concurrency: usize,
+    /// Extra slots that claim only [`LIGHT_KINDS`], so a short job does not wait behind a long
+    /// one. They never run a heavy job; zero turns them off.
+    pub light_concurrency: usize,
 }
 
 impl Default for WorkerSettings {
@@ -68,6 +72,7 @@ impl Default for WorkerSettings {
             reap_interval: Duration::from_secs(30),
             pod_deadline_seconds: 900,
             concurrency: DEFAULT_CONCURRENCY,
+            light_concurrency: DEFAULT_LIGHT_CONCURRENCY,
         }
     }
 }
@@ -81,45 +86,93 @@ const MAX_CONCURRENCY: usize = 8;
 /// `CODING_WORKER_CONCURRENCY`: how many jobs this worker process runs at once.
 const CONCURRENCY_ENV: &str = "CODING_WORKER_CONCURRENCY";
 
-/// Parse `CODING_WORKER_CONCURRENCY`. Unset/empty keeps the default; zero, a non-integer or an
+/// The default number of light slots: one, so a short job no longer waits behind a long one.
+const DEFAULT_LIGHT_CONCURRENCY: usize = 1;
+/// Upper bound on `CODING_WORKER_LIGHT_CONCURRENCY`; each light Pod is limited to 2 GiB.
+const MAX_LIGHT_CONCURRENCY: usize = 4;
+/// `CODING_WORKER_LIGHT_CONCURRENCY`: extra slots that claim only [`LIGHT_KINDS`]. Zero turns
+/// them off.
+const LIGHT_CONCURRENCY_ENV: &str = "CODING_WORKER_LIGHT_CONCURRENCY";
+
+/// The kinds a light slot may claim: Pods of the small resource tier, and GitHub calls the worker
+/// makes itself. Everything else waits for a general slot, because it is either a heavy Pod
+/// (`evaluate` runs a check plan, parity builds two services), a wait with no work of its own
+/// (`ci_wait`), or a whole-repository analysis inside this process.
+pub const LIGHT_KINDS: &[JobKind] = &[
+    JobKind::Format,
+    JobKind::Lock,
+    JobKind::Scan,
+    JobKind::Sbom,
+    JobKind::SbomVulns,
+    JobKind::ImageScan,
+    JobKind::DependencyUpgrade,
+    JobKind::CrateMap,
+    JobKind::Contract,
+    JobKind::GithubOp,
+    JobKind::Github,
+    JobKind::RepoCreate,
+    JobKind::RepoTree,
+    JobKind::RepoFile,
+];
+
+/// Parse `CODING_WORKER_CONCURRENCY`.
+fn concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        CONCURRENCY_ENV,
+        raw,
+        DEFAULT_CONCURRENCY,
+        1,
+        MAX_CONCURRENCY,
+    )
+}
+
+/// Parse `CODING_WORKER_LIGHT_CONCURRENCY`.
+fn light_concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        LIGHT_CONCURRENCY_ENV,
+        raw,
+        DEFAULT_LIGHT_CONCURRENCY,
+        0,
+        MAX_LIGHT_CONCURRENCY,
+    )
+}
+
+/// Parse a slot count. Unset/empty keeps the default; a value below `min`, a non-integer or an
 /// oversized value is a warning and a fallback, never a refusal to start — a mistyped env var
 /// must not take the worker down.
-fn concurrency_from(raw: Option<&str>) -> usize {
+fn slots_from(env: &str, raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return DEFAULT_CONCURRENCY;
+        return default;
     };
     match raw.parse::<usize>() {
-        Ok(0) => {
+        Ok(value) if value < min => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                "must be positive; using the default"
+                min,
+                "below the minimum; using the default"
             );
-            DEFAULT_CONCURRENCY
+            default
         }
-        Ok(value) if value > MAX_CONCURRENCY => {
+        Ok(value) if value > max => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                max = MAX_CONCURRENCY,
+                max,
                 "above the supported maximum; clamped"
             );
-            MAX_CONCURRENCY
+            max
         }
         Ok(value) => value,
         Err(_) => {
-            tracing::warn!(
-                env = CONCURRENCY_ENV,
-                value = raw,
-                "not an integer; using the default"
-            );
-            DEFAULT_CONCURRENCY
+            tracing::warn!(env, value = raw, "not an integer; using the default");
+            default
         }
     }
 }
 
-/// How often the executor polls a running Pod. Nothing streams: the log is read once, after
-/// the Pod reaches a terminal state. Every poll is one Get per running Pod (at most
+/// How often the executor polls a running Pod. Nothing streams: the whole log is read once, when
+/// the job ends, and a running job's tail every [`PROGRESS_INTERVAL`]. Every poll is one Get per running Pod (at most
 /// `concurrency`, four), so this is cheap; the interval is the delay between a Pod finishing and
 /// its verdict being recorded, which a developer waits through.
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -135,7 +188,17 @@ const RUNNER_DEADLINE_MARGIN_SECONDS: i64 = 15;
 /// How many trailing log lines the executor asks the API for. The byte cap is enforced by
 /// [`Sandbox::logs`] regardless.
 const LOG_TAIL_LINES: u32 = 2000;
-/// The most a failed job's log is retained as a `runner_log` artifact (raw bytes before JSON
+/// How long after a Pod starts its first progress event is written, and the time between later
+/// ones. An event is written only when the phase or the tail changed.
+const PROGRESS_FIRST: Duration = Duration::from_secs(2);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+/// The most log tail one progress event carries.
+const PROGRESS_TAIL_BYTES: usize = 2 * 1024;
+/// The longest a progress step may hold up the Pod poll. Progress is dropped, never waited for.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
+/// The longest a cancelled job's Pod is kept to save its log.
+const CANCEL_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most a job's log is retained as a `runner_log` artifact (raw bytes before JSON
 /// escaping and gzip). Bounded so the JSON payload stays inside the artifact transport caps.
 const MAX_RETAINED_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// Artifact kind and format of the retained Pod log (`POST /api/jobs/artifacts`).
@@ -1401,7 +1464,7 @@ pub(crate) fn invalid_spec(message: String) -> JobError {
 ///
 /// Outcomes (the Pod is deleted on every path, including timeout):
 /// - `Succeeded` -> the runner's last `{"coding_result": ...}` NDJSON line, with the log-read
-///   metadata and, for a failed verdict, the retained full log as a `runner_log` artifact.
+///   metadata and the retained full log as a `runner_log` artifact.
 /// - `Failed` -> the Pod's last status and log tail are logged and persisted in `details`;
 ///   exit 255/137/143 (or a kata dead-agent status) is `runner_infrastructure`, retryable,
 ///   and everything else is the terminal `runner_failed`.
@@ -1946,6 +2009,7 @@ async fn poll_pod(
     // Set on the first Pending poll and consumed on the first Running one: the interval the Pod
     // spent starting is added to the job's deadline, up to STARTUP_GRACE.
     let mut pending_since: Option<tokio::time::Instant> = None;
+    let mut progress = Progress::new();
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
@@ -1963,6 +2027,11 @@ async fn poll_pod(
                     pod = %pod,
                     "sandbox: cancel requested; deleting the runner pod"
                 );
+                let _ = tokio::time::timeout(
+                    CANCEL_LOG_TIMEOUT,
+                    save_unfinished_log(sandbox, pool, claim, namespace, pod),
+                )
+                .await;
                 return Err(JobError {
                     code: "cancelled".to_owned(),
                     message: "the job was cancelled while it ran".to_owned(),
@@ -2013,7 +2082,7 @@ async fn poll_pod(
                             details: if log.is_empty() {
                                 None
                             } else {
-                                Some(Value::String(log))
+                                Some(Value::String(log_text::redact(&log)))
                             },
                             retryable: false,
                         });
@@ -2032,7 +2101,9 @@ async fn poll_pod(
                             .as_str()
                             .unwrap_or("the runner could not fetch its source")
                             .to_owned(),
-                        details: Some(json!({ "log_tail": tail_excerpt(&log, LOG_BYTE_CAP) })),
+                        details: Some(json!({
+                            "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+                        })),
                         retryable: true,
                     });
                 }
@@ -2062,7 +2133,7 @@ async fn poll_pod(
                 let infrastructure = is_infrastructure_pod_failure(&failure, &log);
                 let log_artifact = retain_log_artifact(pool, claim, &log, log_truncated).await;
                 let mut details = json!({
-                    "log_tail": tail_excerpt(&log, LOG_BYTE_CAP),
+                    "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
                     "log_truncated": log_truncated,
                     "pod_status": &failure,
                 });
@@ -2119,6 +2190,7 @@ async fn poll_pod(
                         "sandbox: extended the job deadline for pod startup"
                     );
                 }
+                progress.report(sandbox, pool, claim, namespace, pod).await;
             }
             Ok(PodState::Stuck { reason }) => {
                 return Err(JobError {
@@ -2137,15 +2209,114 @@ async fn poll_pod(
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            let details = save_unfinished_log(sandbox, pool, claim, namespace, pod).await;
             return Err(JobError {
                 code: "timeout".to_owned(),
                 message: format!("the runner pod did not finish within {timeout_seconds}s"),
-                details: None,
+                details,
                 retryable: true,
             });
         }
         tokio::time::sleep(STATE_POLL_INTERVAL.min(deadline - now)).await;
     }
+}
+
+/// What a running job last reported, so an unchanged tail is not written again.
+struct Progress {
+    started: tokio::time::Instant,
+    next: tokio::time::Instant,
+    phase: Option<String>,
+    tail: String,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let started = tokio::time::Instant::now();
+        Self {
+            started,
+            next: started + PROGRESS_FIRST,
+            phase: None,
+            tail: String::new(),
+        }
+    }
+
+    /// Write a progress event when one is due and there is something new. Best effort: a failure
+    /// is logged and never reaches the job.
+    async fn report(
+        &mut self,
+        sandbox: &Sandbox,
+        pool: &PgPool,
+        claim: &JobClaim,
+        namespace: &str,
+        pod: &str,
+    ) {
+        if tokio::time::Instant::now() < self.next {
+            return;
+        }
+        let written = tokio::time::timeout(PROGRESS_TIMEOUT, async {
+            let log = read_log(sandbox, namespace, pod).await?;
+            let Some(payload) = self.next_payload(&log) else {
+                return Ok(());
+            };
+            store::record_progress(pool, &claim.lease_owner, &claim.id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(job_id = %claim.id, %error, "could not record job progress");
+            }
+            Err(_) => tracing::debug!(job_id = %claim.id, "recording job progress timed out"),
+        }
+        self.next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+    }
+
+    /// The event for this log, or `None` when neither the phase nor the tail changed.
+    fn next_payload(&mut self, log: &str) -> Option<Value> {
+        let log = log_text::redact(log);
+        // A step that prints a lot pushes its own marker out of the tail; it is still running.
+        let phase = log_text::current_step(&log)
+            .map(str::to_owned)
+            .or_else(|| self.phase.clone());
+        let tail = tail_excerpt(&log, PROGRESS_TAIL_BYTES);
+        if phase == self.phase && tail == self.tail {
+            return None;
+        }
+        self.phase.clone_from(&phase);
+        self.tail.clone_from(&tail);
+        Some(json!({
+            "phase": phase,
+            "elapsed_seconds": self.started.elapsed().as_secs(),
+            "log_tail": tail,
+        }))
+    }
+}
+
+/// Keep the log of a Pod that is about to be deleted without a verdict, and return the error
+/// details that point at it.
+async fn save_unfinished_log(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    claim: &JobClaim,
+    namespace: &str,
+    pod: &str,
+) -> Option<Value> {
+    let log = read_log_full(sandbox, namespace, pod).await.ok()?;
+    if log.trim().is_empty() {
+        return None;
+    }
+    let truncated = log_was_truncated(&log);
+    let mut details = json!({
+        "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+        "log_truncated": truncated,
+    });
+    if let Some(manifest) = retain_log_artifact(pool, claim, &log, truncated).await {
+        details["log_artifact"] = manifest;
+    }
+    Some(details)
 }
 
 /// How much of a Pod's Pending interval extends the job deadline. The cap keeps a Pod stuck in
@@ -2218,8 +2389,8 @@ fn is_infrastructure_pod_failure(failure: &PodFailure, log: &str) -> bool {
         .any(|marker| lower_log.contains(marker))
 }
 
-/// Record the log-read metadata on a runner result and, when the job failed, persist the whole
-/// retained log as a `runner_log` artifact so the first error and the tail are both fetchable.
+/// Record the log-read metadata on a runner result and persist the whole retained log as a
+/// `runner_log` artifact, whatever the verdict: what a passing suite ran is evidence too.
 async fn attach_log_evidence(
     sandbox: &Sandbox,
     pool: &PgPool,
@@ -2230,27 +2401,22 @@ async fn attach_log_evidence(
     mut result: Value,
 ) -> Value {
     let tail_truncated = log_was_truncated(tail_log);
-    let failed = result.get("status").and_then(Value::as_str) == Some("failed");
-    let (log_truncated, artifact) = if failed {
-        match read_log_full(sandbox, namespace, pod).await {
-            Ok(full) => {
-                let truncated = log_was_truncated(&full);
-                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
-                (truncated, artifact)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    job_id = %claim.id,
-                    pod = %pod,
-                    error = %error,
-                    "sandbox: could not read the full pod log; retaining the tail"
-                );
-                let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
-                (tail_truncated, artifact)
-            }
+    let (log_truncated, artifact) = match read_log_full(sandbox, namespace, pod).await {
+        Ok(full) => {
+            let truncated = log_was_truncated(&full);
+            let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+            (truncated, artifact)
         }
-    } else {
-        (tail_truncated, None)
+        Err(error) => {
+            tracing::warn!(
+                job_id = %claim.id,
+                pod = %pod,
+                error = %error,
+                "sandbox: could not read the full pod log; retaining the tail"
+            );
+            let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
+            (tail_truncated, artifact)
+        }
     };
     if let Value::Object(object) = &mut result {
         let has_log = object.get("log").is_some_and(Value::is_object);
@@ -2269,8 +2435,8 @@ async fn attach_log_evidence(
     result
 }
 
-/// Persist `log` as the job's `runner_log` artifact and return its manifest. Best effort: a
-/// storage failure is logged, never turned into a job failure.
+/// Persist the redacted `log` as the job's `runner_log` artifact and return its manifest. Best
+/// effort: a storage failure is logged, never turned into a job failure.
 async fn retain_log_artifact(
     pool: &PgPool,
     claim: &JobClaim,
@@ -2283,7 +2449,7 @@ async fn retain_log_artifact(
     let payload = json!({
         "format": RUNNER_LOG_FORMAT,
         "truncated": truncated,
-        "log": log,
+        "log": log_text::redact(log),
     });
     let bytes = serde_json::to_vec(&payload).ok()?;
     if bytes.len() > crate::domain::MAX_JOB_ARTIFACT_UNCOMPRESSED_BYTES {
@@ -2432,6 +2598,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::MutateNotEnabled
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
+        | SandboxError::TestRunOptionsNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
@@ -2458,7 +2625,8 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
 }
 
 /// Run until `shutdown` resolves. Every in-flight job is allowed to finish; no new one is
-/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4).
+/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4), and
+/// `CODING_WORKER_LIGHT_CONCURRENCY` how many short jobs run beside them (default 1).
 ///
 /// The sandbox is built before the loop starts: an unset namespace or a non-digest-pinned
 /// image is a startup failure, never a stream of failing jobs.
@@ -2511,6 +2679,9 @@ pub async fn run(
     let transfer = Transfer::from_env(api_url.as_deref()).await;
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
+        light_concurrency: light_concurrency_from(
+            std::env::var(LIGHT_CONCURRENCY_ENV).ok().as_deref(),
+        ),
         ..WorkerSettings::default()
     };
     run_with_sandbox(
@@ -2572,6 +2743,7 @@ async fn run_inner(
         worker_id = %worker_id,
         lease_seconds = settings.lease_seconds,
         concurrency = settings.concurrency,
+        light_concurrency = settings.light_concurrency,
         "worker started"
     );
 
@@ -2616,6 +2788,16 @@ async fn run_inner(
     let executor: Arc<JobExecutor> = Arc::from(executor);
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
+    // The light slots come first, so a light job leaves the general slot to whatever else waits.
+    // A general slot still takes the oldest job of any kind. A task holds its permit until it
+    // ends, however it ends, so a panicked slot is freed too.
+    let slots = [
+        (
+            Arc::new(Semaphore::new(settings.light_concurrency)),
+            Some(LIGHT_KINDS),
+        ),
+        (Arc::new(Semaphore::new(settings.concurrency)), None),
+    ];
 
     loop {
         // Poll shutdown once, without consuming it: the select below polls it again only while
@@ -2636,19 +2818,35 @@ async fn run_inner(
             continue;
         }
 
-        if in_flight.len() < settings.concurrency {
+        // Both kinds of slot get a turn in every pass, so a steady stream of light jobs cannot keep
+        // the general slots from claiming.
+        let mut claimed = false;
+        for (permits, kinds) in &slots {
+            let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+                continue;
+            };
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
             // mid-flight can leave its pooled connection unusable.
-            if let Some(claim) = claim_or_backoff(&pool, &worker_id, settings.lease_seconds).await {
+            if let Some(claim) =
+                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *kinds).await
+            {
+                claimed = true;
                 let pool = pool.clone();
                 let worker_id = worker_id.clone();
                 let settings = settings.clone();
                 let executor = Arc::clone(&executor);
                 in_flight.spawn(async move {
+                    let _permit = permit;
                     execute_claim(&pool, &worker_id, claim, &settings, executor.as_ref()).await
                 });
-                continue;
             }
+            if shutdown_requested(&mut shutdown).await {
+                stopping = true;
+                break;
+            }
+        }
+        if claimed || stopping {
+            continue;
         }
 
         tokio::select! {
@@ -2710,8 +2908,13 @@ where
 
 /// Claim one job, or log and back off. A database blip must not terminate the worker: the
 /// in-flight lease lapses and the reaper retries it.
-async fn claim_or_backoff(pool: &PgPool, worker_id: &str, lease_seconds: i64) -> Option<JobClaim> {
-    match store::claim_job(pool, worker_id, lease_seconds).await {
+async fn claim_or_backoff(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    kinds: Option<&[JobKind]>,
+) -> Option<JobClaim> {
+    match store::claim_job_of(pool, worker_id, lease_seconds, kinds).await {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error = %error, "claim failed; backing off");
@@ -3156,6 +3359,44 @@ mod tests {
         assert_eq!(concurrency_from(Some("-2")), 4);
         assert_eq!(concurrency_from(Some("many")), 4);
         assert_eq!(concurrency_from(Some("99")), 8);
+    }
+
+    #[test]
+    fn light_slots_default_to_one_and_can_be_turned_off() {
+        assert_eq!(light_concurrency_from(None), 1);
+        assert_eq!(light_concurrency_from(Some("0")), 0);
+        assert_eq!(light_concurrency_from(Some("2")), 2);
+        assert_eq!(light_concurrency_from(Some("99")), 4);
+        assert_eq!(light_concurrency_from(Some("-1")), 1);
+        assert_eq!(light_concurrency_from(Some("many")), 1);
+    }
+
+    /// A light slot runs beside the heavy one, so a kind whose Pod is not small must not be in it.
+    #[test]
+    fn light_kinds_are_the_small_resource_tier() {
+        let small = crate::sandbox::resources_for(JobKind::Format);
+        for kind in LIGHT_KINDS {
+            assert_eq!(
+                crate::sandbox::resources_for(*kind),
+                small,
+                "{}",
+                kind.as_str()
+            );
+        }
+        for kind in [
+            JobKind::Test,
+            JobKind::Check,
+            JobKind::Build,
+            JobKind::Lint,
+            JobKind::Analyze,
+            JobKind::Command,
+            JobKind::DevEnvBuild,
+            JobKind::Evaluate,
+            JobKind::CiWait,
+            JobKind::ParityBehaviour,
+        ] {
+            assert!(!LIGHT_KINDS.contains(&kind), "{}", kind.as_str());
+        }
     }
 
     fn failed_pod(exit_code: Option<i32>, reason: &str, message: Option<&str>) -> PodFailure {

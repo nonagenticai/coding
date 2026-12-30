@@ -215,6 +215,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         mutate: true,
         command: true,
         test_filter: true,
+        test_run_options: true,
         options: true,
         roots: true,
         js: true,

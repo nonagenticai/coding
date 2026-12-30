@@ -10,6 +10,24 @@ All notable changes to this project are documented here. The format follows
 
 - GitHub gateway `issues_comments_list`: the conversation comments of an issue or pull request, by
   page.
+- `POST /api/jobs/list` and `jobs_list` return the newest jobs first, not in random id order, and
+  can filter by workspace. A cursor that is not one of the tenant's jobs is a 400.
+- The whole output of a `command` job goes to the Pod log and so to its `runner_log` artifact; the
+  result still carries the first 32 KiB of stdout and 16 KiB of stderr.
+- A `command` job can run a script of its source tree: `bash <relative path> [literal args]`.
+  `bash -c`, absolute paths, `..` and links that leave the tree are refused.
+- The full log of every Pod job is kept as its `runner_log` artifact, not only that of a failed one,
+  and credentials are redacted before a log is stored.
+- A running Pod job writes `progress` events with its current phase and the last part of its output,
+  readable with `job_events`.
+- Short jobs (`format`, `lock`, scans, SBOMs, GitHub calls) have their own worker slot and no
+  longer wait behind a long test. `CODING_WORKER_LIGHT_CONCURRENCY` sets how many (default 1, `0`
+  turns it off); the number of heavy jobs that run at once is unchanged.
+- The runner base image carries `chromium`, `ffmpeg`, `ffprobe` and the DejaVu fonts, with
+  `CHROME_BIN` set, so browser and film tests run in a job Pod (#320).
+- Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and
+  `options.test_threads` (1..=8), on `run_test`, `job_submit` and the generated test actions. The
+  defaults are unchanged. Off until the worker sets `CODING_RUNNER_TEST_RUN_OPTIONS=1`.
 - GitHub gateway `issues_search` and `pulls_search`: text search that cannot leave the allowlisted
   repository.
 - GitHub gateway `projects_items_list` and `projects_item_field_set` for Projects v2. They need the
@@ -73,6 +91,9 @@ All notable changes to this project are documented here. The format follows
   allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page
   shows that it counts the requested repository. Unquoted text with a colon or parentheses is
   refused; quote it.
+- A worker rollout no longer restarts a running job. A started runner Pod is adopted when it carries
+  no spec fingerprint or only the runner image changed; it is still replaced when its spec differs.
+  The image is recorded in its own annotation, `coding.io/runner-image`.
 - `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
   recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
   no branch is created. An optional `message` replaces `lane: start`.

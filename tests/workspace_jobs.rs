@@ -104,6 +104,7 @@ fn fast_settings() -> WorkerSettings {
         reap_interval: Duration::from_secs(30),
         pod_deadline_seconds: 900,
         concurrency: 1,
+        light_concurrency: 0,
     }
 }
 
@@ -798,6 +799,352 @@ async fn a_retry_adopts_a_started_pod_without_republishing_the_archive() {
     db.finish().await;
 }
 
+/// The stored `runner_log` of a job, decoded.
+async fn stored_log(pool: &PgPool, id: &str) -> Option<Value> {
+    use std::io::Read as _;
+    let compressed: Vec<u8> = sqlx::query_scalar(
+        "SELECT decode(data, 'base64') FROM job_artifacts
+         WHERE job_id = $1::uuid AND kind = 'runner_log'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .expect("read artifact")?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut text)
+        .expect("gunzip");
+    Some(serde_json::from_str(&text).expect("artifact json"))
+}
+
+/// The payloads of a job's progress events, oldest first.
+async fn progress_events(pool: &PgPool, id: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM job_events
+         WHERE job_id = $1::uuid AND kind = 'progress' ORDER BY seq",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .expect("read progress events")
+}
+
+const CHATTY_LOG: &str = "== step: cargo fmt\n== step: cargo nextest\n\
+    TEST_DATABASE_URL=postgres://app:hunter2pass@127.0.0.1:5433/db\nPASS a::b\n";
+
+/// A sandbox worker over `stub` with one running job.
+async fn running_job(db: &TestDb, stub: &support::Stub) -> (String, WorkerHandle, StopSender) {
+    let input =
+        json!({"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let executor = worker::sandbox_executor(sandbox_for(stub).await, db.pool.clone(), None, None);
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    wait_for_pod(stub).await;
+    (id, handle, stop)
+}
+
+type StopSender = oneshot::Sender<()>;
+
+#[tokio::test]
+async fn a_running_job_reports_its_phase_and_a_passing_job_keeps_its_log() {
+    let db = TestDb::new().await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(json!({ "status": { "phase": "Running" } })),
+        log: CHATTY_LOG.to_owned(),
+        ..Default::default()
+    });
+    let (id, handle, stop) = running_job(&db, &stub).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let progress = loop {
+        let events = progress_events(&db.pool, &id).await;
+        if let Some(event) = events.first() {
+            break event.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a running job reported nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(progress["phase"], "cargo nextest");
+    let tail = progress["log_tail"].as_str().expect("tail");
+    assert!(tail.contains("PASS a::b"), "{tail}");
+    assert!(!tail.contains("hunter2pass"), "{tail}");
+
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.log = format!(
+            "{CHATTY_LOG}{{\"coding_result\": {{\"status\": \"succeeded\", \"summary\": \"ok\"}}}}\n"
+        );
+        inner.pod.as_mut().expect("pod")["status"] = json!({ "phase": "Succeeded" });
+    }
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(
+        result.expect("result")["log"]["artifact"]["kind"],
+        "runner_log"
+    );
+    let log = stored_log(&db.pool, &id)
+        .await
+        .expect("a passing job keeps its log");
+    let text = log["log"].as_str().expect("log text");
+    assert!(text.contains("PASS a::b"), "{text}");
+    assert!(!text.contains("hunter2pass"), "{text}");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_job_keeps_the_log_it_had() {
+    let db = TestDb::new().await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(json!({ "status": { "phase": "Running" } })),
+        log: CHATTY_LOG.to_owned(),
+        ..Default::default()
+    });
+    let (id, handle, stop) = running_job(&db, &stub).await;
+    sqlx::query("UPDATE jobs SET cancel_requested = true WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .expect("request the cancel");
+    let (status, _) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "cancelled");
+    let log = stored_log(&db.pool, &id).await.expect("the log was saved");
+    assert!(log["log"].as_str().expect("text").contains("PASS a::b"));
+    assert!(
+        !stub.inner.lock().expect("stub lock").deletes.is_empty(),
+        "the Pod is deleted all the same"
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn progress_is_bounded_and_only_the_owner_of_a_running_job_writes_it() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, JobKind::Check, json!({})).await;
+    let claim = store::claim_job(&db.pool, "w-progress", 60)
+        .await
+        .expect("claim")
+        .expect("a job");
+    for step in 0..25 {
+        assert!(
+            store::record_progress(&db.pool, &claim.lease_owner, &id, &json!({"step": step}))
+                .await
+                .expect("progress")
+        );
+    }
+    let events = progress_events(&db.pool, &id).await;
+    assert_eq!(events.len(), 20, "old progress is dropped");
+    assert_eq!(events[0]["step"], 5);
+    assert_eq!(events[19]["step"], 24);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_events WHERE job_id = $1::uuid AND kind = 'queued'",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count queued events");
+    assert_eq!(queued, 1, "only progress events are dropped");
+
+    let stranger = store::LeaseOwner::new("someone-else");
+    assert!(
+        !store::record_progress(&db.pool, &stranger, &id, &json!({}))
+            .await
+            .expect("progress")
+    );
+    store::complete_job(
+        &db.pool,
+        &claim.lease_owner,
+        &id,
+        &json!({"status": "succeeded"}),
+    )
+    .await
+    .expect("complete");
+    assert!(
+        !store::record_progress(&db.pool, &claim.lease_owner, &id, &json!({}))
+            .await
+            .expect("progress"),
+        "nothing follows the terminal event"
+    );
+    assert_eq!(progress_events(&db.pool, &id).await.len(), 20);
+    db.finish().await;
+}
+
+/// What a rollout does to a long job: the worker is replaced twice while the Pod runs, first by one
+/// whose Pods carried no fingerprint, then by one with another runner image. The Pod keeps running,
+/// nothing is published again, and the job ends once.
+#[tokio::test]
+async fn a_running_pod_survives_worker_rollouts_and_is_reported_once() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        gone_after_reads: Some(1),
+        ..Default::default()
+    });
+    let executor = || async {
+        worker::sandbox_executor(
+            sandbox_for(&stub).await,
+            db.pool.clone(),
+            Some(api.clone()),
+            None,
+        )
+    };
+    let started_events = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM job_events WHERE job_id = $1::uuid AND kind = 'started'",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count started events")
+    };
+
+    let (first, _stop) = spawn_worker(&db.pool, executor().await);
+    let _source = wait_for_pod(&stub).await;
+    first.abort();
+    let _ = first.await;
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        let pod = inner.pod.as_mut().expect("existing pod");
+        let annotations = pod["metadata"]["annotations"]
+            .as_object_mut()
+            .expect("annotations");
+        annotations.remove(coding::sandbox::SPEC_FINGERPRINT_ANNOTATION);
+        annotations.remove(coding::sandbox::IMAGE_ANNOTATION);
+    }
+    requeue_after_worker_death(&db.pool).await;
+
+    let (second, _stop) = spawn_worker(&db.pool, executor().await);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while started_events().await < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the second worker never claimed the job"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Several polls of the Pod: long enough for a worker that replaces it to have deleted it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        stub.inner.lock().expect("stub lock").deletes.is_empty(),
+        "a running Pod without a fingerprint must not be deleted"
+    );
+    second.abort();
+    let _ = second.await;
+    {
+        // The Pod as a stamping worker with an older runner image created it.
+        let mut inner = stub.inner.lock().expect("stub lock");
+        let stamped = inner.created[0]["metadata"]["annotations"].clone();
+        let pod = inner.pod.as_mut().expect("existing pod");
+        pod["metadata"]["annotations"] = stamped;
+        pod["metadata"]["annotations"][coding::sandbox::IMAGE_ANNOTATION] =
+            json!("registry.example.com:5000/coding-runner@sha256:old");
+    }
+    requeue_after_worker_death(&db.pool).await;
+    finish_pod(&stub);
+
+    let (third, stop) = spawn_worker(&db.pool, executor().await);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    third.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").created.len(),
+        1,
+        "the first Pod did the whole job"
+    );
+    assert_eq!(source_count(&db.pool).await, 1, "one archive was published");
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM jobs WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read attempts");
+    assert_eq!(attempts, 3, "each worker's claim is one attempt");
+    let terminal: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_events
+         WHERE job_id = $1::uuid AND kind IN ('finished', 'failed', 'cancelled')",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count terminal events");
+    assert_eq!(terminal, 1, "the job is reported once");
+    db.finish().await;
+}
+
+/// A Pod of an older image that has not started is replaced, and the archive the retry published is
+/// the one the new Pod is told to fetch.
+#[tokio::test]
+async fn a_pending_pod_of_an_older_image_is_replaced_with_the_new_archive() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Pending", &id)),
+        gone_after_reads: Some(1),
+        ..Default::default()
+    });
+    let first_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (first, _stop) = spawn_worker(&db.pool, first_executor);
+    let old_source = wait_for_pod(&stub).await;
+    first.abort();
+    let _ = first.await;
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        let pod = inner.pod.as_mut().expect("existing pod");
+        pod["metadata"]["annotations"][coding::sandbox::IMAGE_ANNOTATION] =
+            json!("registry.example.com:5000/coding-runner@sha256:old");
+    }
+    requeue_after_worker_death(&db.pool).await;
+
+    let second_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (second, stop) = spawn_worker(&db.pool, second_executor);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let new_source = loop {
+        let created = stub.inner.lock().expect("stub lock").created.clone();
+        if created.len() == 2 {
+            let spec = created[1]["spec"]["containers"][0]["env"][0]["value"]
+                .as_str()
+                .expect("spec env")
+                .to_owned();
+            let spec: Value = serde_json::from_str(&spec).expect("spec json");
+            break spec["input"]["source"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the outdated Pod was never replaced"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_ne!(new_source["id"], old_source["id"]);
+    let response = fetch(&new_source).await;
+    assert_eq!(response.status(), 200, "the new Pod can fetch its archive");
+    finish_pod(&stub);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn a_retry_with_a_mismatched_pod_publishes_and_recreates() {
     let db = TestDb::new().await;
@@ -819,7 +1166,7 @@ async fn a_retry_with_a_mismatched_pod_publishes_and_recreates() {
     let _source = wait_for_pod(&stub).await;
     first.abort();
     let _ = first.await;
-    // The orphaned Pod carries a different spec/image fingerprint.
+    // The orphaned Pod carries a different spec fingerprint.
     {
         let mut inner = stub.inner.lock().expect("stub lock");
         let pod = inner.pod.as_mut().expect("existing pod");
