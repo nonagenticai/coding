@@ -330,36 +330,17 @@ pub(crate) async fn lock_workspace_tx(
     Ok(current)
 }
 
-/// Store content-addressed blobs.
+/// Store content-addressed blobs. The caller holds the blob lock ([`lock_blobs_tx`]).
 pub(crate) async fn put_blobs_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
     blobs: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), AppError> {
-    if blobs.is_empty() {
-        return Ok(());
-    }
-    let shas: Vec<&str> = blobs.keys().map(String::as_str).collect();
-    let bytes: Vec<&[u8]> = blobs.values().map(Vec::as_slice).collect();
-    let git_ids: Vec<String> = blobs
-        .values()
-        .map(|data| git_checkout::object_sha_hex("blob", data))
+    let blobs: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(sha, data)| (sha.as_str(), data.as_slice()))
         .collect();
-    sqlx::query(
-        r"
-        INSERT INTO workspace_blobs (tenant_id, sha256, bytes, git_sha1)
-        SELECT $1, t.sha256, t.bytes, t.git_sha1
-        FROM unnest($2::text[], $3::bytea[], $4::text[]) AS t(sha256, bytes, git_sha1)
-        ON CONFLICT (tenant_id, sha256) DO NOTHING
-        ",
-    )
-    .bind(tenant)
-    .bind(&shas)
-    .bind(&bytes)
-    .bind(&git_ids)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    workspace_store::store_blobs_tx(tx, tenant, &blobs).await
 }
 
 /// Store every file of a repository tarball as blobs and return the tree they form. Files are

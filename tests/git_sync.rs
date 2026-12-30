@@ -13,6 +13,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 
+#[path = "support/blob_offers.rs"]
+mod blob_offers;
 #[path = "support/git_bench.rs"]
 mod git_bench;
 
@@ -436,5 +438,27 @@ async fn a_diff_loads_only_changed_files() {
     assert_eq!(one["summary"]["deletions"], 1);
     let diff = one["summary"]["diff"].as_str().expect("diff text");
     assert!(diff.contains("-a\n+a2\n"), "{diff}");
+    bench.finish().await;
+}
+
+/// @verify=BD-3
+#[tokio::test]
+async fn a_fetch_sends_only_the_changed_contents() {
+    let bench = Bench::new().await;
+    let (remote, pool) = (&bench.remote, &bench.state.pool);
+    let base = remote.seed_commit("base", &[("a.txt", "a\n"), ("b.txt", "b\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let tip = remote.seed_commit("two", &[("a.txt", "a2\n"), ("b.txt", "b\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    blob_offers::watch(pool).await;
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(fetched["relation"], "fast_forward", "{fetched}");
+    assert_eq!(blob_offers::take(pool).await, ["a2\n"]);
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a2\n")
+    );
     bench.finish().await;
 }

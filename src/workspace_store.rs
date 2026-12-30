@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
+use crate::dev_container::git_checkout;
 use crate::error::AppError;
 use crate::source_archive::SkippedEntry;
 use crate::workspace::{
@@ -725,6 +726,68 @@ pub async fn base_entries(
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// Store content-addressed blobs, sending Postgres only the contents it does not have yet.
+///
+/// Most files of a tree are usually stored already, and the database can be behind a slow link,
+/// so the hashes are asked for first. The caller must hold the shared blob lock
+/// ([`BLOB_GC_LOCK`]) since before this call and until it commits: the collector deletes blobs only
+/// under the exclusive lock, so a blob found here cannot go away before the caller's file rows
+/// refer to it. Another transaction may store the same blob at the same moment; `ON CONFLICT`
+/// covers that.
+pub(crate) async fn store_blobs_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    blobs: &[(&str, &[u8])],
+) -> Result<(), AppError> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let asked: Vec<&str> = blobs.iter().map(|(sha, _)| *sha).collect();
+    let missing: HashSet<String> = sqlx::query_scalar(
+        r"
+        SELECT t.sha256
+        FROM unnest($2::text[]) AS t(sha256)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM workspace_blobs b
+            WHERE b.tenant_id = $1 AND b.sha256 = t.sha256
+        )
+        ",
+    )
+    .bind(tenant)
+    .bind(&asked)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let (shas, contents): (Vec<&str>, Vec<&[u8]>) = blobs
+        .iter()
+        .copied()
+        .filter(|(sha, _)| missing.contains(*sha))
+        .unzip();
+    let git_ids: Vec<String> = contents
+        .iter()
+        .map(|data| git_checkout::object_sha_hex("blob", data))
+        .collect();
+    sqlx::query(
+        r"
+        INSERT INTO workspace_blobs (tenant_id, sha256, bytes, git_sha1)
+        SELECT $1, t.sha256, t.bytes, t.git_sha1
+        FROM unnest($2::text[], $3::bytea[], $4::text[]) AS t(sha256, bytes, git_sha1)
+        ON CONFLICT (tenant_id, sha256) DO NOTHING
+        ",
+    )
+    .bind(tenant)
+    .bind(&shas)
+    .bind(&contents)
+    .bind(&git_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Blobs inserted into one import transaction are buffered up to this many bytes (or files)
 /// before one batched `unnest` insert, so peak memory is bounded by the batch and never by the
 /// size of the tree.
@@ -773,7 +836,7 @@ impl BlobBatch {
         Ok(())
     }
 
-    /// Insert the queued blobs in one statement and release their bytes.
+    /// Store the queued blobs and release their bytes.
     async fn flush(
         &mut self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -782,19 +845,13 @@ impl BlobBatch {
         if self.shas.is_empty() {
             return Ok(());
         }
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&self.shas)
-        .bind(&self.bytes)
-        .execute(&mut **tx)
-        .await?;
+        let blobs: Vec<(&str, &[u8])> = self
+            .shas
+            .iter()
+            .map(String::as_str)
+            .zip(self.bytes.iter().map(Vec::as_slice))
+            .collect();
+        store_blobs_tx(tx, tenant, &blobs).await?;
         self.shas.clear();
         self.bytes.clear();
         self.queued_bytes = 0;
@@ -2289,21 +2346,12 @@ async fn apply_batch(
         modes.push(file_mode(file));
         binaries.push(file_binary(file));
     }
-    if !blob_shas.is_empty() {
-        sqlx::query(
-            r"
-            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
-            SELECT $1, t.sha256, t.bytes
-            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
-            ON CONFLICT (tenant_id, sha256) DO NOTHING
-            ",
-        )
-        .bind(tenant)
-        .bind(&blob_shas)
-        .bind(&blob_bytes)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let blobs: Vec<(&str, &[u8])> = blob_shas
+        .iter()
+        .map(String::as_str)
+        .zip(blob_bytes.iter().map(Vec::as_slice))
+        .collect();
+    store_blobs_tx(&mut tx, tenant, &blobs).await?;
     if !paths.is_empty() {
         sqlx::query(
             r"
