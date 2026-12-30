@@ -451,8 +451,8 @@ async fn a_restore_does_not_replace_the_files_of_a_merge_in_progress() {
             .execute(&bench.state.pool)
             .await
             .expect("put the operation back");
-        let same = json!({"workspace_id": workspace});
-        let (status, refused) = bench.post("/api/git/continue", same.clone()).await;
+        let operation = json!({"workspace_id": workspace});
+        let (status, refused) = bench.post("/api/git/continue", operation.clone()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{path}: {refused}");
         assert_eq!(code(&refused), "conflict_files_replaced", "{path}");
         let (status, refused) = bench.push(&workspace, LANE).await;
@@ -460,7 +460,7 @@ async fn a_restore_does_not_replace_the_files_of_a_merge_in_progress() {
         assert_eq!(bench.remote.head(LANE).as_deref(), Some(other.as_str()));
 
         // The way out works.
-        bench.ok("/api/git/abort", same).await;
+        bench.ok("/api/git/abort", operation).await;
         stop_at_conflict(&bench, &workspace, path).await;
         resolve(&bench, &workspace).await;
         push_ok(&bench, &workspace).await;
