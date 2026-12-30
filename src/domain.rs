@@ -5537,7 +5537,7 @@ mod tests {
             let mut python = rust_input(options.clone());
             python.profile = Profile::Python;
             let error = python.validate(JobKind::Test).expect_err("python");
-            assert!(error.to_string().contains("profile rust"), "{error}");
+            assert!(error.message.contains("profile rust"), "{error:?}");
             let mut listing = rust_input(options);
             listing.options.list_tests = true;
             assert!(listing.validate(JobKind::Test).is_err());
