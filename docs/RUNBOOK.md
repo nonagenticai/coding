@@ -12,7 +12,7 @@ Flux owns `gitops-production/clusters/strato/services/coding/`.
   (`^latest$`, `digestReflectionPolicy: Always`) on `CODING_RUNNER_IMAGE` in the `coding` and
   `coding-worker` deployments.
 - **Runner base**: `ghcr.io/nonagenticai/coding-runner-base` (postgres:19 + every toolchain and
-  scanner, no `coding-runner`), rebuilt only on `images/runner-base/**` or `rust-toolchain.toml`
+  scanner, Chromium, ffmpeg and ffprobe; no `coding-runner`), rebuilt only on `images/runner-base/**` or `rust-toolchain.toml`
   changes by `runner-base-image.yml`. Its digest is pinned in `ARG RUNNER_BASE_IMAGE` in both
   `images/runner/Dockerfile` and `images/dev-env/Dockerfile`; the workflow's main-only `pin check`
   fails when a base rebuild is not bumped into both.

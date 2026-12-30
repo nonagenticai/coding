@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The runner base image carries `chromium`, `ffmpeg`, `ffprobe` and the DejaVu fonts, with
+  `CHROME_BIN` set, so browser and film tests run in a job Pod (#320).
 - Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and
   `options.test_threads` (1..=8), on `run_test`, `job_submit` and the generated test actions. The
   defaults are unchanged. Off until the worker sets `CODING_RUNNER_TEST_RUN_OPTIONS=1`.
