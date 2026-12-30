@@ -470,8 +470,7 @@ fn tarball(commit: &str, entries: &TreeEntries, blobs: &BTreeMap<String, Vec<u8>
     let attributes = entries
         .get(".gitattributes")
         .and_then(|(_, _, sha)| blobs.get(sha))
-        .map(|data| String::from_utf8_lossy(data).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|data| String::from_utf8_lossy(data).into_owned());
     let encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
     for (path, (mode, _, sha)) in entries {
