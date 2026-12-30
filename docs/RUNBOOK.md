@@ -12,7 +12,7 @@ Flux owns `gitops-production/clusters/strato/services/coding/`.
   (`^latest$`, `digestReflectionPolicy: Always`) on `CODING_RUNNER_IMAGE` in the `coding` and
   `coding-worker` deployments.
 - **Runner base**: `ghcr.io/nonagenticai/coding-runner-base` (postgres:19 + every toolchain and
-  scanner, no `coding-runner`), rebuilt only on `images/runner-base/**` or `rust-toolchain.toml`
+  scanner, Chromium, ffmpeg and ffprobe; no `coding-runner`), rebuilt only on `images/runner-base/**` or `rust-toolchain.toml`
   changes by `runner-base-image.yml`. Its digest is pinned in `ARG RUNNER_BASE_IMAGE` in both
   `images/runner/Dockerfile` and `images/dev-env/Dockerfile`; the workflow's main-only `pin check`
   fails when a base rebuild is not bumped into both.
@@ -21,6 +21,19 @@ A runner capability is rolled out in one commit: new digest + the flag that enab
 the flag against an old digest is refused at job create (`sandbox_not_configured`), before a Pod.
 This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
 built for.
+
+The base image reaches job Pods only through the two `ARG RUNNER_BASE_IMAGE` pins. Until they are
+bumped, a test that needs a tool the old base lacks fails by itself (conveyor's film and browser
+tests name the missing tool); nothing in the worker or the runner depends on the new tools.
+
+**Running jobs during a rollout**: the worker Deployment is replaced, its lease lapses, and the next
+worker claims the job again as a new attempt. A started job Pod is adopted when its
+`coding.io/spec-fingerprint` matches or is missing, also when `coding.io/runner-image` is an older
+image; the adoption is logged. A Pod whose spec differs is replaced and its job starts again, and so
+is an outdated Pod that has not started. Each claim spends one of the job's 3 attempts: when the
+third worker of one job is replaced, the job ends as `lease_expired` even though its Pod still runs.
+A worker older than this rule replaces or adopts by its own rules, so make the first rollout when no
+job is running.
 
 **`input.upgrade.ecosystem` has no flag, and the two images are published by separate workflows, so
 nothing orders their rollout.** The runner image must be live first: a runner built before the field
@@ -50,7 +63,8 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | base URL the worker gives job Pods for the source archive and their uploads. With `CODING_SANDBOX_BIND_ADDR` set, point it at that listener once every API replica serves it |
-| `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
+| `CODING_WORKER_CONCURRENCY` | worker | general slots, any job kind, oldest first; default 4, max 8 (bounded by the kata quota) |
+| `CODING_WORKER_LIGHT_CONCURRENCY` | worker | extra slots for short jobs only (`format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`, GitHub reads and writes); default 1, max 4, `0` turns them off. They never run a heavy job; each adds at most one Pod limited to 1 CPU and 2 GiB |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |
 | `CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS` | worker | how long a cached blob may go unused before it is removed, default 259200 (3 days); this bounds how long source of a deleted workspace stays on the worker's disk. `0` keeps entries until the size limit evicts them |
@@ -67,6 +81,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_RUNNER_ANALYZE_BLOCKS` | worker | `1` enables AST statement-block duplication (`input.analyze.duplication.granularity` block/both and block thresholds); off by default, refused pre-Pod as `sandbox_not_configured` (`AnalyzeBlocksNotEnabled`) |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
+| `CODING_RUNNER_TEST_RUN_OPTIONS` | worker | `1` enables `input.options.no_fail_fast`, `partition` and `test_threads`. Raise it only together with a runner image that has them: an older runner refuses the unknown fields |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA`, `CODING_RUNNER_CSHARP` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format, `java` jdk/mvn/gradle/google-java-format, `csharp` dotnet SDK); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`) for every profile including `js`/`go`/`c`; off by default |
@@ -98,7 +113,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
 | `CODING_MCP_JOURNAL` | `coding-mcp` | append-only journal path for aliases/revisions/job ids/idempotency keys (no repo content or tokens) |
 | `CODING_MCP_POLL_MS` | `coding-mcp` | `job_wait`/run-helper poll interval, clamped 10..=5000 ms (default 500) |
-| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 359 tools: 52 fixed + 307 generated), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens (13 groups, incl. `dev_env`); the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
+| `CODING_MCP_TOOLS` | `coding serve`, `coding-mcp` | default MCP tool surface: `all` (default, 376 tools: 52 fixed + 324 generated), `fixed` (52 fixed tools), or comma-separated `fixed`/action-group tokens (13 groups, incl. `dev_env`); the HTTP header `X-Coding-Mcp-Tools` overrides it per request |
 
 ## Verify a deployment
 
@@ -162,11 +177,11 @@ external `$ref`, a malformed node), not infrastructure.
 | `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
 | check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
-| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of a failed job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
+| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of any Pod job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |
-| `400 invalid_job_input` on `command` | argv named a program/subcommand/flag outside the compiled-in allowlist, carried a URL, or exceeded the argument caps |
+| `400 invalid_job_input` on `command` | argv named a program/subcommand/flag outside the compiled-in allowlist, used `bash` for anything but a script path inside the tree, carried a URL, or exceeded the argument caps |
 | `command` `timeout` / `cancelled` | the `CommandSpec.timeout` (or job deadline) expired, or the Pod received SIGTERM from cancel |
 
 ## Security and report kinds
@@ -246,7 +261,7 @@ run.
 - Binary reads: `/api/workspaces/read` returns `encoding: "base64"` with `data`, `sha256` and
   `truncated` for binaries (capped at 512 KiB inline); a symlink reads as its target text. Use
   static `POST /api/workspaces/blob` with `{id, path, offset?, length?}` for base64 chunks up to
-  the 32 MiB file cap (`truncated`, `next_offset`).
+  the 32 MiB file cap (`truncated`, `next_offset`); without `length` a call returns 64 KiB.
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports,
   Bun's JUnit reporter, CTest's `--output-junit` report, Maven surefire / Gradle JUnit XML
   (falling back to their console summaries), Go's `go test -json` stream and dotnet's TRX report
@@ -266,6 +281,12 @@ run.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.
+  A script of the source tree runs as `{"argv":["bash","scripts/ci/gate.sh","--flag"]}`: the path is
+  relative to `cwd`, must be a file inside the tree, and comes directly after `bash` (no `-c`, no
+  other option); the arguments after it are literal. A script that reads git history needs a `git`
+  source with enough `depth`: an uploaded or workspace source has no `.git`, and the Pod gets no
+  GitHub credential after the checkout, so a script's own `git fetch` works for a public repository
+  only.
   `argv` is validated against the compiled-in allowlist at create and in the Pod; `mutates: true`
   returns changed files gzip+base64 in `result.files`, applyable with `POST /api/workspaces/apply`.
   Lazy throwaway Postgres/Redis export `TEST_DATABASE_URL` / `DATABASE_URL` and

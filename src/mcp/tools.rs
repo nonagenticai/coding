@@ -374,14 +374,17 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "workspace_blob",
-            "description": "Read a base64 byte range of one workspace file (binaries, large files).",
+            "description": "Read a base64 byte range of one workspace file (binaries, large files). Returns 64 KiB unless length is set; while truncated is true, repeat with offset set to next_offset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": workspace,
                     "path": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "length": {"type": "integer"},
+                    "length": {
+                        "type": "integer",
+                        "description": "Bytes to return (default 65536)."
+                    },
                     "revision": {"type": "integer"}
                 },
                 "required": ["path"],
@@ -417,7 +420,10 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "path_prefix": {"type": "string"},
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
-                    "context_lines": {"type": "integer"},
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "Lines before and after each hit (0..=20); above 5, lower max_results."
+                    },
                     "max_results": {"type": "integer"},
                     "cursor": {"type": "string"}
                 },
@@ -693,7 +699,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "job_events",
-            "description": "Read a page of a job's event log after a cursor.",
+            "description": "Read a page of a job's event log after a cursor. A running job reports `progress` events: its current phase and the last part of its output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -717,14 +723,15 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "jobs_list",
-            "description": "List the tenant's jobs with a keyset cursor and optional kind/status filters.",
+            "description": "List the tenant's jobs, newest first, with a keyset cursor and optional kind/status/workspace filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer"},
                     "after": {"type": "string"},
                     "kind": {"type": "string"},
-                    "status": {"type": "string"}
+                    "status": {"type": "string"},
+                    "workspace": {"type": "string", "description": "Only jobs that ran on this workspace id."}
                 },
                 "additionalProperties": false
             }
@@ -985,6 +992,9 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
                 "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
                 "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
+                "no_fail_fast": {"type": "boolean", "description": "Rust test/check only: run every test even after one failed"},
+                "partition": {"type": "string", "description": "Rust test only: one shard, count:M/N or hash:M/N (N <= 64); doctests run in shard 1"},
+                "test_threads": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Rust test/check only: concurrent test processes"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -3108,12 +3118,13 @@ async fn job_cancel(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
 }
 
 async fn jobs_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["limit", "after", "kind", "status"])?;
+    check_keys(map, &["limit", "after", "kind", "status", "workspace"])?;
     let mut body = Map::new();
     insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
     insert_str(&mut body, "after", opt_str(map, "after")?);
     insert_str(&mut body, "kind", opt_str(map, "kind")?);
     insert_str(&mut body, "status", opt_str(map, "status")?);
+    insert_str(&mut body, "workspace_id", opt_str(map, "workspace")?);
     ctx.http
         .post("/api/jobs/list", &Value::Object(body), None)
         .await
@@ -3332,6 +3343,9 @@ const RUN_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
     "profile",
     "changes",
     "expected_revision",
@@ -3364,6 +3378,9 @@ const RUN_UPGRADE_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
     "profile",
     "changes",
     "expected_revision",
@@ -3449,10 +3466,16 @@ fn apply_options(
     if let Some(filter) = opt_str(map, "test_filter")? {
         options.insert("test_filter".to_owned(), json!(filter));
     }
-    for key in ["coverage", "list_tests", "race"] {
+    for key in ["coverage", "list_tests", "race", "no_fail_fast"] {
         if let Some(value) = opt_bool(map, key)? {
             options.insert(key.to_owned(), json!(value));
         }
+    }
+    if let Some(partition) = opt_str(map, "partition")? {
+        options.insert("partition".to_owned(), json!(partition));
+    }
+    if let Some(threads) = opt_u64(map, "test_threads")? {
+        options.insert("test_threads".to_owned(), json!(threads));
     }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));
@@ -3547,6 +3570,9 @@ const GATE_ONLY_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
 ];
 
 fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {

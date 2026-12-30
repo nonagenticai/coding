@@ -70,7 +70,8 @@ never exposed to browser code.
    succeeded job and stores a request hash (reuse for a different request is `409
    idempotency_conflict`); once a job ends non-succeeded the key may create a fresh job, and
    keys on terminal jobs are cleared after 7 days by the reaper. `POST /api/jobs/list` lists the
-   tenant's jobs with a keyset cursor and optional `kind`/`status` filters plus `project_id`/
+   tenant's jobs, newest first, with a keyset cursor and optional `kind`/`status`/`workspace_id`
+   filters plus `project_id`/
    `action_id` context filters (matching `context->>'project_id'` / `context->>'action_id'`; a
    job without context never matches a context filter). `POST /api/jobs` also accepts an optional
    `context` object (`project_id`, `project_name`, `repo`, `action_id`, `workspace_id`; each a
@@ -93,8 +94,11 @@ never exposed to browser code.
    conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
    is the retryable `runner_infrastructure` (requeued within `max_attempts`, after a delay that
    grows with each attempt: 5 s, 20 s, at most 60 s, kept in `jobs.not_before`), anything else is
-   the terminal `runner_failed`. A failed job's retained log (up to 4 MiB) is stored as the
-   `runner_log` artifact (`coding.log/1`) so it stays fetchable through `POST /api/jobs/artifacts`;
+   the terminal `runner_failed`. Every Pod job's log is stored as the `runner_log` artifact
+   (`coding.log/1`, the last 4 MiB), whatever the verdict, also for a timeout or a cancel, and is
+   fetched through `POST /api/jobs/artifacts`. Before any of a log is stored, private keys, provider
+   tokens, URL passwords, bearer and capability tokens and secrets in an environment dump are
+   replaced with `[redacted]` (`log_text.rs`); a secret with no recognisable shape or name is not;
    a failed check's `output_tail` carries the first error lines and the tail with an explicit
    truncation marker when the step wrote more than 32 KiB. A compilation-cache (sccache or cargo
    cache) failure re-runs the step once without the cache and otherwise ends the job as an
@@ -102,7 +106,11 @@ never exposed to browser code.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
 and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,
-`finished`, `failed` and `cancelled` with an `at` timestamp, and the job view reports
+`finished`, `failed` and `cancelled` with an `at` timestamp. A running Pod job also records
+`progress` events: `phase` (the runner step that started last, `null` until one has), `log_tail`
+(at most 2 KiB, redacted) and `elapsed_seconds` since this worker began to watch the Pod. The first
+comes about 2 s after the Pod starts, later ones at most every 15 s and only when something changed;
+a job keeps its newest 20. The job view reports
 `cancel_requested`. `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job, and a
 worker-side kind (no Pod, including `github` and the five intelligence kinds) converges its
 cancellation within one 200 ms cancel poll.
@@ -203,6 +211,14 @@ cancellation within one 200 ms cancel poll.
   conventions; JUnit `src/test/java` classes and `@Test` methods). Makefile-only C passes validation (the C profile supports listing through
   `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
   `status: unsupported` at run rather than at validation.
+- `input.options.no_fail_fast`, `partition` and `test_threads` (`rust` profile only; `test` and
+  `check`, `partition` on `test` alone; exclusive with `list_tests`): `no_fail_fast` passes
+  `--no-fail-fast` to nextest and to the doctest step, so one failure no longer cancels the rest
+  of the suite. `partition` (`count:M/N` or `hash:M/N`, N ≤ 64) runs one shard; doctests run in
+  shard 1 only, so N jobs together equal one whole run, and a shard that selects no test fails.
+  It is refused with `coverage`. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
+  test processes. Without them the argv is unchanged. Gated on the runner image's
+  `CODING_RUNNER_TEST_RUN_OPTIONS` flag.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
   with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B
@@ -437,7 +453,8 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   interpreter `-c`/`-e` eval flags, `--git` dependency flags and any argument carrying a URL or
   remote scheme are refused at create (`400 invalid_job_input`) and again inside the Pod. Caps: 64
   argv elements, 4 KiB per argument, 16 KiB total; captured stdout ≤ 32 KiB and stderr ≤ 16 KiB
-  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result).
+  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result); the whole output is in
+  the job's `runner_log` artifact (the last 4 MiB of the log).
 - The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
   that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
   the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.
@@ -759,7 +776,7 @@ the JSON body):
 - **listener for job Pods** (`CODING_SANDBOX_BIND_ADDR`, `src/sandbox_listener.rs`): only
   `GET /api/sources/{id}/blob` and `POST /api/jobs/{files,artifacts,dev-env-build}/upload`. Each
   takes the job and tenant from its per-job token; tenant headers have no effect there.
-- **github**: `POST /api/github` (typed gateway, 48 closed operations).
+- **github**: `POST /api/github` (typed gateway, 93 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
   `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,
   `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`, `/revisions`,
@@ -833,9 +850,10 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 250 actions grouped as `execution` (30), `analysis` (29), `security`
-(16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
-`sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
+contract version `1`): 324 actions grouped as `execution` (30), `analysis` (36), `security`
+(14), `github` (116), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
+`sessions` (10), `packages` (13), `annotations` (10), `projects` (9) and
+`dev_env` (19). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
 `source` and `named_sources` kinds. `POST /api/webhooks/github` is a GitHub-to-server signed
 callback and is deliberately not catalogued (`webhooks.list` is).
@@ -959,7 +977,7 @@ blobs referenced by revision manifests as well as by the current tree and base s
   binary returns the capped base64 prefix with `truncated: true`. A symlink entry reads as its
   target text (`symlink: true`). `POST /api/workspaces/blob` takes `{id, path, offset?, length?}`
   and returns a base64 byte chunk (`offset`, `length`, `encoding: "base64"`, `data`, `truncated`,
-  `next_offset?`) for chunked access up to the 32 MiB file cap. `diff` compares the current tree
+  `next_offset?`) for chunked access up to the 32 MiB file cap; without `length` it returns 64 KiB. `diff` compares the current tree
   with the base snapshot in batches and caps the unified text at 1 MiB.
 - `tree` lists sorted entries with a keyset cursor (`after`) and each entry's `symlink` flag and
   git-style `mode` (`100644`, `100755`, `120000`). Symlinks are never followed.
@@ -1123,7 +1141,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 
 ### GitHub gateway (`POST /api/github`)
 
-The typed gateway runs 48 closed operations in the worker: issues/labels/assignees/milestones,
+The typed gateway runs 93 closed operations in the worker: issues/labels/assignees/milestones,
 branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
 `repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
 organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
@@ -1275,7 +1293,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 250 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 324 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -1311,7 +1329,7 @@ storage.
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `imports.rs` (multi-language internal import resolver with explicit unresolved/dynamic issues); `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules over graph edges with `not_computed` for unresolved imports) |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
-| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 48 closed operations, read/write/admin allowlists) |
+| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 93 closed operations, read/write/admin allowlists) |
 | `routes/webhooks.rs` | GitHub App webhook intake (HMAC-SHA256 over raw bytes, idempotent by delivery id) and tenant-scoped stored-events list in `github_webhook_events` (migration `0020_github.sql`) |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |

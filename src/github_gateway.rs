@@ -26,6 +26,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 
+mod artifact;
+mod comments;
+mod job_log;
+mod projects;
+mod search;
+mod signoff;
+mod sub_issues;
+
+use self::signoff::create_signed_off_commit;
 use crate::allowlist::{GITHUB_ADMIN_REPOS_ENV, OUTPUT_REPOS_ENV, SOURCE_REPOS_ENV, repo_allowed};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
@@ -103,7 +112,7 @@ pub const MAX_ACTION_JOBS: usize = 200;
 pub const MAX_JOB_STEPS: usize = 100;
 /// Largest number of workflow artifacts returned by `actions_artifacts_list`.
 pub const MAX_ARTIFACTS: usize = 100;
-/// Largest workflow artifact download accepted and returned (base64 in the JSON response).
+/// Largest part of a workflow artifact returned by one call (base64 in the JSON response).
 pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 1024 * 1024;
 /// Largest number of tags returned by `tags_list`.
 pub const MAX_TAGS: usize = 100;
@@ -121,7 +130,8 @@ const MAX_ANNOTATION_CHECK_RUNS: usize = 20;
 const MAX_REVIEW_THREAD_LOOKUP_PAGES: u32 = 100;
 /// Largest number of check-run pages read when aggregating annotations for one commit.
 const MAX_CHECK_RUN_PAGES: u32 = 10;
-/// Commit message of the empty marker commit created by `branches_claim`.
+/// Default commit message of the empty marker commit created by `branches_claim`, before its
+/// `Signed-off-by` trailer.
 const LANE_MARKER_MESSAGE: &str = "lane: start";
 
 const MAX_REPO_BYTES: usize = 140;
@@ -384,10 +394,49 @@ pub enum GithubOp {
     /// Read branch protection with required checks, approvals and merge settings.
     #[serde(rename = "branch_protection_get")]
     BranchProtectionGet,
+    /// Read one Actions job's log as text: a bounded tail, optionally filtered by a pattern.
+    #[serde(rename = "actions_job_logs")]
+    ActionsJobLogs,
+    /// List the files in a workflow artifact, or read one of them.
+    #[serde(rename = "actions_artifact_file_get")]
+    ActionsArtifactFileGet,
+    /// Write one file of a workflow artifact into a workspace.
+    #[serde(rename = "actions_artifact_extract")]
+    ActionsArtifactExtract,
+    /// List the sub-issues of an issue.
+    #[serde(rename = "issues_sub_issues_list")]
+    IssuesSubIssuesList,
+    /// Make an issue a sub-issue of another issue in the repository.
+    #[serde(rename = "issues_sub_issues_add")]
+    IssuesSubIssuesAdd,
+    /// Unlink a sub-issue from its parent issue.
+    #[serde(rename = "issues_sub_issues_remove")]
+    IssuesSubIssuesRemove,
+    /// Re-run only the failed jobs of a workflow run and the jobs that depend on them.
+    #[serde(rename = "actions_runs_rerun_failed")]
+    ActionsRunsRerunFailed,
+    /// Search the issues of the repository by text.
+    #[serde(rename = "issues_search")]
+    IssuesSearch,
+    /// Search the pull requests of the repository by text.
+    #[serde(rename = "pulls_search")]
+    PullsSearch,
+    /// List the items of a Projects v2 project that belong to the repository.
+    #[serde(rename = "projects_items_list")]
+    ProjectsItemsList,
+    /// Set a single-select field of an issue or pull request on a Projects v2 project.
+    #[serde(rename = "projects_item_field_set")]
+    ProjectsItemFieldSet,
+    /// Replace the body of an issue or pull request comment this App wrote.
+    #[serde(rename = "issues_comment_edit")]
+    IssuesCommentEdit,
+    /// Delete an issue or pull request comment this App wrote.
+    #[serde(rename = "issues_comment_delete")]
+    IssuesCommentDelete,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 80] = [
+pub const ALL_OPS: [GithubOp; 93] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -468,6 +517,19 @@ pub const ALL_OPS: [GithubOp; 80] = [
     GithubOp::RulesetsList,
     GithubOp::RulesetsGet,
     GithubOp::BranchProtectionGet,
+    GithubOp::ActionsJobLogs,
+    GithubOp::ActionsArtifactFileGet,
+    GithubOp::ActionsArtifactExtract,
+    GithubOp::IssuesSubIssuesList,
+    GithubOp::IssuesSubIssuesAdd,
+    GithubOp::IssuesSubIssuesRemove,
+    GithubOp::ActionsRunsRerunFailed,
+    GithubOp::IssuesSearch,
+    GithubOp::PullsSearch,
+    GithubOp::ProjectsItemsList,
+    GithubOp::ProjectsItemFieldSet,
+    GithubOp::IssuesCommentEdit,
+    GithubOp::IssuesCommentDelete,
 ];
 
 /// Which authority an operation needs.
@@ -566,6 +628,19 @@ impl GithubOp {
             Self::RulesetsList => "rulesets_list",
             Self::RulesetsGet => "rulesets_get",
             Self::BranchProtectionGet => "branch_protection_get",
+            Self::ActionsJobLogs => "actions_job_logs",
+            Self::ActionsArtifactFileGet => "actions_artifact_file_get",
+            Self::ActionsArtifactExtract => "actions_artifact_extract",
+            Self::IssuesSubIssuesList => "issues_sub_issues_list",
+            Self::IssuesSubIssuesAdd => "issues_sub_issues_add",
+            Self::IssuesSubIssuesRemove => "issues_sub_issues_remove",
+            Self::ActionsRunsRerunFailed => "actions_runs_rerun_failed",
+            Self::IssuesSearch => "issues_search",
+            Self::PullsSearch => "pulls_search",
+            Self::ProjectsItemsList => "projects_items_list",
+            Self::ProjectsItemFieldSet => "projects_item_field_set",
+            Self::IssuesCommentEdit => "issues_comment_edit",
+            Self::IssuesCommentDelete => "issues_comment_delete",
         }
     }
 
@@ -615,7 +690,14 @@ impl GithubOp {
             | Self::ReleasesList
             | Self::RulesetsList
             | Self::RulesetsGet
-            | Self::BranchProtectionGet => GithubAccess::Read,
+            | Self::BranchProtectionGet
+            | Self::ProjectsItemsList
+            | Self::PullsSearch
+            | Self::IssuesSearch
+            | Self::IssuesSubIssuesList
+            | Self::ActionsArtifactExtract
+            | Self::ActionsArtifactFileGet
+            | Self::ActionsJobLogs => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
             | Self::ActionsRunsCancel
@@ -625,7 +707,8 @@ impl GithubOp {
             | Self::PullsAutoMergeEnable
             | Self::PullsAutoMergeDisable
             | Self::PullsMergeQueueEnqueue
-            | Self::PullsMergeQueueDequeue => GithubAccess::Admin,
+            | Self::PullsMergeQueueDequeue
+            | Self::ActionsRunsRerunFailed => GithubAccess::Admin,
             _ => GithubAccess::Write,
         }
     }
@@ -799,7 +882,8 @@ pub struct GithubRequest {
     /// Milestone due date (ISO-8601).
     #[serde(default)]
     pub due_on: Option<String>,
-    /// Commit message for `commits_create_file_changes`.
+    /// Commit message for `commits_create_file_changes`; optional marker commit message for
+    /// `branches_claim`, which appends the `Signed-off-by` trailer itself.
     #[serde(default)]
     pub message: Option<String>,
     /// Merge commit title.
@@ -835,10 +919,11 @@ pub struct GithubRequest {
     /// Commit sha or ref.
     #[serde(default)]
     pub sha: Option<String>,
-    /// Repository-relative path for `repo_contents` (empty/omitted is the repository root).
+    /// Repository-relative path for `repo_contents` (empty/omitted is the repository root), or a
+    /// file inside the artifact for `actions_artifact_file_get` and `actions_artifact_extract`.
     #[serde(default)]
     pub path: Option<String>,
-    /// Free-text query for `code_search`.
+    /// Text query for `code_search`, `issues_search` and `pulls_search`.
     #[serde(default)]
     pub query: Option<String>,
     /// Ref for workflow dispatch.
@@ -886,7 +971,8 @@ pub struct GithubRequest {
     /// Reviewer logins to request (or re-request) on a pull request.
     #[serde(default)]
     pub reviewers: Option<Vec<String>>,
-    /// Review comment id for `pulls_review_thread_reply`.
+    /// Review comment id for `pulls_review_thread_reply`, or conversation comment id for
+    /// `issues_comment_edit` and `issues_comment_delete`.
     #[serde(default)]
     pub comment_id: Option<u64>,
     /// Review thread node id for review thread operations.
@@ -895,7 +981,7 @@ pub struct GithubRequest {
     /// Check run id for `checks_annotations_list`.
     #[serde(default)]
     pub check_run_id: Option<u64>,
-    /// Workflow artifact id for `actions_artifact_download`.
+    /// Workflow artifact id for the artifact operations.
     #[serde(default)]
     pub artifact_id: Option<u64>,
     /// Ruleset id for `rulesets_get`.
@@ -913,9 +999,55 @@ pub struct GithubRequest {
     /// Expected head sha for `pulls_update_branch`.
     #[serde(default)]
     pub expected_head_sha: Option<String>,
-    /// Byte cap for `actions_artifact_download` (1..=1048576).
+    /// Byte cap for `actions_artifact_download` and `actions_artifact_file_get` (1..=1048576), and
+    /// `actions_job_logs` (1..=524288).
     #[serde(default)]
     pub max_bytes: Option<u32>,
+    /// Actions job id for `actions_job_logs` (from `actions_runs_jobs_get`).
+    #[serde(default)]
+    pub job_id: Option<u64>,
+    /// Newest log lines to return from `actions_job_logs` (1..=2000, default 200).
+    #[serde(default)]
+    pub tail_lines: Option<u32>,
+    /// Text (or regular expression with `regex`) a log line must contain.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Treat `pattern` as a regular expression instead of literal text.
+    #[serde(default)]
+    pub regex: Option<bool>,
+    /// Match `pattern` without regard to case.
+    #[serde(default)]
+    pub ignore_case: Option<bool>,
+    /// Lines kept before and after each `pattern` match (0..=20).
+    #[serde(default)]
+    pub context_lines: Option<u32>,
+    /// First byte to return from `actions_artifact_download` or `actions_artifact_file_get`.
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Workspace that receives the file of `actions_artifact_extract`.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Workspace path for `actions_artifact_extract`; defaults to `path`.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    /// Workspace revision `actions_artifact_extract` must still find.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    /// Child issue for `issues_sub_issues_add` and `issues_sub_issues_remove`, in the same repo.
+    #[serde(default)]
+    pub sub_issue_number: Option<u32>,
+    /// Projects v2 number, of a project owned by the owner of `repo`.
+    #[serde(default)]
+    pub project_number: Option<u32>,
+    /// Project field name: the filter of `projects_items_list`, the field of `projects_item_field_set`.
+    #[serde(default)]
+    pub project_field: Option<String>,
+    /// Value of `project_field`.
+    #[serde(default)]
+    pub project_value: Option<String>,
+    /// `next_cursor` of the previous `projects_items_list` page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 impl GithubRequest {
@@ -951,6 +1083,7 @@ impl GithubRequest {
             return Err(bad("run_id must be >= 1".to_owned()));
         }
         for (field, value) in [
+            ("job_id", self.job_id),
             ("comment_id", self.comment_id),
             ("check_run_id", self.check_run_id),
             ("artifact_id", self.artifact_id),
@@ -1142,11 +1275,23 @@ impl GithubRequest {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
                 reject_all_state(self.state)?;
             }
-            GithubOp::BranchesGet
-            | GithubOp::BranchesDelete
-            | GithubOp::BranchesClaim
-            | GithubOp::BranchProtectionGet => {
+            GithubOp::BranchesGet | GithubOp::BranchesDelete | GithubOp::BranchProtectionGet => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::BranchesClaim => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+                if let Some(message) = self.message.as_deref() {
+                    required_text("message", Some(message), MAX_COMMIT_MESSAGE_BYTES)?;
+                    if message
+                        .chars()
+                        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+                    {
+                        return Err(bad(
+                            "message must not contain control characters other than newline and tab"
+                                .to_owned(),
+                        ));
+                    }
+                }
             }
             GithubOp::BranchesCreate => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
@@ -1251,12 +1396,23 @@ impl GithubRequest {
             GithubOp::ActionsRunsGet
             | GithubOp::ActionsRunsLogs
             | GithubOp::ActionsRunsRerun
+            | GithubOp::ActionsRunsRerunFailed
             | GithubOp::ActionsRunsCancel
             | GithubOp::ActionsRunsJobsGet => {
                 if self.run_id.is_none_or(|run_id| run_id == 0) {
                     return Err(bad("run_id is required and must be >= 1".to_owned()));
                 }
             }
+            GithubOp::IssuesSubIssuesList
+            | GithubOp::IssuesSubIssuesAdd
+            | GithubOp::IssuesSubIssuesRemove => sub_issues::validate(self)?,
+            GithubOp::IssuesSearch | GithubOp::PullsSearch => search::validate(self)?,
+            GithubOp::ProjectsItemsList => projects::validate_list(self)?,
+            GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
+            GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
+                comments::validate(self)?;
+            }
+            GithubOp::ActionsJobLogs => job_log::validate(self)?,
             GithubOp::ChecksAnnotationsList => {
                 if self.check_run_id.is_some() == self.sha.is_some() {
                     return Err(bad(
@@ -1265,12 +1421,10 @@ impl GithubRequest {
                     ));
                 }
             }
-            GithubOp::ActionsArtifactDownload => match self.artifact_id {
-                Some(0) | None => {
-                    return Err(bad("artifact_id is required and must be >= 1".to_owned()));
-                }
-                Some(_) => {}
-            },
+            GithubOp::ActionsArtifactDownload | GithubOp::ActionsArtifactFileGet => {
+                artifact::validate(self)?;
+            }
+            GithubOp::ActionsArtifactExtract => artifact::validate_extract(self)?,
             GithubOp::TagsCreate => {
                 required_text("tag", self.tag.as_deref(), MAX_REF_BYTES)?;
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
@@ -1550,11 +1704,25 @@ pub async fn execute(
         | GithubOp::ActionsRunsGet
         | GithubOp::ActionsRunsLogs
         | GithubOp::ActionsRunsRerun
+        | GithubOp::ActionsRunsRerunFailed
         | GithubOp::ActionsRunsCancel => actions_group(&api, req).await,
         GithubOp::ActionsRunsJobsGet
         | GithubOp::ActionsArtifactsList
-        | GithubOp::ActionsArtifactDownload
         | GithubOp::ChecksAnnotationsList => actions_details_group(&api, req).await,
+        GithubOp::IssuesSubIssuesList => sub_issues::list(&api, req).await,
+        GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => {
+            sub_issues::change(&api, req).await
+        }
+        GithubOp::IssuesSearch | GithubOp::PullsSearch => search::document(&api, req).await,
+        GithubOp::ProjectsItemsList => projects::list(&api, req).await,
+        GithubOp::ProjectsItemFieldSet => projects::set_field(&api, req).await,
+        GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
+            comments::change(&api, req).await
+        }
+        GithubOp::ActionsJobLogs => job_log::document(&api, req).await,
+        GithubOp::ActionsArtifactDownload => artifact::download(&api, req).await,
+        GithubOp::ActionsArtifactFileGet => artifact::read_file(&api, req).await,
+        GithubOp::ActionsArtifactExtract => artifact::extract_file(&api, req).await,
         GithubOp::WorkflowsList
         | GithubOp::WorkflowsDispatch
         | GithubOp::WorkflowsEnable
@@ -1889,133 +2057,62 @@ impl Api<'_> {
         Ok(response.body)
     }
 
-    async fn download_bounded(
+    /// Open a download: follow GitHub's redirect to the storage host and return the response once
+    /// it is a success. `range` is a `Range` header value.
+    async fn open_download(
         &self,
         path: &str,
-        cap: usize,
-    ) -> Result<(Vec<u8>, String, bool), AppError> {
+        what: &str,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, AppError> {
         let url = format!("{}{path}", self.base);
-        let mut response = self
+        let mut request = self
             .client
             .get(url)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
             .header("user-agent", "coding-github-gateway")
-            .bearer_auth(self.token)
+            .bearer_auth(self.token);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        let response = request
             .send()
             .await
-            .map_err(|err| {
-                AppError::coded_retryable(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("the artifact download request failed: {err}"),
-                )
-            })?;
+            .map_err(|err| download_failed(what, &err))?;
         let status = response.status();
-        if !status.is_success() {
-            let exhausted = status == StatusCode::FORBIDDEN
-                && response
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|value| value.to_str().ok())
-                    == Some("0");
-            let retry_after =
-                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
-            let text = response.text().await.unwrap_or_default();
-            let body = if text.trim().is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_str(&text).unwrap_or(Value::String(text))
-            };
-            let rate_limited = status == StatusCode::FORBIDDEN
-                && (exhausted || retry_after || indicates_rate_limit(&body));
-            return Err(map_failure(
-                &ApiResponse {
-                    status,
-                    body,
-                    rate_limited,
-                },
-                path,
-            ));
+        if status.is_success() {
+            return Ok(response);
         }
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
-        let mut truncated = response
-            .content_length()
-            .is_some_and(|length| length > cap_u64);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| {
-            AppError::coded_retryable(
-                StatusCode::BAD_GATEWAY,
-                "github_api_error",
-                format!("the artifact download could not be read: {err}"),
-            )
-        })? {
-            if bytes.len() >= cap {
-                truncated = true;
-                break;
-            }
-            let remaining = cap - bytes.len();
-            if chunk.len() > remaining {
-                bytes.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((bytes, content_type, truncated))
+        let exhausted = status == StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                == Some("0");
+        let retry_after =
+            status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
+        let text = response.text().await.unwrap_or_default();
+        let body = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        let rate_limited = status == StatusCode::FORBIDDEN
+            && (exhausted || retry_after || indicates_rate_limit(&body));
+        Err(map_failure(
+            &ApiResponse {
+                status,
+                body,
+                rate_limited,
+            },
+            path,
+        ))
     }
 
     async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
-        let url = format!("{}{path}", self.base);
-        let response = self
-            .client
-            .get(url)
-            .header("accept", "application/vnd.github+json")
-            .header("x-github-api-version", "2022-11-28")
-            .header("user-agent", "coding-github-gateway")
-            .bearer_auth(self.token)
-            .send()
-            .await
-            .map_err(|err| {
-                AppError::coded_retryable(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("the GitHub log request failed: {err}"),
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let exhausted = status == StatusCode::FORBIDDEN
-                && response
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|value| value.to_str().ok())
-                    == Some("0");
-            let retry_after =
-                status == StatusCode::FORBIDDEN && response.headers().contains_key("retry-after");
-            let text = response.text().await.unwrap_or_default();
-            let body = if text.trim().is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_str(&text).unwrap_or(Value::String(text))
-            };
-            let rate_limited = status == StatusCode::FORBIDDEN
-                && (exhausted || retry_after || indicates_rate_limit(&body));
-            return Err(map_failure(
-                &ApiResponse {
-                    status,
-                    body,
-                    rate_limited,
-                },
-                path,
-            ));
-        }
+        let what = "action log";
+        let response = self.open_download(path, what, None).await?;
         let content_type = response
             .headers()
             .get("content-type")
@@ -2031,13 +2128,10 @@ impl Api<'_> {
                 format!("the action log is {length} bytes, over the {MAX_LOG_BYTES}-byte cap"),
             ));
         }
-        let bytes = response.bytes().await.map_err(|err| {
-            AppError::coded_retryable(
-                StatusCode::BAD_GATEWAY,
-                "github_api_error",
-                format!("the action log could not be read: {err}"),
-            )
-        })?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| download_failed(what, &err))?;
         if bytes.len() > MAX_LOG_BYTES {
             return Err(AppError::coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -2049,6 +2143,29 @@ impl Api<'_> {
             ));
         }
         Ok((bytes.to_vec(), content_type))
+    }
+}
+
+/// A transport failure while requesting or reading `what`.
+fn download_failed(what: &str, err: &reqwest::Error) -> AppError {
+    AppError::coded_retryable(
+        StatusCode::BAD_GATEWAY,
+        "github_api_error",
+        // The redirect target is a pre-signed storage URL: never echo it.
+        format!("the {what} could not be read: {}", without_url(err)),
+    )
+}
+
+/// The error's kind without the request URL.
+fn without_url(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "the request timed out"
+    } else if err.is_connect() {
+        "the connection failed"
+    } else if err.is_redirect() {
+        "too many redirects"
+    } else {
+        "the transfer failed"
     }
 }
 
@@ -2565,24 +2682,9 @@ async fn branches_group(
                         format!("GitHub returned no tree sha for base commit {base_sha:?}"),
                     )
                 })?;
-            let marker = api
-                .expect_ok(
-                    Method::POST,
-                    &format!("/repos/{repo}/git/commits"),
-                    Some(&json!({
-                        "message": LANE_MARKER_MESSAGE,
-                        "tree": &tree_sha,
-                        "parents": [&base_sha],
-                    })),
-                )
-                .await?;
-            let marker_sha = marker["sha"].as_str().map(str::to_owned).ok_or_else(|| {
-                AppError::coded(
-                    StatusCode::BAD_GATEWAY,
-                    "github_api_error",
-                    format!("GitHub returned no sha for the marker commit on {repo}"),
-                )
-            })?;
+            let subject = req.message.as_deref().unwrap_or(LANE_MARKER_MESSAGE);
+            let marker = create_signed_off_commit(api, repo, subject, &tree_sha, &base_sha).await?;
+            let marker_sha = marker.sha;
             api.expect_ok(
                 Method::POST,
                 &format!("/repos/{repo}/git/refs"),
@@ -2599,7 +2701,8 @@ async fn branches_group(
                 "base_sha": base_sha,
                 "sha": marker_sha,
                 "tree_sha": tree_sha,
-                "message": LANE_MARKER_MESSAGE,
+                "message": marker.message,
+                "signed_off_by": marker.signed_off_by,
                 "created": true,
                 "marker": true,
             }))
@@ -3173,18 +3276,29 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             let run_id = need(req.run_id, "run_id")?;
             run_logs_document(api, repo, run_id).await
         }
-        GithubOp::ActionsRunsRerun => {
+        GithubOp::ActionsRunsRerun | GithubOp::ActionsRunsRerunFailed => {
             let run_id = need(req.run_id, "run_id")?;
+            let failed_only = req.op == GithubOp::ActionsRunsRerunFailed;
+            let endpoint = if failed_only {
+                "rerun-failed-jobs"
+            } else {
+                "rerun"
+            };
             let body = req
                 .enable_debug_logging
                 .map(|flag| json!({ "enable_debug_logging": flag }));
             api.expect_ok(
                 Method::POST,
-                &format!("/repos/{repo}/actions/runs/{run_id}/rerun"),
+                &format!("/repos/{repo}/actions/runs/{run_id}/{endpoint}"),
                 body.as_ref(),
             )
             .await?;
-            Ok(json!({ "rerun": true, "repo": repo, "run_id": run_id }))
+            Ok(json!({
+                "rerun": true,
+                "repo": repo,
+                "run_id": run_id,
+                "failed_only": failed_only,
+            }))
         }
         GithubOp::ActionsRunsCancel => {
             let run_id = need(req.run_id, "run_id")?;
@@ -4382,23 +4496,6 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                 "per_page": per_page,
                 "artifacts": artifacts,
                 "total_count": total,
-                "truncated": truncated,
-            }))
-        }
-        GithubOp::ActionsArtifactDownload => {
-            let artifact_id = need(req.artifact_id, "artifact_id")?;
-            let cap = req.max_bytes.map_or(MAX_ARTIFACT_DOWNLOAD_BYTES, |value| {
-                usize::try_from(value).unwrap_or(MAX_ARTIFACT_DOWNLOAD_BYTES)
-            });
-            let path = format!("/repos/{repo}/actions/artifacts/{artifact_id}/zip");
-            let (bytes, content_type, truncated) = api.download_bounded(&path, cap).await?;
-            Ok(json!({
-                "repo": repo,
-                "artifact_id": artifact_id,
-                "encoding": "base64",
-                "content_type": content_type,
-                "bytes": bytes.len(),
-                "content": base64_encode(&bytes),
                 "truncated": truncated,
             }))
         }
@@ -6711,6 +6808,16 @@ mod tests {
     const CLAIM_TREE_SHA: &str = "3333333333333333333333333333333333333333";
     const CLAIM_MARKER_SHA: &str = "2222222222222222222222222222222222222222";
     const CLAIM_EXISTING_SHA: &str = "4444444444444444444444444444444444444444";
+    const CLAIM_PROBE_SHA: &str = "5555555555555555555555555555555555555555";
+    const CLAIM_TRAILER: &str =
+        "Signed-off-by: fixture-app[bot] <7+fixture-app[bot]@users.noreply.github.com>";
+
+    fn claim_author() -> Value {
+        json!({
+            "name": "fixture-app[bot]",
+            "email": "7+fixture-app[bot]@users.noreply.github.com"
+        })
+    }
 
     #[derive(Clone)]
     enum RefLookup {
@@ -6726,6 +6833,8 @@ mod tests {
         base_tree_sha: String,
         marker_sha: String,
         ref_lookup: RefLookup,
+        /// The author GitHub reports for each created commit, in order; the last one repeats.
+        authors: Arc<Mutex<Vec<Value>>>,
         requests: Arc<Mutex<Vec<RecordedClaimRequest>>>,
         unexpected: Arc<AtomicUsize>,
     }
@@ -6735,6 +6844,32 @@ mod tests {
         method: String,
         path: String,
         body: Option<Value>,
+    }
+
+    impl ClaimStubState {
+        /// Answer a commit creation with the next author and a sha that tells the unsigned
+        /// identity probe from the signed marker.
+        fn created_commit(&self, body: Option<&Value>) -> Response {
+            let mut authors = self.authors.lock().expect("stub mutex");
+            let author = if authors.len() > 1 {
+                authors.remove(0)
+            } else {
+                authors.first().cloned().unwrap_or(Value::Null)
+            };
+            let signed = body
+                .and_then(|value| value["message"].as_str())
+                .is_some_and(|message| message.contains("Signed-off-by: "));
+            let sha = if signed {
+                self.marker_sha.as_str()
+            } else {
+                CLAIM_PROBE_SHA
+            };
+            (
+                StatusCode::CREATED,
+                Json(json!({"sha": sha, "author": author})),
+            )
+                .into_response()
+        }
     }
 
     async fn claim_stub_handler(State(stub): State<ClaimStubState>, request: Request) -> Response {
@@ -6813,7 +6948,7 @@ mod tests {
                 .into_response();
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/commits" {
-            return (StatusCode::CREATED, Json(json!({"sha": &stub.marker_sha}))).into_response();
+            return stub.created_commit(body.as_ref());
         }
         if method == "POST" && path == "/repos/fixture/gateway/git/refs" {
             let ref_name = body.as_ref().and_then(|value| value.get("ref")).cloned();
@@ -6842,6 +6977,7 @@ mod tests {
             base_tree_sha: CLAIM_TREE_SHA.to_owned(),
             marker_sha: CLAIM_MARKER_SHA.to_owned(),
             ref_lookup,
+            authors: Arc::new(Mutex::new(vec![claim_author()])),
             requests: Arc::new(Mutex::new(Vec::new())),
             unexpected: Arc::new(AtomicUsize::new(0)),
         };
@@ -6892,13 +7028,15 @@ mod tests {
                 "base_sha": CLAIM_BASE_SHA,
                 "sha": CLAIM_MARKER_SHA,
                 "tree_sha": CLAIM_TREE_SHA,
-                "message": "lane: start",
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
+                "signed_off_by":
+                    "fixture-app[bot] <7+fixture-app[bot]@users.noreply.github.com>",
                 "created": true,
                 "marker": true,
             })
         );
         let requests = stub.requests.lock().expect("stub mutex").clone();
-        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(requests.len(), 7, "{requests:?}");
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/repos/fixture/gateway");
         assert_eq!(requests[1].method, "GET");
@@ -6927,15 +7065,93 @@ mod tests {
             }))
         );
         assert_eq!(requests[5].method, "POST");
-        assert_eq!(requests[5].path, "/repos/fixture/gateway/git/refs");
+        assert_eq!(requests[5].path, "/repos/fixture/gateway/git/commits");
         assert_eq!(
             requests[5].body,
+            Some(json!({
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
+                "tree": CLAIM_TREE_SHA,
+                "parents": [CLAIM_BASE_SHA],
+            }))
+        );
+        assert_eq!(requests[6].method, "POST");
+        assert_eq!(requests[6].path, "/repos/fixture/gateway/git/refs");
+        assert_eq!(
+            requests[6].body,
             Some(json!({
                 "ref": "refs/heads/lane/fresh",
                 "sha": CLAIM_MARKER_SHA,
             }))
         );
         assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_signs_off_a_custom_message_as_the_commit_author() {
+        let (base, stub) = claim_stub_server(RefLookup::Missing, "main").await;
+        let value = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "lane/custom",
+                "message": "#12 claim: start"
+            }),
+        )
+        .await
+        .expect("custom message claim");
+        assert_eq!(
+            value["message"],
+            format!("#12 claim: start\n\n{CLAIM_TRAILER}")
+        );
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_creates_no_ref_when_the_commit_author_is_unknown_or_changes() {
+        for authors in [
+            vec![Value::Null],
+            vec![json!({"name": "x", "email": "not-an-address"})],
+            vec![
+                claim_author(),
+                json!({"name": "someone else", "email": "else@example.test"}),
+            ],
+        ] {
+            let (base, stub) = claim_stub_server(RefLookup::Missing, "main").await;
+            *stub.authors.lock().expect("stub mutex") = authors;
+            let error = run_claim(
+                &base,
+                json!({
+                    "op": "branches_claim",
+                    "repo": "fixture/gateway",
+                    "branch": "lane/no-identity"
+                }),
+            )
+            .await
+            .expect_err("an unusable commit identity is refused");
+            assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", false);
+            let requests = stub.requests.lock().expect("stub mutex").clone();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.path != "/repos/fixture/gateway/git/refs"),
+                "no ref may be created: {requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branches_claim_bounds_the_optional_message() {
+        for (message, expected) in [
+            ("  ".to_owned(), "must not be empty"),
+            ("a\u{1b}b".to_owned(), "control characters"),
+            ("x".repeat(MAX_COMMIT_MESSAGE_BYTES + 1), "byte cap"),
+        ] {
+            let refused = bad_message(json!({
+                "op": "branches_claim", "repo": "o/r", "branch": "lane/x", "message": message
+            }));
+            assert!(refused.contains(expected), "{refused}");
+        }
     }
 
     #[tokio::test]
@@ -6955,15 +7171,15 @@ mod tests {
         assert_eq!(value["base"], "trunk");
         assert_eq!(value["base_sha"], CLAIM_BASE_SHA);
         let requests = stub.requests.lock().expect("stub mutex").clone();
-        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(requests.len(), 7, "{requests:?}");
         assert_eq!(
             requests[2].path,
             "/repos/fixture/gateway/git/ref/heads/trunk"
         );
         assert_eq!(
-            requests[4].body,
+            requests[5].body,
             Some(json!({
-                "message": "lane: start",
+                "message": format!("lane: start\n\n{CLAIM_TRAILER}"),
                 "tree": CLAIM_TREE_SHA,
                 "parents": [CLAIM_BASE_SHA],
             }))

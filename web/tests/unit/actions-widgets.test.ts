@@ -262,8 +262,8 @@ describe('source field defaults and allowed source modes', () => {
 });
 
 describe('ActionForm renders a typed form for every catalog entry', () => {
-	it('renders the target badge, typed field widgets and submit label for all 307 entries', () => {
-		expect(actions).toHaveLength(307);
+	it('renders the target badge, typed field widgets and submit label for all 324 entries', () => {
+		expect(actions).toHaveLength(324);
 		for (const entry of actions) {
 			const { container } = render(ActionForm, {
 				action: entry,

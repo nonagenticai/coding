@@ -1903,6 +1903,19 @@ async fn binary_read_and_blob_chunks() {
     assert_eq!(read["files"][0]["data"], "AAECAw==");
     assert_eq!(read["files"][0]["truncated"], false);
 
+    // Without a length a blob read stays small and says how to continue.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "big.bin"}),
+    )
+    .await;
+    let head = body_json(resp).await;
+    assert_eq!(head["length"], 65_536);
+    assert_eq!(head["truncated"], true);
+    assert_eq!(head["next_offset"], 65_536);
+
     // Blob route: offset/length chunks with base64 and next_offset.
     let resp = post_json(
         &state,

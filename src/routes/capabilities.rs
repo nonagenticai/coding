@@ -63,6 +63,9 @@ pub struct RunnerCapabilities {
     pub mutate: bool,
     pub command: bool,
     pub test_filter: bool,
+    /// Whether the runner understands `no_fail_fast`, `partition` and `test_threads`.
+    /// Deployment gate: worker env `CODING_RUNNER_TEST_RUN_OPTIONS`.
+    pub test_run_options: bool,
     pub options: bool,
     pub roots: bool,
     pub js: bool,
@@ -459,6 +462,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     mutate: true,
     command: true,
     test_filter: true,
+    test_run_options: true,
     options: true,
     roots: true,
     js: true,

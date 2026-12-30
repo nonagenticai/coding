@@ -49,8 +49,13 @@ pub const MAX_READ_BATCH_BYTES: usize = 1024 * 1024;
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 /// The longest line text a search hit carries; longer lines are truncated at a char boundary.
 pub const MAX_HIT_LINE_BYTES: usize = 500;
+/// The bytes a blob read returns when the caller names no length.
+pub const DEFAULT_BLOB_BYTES: usize = 64 * 1024;
 /// The most context lines a search may ask for before and after a hit.
-pub const MAX_CONTEXT_LINES: usize = 5;
+pub const MAX_CONTEXT_LINES: usize = 20;
+/// The most lines, hits and context together, the requested limits of a search may add up to.
+/// It keeps a wide context from multiplying the largest response.
+pub const MAX_SEARCH_OUTPUT_LINES: usize = 5_500;
 /// Directories a search skips unless the caller's include patterns name them explicitly; the
 /// user's `exclude` patterns are added to these, never substituted for them.
 pub const DEFAULT_EXCLUDES: &[&str] = &[
@@ -1533,6 +1538,12 @@ impl CompiledSearch {
                 "max_results must be 1..={MAX_SEARCH_RESULTS}"
             )));
         }
+        let widest = MAX_SEARCH_OUTPUT_LINES / (2 * context_lines + 1);
+        if max_results > widest {
+            return Err(WorkspaceError::Invalid(format!(
+                "with context_lines {context_lines}, max_results must be at most {widest}"
+            )));
+        }
         let paths = PathFilter::new(query.path_prefix.as_deref(), &query.include, &query.exclude)?;
         Ok(Self {
             matcher,
@@ -1651,6 +1662,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_wide_context_is_allowed_but_cannot_multiply_the_response() {
+        let query = |context_lines: usize, max_results: Option<usize>| SearchQuery {
+            pattern: "x".to_owned(),
+            regex: false,
+            case_sensitive: None,
+            path_prefix: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            context_lines: Some(context_lines),
+            max_results,
+        };
+        for (context, results) in [(5, Some(500)), (20, None), (20, Some(134))] {
+            assert!(CompiledSearch::compile(&query(context, results)).is_ok());
+        }
+        for (context, results) in [(21, None), (20, Some(135)), (6, Some(500))] {
+            assert!(CompiledSearch::compile(&query(context, results)).is_err());
+        }
     }
 
     #[test]
