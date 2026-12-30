@@ -30,19 +30,19 @@ async fn main() -> ExitCode {
                 print_help();
                 return ExitCode::SUCCESS;
             }
-            "--work-dir" => match (arguments.next(), arguments.next()) {
-                (Some(dir), None) => match checked_work_dir(&dir) {
-                    Ok(dir) => work_dir = dir,
+            "--work-dir" => {
+                let (Some(dir), None) = (arguments.next(), arguments.next()) else {
+                    eprintln!("coding-runner: --work-dir takes one directory");
+                    return ExitCode::from(2);
+                };
+                work_dir = match checked_work_dir(&dir) {
+                    Ok(checked) => checked,
                     Err(reason) => {
                         eprintln!("coding-runner: --work-dir {dir:?} {reason}");
                         return ExitCode::from(2);
                     }
-                },
-                _ => {
-                    eprintln!("coding-runner: --work-dir takes one directory");
-                    return ExitCode::from(2);
-                }
-            },
+                };
+            }
             other => {
                 eprintln!(
                     "coding-runner: unexpected argument {other:?}; a Pod passes the job in {SPEC_ENV}",
