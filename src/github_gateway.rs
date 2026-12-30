@@ -1410,7 +1410,7 @@ impl GithubRequest {
             GithubOp::ProjectsItemsList => projects::validate_list(self)?,
             GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
             GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
-                comments::validate(self)?
+                comments::validate(self)?;
             }
             GithubOp::ActionsJobLogs => job_log::validate(self)?,
             GithubOp::ChecksAnnotationsList => {

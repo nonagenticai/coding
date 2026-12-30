@@ -807,7 +807,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::ActionsRunsGet | GithubOp::ActionsRunsLogs | GithubOp::ActionsRunsCancel => {
             vec![repo().required(), run_id().required()]
         }
-        GithubOp::ActionsRunsRerun => vec![
+        GithubOp::ActionsRunsRerun | GithubOp::ActionsRunsRerunFailed => vec![
             repo().required(),
             run_id().required(),
             enable_debug_logging(),
@@ -937,28 +937,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             page(),
             per_page(),
         ],
-        GithubOp::IssuesSubIssuesAdd => vec![
+        GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => vec![
             repo().required(),
             issue_number().required(),
             sub_issue_number().required(),
         ],
-        GithubOp::IssuesSubIssuesRemove => vec![
-            repo().required(),
-            issue_number().required(),
-            sub_issue_number().required(),
-        ],
-        GithubOp::ActionsRunsRerunFailed => vec![
-            repo().required(),
-            run_id().required(),
-            enable_debug_logging(),
-        ],
-        GithubOp::IssuesSearch => vec![
-            repo().required(),
-            search_query().required(),
-            page(),
-            per_page(),
-        ],
-        GithubOp::PullsSearch => vec![
+        GithubOp::IssuesSearch | GithubOp::PullsSearch => vec![
             repo().required(),
             search_query().required(),
             page(),

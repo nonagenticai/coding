@@ -14,7 +14,7 @@ const MAX_FIELD_BYTES: usize = 256;
 const MAX_CURSOR_BYTES: usize = 512;
 const DEFAULT_ITEMS: u32 = 50;
 
-const LIST_QUERY: &str = r#"
+const LIST_QUERY: &str = r"
 query($owner: String!, $number: Int!, $first: Int!, $after: String, $filter: String!) {
   repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
     title
@@ -55,9 +55,9 @@ query($owner: String!, $number: Int!, $first: Int!, $after: String, $filter: Str
       }
     }
   } } }
-}"#;
+}";
 
-const FIELD_QUERY: &str = r#"
+const FIELD_QUERY: &str = r"
 query($owner: String!, $name: String!, $number: Int!, $field: String!, $item: Int!) {
   repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
     id
@@ -77,9 +77,9 @@ query($owner: String!, $name: String!, $number: Int!, $field: String!, $item: In
       fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
     } } }
   } }
-}"#;
+}";
 
-const SET_MUTATION: &str = r#"
+const SET_MUTATION: &str = r"
 mutation($project: ID!, $item: ID!, $fieldId: ID!, $option: String!, $field: String!) {
   updateProjectV2ItemFieldValue(input: {
     projectId: $project, itemId: $item, fieldId: $fieldId,
@@ -89,7 +89,7 @@ mutation($project: ID!, $item: ID!, $fieldId: ID!, $option: String!, $field: Str
       fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
     }
   }
-}"#;
+}";
 
 /// Check `projects_items_list`.
 pub(super) fn validate_list(req: &GithubRequest) -> Result<(), AppError> {
