@@ -450,6 +450,33 @@ async fn a_rebase_onto_the_fetched_tip_builds_on_the_real_commit() {
     bench.finish().await;
 }
 
+#[tokio::test]
+async fn the_commit_action_signs_off_and_names_the_committer() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    bench.write(&workspace, "a.txt", "a2\n").await;
+    let sign_off = "Signed-off-by: Agent <agent@example.com>";
+    let (status, committed) = bench
+        .act(
+            "git.commit",
+            json!({
+                "workspace_id": workspace,
+                "message": "change a",
+                "author": "Agent <agent@example.com>",
+                "committer": "Robot <robot@example.com>",
+                "trailers": [sign_off],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let commit = &committed["commit"];
+    assert_eq!(commit["message"], format!("change a\n\n{sign_off}"));
+    assert_eq!(commit["committer"], "Robot <robot@example.com>");
+    bench.finish().await;
+}
+
 /// A diff must not read files that did not change: with their content gone it still answers.
 #[tokio::test]
 async fn a_diff_loads_only_changed_files() {

@@ -486,17 +486,25 @@ fn build_git_commit(values: &Map<String, Value>) -> Result<ActionRequest, Action
         "message".to_owned(),
         json!(build::required_string(values, "message")?),
     );
-    for key in ["author", "branch"] {
+    for key in ["author", "committer", "branch"] {
         if let Some(value) = build::string(values, key) {
             map.insert(key.to_owned(), json!(value));
         }
     }
+    insert_trailers(&mut map, values);
     for key in ["expected_revision", "revision"] {
         if let Some(value) = build::i64_field(values, key)? {
             map.insert(key.to_owned(), json!(value));
         }
     }
     route_request(GIT_COMMIT_ENDPOINT, values, Value::Object(map))
+}
+
+fn insert_trailers(map: &mut Map<String, Value>, values: &Map<String, Value>) {
+    let trailers = build::string_list(values, "trailers");
+    if !trailers.is_empty() {
+        map.insert("trailers".to_owned(), json!(trailers));
+    }
 }
 
 fn build_git_restore(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
@@ -612,6 +620,19 @@ fn build_webhook_list(values: &Map<String, Value>) -> Result<ActionRequest, Acti
     route_request(WEBHOOK_LIST_ENDPOINT, values, Value::Object(map))
 }
 
+fn person(name: &str, title: &str, description: &str) -> FieldDescriptor {
+    FieldDescriptor::string(name, title, description).limits(build::string_limits(200))
+}
+
+fn trailers() -> FieldDescriptor {
+    FieldDescriptor::list(
+        "trailers",
+        "Trailers",
+        "`Key: value` lines added at the end of the message, at most 32. Sign off with \
+         `Signed-off-by: Name <email>`.",
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // reason: declarative catalog helper pairing the metadata of one action entry
 fn route_entry(
     id: &str,
@@ -706,8 +727,9 @@ pub fn entries() -> Vec<ActionEntry> {
             vec![
                 workspace_id(),
                 FieldDescriptor::text("message", "Message", "Commit message, 1..=10000 bytes.").required(),
-                FieldDescriptor::string("author", "Author", "Optional author label.")
-                    .limits(build::string_limits(200)),
+                person("author", "Author", "Commit author, `Name <email>`."),
+                person("committer", "Committer", "Committer, `Name <email>`; default the author."),
+                trailers(),
                 optional_branch(),
                 expected_revision(),
                 FieldDescriptor::integer(
