@@ -11826,8 +11826,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'pattern',
 					title: 'Pattern',
-					description:
-						'Keep only log lines containing this text, plus context_lines around each match.',
+					description: 'Keep only log lines containing this text, plus context_lines around each match.',
 					kind: 'string',
 					required: false,
 					limits: {
@@ -13923,7 +13922,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'length',
 					title: 'Length',
-					description: 'Bytes to return; default 64 KiB, at most the 32 MiB file cap. Continue at next_offset while truncated.',
+					description:
+						'Bytes to return; default 64 KiB, at most the 32 MiB file cap. Continue at next_offset while truncated.',
 					kind: 'integer',
 					required: false,
 					limits: {
