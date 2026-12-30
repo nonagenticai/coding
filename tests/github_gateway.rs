@@ -2130,7 +2130,7 @@ async fn releases_and_ruleset_reads() {
         GithubOp::parse("pulls_merge_queue_enqueue").map(GithubOp::access),
         Some(GithubAccess::Admin)
     );
-    assert_eq!(coding::github_gateway::ALL_OPS.len(), 83);
+    assert_eq!(coding::github_gateway::ALL_OPS.len(), 87);
 
     let error = invoke_lists(
         &base,

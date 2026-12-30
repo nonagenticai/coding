@@ -2060,3 +2060,154 @@ async fn an_artifact_lists_its_files_and_returns_one() {
     assert!(matches!(error, AppError::BadRequest(_)), "{error:?}");
     assert!(mock.take_requests().is_empty(), "refused before any call");
 }
+
+#[tokio::test]
+async fn only_the_failed_jobs_are_rerun() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    // The whole-run endpoint is not mocked: calling it would fail the test.
+    mock.route(
+        "POST",
+        "/repos/acme/app/actions/runs/9/rerun-failed-jobs",
+        Reply::empty(201),
+    );
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "actions_runs_rerun_failed", "repo": REPO, "run_id": 9,
+            "enable_debug_logging": true
+        }),
+    )
+    .await;
+    assert_eq!(value["failed_only"], true);
+    assert_eq!(value["run_id"], 9);
+    let sent = requests.last().expect("rerun request");
+    assert_request(
+        sent,
+        "POST",
+        "/repos/acme/app/actions/runs/9/rerun-failed-jobs",
+    );
+    assert_body(sent, json!({"enable_debug_logging": true}));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sub-issues
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn issue(number: u32, repo: &str) -> Value {
+    json!({
+        "id": 9_000 + number, "number": number, "title": format!("Issue {number}"),
+        "state": "open", "state_reason": null,
+        "repository_url": format!("https://api.github.com/repos/{repo}"),
+        "html_url": format!("https://github.com/{repo}/issues/{number}")
+    })
+}
+
+#[tokio::test]
+async fn sub_issues_are_listed_linked_and_unlinked_by_number() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/1/sub_issues",
+        Reply::json(200, json!([issue(2, REPO)])),
+    );
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_sub_issues_list", "repo": REPO, "issue_number": 1,
+            "page": 2, "per_page": 50
+        }),
+    )
+    .await;
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["sub_issues"][0]["number"], 2);
+    assert_eq!(value["sub_issues"][0]["repo"], REPO);
+    assert_request(
+        requests.last().expect("list request"),
+        "GET",
+        "/repos/acme/app/issues/1/sub_issues?page=2&per_page=50",
+    );
+
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/2",
+        Reply::json(200, issue(2, REPO)),
+    );
+    for (op, method, path, linked) in [
+        (
+            "issues_sub_issues_add",
+            "POST",
+            "/repos/acme/app/issues/1/sub_issues",
+            true,
+        ),
+        (
+            "issues_sub_issues_remove",
+            "DELETE",
+            "/repos/acme/app/issues/1/sub_issue",
+            false,
+        ),
+    ] {
+        mock.route(method, path, Reply::json(200, issue(1, REPO)));
+        let (value, requests) = run_ok(
+            &mock,
+            &base,
+            json!({"op": op, "repo": REPO, "issue_number": 1, "sub_issue_number": 2}),
+        )
+        .await;
+        assert_eq!(value["linked"], linked);
+        assert_eq!(value["sub_issue"]["number"], 2);
+        let sent = requests.last().expect("link request");
+        assert_request(sent, method, path);
+        // GitHub links by database id, not by number.
+        assert_body(sent, json!({"sub_issue_id": 9_002}));
+    }
+}
+
+#[tokio::test]
+async fn a_sub_issue_link_stays_inside_the_repository() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    let mut pull = issue(3, REPO);
+    pull["pull_request"] = json!({"url": "https://example.test"});
+    mock.route("GET", "/repos/acme/app/issues/3", Reply::json(200, pull));
+    // A transferred issue answers from its new home.
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/4",
+        Reply::json(200, issue(4, "other/repo")),
+    );
+    for (child, expected) in [
+        (1, "own sub-issue"),
+        (0, "sub_issue_number"),
+        (3, "pull request"),
+        (4, "not an issue of"),
+    ] {
+        mock.take_requests();
+        let error = invoke(
+            &mock,
+            &base,
+            json!({
+                "op": "issues_sub_issues_add", "repo": REPO,
+                "issue_number": 1, "sub_issue_number": child
+            }),
+        )
+        .await
+        .expect_err("an unusable child is refused");
+        assert!(
+            matches!(&error, AppError::BadRequest(message) if message.contains(expected)),
+            "{child}: {error:?}"
+        );
+        assert!(
+            mock.take_requests()
+                .iter()
+                .all(|request| request.method == "GET"),
+            "nothing is linked for {child}"
+        );
+    }
+}

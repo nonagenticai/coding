@@ -29,6 +29,7 @@ use utoipa::ToSchema;
 mod artifact;
 mod job_log;
 mod signoff;
+mod sub_issues;
 
 use self::signoff::create_signed_off_commit;
 use crate::allowlist::{GITHUB_ADMIN_REPOS_ENV, OUTPUT_REPOS_ENV, SOURCE_REPOS_ENV, repo_allowed};
@@ -399,10 +400,22 @@ pub enum GithubOp {
     /// Write one file of a workflow artifact into a workspace.
     #[serde(rename = "actions_artifact_extract")]
     ActionsArtifactExtract,
+    /// List the sub-issues of an issue.
+    #[serde(rename = "issues_sub_issues_list")]
+    IssuesSubIssuesList,
+    /// Make an issue a sub-issue of another issue in the repository.
+    #[serde(rename = "issues_sub_issues_add")]
+    IssuesSubIssuesAdd,
+    /// Unlink a sub-issue from its parent issue.
+    #[serde(rename = "issues_sub_issues_remove")]
+    IssuesSubIssuesRemove,
+    /// Re-run only the failed jobs of a workflow run and the jobs that depend on them.
+    #[serde(rename = "actions_runs_rerun_failed")]
+    ActionsRunsRerunFailed,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 83] = [
+pub const ALL_OPS: [GithubOp; 87] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -486,6 +499,10 @@ pub const ALL_OPS: [GithubOp; 83] = [
     GithubOp::ActionsJobLogs,
     GithubOp::ActionsArtifactFileGet,
     GithubOp::ActionsArtifactExtract,
+    GithubOp::IssuesSubIssuesList,
+    GithubOp::IssuesSubIssuesAdd,
+    GithubOp::IssuesSubIssuesRemove,
+    GithubOp::ActionsRunsRerunFailed,
 ];
 
 /// Which authority an operation needs.
@@ -587,6 +604,10 @@ impl GithubOp {
             Self::ActionsJobLogs => "actions_job_logs",
             Self::ActionsArtifactFileGet => "actions_artifact_file_get",
             Self::ActionsArtifactExtract => "actions_artifact_extract",
+            Self::IssuesSubIssuesList => "issues_sub_issues_list",
+            Self::IssuesSubIssuesAdd => "issues_sub_issues_add",
+            Self::IssuesSubIssuesRemove => "issues_sub_issues_remove",
+            Self::ActionsRunsRerunFailed => "actions_runs_rerun_failed",
         }
     }
 
@@ -637,6 +658,7 @@ impl GithubOp {
             | Self::RulesetsList
             | Self::RulesetsGet
             | Self::BranchProtectionGet
+            | Self::IssuesSubIssuesList
             | Self::ActionsArtifactExtract
             | Self::ActionsArtifactFileGet
             | Self::ActionsJobLogs => GithubAccess::Read,
@@ -649,7 +671,8 @@ impl GithubOp {
             | Self::PullsAutoMergeEnable
             | Self::PullsAutoMergeDisable
             | Self::PullsMergeQueueEnqueue
-            | Self::PullsMergeQueueDequeue => GithubAccess::Admin,
+            | Self::PullsMergeQueueDequeue
+            | Self::ActionsRunsRerunFailed => GithubAccess::Admin,
             _ => GithubAccess::Write,
         }
     }
@@ -973,6 +996,9 @@ pub struct GithubRequest {
     /// Workspace revision `actions_artifact_extract` must still find.
     #[serde(default)]
     pub expected_revision: Option<i64>,
+    /// Child issue for `issues_sub_issues_add` and `issues_sub_issues_remove`, in the same repo.
+    #[serde(default)]
+    pub sub_issue_number: Option<u32>,
 }
 
 impl GithubRequest {
@@ -1321,12 +1347,16 @@ impl GithubRequest {
             GithubOp::ActionsRunsGet
             | GithubOp::ActionsRunsLogs
             | GithubOp::ActionsRunsRerun
+            | GithubOp::ActionsRunsRerunFailed
             | GithubOp::ActionsRunsCancel
             | GithubOp::ActionsRunsJobsGet => {
                 if self.run_id.is_none_or(|run_id| run_id == 0) {
                     return Err(bad("run_id is required and must be >= 1".to_owned()));
                 }
             }
+            GithubOp::IssuesSubIssuesList
+            | GithubOp::IssuesSubIssuesAdd
+            | GithubOp::IssuesSubIssuesRemove => sub_issues::validate(self)?,
             GithubOp::ActionsJobLogs => job_log::validate(self)?,
             GithubOp::ChecksAnnotationsList => {
                 if self.check_run_id.is_some() == self.sha.is_some() {
@@ -1619,10 +1649,15 @@ pub async fn execute(
         | GithubOp::ActionsRunsGet
         | GithubOp::ActionsRunsLogs
         | GithubOp::ActionsRunsRerun
+        | GithubOp::ActionsRunsRerunFailed
         | GithubOp::ActionsRunsCancel => actions_group(&api, req).await,
         GithubOp::ActionsRunsJobsGet
         | GithubOp::ActionsArtifactsList
         | GithubOp::ChecksAnnotationsList => actions_details_group(&api, req).await,
+        GithubOp::IssuesSubIssuesList => sub_issues::list(&api, req).await,
+        GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => {
+            sub_issues::change(&api, req).await
+        }
         GithubOp::ActionsJobLogs => job_log::document(&api, req).await,
         GithubOp::ActionsArtifactDownload => artifact::download(&api, req).await,
         GithubOp::ActionsArtifactFileGet => artifact::read_file(&api, req).await,
@@ -3180,18 +3215,29 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             let run_id = need(req.run_id, "run_id")?;
             run_logs_document(api, repo, run_id).await
         }
-        GithubOp::ActionsRunsRerun => {
+        GithubOp::ActionsRunsRerun | GithubOp::ActionsRunsRerunFailed => {
             let run_id = need(req.run_id, "run_id")?;
+            let failed_only = req.op == GithubOp::ActionsRunsRerunFailed;
+            let endpoint = if failed_only {
+                "rerun-failed-jobs"
+            } else {
+                "rerun"
+            };
             let body = req
                 .enable_debug_logging
                 .map(|flag| json!({ "enable_debug_logging": flag }));
             api.expect_ok(
                 Method::POST,
-                &format!("/repos/{repo}/actions/runs/{run_id}/rerun"),
+                &format!("/repos/{repo}/actions/runs/{run_id}/{endpoint}"),
                 body.as_ref(),
             )
             .await?;
-            Ok(json!({ "rerun": true, "repo": repo, "run_id": run_id }))
+            Ok(json!({
+                "rerun": true,
+                "repo": repo,
+                "run_id": run_id,
+                "failed_only": failed_only,
+            }))
         }
         GithubOp::ActionsRunsCancel => {
             let run_id = need(req.run_id, "run_id")?;

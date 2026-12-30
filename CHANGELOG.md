@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- GitHub gateway sub-issue operations: `issues_sub_issues_list`, `issues_sub_issues_add` and
+  `issues_sub_issues_remove`, by issue number and within one repository.
+- GitHub gateway `actions_runs_rerun_failed` re-runs only a run's failed jobs and their dependents.
 - Workflow artifacts can be read in full over the GitHub gateway. `actions_artifact_download` takes
   an `offset` and returns `next_offset` and `total_bytes`, so an archive over 1 MiB can be paged;
   `actions_artifact_file_get` lists an artifact's files or returns one of them; and

@@ -587,6 +587,16 @@ fn expected_revision() -> FieldDescriptor {
     )
 }
 
+fn sub_issue_number() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "sub_issue_number",
+        "Sub-issue number",
+        "Number of the child issue in the same repository.",
+        1,
+        i64::from(u32::MAX),
+    )
+}
+
 #[allow(clippy::too_many_lines)] // reason: one flat required/optional field table per operation.
 fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
     match op {
@@ -869,6 +879,27 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             workspace_path(),
             expected_revision(),
         ],
+        GithubOp::IssuesSubIssuesList => vec![
+            repo().required(),
+            issue_number().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::IssuesSubIssuesAdd => vec![
+            repo().required(),
+            issue_number().required(),
+            sub_issue_number().required(),
+        ],
+        GithubOp::IssuesSubIssuesRemove => vec![
+            repo().required(),
+            issue_number().required(),
+            sub_issue_number().required(),
+        ],
+        GithubOp::ActionsRunsRerunFailed => vec![
+            repo().required(),
+            run_id().required(),
+            enable_debug_logging(),
+        ],
     }
 }
 
@@ -957,6 +988,10 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::ActionsJobLogs => "Read workflow job log",
         GithubOp::ActionsArtifactFileGet => "Read workflow artifact file",
         GithubOp::ActionsArtifactExtract => "Extract workflow artifact file",
+        GithubOp::IssuesSubIssuesList => "List sub-issues",
+        GithubOp::IssuesSubIssuesAdd => "Add sub-issue",
+        GithubOp::IssuesSubIssuesRemove => "Remove sub-issue",
+        GithubOp::ActionsRunsRerunFailed => "Re-run failed jobs",
     }
 }
 
@@ -1168,6 +1203,18 @@ fn op_intent(op: GithubOp) -> &'static str {
         GithubOp::ActionsArtifactExtract => {
             "Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read."
         }
+        GithubOp::IssuesSubIssuesList => {
+            "Lists the sub-issues of an issue in their order, with number, title, state and repository."
+        }
+        GithubOp::IssuesSubIssuesAdd => {
+            "Links an existing issue as a sub-issue of issue_number. Both issues must be in repo; a child that already has a parent is refused by GitHub."
+        }
+        GithubOp::IssuesSubIssuesRemove => {
+            "Unlinks a sub-issue from issue_number. The issue itself is kept."
+        }
+        GithubOp::ActionsRunsRerunFailed => {
+            "Re-runs only the failed jobs of an Actions workflow run and the jobs that depend on them, optionally enabling debug logging. Jobs that passed are kept."
+        }
     }
 }
 
@@ -1295,6 +1342,7 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         workspace_id: build::string(values, "workspace_id"),
         workspace_path: build::string(values, "workspace_path"),
         expected_revision: build::i64_field(values, "expected_revision")?,
+        sub_issue_number: build::u32_field(values, "sub_issue_number")?,
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -1405,6 +1453,10 @@ gateway_ops! {
     ActionsJobLogs => build_actions_job_logs,
     ActionsArtifactFileGet => build_actions_artifact_file_get,
     ActionsArtifactExtract => build_actions_artifact_extract,
+    IssuesSubIssuesList => build_issues_sub_issues_list,
+    IssuesSubIssuesAdd => build_issues_sub_issues_add,
+    IssuesSubIssuesRemove => build_issues_sub_issues_remove,
+    ActionsRunsRerunFailed => build_actions_runs_rerun_failed,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {
