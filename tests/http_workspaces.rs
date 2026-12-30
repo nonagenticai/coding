@@ -1121,6 +1121,57 @@ async fn disconnected_keyed_request_finishes_and_replays() {
     db.finish().await;
 }
 
+/// A repeat that arrives while the first request runs is told to wait and send the same again.
+///
+/// @verify=BD-5
+#[tokio::test]
+async fn a_repeat_of_a_running_request_may_be_retried() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let mut blocker = db.pool.begin().await.expect("begin blocker");
+    sqlx::query("SELECT revision FROM workspaces WHERE id = $1::uuid FOR UPDATE")
+        .bind(&id)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("lock the workspace row");
+
+    let write =
+        |text: &str| json!({"id": id, "ops": [{"op": "write", "path": "a.txt", "text": text}]});
+    let send = |body: Value| {
+        let request = keyed_request("/api/workspaces/apply", "repeat-1", &body);
+        app(state.clone()).oneshot(request)
+    };
+    let first = tokio::spawn(send(write("a\n")));
+    wait_for_claim(&db.pool, "repeat-1").await;
+
+    let repeat = send(write("a\n")).await.expect("response");
+    assert_eq!(repeat.status(), StatusCode::CONFLICT);
+    assert_eq!(repeat.headers()["retry-after"], "10");
+    let error = body_json(repeat).await["error"].clone();
+    assert_eq!(error["code"], "idempotency_in_flight");
+    assert_eq!(error["retryable"], true);
+    assert_eq!(error["details"]["retry_after_seconds"], 10);
+    let message = error["message"].as_str().expect("message");
+    assert!(message.contains("send the same request"), "{message}");
+
+    // Another request under the same key is a mistake that waiting does not solve.
+    let other = send(write("b\n")).await.expect("response");
+    assert_eq!(other.status(), StatusCode::CONFLICT);
+    let error = body_json(other).await["error"].clone();
+    assert_eq!(error["code"], "idempotency_conflict");
+    assert_eq!(error["retryable"], false);
+
+    blocker.rollback().await.expect("release the blocker");
+    let first = first.await.expect("join").expect("response");
+    assert_eq!(first.status(), StatusCode::OK);
+    let answer = body_json(first).await;
+    let replay = send(write("a\n")).await.expect("response");
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(body_json(replay).await, answer);
+    db.finish().await;
+}
+
 /// Disconnect in the instant the claim is committed: the handler is polled by hand and dropped
 /// at the first sight of the claim row, before it can react to its own commit. The work must
 /// still run and settle the claim; otherwise the edit is lost and the key answers

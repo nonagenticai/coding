@@ -2,8 +2,8 @@
 //!
 //! Every failure the MCP adapter can produce maps to one of the fixed classes in
 //! [`ErrorClass`], whether it came from local argument validation, the coding HTTP API, or a
-//! terminal job verdict. Conflicts are never retryable and the adapter never retries a conflict
-//! blindly.
+//! terminal job verdict. Conflicts are not retryable, except `idempotency_in_flight`, which passes
+//! when the first request ends. The adapter itself never retries a conflict.
 
 use std::fmt;
 
@@ -166,7 +166,7 @@ impl AdapterError {
         let retryable = match class {
             ErrorClass::InfraTransient => true,
             ErrorClass::Limit => status == 429,
-            _ => false,
+            _ => code == "idempotency_in_flight",
         };
         let mut error = Self::new(class, message).with_retryable(retryable);
         if !code.is_empty() {
@@ -268,6 +268,23 @@ mod tests {
         );
         assert_eq!(content.class, ErrorClass::ConflictContent);
         assert!(!content.retryable);
+    }
+
+    /// @verify=BD-5
+    #[test]
+    fn a_running_request_is_the_one_retryable_conflict() {
+        let of = |code: &str| AdapterError::from_http(409, &json!({"error": {"code": code}}), "");
+        let running = of("idempotency_in_flight");
+        assert_eq!(running.class, ErrorClass::ConflictContent);
+        assert!(running.retryable);
+        for code in [
+            "idempotency_conflict",
+            "patch_conflict",
+            "conflict",
+            "other",
+        ] {
+            assert!(!of(code).retryable, "{code}");
+        }
     }
 
     #[test]

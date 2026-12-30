@@ -60,6 +60,8 @@ fn parse_body<T: serde::de::DeserializeOwned>(
 
 /// The longest `Idempotency-Key` a mutating workspace route accepts.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 200;
+/// How long a client should wait before it repeats a request that is still running.
+const IN_FLIGHT_RETRY_SECONDS: u64 = 10;
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
     let Some(raw) = headers.get("idempotency-key") else {
@@ -165,11 +167,14 @@ async fn run_claimed(
             "idempotency_conflict",
             "this Idempotency-Key already names a different request".to_owned(),
         )),
-        workspace_store::IdempotencyState::InFlight => Err(AppError::coded(
+        // The one conflict that passes by itself: the repeat gets the answer of the first request.
+        workspace_store::IdempotencyState::InFlight => Err(AppError::coded_retryable(
             StatusCode::CONFLICT,
             "idempotency_in_flight",
-            "a request with this Idempotency-Key is still running".to_owned(),
-        )),
+            "the first request with this Idempotency-Key is still running: wait, then send the \
+             same request with the same key again to get its answer",
+        )
+        .with_retry_after(IN_FLIGHT_RETRY_SECONDS)),
         workspace_store::IdempotencyState::Fresh => {
             // Keep the claim fresh while a long mutation is still running, so a live request is
             // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
