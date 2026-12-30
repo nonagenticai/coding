@@ -568,13 +568,71 @@ pub(super) async fn publish(
     Err(moved(repo, branch, expected, actual.as_deref()))
 }
 
-/// Remember which workspace revision the branch now carries.
+/// The refusal for an existing branch whose files nothing on record explains.
+pub(super) fn unrecorded(repo: &str, branch: &str, head: &str, paths: &[String]) -> JobError {
+    JobError {
+        code: "output_branch_conflict".to_owned(),
+        message: format!(
+            "{} path(s) of this delivery differ on branch {branch} of {repo}, which is at {head} \
+             and not at a commit this service delivered last, so somebody else may have changed \
+             them; nothing was written. Either read the branch and set expected_head to {head} to \
+             put this version on top, or deliver from a workspace source that has fetched and \
+             merged the branch",
+            paths.len()
+        ),
+        details: Some(json!({
+            "repo": repo,
+            "branch": branch,
+            "branch_head": head,
+            "conflict_paths": listed(paths),
+            "conflict_count": paths.len(),
+        })),
+        retryable: false,
+    }
+}
+
+/// Whether `head` is the commit this tenant last delivered to the branch. The new commit gets
+/// `head` as its parent and the ref only moves forward, so a commit that lands after this check
+/// makes the delivery fail and is never lost.
+pub(super) async fn is_own_head(
+    context: &DeliveryContext<'_>,
+    repo: &str,
+    branch: &str,
+    head: &str,
+) -> Result<bool, JobError> {
+    let last: Option<String> = sqlx::query_scalar(
+        "SELECT commit_id FROM delivered_branch_heads \
+         WHERE tenant_id = $1 AND repo = $2 AND branch = $3",
+    )
+    .bind(&context.claim.tenant_id)
+    .bind(repo.to_ascii_lowercase())
+    .bind(branch)
+    .fetch_optional(context.pool)
+    .await
+    .map_err(|error| deliver_app_error(error.into()))?;
+    Ok(last.as_deref() == Some(head))
+}
+
+/// Remember which commit, and for a workspace which revision, the branch now carries.
 pub(super) async fn record(
     context: &DeliveryContext<'_>,
     output: &OutputSpec,
     branch: &str,
     commit: &str,
 ) -> Result<(), JobError> {
+    sqlx::query(
+        "INSERT INTO delivered_branch_heads (tenant_id, repo, branch, commit_id) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (tenant_id, repo, branch) DO UPDATE \
+           SET commit_id = EXCLUDED.commit_id, updated_at = now()",
+    )
+    .bind(&context.claim.tenant_id)
+    .bind(output.repo.to_ascii_lowercase())
+    .bind(branch)
+    .bind(commit)
+    .execute(context.pool)
+    .await
+    .map_err(|error| deliver_app_error(error.into()))?;
     let (Some(workspace_id), Some(revision)) = (context.workspace_id, context.workspace_revision)
     else {
         return Ok(());

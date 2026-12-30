@@ -389,8 +389,7 @@ async fn refuse_rewound(
 ) -> Result<(), AppError> {
     let kept = rewind
         .remote_head
-        .map(|head| history.ancestors(head))
-        .unwrap_or_default();
+        .map_or_default(|head| history.ancestors(head));
     if kept.contains(rewind.seen) {
         return Ok(());
     }

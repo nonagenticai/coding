@@ -56,3 +56,15 @@ CREATE TABLE workspace_git_import_checks (
 
 CREATE INDEX workspace_git_import_checks_tenant_idx
     ON workspace_git_import_checks (tenant_id, workspace_id);
+
+-- The commit this service last delivered to a branch, for any source. An upload or inline source
+-- keeps no record of what the branch held; it may replace files there only while the branch is
+-- still at this commit, because then no one else has written to it.
+CREATE TABLE delivered_branch_heads (
+    tenant_id  text NOT NULL,
+    repo       text NOT NULL,
+    branch     text NOT NULL,
+    commit_id  text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, repo, branch)
+);

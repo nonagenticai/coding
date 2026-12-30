@@ -599,12 +599,22 @@ async fn deliver_one(
             && output.expected_head.is_none()
             && !plan.conflicts.is_empty()
         {
-            return Err(branch::conflict(
-                &repo,
-                &branch_name,
-                &head.sha,
-                &plan.conflicts,
-            ));
+            if known.is_some() {
+                return Err(branch::conflict(
+                    &repo,
+                    &branch_name,
+                    &head.sha,
+                    &plan.conflicts,
+                ));
+            }
+            if !branch::is_own_head(context, &repo, &branch_name, &head.sha).await? {
+                return Err(branch::unrecorded(
+                    &repo,
+                    &branch_name,
+                    &head.sha,
+                    &plan.conflicts,
+                ));
+            }
         }
         unchanged = plan.is_empty();
         let on_branch = existing
@@ -643,12 +653,13 @@ async fn deliver_one(
         }
         if let Some(head) = &existing
             && output.expected_head.is_none()
+            && !branch::is_own_head(context, &repo, &branch_name, &head.sha).await?
         {
-            // No record says which of these files the branch already had from this source.
+            // Somebody else wrote to the branch, and an upload cannot say what it started from.
             let target = branch::tree_entries(context, &repo, &head.tree).await?;
             let plan = branch::plan(&file_entries(&files)?, &BTreeSet::new(), None, &target);
             if !plan.conflicts.is_empty() {
-                return Err(branch::conflict(
+                return Err(branch::unrecorded(
                     &repo,
                     &branch_name,
                     &head.sha,
