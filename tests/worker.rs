@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use coding::db;
 use coding::domain::{JobError, JobKind, JobStatus};
 use coding::error::AppError;
-use coding::store::{self, JobClaim, LeaseOwner};
+use coding::store::{self, JobClaim, LeaseOwner, Slot};
 use coding::worker::{self, ExecutorFuture, JobExecutor, WorkerSettings};
 use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
@@ -343,7 +343,7 @@ async fn a_killed_worker_lease_is_reaped_and_the_job_completes_on_the_second_att
     assert_eq!(mid_flight, ("running".to_owned(), 1));
 
     wait_lease_expired(&db.pool, &id).await;
-    let (requeued, failed) = store::reap_expired(&db.pool).await.expect("reap");
+    let (requeued, failed) = store::reap_expired(&db.pool, None).await.expect("reap");
     assert_eq!(
         (requeued, failed),
         (1, 0),
@@ -399,7 +399,7 @@ async fn attempts_never_exceed_max_attempts_and_an_exhausted_job_fails_as_lease_
     assert_eq!(claim.attempts, 1);
 
     wait_lease_expired(&db.pool, &ids[0]).await;
-    let (requeued, failed) = store::reap_expired(&db.pool).await.expect("reap");
+    let (requeued, failed) = store::reap_expired(&db.pool, None).await.expect("reap");
     assert_eq!(
         (requeued, failed),
         (0, 1),
@@ -884,7 +884,7 @@ async fn a_restricted_claim_skips_other_kinds_and_never_takes_a_row_twice() {
     let formats = enqueue_kind(&db.pool, JobKind::Format, 1).await;
 
     let (light, any) = tokio::join!(
-        store::claim_job_of(&db.pool, "w-a", 60, Some(worker::LIGHT_KINDS)),
+        store::claim_job_of(&db.pool, "w-a", 60, Slot::Light(worker::LIGHT_KINDS)),
         store::claim_job(&db.pool, "w-b", 60),
     );
     let light = light.expect("light claim");
@@ -893,10 +893,276 @@ async fn a_restricted_claim_skips_other_kinds_and_never_takes_a_row_twice() {
     assert_eq!(light.expect("a light job").id, formats[0]);
 
     let more = enqueue(&db.pool, 1).await;
-    let none = store::claim_job_of(&db.pool, "w-a", 60, Some(worker::LIGHT_KINDS))
+    let none = store::claim_job_of(&db.pool, "w-a", 60, Slot::Light(worker::LIGHT_KINDS))
         .await
         .expect("light claim");
     assert!(none.is_none(), "a light slot must leave {more:?} queued");
+    db.finish().await;
+}
+
+/// What a general slot of a worker with `CODING_WORKER_CONCURRENCY` = `heavy_cap` claims.
+async fn general_claim(pool: &PgPool, worker_id: &str, heavy_cap: usize) -> Option<String> {
+    let slot = Slot::General {
+        light: worker::LIGHT_KINDS,
+        heavy_cap,
+    };
+    store::claim_job_of(pool, worker_id, 60, slot)
+        .await
+        .expect("general claim")
+        .map(|claim| claim.id)
+}
+
+/// The worker that holds this job is dead: nobody renews the lease, and it has lapsed.
+async fn lapse_lease(pool: &PgPool, id: &str) {
+    sqlx::query(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("lapse the lease");
+}
+
+/// The Pod of a dead worker's job still compiles, so another worker may start nothing heavy until
+/// it has taken that job over. The other heavy job is older, so queue order would pick it.
+#[tokio::test]
+async fn a_dead_workers_heavy_job_keeps_its_place_until_it_is_claimed_again() {
+    let db = TestDb::new().await;
+    let held = enqueue(&db.pool, 1).await.remove(0);
+    assert_eq!(general_claim(&db.pool, "w-a", 1).await, Some(held.clone()));
+    let other = enqueue(&db.pool, 1).await.remove(0);
+    sqlx::query("UPDATE jobs SET queued_at = now() - interval '1 hour' WHERE id = $1::uuid")
+        .bind(&other)
+        .execute(&db.pool)
+        .await
+        .expect("age the other job");
+
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, None, "valid lease");
+    lapse_lease(&db.pool, &held).await;
+    assert_eq!(
+        general_claim(&db.pool, "w-b", 1).await,
+        None,
+        "lapsed lease, before the reaper ran"
+    );
+    let format = enqueue_kind(&db.pool, JobKind::Format, 1).await.remove(0);
+    assert_eq!(
+        general_claim(&db.pool, "w-b", 1).await,
+        Some(format),
+        "the cap does not hold up a light job"
+    );
+
+    assert_eq!(
+        store::reap_expired(&db.pool, None).await.expect("reap"),
+        (1, 0)
+    );
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, Some(held.clone()));
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, None);
+
+    sqlx::query("UPDATE jobs SET status = 'succeeded' WHERE id = $1::uuid")
+        .bind(&held)
+        .execute(&db.pool)
+        .await
+        .expect("finish the first job");
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, Some(other));
+    db.finish().await;
+}
+
+/// With a cap of two, a requeued job reserves its place while another heavy job runs.
+#[tokio::test]
+async fn a_requeued_heavy_job_is_not_overtaken_with_a_larger_cap() {
+    let db = TestDb::new().await;
+    let first = enqueue(&db.pool, 3).await;
+    let a = general_claim(&db.pool, "w-a", 2).await.expect("first");
+    let b = general_claim(&db.pool, "w-a", 2).await.expect("second");
+    assert_eq!(general_claim(&db.pool, "w-a", 2).await, None);
+    lapse_lease(&db.pool, &b).await;
+    store::reap_expired(&db.pool, None).await.expect("reap");
+
+    // Another transaction holds the requeued row, so the claim has to skip it: it must not take
+    // the third job in its place.
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM jobs WHERE id = $1::uuid FOR UPDATE")
+        .bind(&b)
+        .execute(&mut *tx)
+        .await
+        .expect("lock the requeued row");
+    assert_eq!(general_claim(&db.pool, "w-b", 2).await, None);
+    tx.rollback().await.expect("rollback");
+
+    assert_eq!(general_claim(&db.pool, "w-b", 2).await, Some(b));
+    assert!(first.contains(&a));
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn workers_that_claim_at_the_same_moment_start_one_heavy_job() {
+    let db = TestDb::new().await;
+    for round in 0..20 {
+        enqueue(&db.pool, 4).await;
+        let claims = tokio::join!(
+            general_claim(&db.pool, "w-a", 1),
+            general_claim(&db.pool, "w-b", 1),
+            general_claim(&db.pool, "w-c", 1),
+            general_claim(&db.pool, "w-d", 1),
+        );
+        let started = [claims.0, claims.1, claims.2, claims.3]
+            .into_iter()
+            .flatten()
+            .count();
+        assert_eq!(started, 1, "round {round}");
+        sqlx::query("DELETE FROM jobs")
+            .execute(&db.pool)
+            .await
+            .expect("clear the queue");
+    }
+    db.finish().await;
+}
+
+/// A kind this build does not know may be anything, so it counts as heavy, running or queued.
+#[tokio::test]
+async fn an_unknown_kind_counts_as_heavy() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 2).await;
+    sqlx::query("UPDATE jobs SET kind = 'from_a_newer_build' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("make the first kind unknown");
+    let slot = Slot::General {
+        light: worker::LIGHT_KINDS,
+        heavy_cap: 1,
+    };
+    let refused = store::claim_job_of(&db.pool, "w-a", 60, slot).await;
+    assert!(
+        matches!(refused, Err(AppError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(job_summary(&db.pool, &ids).await, "running:1,queued:0");
+    assert_eq!(
+        general_claim(&db.pool, "w-b", 1).await,
+        None,
+        "the running job of an unknown kind takes the only heavy place"
+    );
+
+    sqlx::query("UPDATE jobs SET status = 'queued', attempts = 0 WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("queue the unknown kind");
+    sqlx::query("UPDATE jobs SET status = 'running' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&db.pool)
+        .await
+        .expect("run the known kind");
+    assert_eq!(
+        general_claim(&db.pool, "w-b", 1).await,
+        None,
+        "a queued job of an unknown kind waits for a heavy place"
+    );
+    db.finish().await;
+}
+
+/// Nobody will adopt the Pod of a job that ends with its worker, so the job keeps its place until
+/// that Pod is deleted.
+#[tokio::test]
+async fn an_abandoned_job_ends_only_after_its_pod_is_gone() {
+    let db = TestDb::new().await;
+    for cancelled in [false, true] {
+        let held = enqueue(&db.pool, 1).await.remove(0);
+        assert_eq!(general_claim(&db.pool, "w-a", 1).await, Some(held.clone()));
+        let other = enqueue(&db.pool, 1).await.remove(0);
+        sqlx::query(
+            "UPDATE jobs SET cancel_requested = $2,
+                 max_attempts = CASE WHEN $2 THEN max_attempts ELSE attempts END
+             WHERE id = $1::uuid",
+        )
+        .bind(&held)
+        .bind(cancelled)
+        .execute(&db.pool)
+        .await
+        .expect("leave the job nothing to retry");
+        lapse_lease(&db.pool, &held).await;
+
+        // A deleted Pod keeps running through its grace period.
+        let stub = stub(StubInner {
+            pod: Some(json!({ "status": { "phase": "Running" } })),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&stub).await;
+        worker::reap_leases(&db.pool, Some(&sandbox)).await;
+        let status = job_summary(&db.pool, std::slice::from_ref(&held)).await;
+        assert_eq!(status, "running:1", "the pod still runs");
+        assert_eq!(general_claim(&db.pool, "w-b", 1).await, None);
+
+        stub.inner.lock().expect("stub lock").gone_after_reads = Some(0);
+        worker::reap_leases(&db.pool, Some(&sandbox)).await;
+        let ended = if cancelled { "cancelled:1" } else { "failed:1" };
+        let status = job_summary(&db.pool, std::slice::from_ref(&held)).await;
+        assert_eq!(status, ended);
+        let pod = coding::sandbox::Sandbox::pod_name(&held);
+        assert_eq!(
+            stub.inner.lock().expect("stub lock").deletes,
+            [pod.clone(), pod]
+        );
+        assert_eq!(general_claim(&db.pool, "w-b", 1).await, Some(other));
+        sqlx::query("DELETE FROM jobs")
+            .execute(&db.pool)
+            .await
+            .expect("clear the queue");
+    }
+    db.finish().await;
+}
+
+/// A cancel between the requeue and the next claim must not free the place of a Pod that runs.
+#[tokio::test]
+async fn a_requeued_job_that_is_cancelled_keeps_its_place_until_the_reaper_ends_it() {
+    let db = TestDb::new().await;
+    let held = enqueue(&db.pool, 1).await.remove(0);
+    assert_eq!(general_claim(&db.pool, "w-a", 1).await, Some(held.clone()));
+    let other = enqueue(&db.pool, 1).await.remove(0);
+    lapse_lease(&db.pool, &held).await;
+    store::reap_expired(&db.pool, None).await.expect("reap");
+
+    let job = store::cancel_job(&db.pool, TENANT, &held)
+        .await
+        .expect("cancel");
+    assert_eq!(job.status, JobStatus::Running, "its pod may still run");
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, None);
+
+    assert_eq!(
+        store::reap_cancelled(&db.pool, None).await.expect("reap"),
+        1
+    );
+    assert_eq!(general_claim(&db.pool, "w-b", 1).await, Some(other));
+    db.finish().await;
+}
+
+/// A job whose create failed gives up its place, so the Pod it may have must be deleted first.
+#[tokio::test]
+async fn a_job_that_could_not_start_its_pod_deletes_what_may_exist() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&db.pool)
+        .await
+        .expect("one attempt");
+    let stub = stub(StubInner {
+        create_status: 500,
+        create_body: Some(json!({ "message": "the answer was lost" })),
+        ..Default::default()
+    });
+    let executor = worker::sandbox_executor(sandbox_for(&stub).await, db.pool.clone(), None, None);
+    let (handle, stop) = spawn_worker(&db.pool, "w-no-start", fast_settings(), executor);
+    wait_terminal(&db.pool, &ids, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    assert_eq!(job_summary(&db.pool, &ids).await, "failed:1");
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").deletes,
+        [coding::sandbox::Sandbox::pod_name(&ids[0])]
+    );
     db.finish().await;
 }
 
@@ -987,7 +1253,7 @@ async fn a_stale_lease_token_cannot_finish_a_reclaimed_job() {
     .await
     .expect("expire the lease");
     assert_eq!(
-        store::reap_expired(&db.pool).await.expect("reap"),
+        store::reap_expired(&db.pool, None).await.expect("reap"),
         (1, 0),
         "the abandoned lease is requeued"
     );
@@ -1062,7 +1328,7 @@ async fn a_panicking_slot_stops_its_heartbeat_and_the_job_is_reclaimed() {
     );
 
     wait_lease_expired(&db.pool, &id).await;
-    let (requeued, failed) = store::reap_expired(&db.pool).await.expect("reap");
+    let (requeued, failed) = store::reap_expired(&db.pool, None).await.expect("reap");
     assert_eq!(
         (requeued, failed),
         (1, 0),
@@ -1166,7 +1432,9 @@ async fn reap_expired_never_requeues_a_cancel_requested_row() {
     .await
     .expect("stage a cancelled, expired claim");
 
-    let (requeued, failed) = store::reap_expired(&db.pool).await.expect("reap leases");
+    let (requeued, failed) = store::reap_expired(&db.pool, None)
+        .await
+        .expect("reap leases");
     assert_eq!(
         (requeued, failed),
         (0, 0),
@@ -1179,7 +1447,9 @@ async fn reap_expired_never_requeues_a_cancel_requested_row() {
         .expect("read staged job");
     assert_eq!(status, "running");
 
-    let cancelled = store::reap_cancelled(&db.pool).await.expect("reap cancels");
+    let cancelled = store::reap_cancelled(&db.pool, None)
+        .await
+        .expect("reap cancels");
     assert_eq!(cancelled, 1);
     let claim = store::claim_job(&db.pool, "w-2", 60)
         .await
@@ -1203,7 +1473,9 @@ async fn a_queued_cancel_requested_row_is_healed_to_cancelled() {
         .await
         .expect("strand a queued cancelled job");
 
-    let cancelled = store::reap_cancelled(&db.pool).await.expect("reap cancels");
+    let cancelled = store::reap_cancelled(&db.pool, None)
+        .await
+        .expect("reap cancels");
     assert_eq!(cancelled, 1);
     let claim = store::claim_job(&db.pool, "w-2", 60)
         .await

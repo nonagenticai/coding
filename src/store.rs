@@ -370,6 +370,10 @@ pub async fn list_jobs(
 
 /// Ask a queued job to stop. Terminal jobs are returned unchanged.
 ///
+/// A job the reaper put back in the queue may still have a running Pod. It becomes a `running` row
+/// with a lapsed lease again, so it keeps its place under the heavy cap until the worker's reaper
+/// has deleted that Pod and ended the job.
+///
 /// # Errors
 ///
 /// `AppError::BadRequest` for an id that is not a UUID, `AppError::Database` when the update
@@ -379,8 +383,12 @@ pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, Ap
         r"
         UPDATE jobs
         SET cancel_requested = true,
-            status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
-            finished_at = CASE WHEN status = 'queued' THEN now() ELSE finished_at END
+            status = CASE WHEN status <> 'queued' THEN status
+                          WHEN {LEASE_LAPSED} THEN 'running' ELSE 'cancelled' END,
+            lease_expires_at = CASE WHEN status = 'queued' AND {LEASE_LAPSED} THEN now()
+                                    ELSE lease_expires_at END,
+            finished_at = CASE WHEN status = 'queued' AND NOT {LEASE_LAPSED} THEN now()
+                               ELSE finished_at END
         WHERE id = $2::uuid AND tenant_id = $1 AND status IN ('queued', 'running')
         RETURNING {JOB_COLUMNS}
         "
@@ -468,8 +476,29 @@ struct ClaimRow {
     lease_owner: String,
 }
 
-/// Claim one queued job. The lock is released on commit, so the lease (not the row lock) is what
-/// keeps two workers off the same job.
+/// SQL: this queued row lost its lease, so its Pod may still run. The reaper leaves `not_before`
+/// NULL, while a retry ([`requeue_job`]) always sets it, after its Pod is gone.
+const LEASE_LAPSED: &str = "(attempts > 0 AND not_before IS NULL)";
+
+/// Advisory lock that serialises the claims of all general slots, in every worker.
+const HEAVY_CLAIM_LOCK: i64 = 4_204_171_003;
+
+/// Which jobs a worker slot may claim.
+#[derive(Debug, Clone, Copy)]
+pub enum Slot<'a> {
+    /// Only these kinds.
+    Light(&'a [JobKind]),
+    /// Any kind. A job whose kind is not in `light`, known to this build or not, is heavy, and is
+    /// claimed only while fewer than `heavy_cap` heavy jobs run in all workers together.
+    General {
+        light: &'a [JobKind],
+        heavy_cap: usize,
+    },
+}
+
+/// Claim one queued job of any kind, with no cap on heavy jobs; a worker uses [`claim_job_of`].
+/// The lock is released on commit, so the lease (not the row lock) is what keeps two workers off
+/// the same job.
 ///
 /// The owner is minted in the same statement — `worker_id/gen_random_uuid()` — so two claims by
 /// the same process never share a fencing token, and a stale slot cannot heartbeat, complete,
@@ -484,11 +513,20 @@ pub async fn claim_job(
     worker_id: &str,
     lease_seconds: i64,
 ) -> Result<Option<JobClaim>, AppError> {
-    claim_job_of(pool, worker_id, lease_seconds, None).await
+    let slot = Slot::General {
+        light: &[],
+        heavy_cap: usize::MAX,
+    };
+    claim_job_of(pool, worker_id, lease_seconds, slot).await
 }
 
-/// [`claim_job`] restricted to `kinds`, oldest first; `None` claims any kind. It is the same
-/// single statement, so a restricted and an unrestricted claim can never take the same row.
+/// [`claim_job`] for one worker slot. Every slot uses the same statement, so two claims can never
+/// take the same row.
+///
+/// A heavy job holds its place under the cap from its claim until its row is terminal or waits for
+/// a retry: while it is `running`, with a valid or a lapsed lease, and while it is queued again
+/// after its lease lapsed, because its Pod may still run. Such a requeued job is claimed first, so
+/// that its Pod is adopted, and no other heavy job can take its place. Light jobs are not held up.
 ///
 /// # Errors
 ///
@@ -497,12 +535,30 @@ pub async fn claim_job_of(
     pool: &PgPool,
     worker_id: &str,
     lease_seconds: i64,
-    kinds: Option<&[JobKind]>,
+    slot: Slot<'_>,
 ) -> Result<Option<JobClaim>, AppError> {
-    let kinds: Option<Vec<&str>> =
-        kinds.map(|kinds| kinds.iter().map(|kind| kind.as_str()).collect());
-    let row: Option<ClaimRow> = sqlx::query_as(
+    let (light, heavy_cap) = match slot {
+        Slot::Light(kinds) => (kinds, 0),
+        Slot::General { light, heavy_cap } => (light, i64::try_from(heavy_cap).unwrap_or(i64::MAX)),
+    };
+    let light: Vec<&str> = light.iter().map(|kind| kind.as_str()).collect();
+    let mut tx = pool.begin().await?;
+    if heavy_cap > 0 {
+        // Taken in its own statement: the claim below then sees every claim committed before it.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(HEAVY_CLAIM_LOCK)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let sql = format!(
         r"
+        WITH heavy AS (
+            SELECT count(*) FILTER (WHERE status = 'running') AS running, count(*) AS held
+            FROM jobs
+            WHERE kind <> ALL($3)
+              AND (status = 'running'
+                   OR (status = 'queued' AND cancel_requested = false AND {LEASE_LAPSED}))
+        )
         UPDATE jobs
         SET status = 'running',
             lease_owner = $1 || '/' || gen_random_uuid()::text,
@@ -511,23 +567,27 @@ pub async fn claim_job_of(
             not_before = NULL,
             attempts = attempts + 1
         WHERE id = (
-            SELECT id FROM jobs
+            SELECT id FROM jobs, heavy
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
-              AND ($3::text[] IS NULL OR kind = ANY($3))
-            ORDER BY queued_at
+              AND (kind = ANY($3)
+                   OR CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $4)
+            ORDER BY (kind <> ALL($3) AND {LEASE_LAPSED}) DESC, queued_at
             LIMIT 1
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF jobs SKIP LOCKED
         )
         RETURNING id::text, tenant_id, kind, workspace_id::text, input, timeout_seconds::bigint,
                   attempts, lease_owner
-        ",
-    )
-    .bind(worker_id)
-    .bind(lease_seconds)
-    .bind(kinds)
-    .fetch_optional(pool)
-    .await?;
+        "
+    );
+    let row: Option<ClaimRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(worker_id)
+        .bind(lease_seconds)
+        .bind(light)
+        .bind(heavy_cap)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     row.map(
         |ClaimRow {
@@ -841,12 +901,36 @@ pub async fn cancel_claimed(pool: &PgPool, owner: &LeaseOwner, id: &str) -> Resu
     Ok(cancelled)
 }
 
+/// The jobs with a lapsed lease that [`reap_cancelled`] and [`reap_expired`] would end instead of
+/// requeue, as `(id, kind)`. The worker deletes their Pods first.
+///
+/// # Errors
+///
+/// `AppError::Database` when the read fails.
+pub async fn lapsed_to_end(pool: &PgPool) -> Result<Vec<(String, String)>, AppError> {
+    Ok(sqlx::query_as(
+        r"
+        SELECT id::text, kind FROM jobs
+        WHERE status = 'running' AND lease_expires_at < now()
+          AND (cancel_requested = true OR attempts >= max_attempts)
+        ",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Requeue jobs whose lease expired with attempts left; fail the rest. Returns (requeued, failed).
+///
+/// With `pod_gone`, only the jobs it names are failed: the others stay `running`, and count under
+/// the heavy cap, until their Pod is deleted.
 ///
 /// # Errors
 ///
 /// `AppError::Database` when either update fails.
-pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
+pub async fn reap_expired(
+    pool: &PgPool,
+    pod_gone: Option<&[String]>,
+) -> Result<(u64, u64), AppError> {
     let mut tx = pool.begin().await?;
     let requeued = sqlx::query(
         r"
@@ -870,9 +954,11 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
                 'retryable', false)
         WHERE status = 'running' AND lease_expires_at < now() AND attempts >= max_attempts
           AND cancel_requested = false
+          AND ($1::text[] IS NULL OR id::text = ANY($1))
         RETURNING id::text
         ",
     )
+    .bind(pod_gone)
     .fetch_all(&mut *tx)
     .await?;
     for id in &failed_ids {
@@ -900,10 +986,12 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
 /// cancel-requested row at all, but a row requeued by an older build can already be sitting in
 /// `queued` with the flag set; the `queued` arm heals those.
 ///
+/// With `pod_gone`, only the `running` jobs it names are ended, as in [`reap_expired`].
+///
 /// # Errors
 ///
 /// `AppError::Database` when the update fails.
-pub async fn reap_cancelled(pool: &PgPool) -> Result<u64, AppError> {
+pub async fn reap_cancelled(pool: &PgPool, pod_gone: Option<&[String]>) -> Result<u64, AppError> {
     let mut tx = pool.begin().await?;
     let cancelled_ids: Vec<String> = sqlx::query_scalar(
         r"
@@ -911,10 +999,13 @@ pub async fn reap_cancelled(pool: &PgPool) -> Result<u64, AppError> {
         SET status = 'cancelled', finished_at = now(),
             lease_owner = NULL, lease_expires_at = NULL
         WHERE cancel_requested = true
-          AND (status = 'queued' OR (status = 'running' AND lease_expires_at < now()))
+          AND (status = 'queued'
+               OR (status = 'running' AND lease_expires_at < now()
+                   AND ($1::text[] IS NULL OR id::text = ANY($1))))
         RETURNING id::text
         ",
     )
+    .bind(pod_gone)
     .fetch_all(&mut *tx)
     .await?;
     for id in &cancelled_ids {

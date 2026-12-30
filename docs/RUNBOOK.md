@@ -31,9 +31,18 @@ worker claims the job again as a new attempt. A started job Pod is adopted when 
 `coding.io/spec-fingerprint` matches or is missing, also when `coding.io/runner-image` is an older
 image; the adoption is logged. A Pod whose spec differs is replaced and its job starts again, and so
 is an outdated Pod that has not started. Each claim spends one of the job's 3 attempts: when the
-third worker of one job is replaced, the job ends as `lease_expired` even though its Pod still runs.
+third worker of one job is replaced, the job ends as `lease_expired`; its Pod is deleted first.
 A worker older than this rule replaces or adopts by its own rules, so make the first rollout when no
 job is running.
+
+**The heavy cap holds across workers.** A heavy job is any kind outside the light list below, also a
+kind this build does not know. It counts from its claim until it ends or waits for a retry, so a job
+whose worker died still counts, before and after its lease lapses, and it is the next heavy job
+claimed, which adopts its Pod. Until then only light jobs start. A lapsed job that is cancelled or
+out of attempts stays `running` until the reaper has deleted its Pod; while the Kubernetes API does
+not answer, it keeps its place. The rollout of this rule has one gap: an older worker does not know
+the shared cap and claims by its own slots only. The Deployment is `Recreate` with one replica, so
+merge that change only while no job is running.
 
 **`input.upgrade.ecosystem` has no flag, and the two images are published by separate workflows, so
 nothing orders their rollout.** The runner image must be live first: a runner built before the field
@@ -65,7 +74,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | base URL the worker gives job Pods for the source archive and their uploads. With `CODING_SANDBOX_BIND_ADDR` set, point it at that listener once every API replica serves it |
-| `CODING_WORKER_CONCURRENCY` | worker | general slots, any job kind, oldest first; default 4, max 8 (bounded by the kata quota) |
+| `CODING_WORKER_CONCURRENCY` | worker | general slots, any job kind, oldest first; default 4, max 8 (bounded by the kata quota). It is also the number of heavy jobs that may run at once in all workers together, so give every worker the same value |
 | `CODING_WORKER_LIGHT_CONCURRENCY` | worker | extra slots for short jobs only (`format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`, GitHub reads and writes); default 1, max 4, `0` turns them off. They never run a heavy job; each adds at most one Pod limited to 1 CPU and 2 GiB |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |

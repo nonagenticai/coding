@@ -296,7 +296,8 @@ The result carries `parity` beside `checks`: `mode`, `counts` (`routes`, `equal`
 `actual`), and `truncated`. The report states what was computed and adds no judgement; it is
 capped at 96 KiB, and the counts always describe the whole comparison.
 
-The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4). Every claim carries
+The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4); all workers together never
+claim more heavy jobs than that, and a job whose worker died still counts. Every claim carries
 its own fencing token, so a slot that lost its lease can never heartbeat, complete, fail or
 cancel the job a newer claim owns, and a slot that panics cannot leave its lease renewing;
 shutdown drains every in-flight job. A job's Pod lives for that job's own deadline (the request
