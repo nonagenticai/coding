@@ -264,10 +264,33 @@ else
 fi
 "#;
 
+/// Bash function `group_alive <pgid>`, shared by the stop and status scripts.
+macro_rules! group_alive {
+    () => {
+        r#"# A zombie still answers `kill -0`; it is gone all the same, and stays when PID 1 does not reap it.
+group_alive() {
+  kill -0 -- "-$1" 2>/dev/null || kill -0 "$1" 2>/dev/null || return 1
+  [ -r /proc/self/stat ] || return 0
+  local stat line fields
+  for stat in /proc/[0-9]*/stat; do
+    line=""
+    IFS= read -r -d '' line 2>/dev/null <"$stat"
+    fields=(${line##*) })
+    case "${fields[0]}" in ""|Z|X) continue ;; esac
+    if [ "${fields[2]}" = "$1" ] || [ "$stat" = "/proc/$1/stat" ]; then return 0; fi
+  done
+  return 1
+}
+"#
+    };
+}
+
 /// Fixed bash script that stops a process group: writes the cancel marker, sends `TERM` to the
 /// group and escalates to `KILL` after five seconds. Prints one JSON line.
-pub const STOP_SCRIPT: &str = r#"#!/bin/bash
-run_dir="$1"
+pub const STOP_SCRIPT: &str = concat!(
+    "#!/bin/bash\n",
+    group_alive!(),
+    r#"run_dir="$1"
 if [ ! -d "$run_dir" ]; then
   printf '{"ok":true,"cancelled":false,"stopped":false,"already_gone":true,"forced":false,"process_group_gone":true,"reason":"not_found"}\n'
   exit 0
@@ -295,30 +318,33 @@ kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
 forced=false
 i=0
 while [ "$i" -lt 50 ]; do
-  if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null; then break; fi
+  if ! group_alive "$pid"; then break; fi
   sleep 0.1
   i=$((i + 1))
 done
-if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+if group_alive "$pid"; then
   forced=true
   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   sleep 0.1
 fi
 gone=true
-if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then gone=false; fi
+if group_alive "$pid"; then gone=false; fi
 printf '{"ok":true,"cancelled":true,"stopped":%s,"already_gone":false,"forced":%s,"process_group_gone":%s,"reason":null}\n' "$gone" "$forced" "$gone"
-"#;
+"#
+);
 
 /// Fixed bash script that reports one run's current state or completed result JSON.
-pub const STATUS_SCRIPT: &str = r#"#!/bin/bash
-run_dir="$1"
+pub const STATUS_SCRIPT: &str = concat!(
+    "#!/bin/bash\n",
+    group_alive!(),
+    r#"run_dir="$1"
 if [ -f "$run_dir/result.json" ]; then
   cat "$run_dir/result.json"
   exit 0
 fi
 pid=$(cat "$run_dir/pid" 2>/dev/null || true)
 if [ -n "$pid" ]; then
-  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+  if group_alive "$pid"; then
     printf '{"status":"running","pid":%s}\n' "$pid"
     exit 0
   fi
@@ -328,7 +354,8 @@ if [ -f "$run_dir/done" ]; then
   exit 0
 fi
 printf '{"status":"exited"}\n'
-"#;
+"#
+);
 
 /// Fixed bash script that streams the tail of a completed foreground run's stdout and stderr on
 /// the exec stdout/stderr channels respectively (at most `cap + 1` bytes each).
@@ -1375,5 +1402,40 @@ mod tests {
         assert!(validate_exec_id(Some(".")).is_err());
         assert!(validate_exec_id(Some("..")).is_err());
         assert!(validate_exec_id(None).is_ok());
+    }
+
+    /// PID 1 of a container may never reap an orphan: a dead group must not count as running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_of_zombies_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+
+        let run_dir = std::env::temp_dir().join(format!("coding-zombie-{}", std::process::id()));
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        std::fs::write(run_dir.join("pid"), child.id().to_string()).expect("pid file");
+        let run_dir_text = run_dir.to_str().expect("utf-8 run dir");
+        let run = |argv: Vec<String>| {
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .expect("run the script");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("one JSON line")
+        };
+        let before = run(status_argv(run_dir_text));
+        // Nothing waits for the child before the end of the test, so it stays a zombie.
+        let stopped = run(stop_argv(run_dir_text));
+        let after = run(status_argv(run_dir_text));
+        child.kill().expect("the child is still ours");
+        child.wait().expect("reap the child");
+        let _ = std::fs::remove_dir_all(&run_dir);
+        assert_eq!(before["status"], "running", "{before}");
+        assert_eq!(stopped["process_group_gone"], true, "{stopped}");
+        assert_eq!(stopped["forced"], false, "{stopped}");
+        assert_eq!(after["status"], "exited", "{after}");
     }
 }

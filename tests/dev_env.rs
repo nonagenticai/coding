@@ -2782,12 +2782,48 @@ where
     }
 }
 
+/// Whether every process that `keep` accepts, given its pid and group, is a zombie. PID 1 of a job
+/// Pod does not reap orphans, and a zombie still answers `kill -0`. `false` without `/proc`.
+fn u11_only_zombies(keep: impl Fn(i32, i32) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // After the name in brackets: state, parent, group.
+        let mut fields = stat
+            .rsplit_once(") ")
+            .map_or("", |(_, rest)| rest)
+            .split(' ');
+        let state = fields.next().unwrap_or_default();
+        let group = fields.nth(1).and_then(|group| group.parse().ok());
+        if group.is_some_and(|group| keep(pid, group)) {
+            if state != "Z" {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 fn u11_pid_alive(pid: i32) -> bool {
     let script = format!("kill -0 {pid} 2>/dev/null");
     Command::new("/bin/bash")
         .args(["-c", script.as_str()])
         .status()
         .is_ok_and(|status| status.success())
+        && !u11_only_zombies(|other, _| other == pid)
 }
 
 fn u11_group_alive(pgid: i32) -> bool {
@@ -2796,6 +2832,7 @@ fn u11_group_alive(pgid: i32) -> bool {
         .args(["-c", script.as_str()])
         .status()
         .is_ok_and(|status| status.success())
+        && !u11_only_zombies(|_, group| group == pgid)
 }
 
 async fn u11_tcp_open(port: u16) -> bool {
