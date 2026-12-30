@@ -857,6 +857,40 @@ async fn l10_6_command_timeout_and_cancel_are_reported() {
     );
 }
 
+#[test]
+fn the_runner_refuses_an_unsafe_work_dir() {
+    let work = WorkDir::new("work-dir");
+    let real = work.path().join("real");
+    let kept = real.join("src/kept.txt");
+    std::fs::create_dir_all(real.join("src")).expect("real directory");
+    std::fs::write(&kept, "kept\n").expect("kept file");
+    std::fs::write(work.path().join("file"), "").expect("plain file");
+    std::os::unix::fs::symlink(&real, work.path().join("link")).expect("link");
+    let under = |name: &str| work.path().join(name).display().to_string();
+    for (dir, reason) in [
+        ("/".to_owned(), "is the root directory"),
+        ("/.".to_owned(), "is the root directory"),
+        ("relative/dir".to_owned(), "is not an absolute path"),
+        (String::new(), "is not an absolute path"),
+        (under("real/../real"), "contains `..`"),
+        (under("link"), "is a symbolic link"),
+        (under("link/"), "is a symbolic link"),
+        (under("file"), "is not a directory"),
+    ] {
+        // No job: even a runner that accepts the path does nothing.
+        let output = Command::new(env!("CARGO_BIN_EXE_coding-runner"))
+            .args(["--work-dir", &dir])
+            .env_remove("CODING_JOB_SPEC")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run coding-runner");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{dir:?}: {stderr}");
+        assert!(stderr.contains(reason), "{dir:?}: {stderr}");
+    }
+    assert!(kept.exists());
+}
+
 /// A background process of a finished job still prints partial lines when the result is written.
 #[test]
 fn result_line_survives_a_child_that_keeps_printing() {

@@ -8,7 +8,7 @@
 //! It never talks to Kubernetes and never starts a container. Kata gives it a VM; the runner
 //! only runs the fixed command plan for its kind.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use coding::runner::exec::{self, Cancellation};
@@ -31,7 +31,13 @@ async fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--work-dir" => match (arguments.next(), arguments.next()) {
-                (Some(dir), None) if !dir.is_empty() => work_dir = PathBuf::from(dir),
+                (Some(dir), None) => match checked_work_dir(&dir) {
+                    Ok(dir) => work_dir = dir,
+                    Err(reason) => {
+                        eprintln!("coding-runner: --work-dir {dir:?} {reason}");
+                        return ExitCode::from(2);
+                    }
+                },
                 _ => {
                     eprintln!("coding-runner: --work-dir takes one directory");
                     return ExitCode::from(2);
@@ -70,6 +76,31 @@ async fn main() -> ExitCode {
 
     let result = exec::run_in(&spec, &mut cancel, &work_dir).await;
     outcome(emit(&result))
+}
+
+/// The directory of `--work-dir`. Its `src` is emptied, so a path that can mean another place than
+/// it says is refused.
+fn checked_work_dir(dir: &str) -> Result<PathBuf, String> {
+    let given = Path::new(dir);
+    if !given.is_absolute() {
+        return Err("is not an absolute path".to_owned());
+    }
+    if given.components().any(|part| part == Component::ParentDir) {
+        return Err("contains `..`".to_owned());
+    }
+    // Without a trailing slash, which would make the check below follow a link.
+    let path: PathBuf = given.components().collect();
+    if path.parent().is_none() {
+        return Err("is the root directory".to_owned());
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(found) if found.is_symlink() => Err("is a symbolic link".to_owned()),
+        Ok(found) if !found.is_dir() => Err("is not a directory".to_owned()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot be checked: {err}"))
+        }
+        _ => Ok(path),
+    }
 }
 
 /// Exit 0 whenever a result line was written: a failing check is data, not a runner crash.
