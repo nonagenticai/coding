@@ -970,6 +970,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             body().required(),
         ],
         GithubOp::IssuesCommentDelete => vec![repo().required(), own_comment_id().required()],
+        GithubOp::IssuesCommentsList => vec![
+            repo().required(),
+            issue_number().required(),
+            page(),
+            per_page(),
+        ],
     }
 }
 
@@ -1068,6 +1074,7 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::ProjectsItemFieldSet => "Set project item field",
         GithubOp::IssuesCommentEdit => "Edit own comment",
         GithubOp::IssuesCommentDelete => "Delete own comment",
+        GithubOp::IssuesCommentsList => "List issue comments",
     }
 }
 
@@ -1308,6 +1315,9 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::IssuesCommentDelete => {
             "Deletes an issue or pull request conversation comment for good. Only comments written by this GitHub App can be deleted."
+        }
+        GithubOp::IssuesCommentsList => {
+            "Lists the conversation comments of an issue or pull request, oldest first, with id, author, times and body. A page returns at most 256 KiB of comment text; shortened bodies are marked, and per_page 1 returns any comment whole. For a pull request, pass its number as issue_number."
         }
     }
 }
@@ -1564,6 +1574,7 @@ gateway_ops! {
     ProjectsItemFieldSet => build_projects_item_field_set,
     IssuesCommentEdit => build_issues_comment_edit,
     IssuesCommentDelete => build_issues_comment_delete,
+    IssuesCommentsList => build_issues_comments_list,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {

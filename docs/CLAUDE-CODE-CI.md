@@ -205,12 +205,12 @@ remote HTTP MCP endpoint instead of the CI stdio adapter. The owner-applied entr
 `fixed`, or comma-separated `fixed` and/or action-group tokens; a bad value is `400` `-32602`).
 The 13 groups are `execution`, `analysis`, `security`, `github`, `workspace`, `contracts`,
 `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env`. The
-recommended set `fixed,github,workspace,execution,sessions,dev_env` lists 250 tools (~257 KB,
-~64k tokens): the 52 fixed tools plus 198 generated tools — 186 `git.*`/`github.gateway.*`/
+recommended set `fixed,github,workspace,execution,sessions,dev_env` lists 251 tools (~257 KB,
+~64k tokens): the 52 fixed tools plus 199 generated tools — 187 `git.*`/`github.gateway.*`/
 `workspace.*`/`job.*`/`session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions
 (`github.pr_*` 5, `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`,
-`webhooks.list`). Without the header the server lists the full 372 tools
-(52 fixed + 320 generated, ~395 KB, ~99k tokens); `fixed` alone is 52. A filtered-out tool is
+`webhooks.list`). Without the header the server lists the full 373 tools
+(52 fixed + 321 generated, ~395 KB, ~99k tokens); `fixed` alone is 52. A filtered-out tool is
 neither listed nor callable (`unsupported`); the `coding_action_session_*` /
 `coding_action_dev_env_*` tools need the `sessions` / `dev_env` groups.
 

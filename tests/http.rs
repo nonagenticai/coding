@@ -1596,6 +1596,7 @@ fn openapi_documents_the_github_gateway() {
         "projects_item_field_set",
         "issues_comment_edit",
         "issues_comment_delete",
+        "issues_comments_list",
         "pulls_files",
         "pulls_commits_list",
         "commits_compare",

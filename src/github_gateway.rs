@@ -433,10 +433,13 @@ pub enum GithubOp {
     /// Delete an issue or pull request comment this App wrote.
     #[serde(rename = "issues_comment_delete")]
     IssuesCommentDelete,
+    /// List the conversation comments of one issue or pull request.
+    #[serde(rename = "issues_comments_list")]
+    IssuesCommentsList,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 93] = [
+pub const ALL_OPS: [GithubOp; 94] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -530,6 +533,7 @@ pub const ALL_OPS: [GithubOp; 93] = [
     GithubOp::ProjectsItemFieldSet,
     GithubOp::IssuesCommentEdit,
     GithubOp::IssuesCommentDelete,
+    GithubOp::IssuesCommentsList,
 ];
 
 /// Which authority an operation needs.
@@ -641,6 +645,7 @@ impl GithubOp {
             Self::ProjectsItemFieldSet => "projects_item_field_set",
             Self::IssuesCommentEdit => "issues_comment_edit",
             Self::IssuesCommentDelete => "issues_comment_delete",
+            Self::IssuesCommentsList => "issues_comments_list",
         }
     }
 
@@ -691,6 +696,7 @@ impl GithubOp {
             | Self::RulesetsList
             | Self::RulesetsGet
             | Self::BranchProtectionGet
+            | Self::IssuesCommentsList
             | Self::ProjectsItemsList
             | Self::PullsSearch
             | Self::IssuesSearch
@@ -1411,6 +1417,9 @@ impl GithubRequest {
             }
             GithubOp::ProjectsItemsList => projects::validate_list(self)?,
             GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
+            GithubOp::IssuesCommentsList => {
+                need(self.issue_number, "issue_number")?;
+            }
             GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
                 comments::validate(self)?;
             }
@@ -1718,6 +1727,7 @@ pub async fn execute(
         GithubOp::IssuesSearch | GithubOp::PullsSearch => search::document(&api, req).await,
         GithubOp::ProjectsItemsList => projects::list(&api, req).await,
         GithubOp::ProjectsItemFieldSet => projects::set_field(&api, req).await,
+        GithubOp::IssuesCommentsList => comments::list(&api, req).await,
         GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
             comments::change(&api, req).await
         }

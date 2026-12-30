@@ -2246,6 +2246,7 @@ async fn a_transferred_issue_is_not_followed() {
         json!({"op": "issues_close", "issue_number": 4}),
         json!({"op": "issues_labels_add", "issue_number": 4, "labels": ["x"]}),
         json!({"op": "issues_sub_issues_list", "issue_number": 4}),
+        json!({"op": "issues_comments_list", "issue_number": 4}),
         json!({"op": "issues_sub_issues_add", "issue_number": 4, "sub_issue_number": 2}),
         json!({"op": "issues_sub_issues_remove", "issue_number": 4, "sub_issue_number": 2}),
         json!({"op": "issues_sub_issues_add", "issue_number": 2, "sub_issue_number": 4}),
@@ -2649,6 +2650,105 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
 // ─────────────────────────────────────────────────────────────────────────────
 // Own comments
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn conversation_comments_are_listed_by_page() {
+    const COMMENTS: &str = "/repos/acme/app/issues/7/comments";
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    let comment = |id: u32, body: Value| {
+        json!({
+            "id": id, "body": body, "user": {"login": "octo", "type": "User"},
+            "author_association": "MEMBER", "created_at": "2026-12-30T10:00:00Z",
+            "updated_at": "2026-12-30T11:00:00Z", "html_url": format!("https://example.test/{id}")
+        })
+    };
+    mock.route(
+        "GET",
+        COMMENTS,
+        Reply::json(
+            200,
+            json!([comment(1, json!("claimed")), comment(2, Value::Null)]),
+        ),
+    );
+    let list = |page: u32, per_page: u32| {
+        json!({
+            "op": "issues_comments_list", "repo": REPO, "issue_number": 7,
+            "page": page, "per_page": per_page
+        })
+    };
+    let (value, requests) = run_ok(&mock, &base, list(3, 2)).await;
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/issues/7/comments?page=3&per_page=2",
+    );
+    assert_eq!(value["count"], 2);
+    assert_eq!(value["next"], 4, "a full page can have a successor");
+    assert_eq!(
+        value["comments"][0],
+        json!({
+            "id": 1, "author": "octo", "author_type": "User", "author_association": "MEMBER",
+            "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T11:00:00Z",
+            "url": "https://example.test/1", "body": "claimed", "body_bytes": 7,
+            "body_truncated": false
+        })
+    );
+    assert_eq!(value["comments"][1]["body"], "");
+    let (value, _) = run_ok(&mock, &base, list(1, 3)).await;
+    assert_eq!(value["next"], Value::Null);
+    let plain = json!({"op": "issues_comments_list", "repo": REPO, "issue_number": 7});
+    let (_, requests) = run_ok(&mock, &base, plain).await;
+    assert_eq!(requests[0].query.as_deref(), Some("page=1&per_page=30"));
+
+    // The longest comment GitHub stores comes back whole; what follows it is marked.
+    let longest = "\u{1F980}".repeat(65_536);
+    mock.route(
+        "GET",
+        COMMENTS,
+        Reply::json(
+            200,
+            json!([comment(1, json!(longest)), comment(2, json!("next"))]),
+        ),
+    );
+    let (value, _) = run_ok(&mock, &base, list(1, 2)).await;
+    assert_eq!(value["comments"][0]["body"], json!(longest));
+    assert_eq!(value["comments"][0]["body_truncated"], false);
+    assert_eq!(value["comments"][1]["body"], "");
+    assert_eq!(value["comments"][1]["body_bytes"], 4);
+    assert_eq!(value["comments"][1]["body_truncated"], true);
+    assert_eq!(value["shortened_bodies"], 1);
+
+    mock.take_requests();
+    for (body, coded) in [
+        (
+            json!({"op": "issues_comments_list", "repo": "other/repo", "issue_number": 7}),
+            true,
+        ),
+        (json!({"op": "issues_comments_list", "repo": REPO}), false),
+        (list(0, 1), false),
+        (list(1, 101), false),
+    ] {
+        let error = invoke(&mock, &base, body.clone())
+            .await
+            .expect_err("an unusable listing is refused");
+        if coded {
+            assert_coded(
+                error,
+                StatusCode::FORBIDDEN,
+                "github_permission_denied",
+                false,
+            );
+        } else {
+            assert!(
+                matches!(error, AppError::BadRequest(_)),
+                "{body}: {error:?}"
+            );
+        }
+    }
+    assert!(mock.take_requests().is_empty(), "refused before any call");
+}
 
 #[tokio::test]
 async fn only_the_apps_own_comments_can_be_edited_or_deleted() {

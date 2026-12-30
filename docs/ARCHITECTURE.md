@@ -759,7 +759,7 @@ the JSON body):
 - **listener for job Pods** (`CODING_SANDBOX_BIND_ADDR`, `src/sandbox_listener.rs`): only
   `GET /api/sources/{id}/blob` and `POST /api/jobs/{files,artifacts,dev-env-build}/upload`. Each
   takes the job and tenant from its per-job token; tenant headers have no effect there.
-- **github**: `POST /api/github` (typed gateway, 93 closed operations).
+- **github**: `POST /api/github` (typed gateway, 94 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
   `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,
   `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`, `/revisions`,
@@ -1089,7 +1089,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 
 ### GitHub gateway (`POST /api/github`)
 
-The typed gateway runs 93 closed operations in the worker: issues/labels/assignees/milestones,
+The typed gateway runs 94 closed operations in the worker: issues/labels/assignees/milestones,
 branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
 `repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
 organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
@@ -1277,7 +1277,7 @@ storage.
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `imports.rs` (multi-language internal import resolver with explicit unresolved/dynamic issues); `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules over graph edges with `not_computed` for unresolved imports) |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
-| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 93 closed operations, read/write/admin allowlists) |
+| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 94 closed operations, read/write/admin allowlists) |
 | `routes/webhooks.rs` | GitHub App webhook intake (HMAC-SHA256 over raw bytes, idempotent by delivery id) and tenant-scoped stored-events list in `github_webhook_events` (migration `0020_github.sql`) |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |

@@ -87,18 +87,18 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 372 tools: 52 fixed + 320 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 373 tools: 52 fixed + 321 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
 
-`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 372 definitions (52 fixed +
-320 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 373 definitions (52 fixed +
+321 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
 anything), so a client that only needs the fixed workspace/edit/job tools sets
 `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
 about 9k tokens). The recommended Claude Code set is
-`fixed,github,workspace,execution,sessions,dev_env`: 250 tools (~257 KB, about 64k tokens) —
-the 52 fixed tools plus 198 generated tools: 186 `git.*`/`github.gateway.*`/`workspace.*`/
+`fixed,github,workspace,execution,sessions,dev_env`: 251 tools (~257 KB, about 64k tokens) —
+the 52 fixed tools plus 199 generated tools: 187 `git.*`/`github.gateway.*`/`workspace.*`/
 `job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
 `job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
 (3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
@@ -412,6 +412,7 @@ To manage issues, pull requests and projects:
 | `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository; the list leaves out children in other repositories |
 | `projects_items_list` | items of the Projects v2 project `project_number` (owned by the owner of `repo`) that are in `repo`, with their field values; optionally only those where `project_field` has `project_value` |
 | `projects_item_field_set` | sets a single-select field, such as Status, of an `issue_number` or `pull_number` that is already on the project |
+| `issues_comments_list` | the conversation comments of an issue or pull request (`issue_number` takes either), oldest first, 30 a page by default. Continue at `next`; it is null on the last page. `body_truncated` marks a body cut by the 256 KiB bound of an answer: ask with a smaller `per_page` |
 | `issues_comment_edit`, `issues_comment_delete` | changes a conversation comment that this GitHub App wrote; any other author's comment is refused |
 
 Issue operations stay in `repo`: an issue that was transferred to another repository answers
@@ -827,14 +828,14 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
 - `headers.Authorization` is the coding licence bearer — never commit or print it.
 - `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
   `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
-  `fixed,github,workspace,execution,sessions,dev_env` — 250 tools (~257 KB, ~64k tokens): the 52
-  fixed tools plus 198 generated tools — 186 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `fixed,github,workspace,execution,sessions,dev_env` — 251 tools (~257 KB, ~64k tokens): the 52
+  fixed tools plus 199 generated tools — 187 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
   `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
   `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
   13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
   `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
-  the server lists the full 372 tools (~395 KB, ~99k tokens).
+  the server lists the full 373 tools (~395 KB, ~99k tokens).
 - Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
   stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded
   source instead.

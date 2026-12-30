@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- GitHub gateway `issues_comments_list`: the conversation comments of an issue or pull request, by
+  page.
 - GitHub gateway `issues_search` and `pulls_search`: text search that cannot leave the allowlisted
   repository.
 - GitHub gateway `projects_items_list` and `projects_item_field_set` for Projects v2. They need the
