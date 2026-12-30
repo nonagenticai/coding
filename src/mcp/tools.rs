@@ -901,7 +901,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "deliver",
-            "description": "Submit a github_op delivery from the current (or named) workspace as a branch and pull request, and wait up to 45 seconds.",
+            "description": "Submit a github_op delivery from the current (or named) workspace as a branch and pull request, and wait up to 45 seconds. An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -919,6 +919,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "root": {"type": "string", "description": "Workspace subtree whose contents become the repository root; paths outside it are not delivered"},
                     "prune": {"type": "boolean", "description": "Delete paths imported from the repository base that are absent from the delivered subtree; default false (overlay only). Requires a recorded workspace base"},
                     "mark_ready": {"type": "boolean"},
+                    "expected_head": {"type": "string", "description": "Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version instead of output_branch_conflict"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
                     "idempotency_key": idempotency
@@ -3710,6 +3711,7 @@ async fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobS
             "root",
             "prune",
             "mark_ready",
+            "expected_head",
             "timeout_seconds",
             "wait_seconds",
             "idempotency_key",
@@ -3740,6 +3742,7 @@ async fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobS
         "mark_ready",
         opt_bool(map, "mark_ready")?.map(Value::Bool),
     );
+    insert_str(&mut output, "expected_head", opt_str(map, "expected_head")?);
     let include = opt_str_array(map, "include")?;
     let exclude = opt_str_array(map, "exclude")?;
     insert_str_array(&mut output, "include", include.as_deref());

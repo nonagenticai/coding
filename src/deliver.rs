@@ -8,9 +8,12 @@
 //! and the source's own caps bound the tree. The delivery is an overlay: the tree POST names the
 //! base commit's tree as `base_tree` and only the files this job changes, so every other file is
 //! preserved. A workspace delivery pins its repository base commit and only prunes paths that
-//! were imported from that base.
+//! were imported from that base. A branch that already exists keeps its history: the delivery adds
+//! one commit on top of its head (see [`branch`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+mod branch;
+
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -53,7 +56,7 @@ static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 ///
 /// `JobError` with `output_not_configured` (no allowlist / no App), `output_repo_not_allowed`,
 /// `output_repo_not_visible`, `output_base_missing`, `workspace_base_missing`,
-/// `workspace_base_stale`, `source_unavailable`, `output_invalid` (the archive),
+/// `workspace_base_stale`, `output_branch_moved`, `output_branch_conflict`, `source_unavailable`, `output_invalid` (the archive),
 /// `github_app_error` or `github_api_error` (retryable on 5xx/429).
 // One linear write sequence: every check precedes the first write, and splitting the steps into
 // helpers would scatter that order across call sites — the order IS the safety argument.
@@ -116,6 +119,7 @@ pub async fn execute_with_allowlist(
     let _cleanup = Cleanup(dir.clone());
     let mut workspace_usage: Option<Value> = None;
     let mut workspace_id: Option<String> = None;
+    let mut workspace_revision: Option<i64> = None;
     match &input.source {
         Some(Source::Upload { id, .. }) => {
             let blob = fetch_upload(pool, &claim, id).await?;
@@ -145,6 +149,7 @@ pub async fn execute_with_allowlist(
             materialize_workspace(&dir, &tree)?;
             workspace_usage = Some(json!({"id": id, "revision": meta.revision}));
             workspace_id = Some(id.clone());
+            workspace_revision = Some(meta.revision);
         }
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
     }
@@ -189,6 +194,7 @@ pub async fn execute_with_allowlist(
             pool,
             claim: &claim,
             workspace_id: workspace_id.as_deref(),
+            workspace_revision,
             workspace_source,
             roots: workspace_roots.as_deref(),
             dir: &dir,
@@ -207,6 +213,8 @@ struct DeliveryContext<'a> {
     pool: &'a PgPool,
     claim: &'a JobClaim,
     workspace_id: Option<&'a str>,
+    /// The workspace revision being delivered.
+    workspace_revision: Option<i64>,
     workspace_source: bool,
     /// The workspace's roots when the source is a workspace; `None` for upload/inline sources.
     roots: Option<&'a [workspace_store::WorkspaceRoot]>,
@@ -240,21 +248,22 @@ async fn deliver_one(
         )));
     }
     let mut files = collect_files(&subdir)?;
-    files.retain(|file| filter.matches(&file.relative));
     // A file under a protected descendant root belongs to that root, not to the writable root
     // being delivered: exclude it instead of refusing the whole delivery. The root prefix is the
     // workspace-relative path (`output.root` + the file's path below it).
-    if let Some(roots) = context.roots {
-        let root = output.root.as_deref().unwrap_or("");
-        files.retain(|file| {
-            let full = if root.is_empty() {
-                file.relative.clone()
-            } else {
-                format!("{root}/{}", file.relative)
-            };
-            workspace_store::owning_root(roots, &full).is_none_or(|owner| !owner.read_only)
-        });
-    }
+    let output_root = output.root.as_deref().unwrap_or("");
+    let delivers = |relative: &str| {
+        let full = if output_root.is_empty() {
+            relative.to_owned()
+        } else {
+            format!("{output_root}/{relative}")
+        };
+        filter.matches(relative)
+            && context.roots.is_none_or(|roots| {
+                workspace_store::owning_root(roots, &full).is_none_or(|owner| !owner.read_only)
+            })
+    };
+    files.retain(|file| delivers(&file.relative));
     if files.len() > MAX_DELIVER_FILES {
         return Err(invalid(format!(
             "the output archive has {} files, over the {MAX_DELIVER_FILES}-file delivery cap",
@@ -321,7 +330,7 @@ async fn deliver_one(
     // only when the delivered paths do not intersect what changed upstream since the base;
     // that check runs after both trees are fetched. An empty/upload workspace has no base;
     // overlay is allowed, prune is not.
-    let base_root = output.root.as_deref().unwrap_or("");
+    let base_root = output_root;
     let mut tracked: BTreeSet<String> = BTreeSet::new();
     let mut pinned_base: Option<String> = None;
     let mut moved_base: Option<String> = None;
@@ -382,203 +391,72 @@ async fn deliver_one(
     // The base commit's tree: the tree POST names it as `base_tree`, so the entries are an
     // overlay. Without it GitHub builds a tree of only these entries, and the branch deletes
     // every file the delivery did not carry. This is a check, and it precedes the first write.
-    let base_commit_path = format!("/repos/{repo}/git/commits/{base_sha}");
-    ensure_time(context.deadline)?;
-    let base_commit = github(
-        context.client,
-        context.api,
-        context.token,
-        Method::GET,
-        &base_commit_path,
-        None,
-    )
-    .await?;
-    if !base_commit.status.is_success() {
-        return Err(github_failed(
-            base_commit.status,
-            &base_commit.body,
-            &base_commit_path,
-        ));
-    }
-    let base_tree = base_commit.body["tree"]["sha"]
-        .as_str()
-        .ok_or_else(|| invalid(format!("base commit {base_sha} has no tree")))?
-        .to_owned();
+    let base_tree = branch::commit(context, &repo, &base_sha).await?.tree;
 
-    // A workspace delivery compares against the target base tree so only added/modified files
-    // are uploaded. Deletions are opt-in (`prune`) and limited to paths recorded as imported from
+    // The branch: an explicit `output.branch` keeps one branch/PR across iterative deliveries;
+    // otherwise `<prefix>/<job id>`. An existing branch is the parent of this delivery, so its
+    // tree is what the entries overlay.
+    let branch_name = output
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, context.claim.id));
+    let existing = branch::head(context, &repo, &branch_name).await?;
+    let must_have_landed = branch::check_expected_head(output, &branch_name, existing.as_ref())?;
+    let target_tree = existing
+        .as_ref()
+        .map_or_else(|| base_tree.clone(), |head| head.tree.clone());
+
+    // A workspace delivery compares against the target tree so only added/modified files
+    // are uploaded, and against the state the workspace started from so a change someone else
+    // made on the branch is kept. Deletions are opt-in (`prune`) and limited to paths recorded as imported from
     // this repository's base: an upstream file the workspace never carried is never deleted.
     // Upload/inline sources keep the original overlay semantics (every file they carry).
     let mut deletion_entries: Vec<Value> = Vec::new();
+    let mut kept_paths: Vec<String> = Vec::new();
+    let mut unchanged = false;
     let kept_count: usize;
     let kept_bytes: u64;
     if context.workspace_source {
-        ensure_time(context.deadline)?;
-        let tree_path = format!("/repos/{repo}/git/trees/{base_tree}?recursive=1");
-        let base_tree_response = github(
-            context.client,
-            context.api,
-            context.token,
-            Method::GET,
-            &tree_path,
-            None,
-        )
-        .await?;
-        if !base_tree_response.status.is_success() {
-            return Err(github_failed(
-                base_tree_response.status,
-                &base_tree_response.body,
-                &tree_path,
-            ));
-        }
-        if base_tree_response.body["truncated"]
-            .as_bool()
-            .unwrap_or(false)
-        {
-            return Err(JobError {
-                code: "output_base_tree_truncated".to_owned(),
-                message: "GitHub truncated the base tree listing; refusing to guess deletions"
-                    .to_owned(),
-                details: None,
-                retryable: false,
-            });
-        }
-        let mut base_entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-        if let Some(items) = base_tree_response.body["tree"].as_array() {
-            for item in items {
-                if let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) {
-                    let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
-                    let kind = item["type"].as_str().unwrap_or("blob").to_owned();
-                    if kind == "blob" || kind == "commit" {
-                        base_entries.insert(path.to_owned(), (sha.to_owned(), mode, kind));
-                    }
-                }
+        let base_entries = branch::tree_entries(context, &repo, &base_tree).await?;
+        let recorded_entries = match &moved_base {
+            Some(recorded) => {
+                let recorded = branch::commit(context, &repo, recorded).await?;
+                Some(branch::tree_entries(context, &repo, &recorded.tree).await?)
             }
+            None => None,
+        };
+        let branch_entries = if target_tree == base_tree {
+            None
+        } else {
+            Some(branch::tree_entries(context, &repo, &target_tree).await?)
+        };
+        let target = branch_entries.as_ref().unwrap_or(&base_entries);
+        let origin = recorded_entries.as_ref().unwrap_or(&base_entries);
+
+        let mut delivered = branch::Entries::new();
+        for file in &files {
+            let data = read_delivered_file(file)?;
+            delivered.insert(
+                file.relative.clone(),
+                branch::Entry {
+                    sha: git_blob_sha1(&data),
+                    mode: delivery_git_mode(file).to_owned(),
+                    kind: "blob".to_owned(),
+                },
+            );
         }
-        let mut kept = Vec::with_capacity(files.len());
-        let mut present: BTreeSet<String> = BTreeSet::new();
-        for file in files {
-            present.insert(file.relative.clone());
-            let data = read_delivered_file(&file)?;
-            let sha = git_blob_sha1(&data);
-            let mode = delivery_git_mode(&file);
-            if let Some((base_sha, base_mode, _)) = base_entries.get(&file.relative)
-                && base_sha == &sha
-                && base_mode == mode
-            {
-                continue;
-            }
-            kept.push(file);
-        }
-        if output.prune {
-            for path in &tracked {
-                if present.contains(path) || !filter.matches(path) {
-                    continue;
-                }
-                let Some((_, mode, kind)) = base_entries.get(path) else {
-                    continue;
-                };
-                deletion_entries.push(json!({
-                    "path": path,
-                    "mode": mode,
-                    "type": kind,
-                    "sha": Value::Null,
-                }));
-            }
-        }
+        // `tracked` is empty unless the delivery prunes.
+        let mut absent: BTreeSet<String> = tracked
+            .iter()
+            .filter(|path| !delivered.contains_key(*path) && delivers(path))
+            .cloned()
+            .collect();
         if let Some(recorded_commit) = &moved_base {
-            // The recorded base's tree: a moved base is allowed only when the paths this
-            // delivery writes or deletes do not intersect what changed upstream since the
-            // workspace base. Any overlap is refused before the first write.
-            let recorded_commit_path = format!("/repos/{repo}/git/commits/{recorded_commit}");
-            ensure_time(context.deadline)?;
-            let recorded_commit_response = github(
-                context.client,
-                context.api,
-                context.token,
-                Method::GET,
-                &recorded_commit_path,
-                None,
-            )
-            .await?;
-            if !recorded_commit_response.status.is_success() {
-                return Err(github_failed(
-                    recorded_commit_response.status,
-                    &recorded_commit_response.body,
-                    &recorded_commit_path,
-                ));
-            }
-            let recorded_tree = recorded_commit_response.body["tree"]["sha"]
-                .as_str()
-                .ok_or_else(|| invalid(format!("base commit {recorded_commit} has no tree")))?
-                .to_owned();
-            let recorded_tree_path = format!("/repos/{repo}/git/trees/{recorded_tree}?recursive=1");
-            ensure_time(context.deadline)?;
-            let recorded_tree_response = github(
-                context.client,
-                context.api,
-                context.token,
-                Method::GET,
-                &recorded_tree_path,
-                None,
-            )
-            .await?;
-            if !recorded_tree_response.status.is_success() {
-                return Err(github_failed(
-                    recorded_tree_response.status,
-                    &recorded_tree_response.body,
-                    &recorded_tree_path,
-                ));
-            }
-            if recorded_tree_response.body["truncated"]
-                .as_bool()
-                .unwrap_or(false)
-            {
-                return Err(JobError {
-                    code: "output_base_tree_truncated".to_owned(),
-                    message: "GitHub truncated the base tree listing; refusing to guess deletions"
-                        .to_owned(),
-                    details: None,
-                    retryable: false,
-                });
-            }
-            let mut recorded_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
-            if let Some(items) = recorded_tree_response.body["tree"].as_array() {
-                for item in items {
-                    if let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) {
-                        let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
-                        let kind = item["type"].as_str().unwrap_or("blob").to_owned();
-                        if kind == "blob" || kind == "commit" {
-                            recorded_entries.insert(path.to_owned(), (sha.to_owned(), mode));
-                        }
-                    }
-                }
-            }
-            let mut moved_paths: BTreeSet<String> = BTreeSet::new();
-            for (path, (sha, mode)) in &recorded_entries {
-                match base_entries.get(path) {
-                    Some((current_sha, current_mode, _))
-                        if current_sha == sha && current_mode == mode => {}
-                    _ => {
-                        moved_paths.insert(path.clone());
-                    }
-                }
-            }
-            for path in base_entries.keys() {
-                if !recorded_entries.contains_key(path) {
-                    moved_paths.insert(path.clone());
-                }
-            }
-            let mut written: BTreeSet<String> = BTreeSet::new();
-            for file in &kept {
-                written.insert(file.relative.clone());
-            }
-            for entry in &deletion_entries {
-                if let Some(path) = entry["path"].as_str() {
-                    written.insert(path.to_owned());
-                }
-            }
-            let conflict_paths: Vec<String> = moved_paths.intersection(&written).cloned().collect();
+            // A moved base is allowed only when the paths this workspace changed do not intersect
+            // what changed upstream since the workspace base. Any overlap is refused before the
+            // first write.
+            let conflict_paths =
+                branch::moved_base_conflicts(&delivered, &absent, origin, &base_entries);
             if !conflict_paths.is_empty() {
                 return Err(JobError {
                     code: "workspace_base_stale".to_owned(),
@@ -597,7 +475,54 @@ async fn deliver_one(
                 });
             }
         }
-        if kept.is_empty() && deletion_entries.is_empty() {
+        let carries_change = delivered
+            .iter()
+            .any(|(path, file)| origin.get(path) != Some(file))
+            || absent.iter().any(|path| origin.contains_key(path));
+        let reference = match &existing {
+            Some(head) => {
+                branch::reference(context, output, &branch_name, &head.sha, origin).await?
+            }
+            None => None,
+        };
+        if let Some(reference) = &reference {
+            // A file this workspace added in an earlier delivery and has since deleted. A file of
+            // the base stays unless the delivery prunes.
+            absent.extend(
+                reference
+                    .held
+                    .iter()
+                    .filter(|path| {
+                        !delivered.contains_key(*path)
+                            && delivers(path)
+                            && (output.prune
+                                || !(origin.contains_key(*path)
+                                    || base_entries.contains_key(*path)))
+                    })
+                    .cloned(),
+            );
+        }
+        let known = reference
+            .as_ref()
+            .map(|reference| &reference.entries)
+            .or_else(|| pinned_base.is_some().then_some(origin));
+        let plan = branch::plan(&delivered, &absent, known, target);
+        if let Some(head) = &existing
+            && output.expected_head.is_none()
+            && !plan.conflicts.is_empty()
+        {
+            return Err(branch::conflict(
+                &repo,
+                &branch_name,
+                &head.sha,
+                &plan.conflicts,
+            ));
+        }
+        unchanged = plan.is_empty();
+        let on_branch = existing
+            .as_ref()
+            .is_some_and(|head| carries_change && head.sha != base_sha);
+        if unchanged && !on_branch {
             return Err(JobError {
                 code: "nothing_to_deliver".to_owned(),
                 message: format!(
@@ -608,6 +533,12 @@ async fn deliver_one(
                 retryable: false,
             });
         }
+        deletion_entries = branch::deletions(&plan.delete, target);
+        let kept: Vec<TreeFile> = files
+            .into_iter()
+            .filter(|file| plan.write.contains(&file.relative))
+            .collect();
+        kept_paths = plan.kept;
         kept_count = kept.len();
         let mut total_bytes = 0u64;
         for file in &kept {
@@ -635,6 +566,15 @@ async fn deliver_one(
             "the output tree carries {kept_bytes} bytes, over the {}-byte delivery cap",
             limits::MAX_WORKSPACE_BYTES
         )));
+    }
+
+    if must_have_landed && context.workspace_source && !unchanged {
+        return Err(branch::moved(
+            &repo,
+            &branch_name,
+            output.expected_head.as_deref(),
+            existing.as_ref().map(|head| head.sha.as_str()),
+        ));
     }
 
     // One blob per file, then one tree, one commit, one branch and one PR. Blobs go out in
@@ -695,105 +635,48 @@ async fn deliver_one(
             entries.push(entry?);
         }
     }
-    let tree = json!({"tree": entries, "base_tree": base_tree});
-    ensure_time(context.deadline)?;
-    let tree = github(
-        context.client,
-        context.api,
-        context.token,
-        Method::POST,
-        &format!("/repos/{repo}/git/trees"),
-        Some(&tree),
-    )
-    .await?;
-    if !tree.status.is_success() {
-        return Err(github_failed(
-            tree.status,
-            &tree.body,
-            &format!("/repos/{repo}/git/trees"),
-        ));
+    let head_sha = match &existing {
+        // Everything this delivery carries is already on the branch: a retry, or a repeat.
+        Some(head) if unchanged => head.sha.clone(),
+        _ => {
+            let tree_sha = create_tree(context, &repo, &target_tree, &entries).await?;
+            match &existing {
+                Some(head) if head.tree == tree_sha && head.sha != base_sha => head.sha.clone(),
+                Some(head) if must_have_landed => {
+                    return Err(branch::moved(
+                        &repo,
+                        &branch_name,
+                        output.expected_head.as_deref(),
+                        Some(&head.sha),
+                    ));
+                }
+                _ => {
+                    let parent = existing.as_ref().map_or(&base_sha, |head| &head.sha);
+                    create_commit(context, output, &tree_sha, parent).await?
+                }
+            }
+        }
+    };
+    let branch_updated = existing.as_ref().is_none_or(|head| head.sha != head_sha);
+    if branch_updated {
+        branch::publish(context, &repo, &branch_name, existing.as_ref(), &head_sha).await?;
     }
-    let tree_sha = tree.body["sha"]
-        .as_str()
-        .ok_or_else(|| invalid("the tree has no sha".to_owned()))?
-        .to_owned();
-
-    let message = output.commit_message.clone().unwrap_or_else(|| {
-        format!("{}\n\n{}", output.title, output.body)
-            .trim()
-            .to_owned()
+    branch::record(context, output, &branch_name, &head_sha).await?;
+    let mut delivered = json!({
+        "repo": output.repo,
+        "root": output.root,
+        "branch": branch_name,
+        "head_sha": head_sha,
+        "branch_updated": branch_updated,
+        "previous_head": existing.as_ref().map(|head| head.sha.as_str()),
+        "files": kept_count,
+        "bytes": kept_bytes,
     });
-    let commit = json!({"message": message, "tree": tree_sha, "parents": [base_sha]});
-    ensure_time(context.deadline)?;
-    let commit = github(
-        context.client,
-        context.api,
-        context.token,
-        Method::POST,
-        &format!("/repos/{repo}/git/commits"),
-        Some(&commit),
-    )
-    .await?;
-    if !commit.status.is_success() {
-        return Err(github_failed(
-            commit.status,
-            &commit.body,
-            &format!("/repos/{repo}/git/commits"),
-        ));
+    if let Some(base) = &pinned_base {
+        delivered["base_commit"] = json!(base);
     }
-    let head_sha = commit.body["sha"]
-        .as_str()
-        .ok_or_else(|| invalid("the commit has no sha".to_owned()))?
-        .to_owned();
-
-    // The branch: an explicit `output.branch` keeps one branch/PR across iterative deliveries;
-    // otherwise `<prefix>/<job id>`. A lease retry finds it already there; move it to this
-    // attempt's commit instead of suffixing a new name, so the PR (and its review) stays put.
-    let branch = output
-        .branch
-        .clone()
-        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, context.claim.id));
-    ensure_time(context.deadline)?;
-    let ref_path = format!("/repos/{repo}/git/refs");
-    let created = github(
-        context.client,
-        context.api,
-        context.token,
-        Method::POST,
-        &ref_path,
-        Some(&json!({"ref": format!("refs/heads/{branch}"), "sha": head_sha})),
-    )
-    .await?;
-    if !created.status.is_success() {
-        if created.status != StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(github_failed(created.status, &created.body, &ref_path));
-        }
-        let branch_path = format!("/repos/{repo}/git/ref/heads/{branch}");
-        let existing = github(
-            context.client,
-            context.api,
-            context.token,
-            Method::GET,
-            &branch_path,
-            None,
-        )
-        .await?;
-        if !existing.status.is_success() {
-            return Err(github_failed(created.status, &created.body, &ref_path));
-        }
-        let patched_path = format!("/repos/{repo}/git/refs/heads/{branch}");
-        let patched = github(
-            context.client,
-            context.api,
-            context.token,
-            Method::PATCH,
-            &patched_path,
-            Some(&json!({"sha": head_sha, "force": true})),
-        )
-        .await?;
-        if !patched.status.is_success() {
-            return Err(github_failed(patched.status, &patched.body, &patched_path));
-        }
+    if !kept_paths.is_empty() {
+        delivered["branch_changes_kept"] = json!(branch::listed(&kept_paths));
     }
 
     // The PR: reuse the open one for this head before creating a twin. The POST is deliberately
@@ -801,7 +684,7 @@ async fn deliver_one(
     // looks first, then tries once more.
     let pr_path = format!("/repos/{repo}/pulls");
     let head = format!(
-        "{}:{branch}",
+        "{}:{branch_name}",
         repo.split_once('/')
             .map_or(repo.as_str(), |(owner, _)| owner)
     );
@@ -818,21 +701,12 @@ async fn deliver_one(
             )
             .await?;
         }
-        return Ok(output_result(
-            output,
-            open.number,
-            &open.url,
-            &branch,
-            &head_sha,
-            kept_count,
-            kept_bytes,
-            pinned_base.as_deref(),
-        ));
+        return Ok(output_result(delivered, open.number, &open.url));
     }
     let mut pr_body = json!({
         "title": output.title,
         "body": output.body,
-        "head": branch,
+        "head": branch_name,
         "base": output.base,
     });
     if output.draft {
@@ -862,16 +736,7 @@ async fn deliver_one(
                     )
                     .await?;
                 }
-                return Ok(output_result(
-                    output,
-                    open.number,
-                    &open.url,
-                    &branch,
-                    &head_sha,
-                    kept_count,
-                    kept_bytes,
-                    pinned_base.as_deref(),
-                ));
+                return Ok(output_result(delivered, open.number, &open.url));
             }
             let retry = github_once(
                 context.client,
@@ -901,16 +766,7 @@ async fn deliver_one(
                     )
                     .await?;
                 }
-                return Ok(output_result(
-                    output,
-                    open.number,
-                    &open.url,
-                    &branch,
-                    &head_sha,
-                    kept_count,
-                    kept_bytes,
-                    pinned_base.as_deref(),
-                ));
+                return Ok(output_result(delivered, open.number, &open.url));
             }
             return Err(error);
         }
@@ -929,44 +785,75 @@ async fn deliver_one(
         )
         .await?;
     }
-    Ok(output_result(
-        output,
-        number,
-        &url,
-        &branch,
-        &head_sha,
-        kept_count,
-        kept_bytes,
-        pinned_base.as_deref(),
-    ))
+    Ok(output_result(delivered, number, &url))
 }
 
-/// One output's delivery result.
-#[allow(clippy::too_many_arguments)]
-fn output_result(
-    output: &OutputSpec,
-    number: u64,
-    url: &str,
-    branch: &str,
-    head_sha: &str,
-    files: usize,
-    bytes: u64,
-    base_commit: Option<&str>,
-) -> Value {
-    let mut result = json!({
-        "repo": output.repo,
-        "root": output.root,
-        "pr_number": number,
-        "pr_url": url,
-        "branch": branch,
-        "head_sha": head_sha,
-        "files": files,
-        "bytes": bytes,
-    });
-    if let Some(base) = base_commit {
-        result["base_commit"] = json!(base);
+/// Create the tree that puts `entries` over `base_tree`.
+async fn create_tree(
+    context: &DeliveryContext<'_>,
+    repo: &str,
+    base_tree: &str,
+    entries: &[Value],
+) -> Result<String, JobError> {
+    let path = format!("/repos/{repo}/git/trees");
+    let body = json!({"tree": entries, "base_tree": base_tree});
+    ensure_time(context.deadline)?;
+    let tree = github(
+        context.client,
+        context.api,
+        context.token,
+        Method::POST,
+        &path,
+        Some(&body),
+    )
+    .await?;
+    if !tree.status.is_success() {
+        return Err(github_failed(tree.status, &tree.body, &path));
     }
-    result
+    tree.body["sha"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("the tree has no sha".to_owned()))
+}
+
+/// Create the delivery's commit on top of `parent`.
+async fn create_commit(
+    context: &DeliveryContext<'_>,
+    output: &OutputSpec,
+    tree: &str,
+    parent: &str,
+) -> Result<String, JobError> {
+    let path = format!("/repos/{}/git/commits", output.repo);
+    let message = output.commit_message.clone().unwrap_or_else(|| {
+        format!("{}\n\n{}", output.title, output.body)
+            .trim()
+            .to_owned()
+    });
+    let body = json!({"message": message, "tree": tree, "parents": [parent]});
+    ensure_time(context.deadline)?;
+    let commit = github(
+        context.client,
+        context.api,
+        context.token,
+        Method::POST,
+        &path,
+        Some(&body),
+    )
+    .await?;
+    if !commit.status.is_success() {
+        return Err(github_failed(commit.status, &commit.body, &path));
+    }
+    commit.body["sha"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("the commit has no sha".to_owned()))
+}
+
+/// One output's delivery result: what was `delivered`, and its pull request.
+fn output_result(mut delivered: Value, number: u64, url: &str) -> Value {
+    delivered["pr_number"] = json!(number);
+    delivered["pr_url"] = json!(url);
+    delivered
 }
 
 /// Combine per-output results into the job result. A single output keeps the original top-level

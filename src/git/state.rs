@@ -1144,6 +1144,37 @@ pub(crate) async fn get_commit(
     Ok(row)
 }
 
+/// The workspace revision of `commit_id` when the checked-out branch contains that commit.
+pub(crate) async fn merged_revision(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    commit_id: &str,
+) -> Result<Option<i64>, AppError> {
+    let Some(commit) = get_commit(pool, tenant, workspace_id, commit_id).await? else {
+        return Ok(None);
+    };
+    let head: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT b.head_commit FROM workspace_git_state s \
+         JOIN workspace_git_branches b \
+           ON b.tenant_id = s.tenant_id AND b.workspace_id = s.workspace_id \
+          AND b.name = s.current_branch \
+         WHERE s.tenant_id = $1 AND s.workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(head),)) = head else {
+        return Ok(None);
+    };
+    let commits = load_commits(pool, tenant, workspace_id).await?;
+    let history = History::load(pool, tenant, workspace_id, &commits).await?;
+    Ok(history
+        .is_ancestor(commit_id, &head)
+        .then_some(commit.revision))
+}
+
 pub(crate) async fn list_branch_names(
     pool: &sqlx::PgPool,
     tenant: &str,

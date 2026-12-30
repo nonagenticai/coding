@@ -446,7 +446,13 @@ struct PushRemoteState {
     refs: Arc<Mutex<BTreeMap<String, String>>>,
     patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    /// Whether the one pull request was opened.
+    pull_open: Arc<Mutex<bool>>,
+    race: Race,
 }
+
+/// A commit someone else pushes to a branch just before the next ref update.
+type Race = Arc<Mutex<Option<(String, String)>>>;
 
 /// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
 #[derive(Clone)]
@@ -460,6 +466,7 @@ pub struct PushRemote {
     /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
     pub patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    race: Race,
 }
 
 impl PushRemote {
@@ -499,6 +506,7 @@ impl PushRemote {
         let refs = Arc::new(Mutex::new(refs));
         let patch_status = Arc::new(Mutex::new(None));
         let objects = Arc::new(Mutex::new(objects));
+        let race = Race::default();
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
@@ -506,6 +514,8 @@ impl PushRemote {
             refs: Arc::clone(&refs),
             patch_status: Arc::clone(&patch_status),
             objects: Arc::clone(&objects),
+            pull_open: Arc::new(Mutex::new(false)),
+            race: Arc::clone(&race),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -522,6 +532,7 @@ impl PushRemote {
                 refs,
                 patch_status,
                 objects,
+                race,
             },
             format!("http://{address}"),
         )
@@ -572,6 +583,11 @@ impl PushRemote {
             .lock()
             .expect("refs")
             .insert(branch.to_owned(), sha.to_owned());
+    }
+
+    /// Let someone else move `branch` to `sha` just before the next ref update arrives.
+    pub fn race(&self, branch: &str, sha: &str) {
+        *self.race.lock().expect("race") = Some((branch.to_owned(), sha.to_owned()));
     }
 
     /// The commit a remote branch points at.
@@ -736,7 +752,16 @@ async fn push_remote_api(
         let sha = rest.split('?').next().unwrap_or(rest);
         let objects = state.objects.lock().expect("objects");
         return match objects.commits.get(sha) {
-            Some(tree) => Json(json!({"sha": sha, "tree": {"sha": tree}})).into_response(),
+            Some(tree) => {
+                let parents: Vec<Value> = objects
+                    .parents
+                    .get(sha)
+                    .into_iter()
+                    .flatten()
+                    .map(|parent| json!({"sha": parent}))
+                    .collect();
+                Json(json!({"sha": sha, "tree": {"sha": tree}, "parents": parents})).into_response()
+            }
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
@@ -762,6 +787,18 @@ async fn push_remote_api(
             }
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
+    }
+    if path == format!("{repo_prefix}/pulls") {
+        let pull = json!({"number": 7, "html_url": "https://example.test/pull/7", "draft": false});
+        if method == Method::POST {
+            *state.pull_open.lock().expect("pull") = true;
+            return (StatusCode::CREATED, Json(pull)).into_response();
+        }
+        let open = *state.pull_open.lock().expect("pull");
+        return Json(if open { json!([pull]) } else { json!([]) }).into_response();
+    }
+    if method == Method::PATCH && path == format!("{repo_prefix}/pulls/7") {
+        return Json(json!({"number": 7})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/blobs") {
         let content = body_value
@@ -903,6 +940,11 @@ async fn push_remote_api(
         objects.parents.insert(sha.clone(), parents);
         objects.messages.insert(sha.clone(), message.to_owned());
         return Json(json!({"sha": sha})).into_response();
+    }
+    if path.starts_with(&format!("{repo_prefix}/git/refs"))
+        && let Some((branch, sha)) = state.race.lock().expect("race").take()
+    {
+        state.refs.lock().expect("refs").insert(branch, sha);
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/refs") {
         if let Some(body) = body_value.as_ref()
