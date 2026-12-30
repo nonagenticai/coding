@@ -6,7 +6,7 @@
 // The contract test parses this fixture with `parseActionCatalog` and drives the typed form model
 // and widgets over every entry and every field kind.
 //
-// Generated from `coding::action_catalog::catalog()` at the U8 integration (307 actions).
+// Generated from `coding::action_catalog::catalog()` at the U8 integration, and extended with the later gateway and git operations (325 actions).
 
 export const FIXTURE_VERSION = '1';
 
@@ -158,6 +158,35 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					description: 'Go test only: run go test with -race.',
 					kind: 'boolean',
 					required: false,
+				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
+				{
+					name: 'partition',
+					title: 'Partition',
+					description:
+						'Rust test only: run one shard, count:M/N or hash:M/N (N <= 64). Doctests run in shard 1.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 16,
+					},
 				},
 			],
 		},
@@ -450,6 +479,24 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'boolean',
 					required: false,
 				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
 			],
 		},
 		{
@@ -622,7 +669,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'argv',
 					title: 'argv',
-					description: 'Program and arguments; argv[0] and its subcommand are allowlisted.',
+					description:
+						'Program and arguments; argv[0] and its subcommand are allowlisted. A repository script runs as ["bash", "<relative path>", args...]; bash -c is refused.',
 					kind: 'list',
 					required: true,
 					item_kind: 'string',
@@ -1183,7 +1231,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'job.github_op',
 			group: 'execution',
 			title: 'Deliver branch and PR',
-			description: 'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).',
+			description:
+				'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod). An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.',
 			target: 'job',
 			binding: {
 				surface: 'job',
@@ -1245,7 +1294,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'branch',
 					title: 'Branch',
-					description: 'Explicit branch name; must start with <branch_prefix>/.',
+					description: 'Explicit branch name, new or existing; must start with <branch_prefix>/.',
 					kind: 'ref',
 					required: false,
 				},
@@ -1301,6 +1350,22 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					required: false,
 				},
 				{
+					name: 'allow_moved_base',
+					title: 'Allow moved base',
+					description:
+						'Deliver although the base branch moved past the workspace base, as long as no path changed on both sides. Default false: refuse with workspace_base_stale.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'expected_head',
+					title: 'Expected branch head',
+					description:
+						'Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version. Omitted: the commit goes on top of the current head.',
+					kind: 'string',
+					required: false,
+				},
+				{
 					name: 'timeout_seconds',
 					title: 'Timeout (seconds)',
 					description: 'Job timeout in seconds, 1..=86400.',
@@ -1325,7 +1390,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'job.dependency_upgrade',
 			group: 'execution',
 			title: 'Upgrade dependencies',
-			description: 'Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.',
+			description:
+				'Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest) when apply is set; supported for Rust, Python (uv), JavaScript/TypeScript (npm/pnpm/bun) and Go, with C/C++, Java and C# answering unsupported. Changed files are returned with the outdated list as findings.',
 			target: 'job',
 			binding: {
 				surface: 'job',
@@ -1378,7 +1444,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'apply',
 					title: 'Apply',
-					description: 'Rewrite the lockfile and return changed files.',
+					description: 'Rewrite manifests/lockfile as needed and return changed files.',
 					kind: 'boolean',
 					required: false,
 				},
@@ -1389,6 +1455,25 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description:
+						'in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go).',
+					kind: 'enum',
+					enum_values: ['in_range', 'latest', 'all', 'major'],
+					required: false,
+					default: 'in_range',
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description:
+						'Look up or upgrade only this ecosystem; unsupported when its files are not at the project root. Omitted: one ecosystem is detected from the root.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript', 'go'],
+					required: false,
 				},
 			],
 		},
@@ -8530,7 +8615,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Claim a lane branch',
 			description:
-				'Claims a lane branch by creating an empty marker commit (message "lane: start", identical tree, one parent at base) and pointing the new branch at it; refuses an existing branch with 409 branch_exists naming the existing head sha. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+				'Claims a lane branch by creating an empty marker commit (message "lane: start" unless message is given, signed off as the commit\'s own author, identical tree, one parent at base) and pointing the new branch at it; refuses an existing branch with 409 branch_exists naming the existing head sha. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -8573,6 +8658,17 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					required: false,
 					limits: {
 						max_length: 255,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Marker commit message',
+					description:
+						'Marker commit message (default "lane: start"); the Signed-off-by trailer is appended.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 10000,
 					},
 				},
 			],
@@ -9685,7 +9781,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Download workflow run logs',
 			description:
-				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). The archive is not redacted; use actions_job_logs to read a log. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -11337,7 +11433,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Download workflow artifact',
 			description:
-				'Downloads one workflow artifact as base64, byte-capped and reporting truncated when clipped. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+				"Downloads one part of a workflow artifact's zip archive as base64 (at most 1 MiB); continue at next_offset while truncated. To read a file in the archive use actions_artifact_file_get. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -11374,9 +11470,20 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					},
 				},
 				{
+					name: 'offset',
+					title: 'Offset',
+					description: 'First byte to return (default 0); continue with next_offset.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
 					name: 'max_bytes',
 					title: 'Max bytes',
-					description: 'Byte cap for the bounded artifact download (1..=1048576).',
+					description: 'Byte cap for the returned part (1..=1048576).',
 					kind: 'integer',
 					required: false,
 					limits: {
@@ -11750,6 +11857,949 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			],
 		},
 		{
+			id: 'github.gateway.actions_job_logs',
+			group: 'github',
+			title: 'Read workflow job log',
+			description:
+				"Reads one Actions job's log as plain text: the newest lines, or the lines matching a literal or regular-expression pattern with context. The whole log is searched, not only the tail. Credentials are redacted and omitted or clipped lines are counted. Get job ids and conclusions from actions_runs_jobs_get. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_job_logs',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Actions job id from actions_runs_jobs_get (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'tail_lines',
+					title: 'Tail lines',
+					description: 'Newest selected log lines to return (1..=2000, default 200).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 2000,
+					},
+				},
+				{
+					name: 'pattern',
+					title: 'Pattern',
+					description: 'Keep only log lines containing this text, plus context_lines around each match.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'regex',
+					title: 'Regular expression',
+					description: 'Treat pattern as a regular expression instead of literal text.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'ignore_case',
+					title: 'Ignore case',
+					description: 'Match pattern without regard to case.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'context_lines',
+					title: 'Context lines',
+					description: 'Lines kept before and after each match (0..=20).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 20,
+					},
+				},
+				{
+					name: 'max_bytes',
+					title: 'Max bytes',
+					description:
+						'Byte cap for the returned log text (1..=524288, default 65536); the oldest lines drop first.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 524288,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_artifact_file_get',
+			group: 'github',
+			title: 'Read workflow artifact file',
+			description:
+				'Lists the files inside a workflow artifact, or with path returns one of them: text as is, other content as base64, continuing at next_offset while truncated. Archives over 32 MiB and files over 16 MiB are refused. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_artifact_file_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'artifact_id',
+					title: 'Artifact id',
+					description: 'Workflow artifact id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'path',
+					title: 'File path',
+					description: 'Path of the file inside the artifact, as listed.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'offset',
+					title: 'Offset',
+					description: 'First byte to return (default 0); continue with next_offset.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'max_bytes',
+					title: 'Max bytes',
+					description: 'Byte cap for the returned part (1..=1048576).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1048576,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_artifact_extract',
+			group: 'github',
+			title: 'Extract workflow artifact file',
+			description:
+				'Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read. Writes the workspace: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_artifact_extract',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'artifact_id',
+					title: 'Artifact id',
+					description: 'Workflow artifact id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'path',
+					title: 'File path',
+					description: 'Path of the file inside the artifact, as listed.',
+					kind: 'path',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace that receives the file.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_path',
+					title: 'Workspace path',
+					description: 'Workspace-relative path to write; defaults to path.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse the write unless the workspace is still at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_sub_issues_list',
+			group: 'github',
+			title: 'List sub-issues',
+			description:
+				'Lists the sub-issues of an issue that are in repo, in their order, with number, title and state. Children in other repositories are left out. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_sub_issues_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_sub_issues_add',
+			group: 'github',
+			title: 'Add sub-issue',
+			description:
+				'Links an existing issue as a sub-issue of issue_number. Both issues must be in repo; a child that already has a parent is refused by GitHub. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_sub_issues_add',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'sub_issue_number',
+					title: 'Sub-issue number',
+					description: 'Number of the child issue in the same repository.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_sub_issues_remove',
+			group: 'github',
+			title: 'Remove sub-issue',
+			description:
+				'Unlinks a sub-issue from issue_number. The issue itself is kept. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_sub_issues_remove',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'sub_issue_number',
+					title: 'Sub-issue number',
+					description: 'Number of the child issue in the same repository.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_rerun_failed',
+			group: 'github',
+			title: 'Re-run failed jobs',
+			description:
+				'Re-runs only the failed jobs of an Actions workflow run and the jobs that depend on them, optionally enabling debug logging. Jobs that passed are kept. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_rerun_failed',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'enable_debug_logging',
+					title: 'Debug logging',
+					description: 'Enable debug logging on the workflow re-run.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_search',
+			group: 'github',
+			title: 'Search issues',
+			description:
+				'Searches the issues of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_search',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'query',
+					title: 'Query',
+					description:
+						'Words, quoted phrases and narrowing qualifiers such as is:open, label:, author: or in:title. repo:, org:, user:, OR and parentheses are refused.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_search',
+			group: 'github',
+			title: 'Search pull requests',
+			description:
+				'Searches the pull requests of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_search',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'query',
+					title: 'Query',
+					description:
+						'Words, quoted phrases and narrowing qualifiers such as is:open, label:, author: or in:title. repo:, org:, user:, OR and parentheses are refused.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.projects_items_list',
+			group: 'github',
+			title: 'List project items',
+			description:
+				'Lists the issues and pull requests of repo on a Projects v2 project with their field values, optionally only those where project_field has project_value. Continue with next_cursor: a page can hold fewer items than asked for. Needs the organization permission Projects (read). Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'projects_items_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'project_number',
+					title: 'Project number',
+					description: 'Number of a Projects v2 project owned by the owner of repo.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'project_field',
+					title: 'Project field',
+					description: 'Name of the project field, for example Status.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'project_value',
+					title: 'Project value',
+					description: 'Value of project_field, for example Ready.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'cursor',
+					title: 'Cursor',
+					description: 'next_cursor of the previous page.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.projects_item_field_set',
+			group: 'github',
+			title: 'Set project item field',
+			description:
+				'Sets one single-select field, such as Status, of an issue or pull request of repo that is already on the project, and returns the previous value. An unknown option is refused with the valid ones. Needs the organization permission Projects (read and write). Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'projects_item_field_set',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'project_number',
+					title: 'Project number',
+					description: 'Number of a Projects v2 project owned by the owner of repo.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'project_field',
+					title: 'Project field',
+					description: 'Name of the project field, for example Status.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'project_value',
+					title: 'Project value',
+					description: 'Value of project_field, for example Ready.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_comment_edit',
+			group: 'github',
+			title: 'Edit own comment',
+			description:
+				'Replaces the body of an issue or pull request conversation comment. Only comments written by this GitHub App can be edited. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_comment_edit',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'comment_id',
+					title: 'Comment id',
+					description: 'Id of an issue or pull request conversation comment.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: true,
+					limits: {
+						max_length: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_comment_delete',
+			group: 'github',
+			title: 'Delete own comment',
+			description:
+				'Deletes an issue or pull request conversation comment for good. Only comments written by this GitHub App can be deleted. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_comment_delete',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'comment_id',
+					title: 'Comment id',
+					description: 'Id of an issue or pull request conversation comment.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_comments_list',
+			group: 'github',
+			title: 'List issue comments',
+			description:
+				'Lists the conversation comments of an issue or pull request, oldest first, with id, author, times and body. A page returns at most 256 KiB of comment text; shortened bodies are marked, and per_page 1 returns any comment whole. For a pull request, pass its number as issue_number. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_comments_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
 			id: 'github.gateway.repo_tree',
 			group: 'github',
 			title: 'Repository tree',
@@ -11866,7 +12916,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Code search',
 			description:
-				'Searches code inside one allowlisted repository with a bounded query and page size; results from other repositories are filtered out.',
+				'Searches code inside one allowlisted repository with bounded results. Other scope qualifiers and boolean operators are refused, and total_count is null when the page has no match. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -11883,7 +12933,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'repo',
 					title: 'Repository',
-					description: 'Allowlisted source repository.',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
 					kind: 'repo',
 					required: true,
 					limits: {
@@ -11893,7 +12944,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'query',
 					title: 'Query',
-					description: 'Free-text GitHub code search query scoped to the repository.',
+					description:
+						'Words, quoted phrases and the qualifiers extension, filename, in, language, path and size. Quote text that contains a colon or parentheses.',
 					kind: 'string',
 					required: true,
 					limits: {
@@ -11903,7 +12955,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'page',
 					title: 'Page',
-					description: '1-based page number.',
+					description: '1-based page number (at most 10000).',
 					kind: 'integer',
 					required: false,
 					limits: {
@@ -12276,12 +13328,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'author',
 					title: 'Author',
-					description: 'Optional author label.',
+					description: 'Commit author, `Name <email>`.',
 					kind: 'string',
 					required: false,
 					limits: {
 						max_length: 200,
 					},
+				},
+				{
+					name: 'committer',
+					title: 'Committer',
+					description: 'Committer, `Name <email>`; default the author.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'trailers',
+					title: 'Trailers',
+					description:
+						'`Key: value` lines added at the end of the message, at most 32. Sign off with `Signed-off-by: Name <email>`.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
 				},
 				{
 					name: 'branch',
@@ -12386,7 +13457,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'git.branch',
 			group: 'github',
 			title: 'Workspace branches',
-			description: 'Creates, lists or switches workspace branches over durable git metadata.',
+			description:
+				"Creates, lists or switches workspace branches. switch checks the branch out: it writes the branch's files into the workspace and needs a clean working tree unless both have the same files.",
 			target: 'workspace',
 			binding: {
 				surface: 'route',
@@ -12554,7 +13626,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Fetch GitHub ref',
 			description:
-				'Fetches an allowlisted source repository ref into the workspace and records the remote base metadata; never writes to GitHub.',
+				'Fetches a ref of an allowlisted source repository with its real commit SHA and parents; never writes to GitHub. A branch only moves forward: if it has commits of its own the response has relation=diverged and merge_required=true, and git.merge or git.rebase brings fetched_commit in. To sync with main, fetch it into a branch such as origin-main, then merge from origin-main.',
 			target: 'workspace',
 			binding: {
 				surface: 'route',
@@ -12617,6 +13689,284 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					description: 'Make the fetched branch current.',
 					kind: 'boolean',
 					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.merge',
+			group: 'github',
+			title: 'Merge into workspace branch',
+			description:
+				'Merges a workspace branch or a fetched commit: a fast-forward, or a merge commit with both sides as parents. Conflicts are listed and written into the files with markers; edit those files, then call git.continue, or git.abort to go back.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/merge',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/merge',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'from',
+					title: 'From',
+					description: 'Branch name or commit id to merge in.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Message',
+					description: 'Merge commit message; default names the two sides.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 10000,
+					},
+				},
+				{
+					name: 'author',
+					title: 'Author',
+					description: 'Merge commit author, `Name <email>`.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'committer',
+					title: 'Committer',
+					description: 'Merge committer, `Name <email>`; default the author.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'trailers',
+					title: 'Trailers',
+					description:
+						'`Key: value` lines added at the end of the message, at most 32. Sign off with `Signed-off-by: Name <email>`.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.rebase',
+			group: 'github',
+			title: 'Rebase workspace branch',
+			description:
+				"Replays the branch's own commits onto another branch or fetched commit. The commits get new ids, so a branch that was already pushed should merge instead: a push never forces. Conflicts are handled as in git.merge.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/rebase',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/rebase',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'onto',
+					title: 'Onto',
+					description: 'Branch name or commit id to rebase onto.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.continue',
+			group: 'github',
+			title: 'Continue merge or rebase',
+			description:
+				'Completes a merge or rebase after its conflicts were resolved in the workspace files; refused while a listed file still has conflict markers.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/continue',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/continue',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.abort',
+			group: 'github',
+			title: 'Abort merge or rebase',
+			description: 'Drops a merge or rebase in progress and restores the branch and files from before it.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/abort',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/abort',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
 				},
 				{
 					name: 'expected_revision',
@@ -13022,7 +14372,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'length',
 					title: 'Length',
-					description: 'Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.',
+					description:
+						'Bytes to return; default 64 KiB, at most the 32 MiB file cap. Continue at next_offset while truncated.',
 					kind: 'integer',
 					required: false,
 					limits: {
@@ -13124,12 +14475,12 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'context_lines',
 					title: 'Context lines',
-					description: 'Lines of context around each hit (0..=5).',
+					description: 'Lines before and after each hit (0..=20); above 5, lower max_results.',
 					kind: 'integer',
 					required: false,
 					limits: {
 						min: 0,
-						max: 5,
+						max: 20,
 					},
 				},
 				{
@@ -14925,6 +16276,35 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					required: false,
 					item_kind: 'string',
 				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
+				},
+				{
+					name: 'partition',
+					title: 'Partition',
+					description:
+						'Rust test only: run one shard, count:M/N or hash:M/N (N <= 64). Doctests run in shard 1.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 16,
+					},
+				},
 			],
 		},
 		{
@@ -15017,6 +16397,24 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
+				},
+				{
+					name: 'no_fail_fast',
+					title: 'No fail fast',
+					description: 'Rust test/check only: run every test even after one failed.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_threads',
+					title: 'Test threads',
+					description: 'Rust test/check only: concurrent test processes, 1..=8.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8,
+					},
 				},
 			],
 		},
@@ -17299,7 +18697,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'packages',
 			title: 'Upgrade dependencies in range',
 			description:
-				'Submit the existing dependency_upgrade job to rewrite Cargo.lock or uv.lock within manifest constraints.',
+				'Submit the existing dependency_upgrade job to rewrite Cargo.lock, uv.lock or a JavaScript lockfile (package-lock.json/pnpm-lock.yaml/bun.lock) within manifest constraints.',
 			target: 'job',
 			binding: {
 				surface: 'route',

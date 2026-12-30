@@ -1,0 +1,58 @@
+{
+  "ms": {
+    "latest": "2.1.3",
+    "wanted": "2.0.0",
+    "isDeprecated": false,
+    "dependencyType": "dependencies",
+    "dependentPackages": [
+      {
+        "name": "a",
+        "location": "/work/src/packages/a"
+      },
+      {
+        "name": "b",
+        "location": "/work/src/packages/b"
+      }
+    ]
+  },
+  "semver": {
+    "latest": "7.8.6",
+    "wanted": "7.0.0",
+    "isDeprecated": false,
+    "dependencyType": "dependencies",
+    "dependentPackages": [
+      {
+        "name": "a",
+        "location": "/work/src/packages/a"
+      }
+    ]
+  },
+  "is-number": {
+    "latest": "7.0.0",
+    "wanted": "6.0.0",
+    "isDeprecated": false,
+    "dependencyType": "dependencies",
+    "dependentPackages": [
+      {
+        "name": "root",
+        "location": "/work/src"
+      }
+    ]
+  },
+  "is-odd": {
+    "latest": "3.0.1",
+    "wanted": "2.0.0",
+    "isDeprecated": false,
+    "dependencyType": "dependencies",
+    "dependentPackages": [
+      {
+        "name": "a",
+        "location": "/work/src/packages/a"
+      },
+      {
+        "name": "b",
+        "location": "/work/src/packages/b"
+      }
+    ]
+  }
+}

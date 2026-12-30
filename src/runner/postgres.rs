@@ -341,6 +341,18 @@ pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
     start_on_port(scratch, PORT).await
 }
 
+/// The server options of a throwaway cluster.
+///
+/// There is no Unix socket: every client uses 127.0.0.1. The default directory,
+/// `/var/run/postgresql`, is read-only in a Pod, and a socket path under the data directory can be
+/// longer than the 107 bytes Postgres accepts. In both cases the server does not start.
+fn server_settings(port: u16) -> String {
+    format!(
+        "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off \
+         -c synchronous_commit=off -c max_connections=300 -c max_parallel_workers_per_gather=0"
+    )
+}
+
 /// Start a cluster under `scratch` on an explicitly chosen `port`.
 ///
 /// # Errors
@@ -381,14 +393,7 @@ pub async fn start_on_port(scratch: &Path, port: u16) -> Result<ThrowawayPostgre
     // a connection count the estate's harnesses need, and no parallel-query shared memory — a
     // kata guest's /dev/shm is small and dynamic shared memory is the first thing to fail there.
     //
-    // `unix_socket_directories` MUST point inside the data dir: this image's Postgres defaults to
-    // Debian's `/var/run/postgresql`, and the Pod's root filesystem is read-only, so the server
-    // dies with `could not create lock file … Read-only file system` after initdb succeeds.
-    let settings = format!(
-        "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={} -c fsync=off \
-         -c synchronous_commit=off -c max_connections=300 -c max_parallel_workers_per_gather=0",
-        data_dir.display()
-    );
+    let settings = server_settings(port);
     let start = Command::new(binary("pg_ctl"))
         .arg("-D")
         .arg(&data_dir)
@@ -548,6 +553,20 @@ mod tests {
             "a cut inside a character moves to the next boundary"
         );
         assert_eq!(tail(text, 0), "", "a zero keep is empty, not a panic");
+    }
+
+    #[test]
+    fn the_server_opens_no_unix_socket() {
+        // The space after `=` makes the value empty, whatever the scratch path is.
+        let settings = server_settings(55_432);
+        assert!(
+            settings.contains(" -c unix_socket_directories= -c "),
+            "{settings}"
+        );
+        assert!(
+            settings.contains("-c listen_addresses=127.0.0.1 "),
+            "{settings}"
+        );
     }
 
     #[test]

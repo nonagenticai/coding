@@ -87,18 +87,18 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 359 tools: 52 fixed + 307 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 377 tools: 52 fixed + 325 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
 
-`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 359 definitions (52 fixed +
-307 generated, ~380 KB of compact JSON, about 95k tokens a client loads before it can call
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 377 definitions (52 fixed +
+325 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
 anything), so a client that only needs the fixed workspace/edit/job tools sets
 `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
 about 9k tokens). The recommended Claude Code set is
-`fixed,github,workspace,execution,sessions,dev_env`: 237 tools (~243 KB, about 60k tokens) —
-the 52 fixed tools plus 185 generated tools: 173 `git.*`/`github.gateway.*`/`workspace.*`/
+`fixed,github,workspace,execution,sessions,dev_env`: 255 tools (~257 KB, about 64k tokens) —
+the 52 fixed tools plus 203 generated tools: 191 `git.*`/`github.gateway.*`/`workspace.*`/
 `job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
 `job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
 (3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
@@ -335,6 +335,15 @@ mid-document. Resources read no local filesystem.
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
 a protected root fails with class `path_protected` (see error classes below).
 
+Git-sourced `workspace_open` and `workspace_import` answer immediately with `state: "creating"`
+(the initial response's `skipped` is `[]`); `workspace_status` reports `state`, `error_code`,
+`error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and the tarball
+stream's `skipped` entries once streaming finished; `skipped` is always an array, `[]` when
+nothing was skipped or before streaming finishes). While a workspace is `creating` or `failed`,
+workspace operations except status, list and delete answer `409 workspace_not_ready`, class
+`conflict_content`, retryable with `details.retry_after_seconds: 5`. A recovery sweeper re-drives
+interrupted ingests (60-minute lease) and fails orphaned creating workspaces.
+
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
 
@@ -386,6 +395,47 @@ entries, and commit messages at 4 KiB; anything clipped sets `patch_truncated` a
 `truncated`. `pulls_files` fetches at most one 100-file page plus one probe request to set
 `truncated` accurately.
 
+To read a CI failure without `gh`:
+
+| op | what it does |
+|---|---|
+| `actions_runs_jobs_get` | a run's jobs and steps with their status and conclusion |
+| `actions_job_logs` | one job's log as text: the newest `tail_lines` (default 200, at most 2,000), or the lines matching `pattern` (literal, or `regex: true`) with `context_lines`. The pattern searches the whole log. `max_bytes` caps the text (default 64 KiB, at most 512 KiB); `omitted_lines`, `shortened_lines` and `scan_truncated` say what is missing |
+| `actions_artifact_download` | one part of an artifact's zip archive as base64; continue at `next_offset` |
+| `actions_artifact_file_get` | without `path` the artifact's file list, with `path` one file as text or base64, from `offset` |
+| `actions_artifact_extract` | writes one file of an artifact into `workspace_id`, at `workspace_path` or at `path` |
+| `actions_runs_rerun_failed` | re-runs only the failed jobs and their dependents (admin allowlist) |
+
+Job logs are redacted before the pattern is applied: private-key blocks, `Authorization` values,
+passwords in URLs, and tokens of known shapes (GitHub, npm, AWS, Slack, `sk-` keys, JWTs). A secret
+of an unknown shape that GitHub did not mask is not recognised. **`actions_runs_logs` returns
+GitHub's archive as it is, without this redaction: read logs with `actions_job_logs`.** The file operations accept archives up to 32 MiB and files up to
+16 MiB, and refuse symbolic links, encrypted entries, duplicate names and paths that escape.
+
+To manage issues, pull requests and projects:
+
+| op | what it does |
+|---|---|
+| `code_search` | code search inside `repo`. Words, quoted phrases and the qualifiers `extension:`, `filename:`, `in:`, `language:`, `path:` and `size:` are accepted; quote text that contains a colon or parentheses, such as `"std::fs"`. Everything else is refused as for `issues_search` |
+| `issues_search`, `pulls_search` | text search inside `repo`. Words, quoted phrases and narrowing qualifiers (`is:open`, `label:`, `author:`, `in:title`, ...) are accepted. `repo:`, `org:`, `user:`, `OR`, `NOT` and parentheses are refused, and an item of another repository is dropped. In all three searches `total_count` is null when the page has no match, or when GitHub returned an item of another repository |
+| `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository; the list leaves out children in other repositories |
+| `projects_items_list` | items of the Projects v2 project `project_number` (owned by the owner of `repo`) that are in `repo`, with their field values; optionally only those where `project_field` has `project_value` |
+| `projects_item_field_set` | sets a single-select field, such as Status, of an `issue_number` or `pull_number` that is already on the project |
+| `issues_comments_list` | the conversation comments of an issue or pull request (`issue_number` takes either), oldest first, 30 a page by default. Continue at `next`; it is null on the last page. `body_truncated` marks a body cut by the 256 KiB bound of an answer: ask with a smaller `per_page` |
+| `issues_comment_edit`, `issues_comment_delete` | changes a conversation comment that this GitHub App wrote; any other author's comment is refused |
+
+Issue operations stay in `repo`: an issue that was transferred to another repository answers
+`github_not_found`, and an issue document leaves out a parent in another repository and GitHub's
+sub-issue totals, which count children in every repository.
+
+In pull requests, workflow runs and check runs, `head.repo`, `base.repo` and `head_repository` are
+null for a repository that is neither `repo` nor on the source allowlist, such as a fork, and for a
+deleted fork. The refs and SHAs stay.
+
+The project operations need the GitHub App's organization permission "Projects": read to list, read
+and write to set a field. Without it they answer `github_not_found` or `github_permission_denied`
+and name the permission.
+
 ### Files
 
 | tool | coding route |
@@ -412,6 +462,53 @@ workspace's current revision fetched once from `/api/workspaces/status`. The suc
 response revision is recorded. Each mutation also gets
 a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in the journal.
 
+### Workspace git
+
+The workspace git routes are catalog actions (`git.status` … `git.push`), also exposed as generated
+tools. To keep a branch in sync with GitHub:
+
+1. `git.fetch` `{repo, ref: "main", branch: "origin-main"}` stores the real commit in a branch of
+   its own. The branch being worked on does not change, and `status.dirty` describes its files.
+2. `git.merge` `{from: "origin-main"}` brings it in. The merge commit has the upstream commit as a
+   parent. `git.rebase` `{onto: "origin-main"}` replays the branch's commits instead; use it only
+   for commits that were never pushed.
+3. On `409 merge_conflict`, `details.conflicts` lists the files. Edit them with the normal file
+   tools, then call `git.continue`, or `git.abort` to go back.
+4. `git.push`. It is refused with `non_fast_forward` when the remote branch has commits this branch
+   does not contain: fetch that branch and merge it the same way. Do not rebase then: that can drop
+   commits of the remote branch, such as the marker that claims a lane. A push never forces.
+
+`git.branch` `switch` checks a branch out: the workspace gets that branch's files, and
+uncommitted edits block it (`workspace_git_dirty`) unless both branches have the same files. Merge
+and rebase work on the checked-out branch only (`branch_not_checked_out`). During a merge or rebase
+no restore is possible, with or without `paths` (`operation_in_progress`).
+
+GitHub has no compare-and-swap for refs. A push or delivery reads the branch head and then asks for a
+fast-forward, so a new commit by someone else in between is refused. A reset or deletion of the
+branch in that short time cannot be noticed.
+
+Ref names follow `git check-ref-format`: names such as `./main` or `a.lock/b`, and names with a
+percent-encoded character, are refused.
+
+These refusals protect work that the workspace does not have. Nothing is written when one occurs:
+
+| code | meaning and way out |
+|---|---|
+| `operation_in_progress` | a merge or rebase is unfinished: `git.continue` or `git.abort` first |
+| `commit_undoes_upstream` | the files are older than the branch, for example after a restore: switch to the branch or restore its head revision |
+| `conflict_files_replaced` | the files no longer continue the conflicted ones: `git.abort`, then start the merge or rebase again |
+| `unresolved_conflict` | the files or revision come from a merge or rebase that was not finished: use a revision from before it |
+| `remote_branch_rewound`, `output_branch_rewound` | somebody removed commits from the remote branch, or deleted it, and this workspace still has them: find out why before publishing again |
+| `branch_moved` | another request changed the branch at the same time: read `git.status` and repeat |
+| `workspace_import_incomplete` | GitHub's archive did not hold the exact files of the commit (submodules, `export-ignore`, `export-subst`, skipped files): change this repository from a git clone |
+| `workspace_import_unverified` | the import could not be compared with GitHub yet: try again, or open a new workspace |
+
+`workspace_open` and `workspace_status` already show the last two as `import_check`, and
+`workspace_open` returns the `skipped` entries, so read them before starting work.
+
+`git.commit` accepts `committer` and `trailers`; sign off with
+`trailers: ["Signed-off-by: Name <email>"]`. `git.diff` accepts `paths`.
+
 ### Jobs
 
 | tool | coding route |
@@ -421,12 +518,13 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_status` | `POST /api/jobs/status` |
 | `job_events` | `POST /api/jobs/events` |
 | `job_cancel` | `POST /api/jobs/cancel` |
-| `jobs_list` | `POST /api/jobs/list` (keyset cursor, optional `kind`/`status`) |
+| `jobs_list` | `POST /api/jobs/list` (newest first, keyset cursor, optional `kind`/`status`/`workspace`) |
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_artifact` | `POST /api/jobs/artifacts` (complete stored report artifact JSON; `kind` defaults to `duplication_report`) |
-| `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
+| `job_apply_files` | `POST /api/jobs/status` → one pinned `POST /api/workspaces/apply` with the verified `result.files[]`, or with `job` for a set stored as an artifact |
 
-Gate/test run helpers pass `skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race`
+Gate/test run helpers pass `no_fail_fast`, `partition` and `test_threads` (Rust suites),
+`skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race`
 through to `input.options` (the coding service validates kind/profile rules: `coverage`/`list_tests`
 are `test` only, `race` is Go `test` only, `list_tests` and `test_filter` refuse profiles without
 a supporting runner plan; `options` remains an arbitrary object pass-through too). `run_report`
@@ -453,7 +551,9 @@ Run helpers submit a job against the current/named workspace and wait bounded to
 `run_scan`, `run_analyze`, `run_upgrade`, `run_report`, `run_parity`.
 
 `run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
-`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?, mode?}`: `mode`
+`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?, mode?, ecosystem?}`: `ecosystem`
+(`rust`, `python`, `javascript`, `go`) limits the job to that ecosystem and is `unsupported` when
+its files are not at the project root; without it one ecosystem is detected from the root. `mode`
 defaults to `in_range`, which refreshes the lockfile within the manifests' constraints;
 `mode: "latest"` (aliases `all` and `major`) bumps every outdated direct dependency to its newest
 stable release, rewriting the manifest version constraints to that release and refreshing the
@@ -474,7 +574,10 @@ refuses a missing/mismatched snapshot with `stale_snapshot` (also when the resul
 `workspaces[]` revision differs from the recorded one), decodes each `gzip+base64` file,
 verifies its declared `size`/`sha256`, and sends **one** atomic `POST /api/workspaces/apply`
 with `expected_revision` equal to the recorded revision. A server `revision_conflict` is
-returned as `conflict_revision` with no retry.
+returned as `conflict_revision` with no retry. When the result has a `files_artifact` or
+`deleted_files`, the apply names the job instead and the server verifies and applies the stored set
+in one transaction; the answer is then `{id, revision, applied, deleted}`. `ignored_changes` in the
+answer names changes under skipped directories that were not applied.
 
 ### Toolchain and dependency bump by language (through MCP)
 
@@ -484,19 +587,36 @@ Every language profile is bumped through the same workspace edit, job and delive
 | profile / ecosystem | outdated lookup | `apply: true` `in_range` | `apply: true` `mode: "latest"` | runner image toolchain (fixed) |
 |---|---|---|---|---|
 | `rust` (`Cargo.lock`) | `cargo metadata` + crates.io sparse index | `cargo update [-p <crate>]` | rewrite `Cargo.toml` constraints to newest stable + `cargo update` | Rust as pinned in this repository's `rust-toolchain.toml` (`RUSTUP_TOOLCHAIN`; ignores the target repo's `rust-toolchain.toml`) |
-| `python` (`uv.lock`) | `uv tree --outdated --depth 1 --all-groups --frozen` | `uv lock --upgrade[-package <pkg>]` | rewrite `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` + `uv lock --upgrade[-package <pkg>]` | uv 0.13.7; CPython **3.12, 3.13, 3.14** (`UV_PYTHON_DOWNLOADS=never`) |
-| `js` / TypeScript (npm/pnpm/bun lockfile) | `npm outdated --json`, `pnpm outdated --json`, `bun outdated` table | `<pm> update [pkg]` (`npm`/`pnpm`/`bun`) | rewrite `package.json` constraints to `^<latest>` + `<pm> install` | Node **26.15.1** + npm, pnpm 9.15.3, bun 1.1.38 (**no yarn**) |
-| `go` (`go.mod`) | `go list -m -u -json all` (direct modules) | `go get -u ./...` (or `go get -u <module>`) + `go mod tidy` | `go get <module>@latest` per outdated direct module + `go mod tidy` | Go **1.23.4** with `GOTOOLCHAIN=local` (no toolchain download) |
+| `python` (`uv.lock`) | `uv tree --outdated --depth 1 --all-groups --frozen --universal` | `uv lock --upgrade[-package <pkg>]` | rewrite `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` + `uv lock --upgrade[-package <pkg>]` | uv 0.13.7; CPython **3.12, 3.13, 3.14** (`UV_PYTHON_DOWNLOADS=never`) |
+| `js` / TypeScript (npm/pnpm/bun lockfile) | `npm ci` + `npm outdated --json`, `pnpm install --frozen-lockfile` + `pnpm outdated --json [--recursive]`, `bun outdated [--filter=*]` table | `npm update [-- <pkg>]`, `pnpm update [--recursive] [-- <pkg>]`, `bun update [--cwd <member>] [-- <pkg>]` | rewrite `package.json` constraints to `^<latest>` + `<pm> install` | Node **26.15.1** + npm, pnpm 9.15.3, bun 1.1.38 (**no yarn**) |
+| `go` (`go.mod`) | `go list -m -u -json all` (direct modules) | `go get -u ./...` (or `go get -u -- <module>`) + `go mod tidy` | `go get -- <module>@latest` per outdated direct module + `go mod tidy` | Go **1.23.4** with `GOTOOLCHAIN=local` (no toolchain download) |
 | `java` (Maven/Gradle) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | JDK 21.0.5, Maven 3.9.9, Gradle 8.10.2 |
 | `csharp` (.NET) | `unsupported` (explicit reason) | `unsupported` | `unsupported` | .NET SDK 8.0.404 |
 | `c` (CMake/Make) | `unsupported` (no package manager/lockfile) | `unsupported` | `unsupported` | cmake/make/clang-format only |
+
+With `packages`, the result has one more check per package, `upgrade <package>`, whose reason says
+what became of it:
+
+- `bumped: <from> -> <to>`;
+- ``no_change: `<package>` stays at <version>: <why>``: the declared range or the resolver allows
+  nothing newer, or it is already the newest release. The job succeeds, and its summary names these
+  packages. This is reported only when a lookup confirms it;
+- a failed check: the package is not a direct dependency, is a Go module under a `replace`
+  directive, did not move although a newer release is allowed, or could not be confirmed.
+
+One failed package fails the job and no files are returned; the checks of the other packages are
+then `unavailable`, or `no_change`. This covers the whole job: with several sources, one failed
+source means no files from any source, although the checks of the other sources keep their own
+result. Without `packages`, `latest` fails when a package it rewrote did not move, and `in_range`
+with nothing to change succeeds with no files.
 
 Details and limits per language:
 
 - **Rust** — `mode: "latest"` rewrites `Cargo.toml` version constraints (renames, workspace
   dependencies, target-specific sections and dev/build dependencies included) to the newest
-  stable index release, then `cargo update` (or `cargo update -p <crate>` for a named subset).
-  Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
+  stable index release, then `cargo update` (or `cargo update -p <crate>@<version>` for a named subset).
+  A constraint written in a form the edit cannot rewrite fails the job before any manifest is
+  written. Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
   (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`), not the workspace's `rust-toolchain.toml`.
 - **Python** — `mode: "latest"` rewrites `pyproject.toml` (`[project] dependencies`,
   optional dependencies, dependency groups, Poetry tables) and `requirements*.txt` constraints
@@ -514,7 +634,10 @@ Details and limits per language:
   `package.json` manifests (transitive entries reported by the manager are dropped; local
   paths, `workspace:`/`file:`/`link:` specs, git URLs and npm aliases are skipped), rewrites
   their constraints to `^<latest>`, then runs `<pm> install` to refresh the lockfile. `in_range`
-  runs `<pm> update` (within ranges). Yarn is not installed (npm/pnpm/bun only), and the runner
+  runs `<pm> update` (within ranges). npm and pnpm compare what is installed, so the lookup first
+  installs the locked tree without lifecycle scripts; a lockfile out of sync with `package.json`
+  fails there. Workspace members are covered. bun 1.1.38 reads `bun.lockb` only: a tree with a
+  text `bun.lock` fails with a reason. Yarn is not installed (npm/pnpm/bun only), and the runner
   accepts a tree only when a resolved lockfile exists. Monorepo manifests are scanned for
   rewrites; the manager command runs at the tree root.
 - **Go** — `latest` runs `go get <module>@latest` for each outdated direct module and `go mod
@@ -549,7 +672,7 @@ A Rust toolchain and dependency bump, end to end:
    `input.upgrade {apply: true, mode: "latest"}` on the Rust workspace, optionally restricted by
    `packages`). The job looks up every outdated direct crates.io dependency via `cargo metadata`
    and the crates.io sparse index, rewrites `Cargo.toml` version constraints to the latest
-   stable release, runs `cargo update` (or `cargo update -p <crate>` for a named
+   stable release, runs `cargo update` (or `cargo update -p <crate>@<version>` for a named
    subset), and returns the outdated list as check findings plus the changed `Cargo.toml` and
    `Cargo.lock` files. Apply the result with `job_apply_files` (`POST /api/workspaces/apply`
    with `expected_revision`). A failed lookup or update is a `failed` check, never an empty
@@ -579,13 +702,28 @@ A Rust toolchain and dependency bump, end to end:
 
 - `deliver` submits `kind: github_op` with the workspace as `source` and an `output` spec
   (`repo`, `title`, optional `body`, `base`, `branch`, `branch_prefix`, `commit_message`,
-  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`), then waits bounded to 45 s.
+  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`, `allow_moved_base`,
+  `expected_head`), then waits bounded to 45 s.
   `root` is a validated workspace-relative directory whose contents become the repository root;
   files outside it are not delivered and the path is refused if it escapes the workspace.
   `prune` (default `false`) deletes paths that were imported from the repository base and are
   absent from the delivered subtree — it is limited to base-recorded paths and requires a
   recorded workspace base (`workspace_base_missing` otherwise); without it delivery is
   overlay-only (add/modify, no deletions).
+  A `branch` that exists keeps its commits: the delivery adds one commit on top of its head and
+  applies only what the workspace changed. A repeat with nothing new leaves the branch alone
+  (`branch_updated: false`). A file changed both in the workspace and on the branch is refused with
+  `output_branch_conflict`, and a branch that moves during the delivery with
+  `output_branch_moved`. `expected_head` pins the head SHA the branch must have; with it, a
+  conflicting file takes the workspace's version.
+  An upload or inline source has no base to compare with. It may change files of an existing branch
+  only while the branch head is the last delivery from this service, or with `expected_head`.
+  A delivery is refused with `output_branch_rewound` when the branch lost commits, or was deleted,
+  after the workspace saw them there. A branch deleted after its commits reached `base` is fine.
+  A protected or default branch is never delivered to (`output_branch_protected`).
+  `allow_moved_base` (default `false`) delivers although the base branch moved past the workspace
+  base, as long as no file changed on both sides; otherwise `workspace_base_stale`. A base commit
+  that was merged into the workspace is not moved.
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
 
@@ -748,9 +886,13 @@ Every adapter failure carries one stable class in `structuredContent.error.class
 | `infra_transient` | network/5xx/timeouts, runner failure, timeout or cancellation (`retryable` where transient) |
 | `stale_snapshot` | `job_apply_files` has no recorded revision or the job result names a different snapshot |
 
-The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs
-no blind retries of write calls. Tool-execution errors are returned as MCP tool results with
-`isError: true`; JSON-RPC protocol errors use standard codes with `error.data.class`.
+The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs no
+blind retries of write calls. A conflict is not `retryable`, with two exceptions: the server
+code `idempotency_in_flight` means that the first, identical call is still running, and
+`workspace_not_ready` means the workspace is still being created or failed. Wait
+`details.retry_after_seconds` and make the same call again to get its answer. Tool-execution errors
+are returned as MCP tool results with `isError: true`; JSON-RPC protocol errors use standard codes
+with `error.data.class`.
 
 ## Install in Claude Code (owner-applied)
 
@@ -788,14 +930,14 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
 - `headers.Authorization` is the coding licence bearer — never commit or print it.
 - `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
   `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
-  `fixed,github,workspace,execution,sessions,dev_env` — 237 tools (~243 KB, ~60k tokens): the 52
-  fixed tools plus 185 generated tools — 173 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `fixed,github,workspace,execution,sessions,dev_env` — 255 tools (~257 KB, ~64k tokens): the 52
+  fixed tools plus 203 generated tools — 191 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
   `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
   `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
   13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
   `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
-  the server lists the full 359 tools (~380 KB, ~95k tokens).
+  the server lists the full 377 tools (~395 KB, ~99k tokens).
 - Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
   stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded
   source instead.

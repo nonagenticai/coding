@@ -399,6 +399,11 @@ const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
+/// The most shards `input.options.partition` may split a suite into.
+pub const MAX_TEST_PARTITIONS: u32 = 64;
+/// The most concurrent test processes `input.options.test_threads` may ask for. The runner's
+/// own default stays lower; a caller raising it accepts the memory cost of its own suite.
+pub const MAX_TEST_THREADS: u32 = 8;
 /// The most include/exclude globs `input.intelligence` accepts per list.
 const MAX_INTELLIGENCE_GLOBS: usize = 64;
 /// The most diagrams one `diagram` job may request.
@@ -499,6 +504,40 @@ pub struct JobOptions {
     /// `-tags=…`, `-bench=…`). Shell metacharacters, URLs and unknown flags are refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_args: Vec<String>,
+    /// Run every Rust test even after one failed (nextest's `--no-fail-fast`, and the same flag
+    /// for the doctest step). The default stops the suite at the first failure and reports the
+    /// rest as not run. Only `test`/`check` plans on the `rust` profile may set it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_fail_fast: bool,
+    /// Run one shard of a Rust suite: nextest's `count:M/N` or `hash:M/N`, `1 <= M <= N <= 64`.
+    /// The doctest step runs in shard 1 only, so the N shards together equal one whole run. A
+    /// shard that selects no test is a failed check, never a pass. Only `test` plans on the
+    /// `rust` profile may set it; rejected with `coverage`, whose report would be partial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+    /// How many Rust test processes nextest runs at once, 1..=8. Absent keeps the runner's cap
+    /// of 4, or the repository's own lower `test-threads`. Only `test`/`check` plans on the
+    /// `rust` profile may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_threads: Option<u32>,
+}
+
+/// The `(shard, shards)` pair of a `count:M/N` or `hash:M/N` partition, or `None` when the text
+/// is anything else. Plain decimal only: no sign, no leading zero, no spaces.
+#[must_use]
+pub fn parse_test_partition(text: &str) -> Option<(u32, u32)> {
+    fn number(text: &str) -> Option<u32> {
+        let plain = !text.is_empty()
+            && !text.starts_with('0')
+            && text.bytes().all(|byte| byte.is_ascii_digit());
+        plain.then(|| text.parse().ok()).flatten()
+    }
+    let spec = text
+        .strip_prefix("count:")
+        .or_else(|| text.strip_prefix("hash:"))?;
+    let (shard, shards) = spec.split_once('/')?;
+    let (shard, shards) = (number(shard)?, number(shards)?);
+    (shard <= shards && shards <= MAX_TEST_PARTITIONS).then_some((shard, shards))
 }
 
 impl JobOptions {
@@ -716,10 +755,11 @@ pub enum UpgradeEcosystem {
 
 /// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, `PyPI`
 /// or npm package name (including an `@scope/name`) or a Go module path. Path-traversal segments,
-/// whitespace, URLs and shell characters are rejected.
+/// whitespace, URLs and shell characters are rejected, and so is a leading `-`, which a package
+/// manager would read as a flag.
 #[must_use]
 pub fn valid_upgrade_package_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 128 || name.starts_with('/') || name.ends_with('/') {
+    if name.is_empty() || name.len() > 128 || name.starts_with(['/', '-']) || name.ends_with('/') {
         return false;
     }
     for (index, segment) in name.split('/').enumerate() {
@@ -792,7 +832,8 @@ pub struct UpgradeSpec {
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     /// The program and arguments, executed directly with exec (never through a shell).
-    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist.
+    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist. A script of the
+    /// source tree runs as `["bash", "<relative path>", args…]`; `bash -c` is refused.
     pub argv: Vec<String>,
     /// A relative directory inside the source tree to run in; omitted means the tree root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2817,6 +2858,8 @@ fn validate_github(spec: &GithubSpec) -> Result<(), InputError> {
 /// Where a `github_op` delivery writes. Bounds are enforced before a row exists, because the
 /// worker performs this with the App's write token: a caller must not be able to choose an
 /// arbitrary host, ref or unbounded text.
+// reason: OutputSpec mirrors the flat github_op output flags; `allow_moved_base` is the fourth independent opt-in
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutputSpec {
@@ -2861,6 +2904,17 @@ pub struct OutputSpec {
     /// After creating or updating the PR, mark a draft PR ready for review.
     #[serde(default, skip_serializing_if = "is_false")]
     pub mark_ready: bool,
+    /// Deliver even when the repo's base branch moved past the workspace base, provided the
+    /// delivered paths do not intersect the paths changed upstream since the workspace base;
+    /// default false (refuse `workspace_base_stale`).
+    #[serde(default)]
+    pub allow_moved_base: bool,
+    /// The commit the delivery branch must be at. A branch that is elsewhere, or does not exist,
+    /// is refused (`output_branch_moved`). It also states that the caller has seen that commit,
+    /// so a path both sides changed takes the workspace's version instead of
+    /// `output_branch_conflict`. Omitted: the delivery goes on top of whatever head it finds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
 }
 
 fn default_base() -> String {
@@ -2911,6 +2965,23 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
                 "output.branch {branch:?} must start with {expected_prefix:?} followed by a name"
             )));
         }
+        if crate::github_gateway::is_protected_branch(branch, None) {
+            return Err(InputError::new(format!(
+                "output.branch {branch:?} is a protected branch; deliver to a branch of its own"
+            )));
+        }
+        if *branch == output.base {
+            return Err(InputError::new(format!(
+                "output.branch {branch:?} is the base branch; a delivery needs a branch of its own"
+            )));
+        }
+    }
+    if let Some(head) = &output.expected_head
+        && !(head.len() == 40 && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err(InputError::new(
+            "output.expected_head must be a full lowercase 40-character commit SHA",
+        ));
     }
     if let Some(message) = &output.commit_message
         && (message.trim().is_empty() || message.len() > MAX_OUTPUT_MESSAGE_BYTES)
@@ -2985,19 +3056,16 @@ fn validate_repo_shape(field: &str, repo: &str) -> Result<(), InputError> {
 }
 
 fn validate_output_ref(field: &str, value: &str) -> Result<(), InputError> {
-    let valid = !value.is_empty()
-        && value.len() <= MAX_OUTPUT_REF_BYTES
-        && !value.starts_with('/')
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.starts_with('-')
+    let valid = value.len() <= MAX_OUTPUT_REF_BYTES
+        && crate::ref_name::problem(value).is_none()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
     if !valid {
         return Err(InputError::new(format!(
             "{field} must be a git ref: 1..={MAX_OUTPUT_REF_BYTES} characters of [A-Za-z0-9._/-], \
-             no leading '-' or '/', no trailing '/', no '..'"
+             no leading '-', no '..', and no part between slashes that is empty, starts with '.' \
+             or ends with '.lock'"
         )));
     }
     Ok(())
@@ -3684,6 +3752,7 @@ impl JobInput {
                  control characters"
             )));
         }
+        self.validate_test_run_options(effective_kind, &profiles)?;
         if let Some(paths) = &self.options.paths {
             if let Some(prefix) = &paths.prefix {
                 let trimmed = prefix.trim_end_matches('/');
@@ -3752,6 +3821,70 @@ impl JobInput {
             }
             crate::runner::command::validate_build_args(&profiles, &self.options.build_args)
                 .map_err(InputError::new)?;
+        }
+        Ok(())
+    }
+
+    /// `no_fail_fast`, `partition` and `test_threads`: nextest-only, so refused wherever they
+    /// would otherwise be silently ignored.
+    fn validate_test_run_options(
+        &self,
+        effective_kind: JobKind,
+        profiles: &[Profile],
+    ) -> Result<(), InputError> {
+        let options = &self.options;
+        for (field, set) in [
+            ("no_fail_fast", options.no_fail_fast),
+            ("partition", options.partition.is_some()),
+            ("test_threads", options.test_threads.is_some()),
+        ] {
+            if !set {
+                continue;
+            }
+            if !matches!(effective_kind, JobKind::Test | JobKind::Check) {
+                return Err(InputError::new(format!(
+                    "input.options.{field} is only valid for kind test or check"
+                )));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| **profile != Profile::Rust) {
+                return Err(InputError::new(format!(
+                    "input.options.{field} is only valid for profile rust, not {}",
+                    profile.as_str()
+                )));
+            }
+            if options.list_tests {
+                return Err(InputError::new(format!(
+                    "input.options.{field} and input.options.list_tests are mutually exclusive: \
+                     listing tests does not run them"
+                )));
+            }
+        }
+        if let Some(partition) = &options.partition {
+            if effective_kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.partition is only valid for kind test: every shard of a check \
+                     would repeat its lint steps",
+                ));
+            }
+            if options.coverage {
+                return Err(InputError::new(
+                    "input.options.partition and input.options.coverage are mutually exclusive: \
+                     one shard's coverage report is partial",
+                ));
+            }
+            if parse_test_partition(partition).is_none() {
+                return Err(InputError::new(format!(
+                    "input.options.partition must be count:M/N or hash:M/N with \
+                     1 <= M <= N <= {MAX_TEST_PARTITIONS}"
+                )));
+            }
+        }
+        if let Some(threads) = options.test_threads
+            && !(1..=MAX_TEST_THREADS).contains(&threads)
+        {
+            return Err(InputError::new(format!(
+                "input.options.test_threads must be 1..={MAX_TEST_THREADS}"
+            )));
         }
         Ok(())
     }
@@ -4888,6 +5021,11 @@ fn validate_source(source: &Source) -> Result<(), InputError> {
                     "git ref has characters outside [A-Za-z0-9._/-]",
                 ));
             }
+            if let Some(problem) = crate::ref_name::problem(git_ref) {
+                return Err(InputError::new(format!(
+                    "git ref {git_ref:?} is not a valid git ref: {problem}"
+                )));
+            }
             if !(1..=1000).contains(depth) {
                 return Err(InputError::new("git depth must be between 1 and 1000"));
             }
@@ -5344,6 +5482,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn rust_input(options: JobOptions) -> JobInput {
+        JobInput {
+            source: Some(Source::Inline {
+                files: vec![InlineFile {
+                    path: "Cargo.toml".to_owned(),
+                    text: "[package]\nname = \"x\"\n".to_owned(),
+                }],
+            }),
+            options,
+            ..JobInput::default()
+        }
+    }
+
+    #[test]
+    fn test_run_options_are_omitted_when_absent_and_accepted_when_valid() {
+        let json = serde_json::to_string(&rust_input(JobOptions::default())).expect("json");
+        for field in ["no_fail_fast", "partition", "test_threads"] {
+            assert!(!json.contains(field), "{field} leaked into {json}");
+        }
+        for partition in ["count:1/1", "count:3/8", "hash:64/64"] {
+            let options = JobOptions {
+                no_fail_fast: true,
+                partition: Some(partition.to_owned()),
+                test_threads: Some(MAX_TEST_THREADS),
+                ..JobOptions::default()
+            };
+            let validated = rust_input(options).validate(JobKind::Test);
+            assert!(validated.is_ok(), "{partition}: {validated:?}");
+        }
+        let check = JobOptions {
+            no_fail_fast: true,
+            test_threads: Some(1),
+            ..JobOptions::default()
+        };
+        assert!(rust_input(check).validate(JobKind::Check).is_ok());
+    }
+
+    #[test]
+    fn malformed_partitions_and_thread_counts_are_refused() {
+        for bad in [
+            "",
+            "1/2",
+            "count:0/2",
+            "count:3/2",
+            "count:1/65",
+            "count:1/0",
+            "count:01/2",
+            "count:+1/2",
+            "count: 1/2",
+            "count:1/2 --run-ignored all",
+            "slice:1/2",
+            "count:1/2/3",
+            "count:99999999999/99999999999",
+        ] {
+            let options = JobOptions {
+                partition: Some(bad.to_owned()),
+                ..JobOptions::default()
+            };
+            assert!(
+                rust_input(options).validate(JobKind::Test).is_err(),
+                "partition {bad:?} must be refused"
+            );
+        }
+        for bad in [0, MAX_TEST_THREADS + 1] {
+            let options = JobOptions {
+                test_threads: Some(bad),
+                ..JobOptions::default()
+            };
+            assert!(
+                rust_input(options).validate(JobKind::Test).is_err(),
+                "test_threads {bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_options_are_refused_where_they_would_be_ignored() {
+        let each = [
+            JobOptions {
+                no_fail_fast: true,
+                ..JobOptions::default()
+            },
+            JobOptions {
+                partition: Some("count:1/2".to_owned()),
+                ..JobOptions::default()
+            },
+            JobOptions {
+                test_threads: Some(2),
+                ..JobOptions::default()
+            },
+        ];
+        for options in each {
+            for kind in [JobKind::Lint, JobKind::Build, JobKind::Format] {
+                assert!(
+                    rust_input(options.clone()).validate(kind).is_err(),
+                    "{options:?} on {}",
+                    kind.as_str()
+                );
+            }
+            let mut python = rust_input(options.clone());
+            python.profile = Profile::Python;
+            let error = python.validate(JobKind::Test).expect_err("python");
+            assert!(error.message.contains("profile rust"), "{error:?}");
+            let mut listing = rust_input(options);
+            listing.options.list_tests = true;
+            assert!(listing.validate(JobKind::Test).is_err());
+        }
+        let sharded = JobOptions {
+            partition: Some("count:1/2".to_owned()),
+            ..JobOptions::default()
+        };
+        assert!(
+            rust_input(sharded.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        let mut covered = rust_input(sharded);
+        covered.options.coverage = true;
+        assert!(covered.validate(JobKind::Test).is_err());
+    }
+
     #[test]
     fn test_filter_is_omitted_when_absent_and_validated_when_set() {
         let source = Source::Inline {
@@ -5729,6 +5988,9 @@ mod tests {
             "@scope/pkg@1",
             "a;rm",
             "@",
+            "--latest",
+            "-g",
+            "-t",
         ] {
             assert!(
                 !valid_upgrade_package_name(invalid),
@@ -6035,6 +6297,8 @@ mod tests {
             "main~1",
             "main^",
             "main space",
+            "./main",
+            "main/",
         ] {
             let error = reject(&git("https://host/repo", bad), JobKind::Test);
             assert_eq!(error.code, "invalid_job_input", "ref {bad:?}");
@@ -6126,6 +6390,8 @@ mod tests {
             root: None,
             prune: false,
             mark_ready: false,
+            allow_moved_base: false,
+            expected_head: None,
         }
     }
 

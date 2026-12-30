@@ -166,6 +166,7 @@ fn validate_edit_constraint(constraint: &str) -> Result<(), AppError> {
 
 fn validate_target_version(version: &str) -> Result<(), AppError> {
     let valid = !version.is_empty()
+        && !version.starts_with('-')
         && version.len() <= 64
         && version
             .bytes()
@@ -197,6 +198,13 @@ pub async fn submit_job(
     input.validate(kind).map_err(input_error)?;
     let legacy = crate::tenant_github::legacy_defaults_for_state(state);
     crate::tenant_github::precheck_job_input(&state.pool, tenant, kind, input, &legacy).await?;
+    for id in input.workspace_source_ids() {
+        match workspace_store::state(&state.pool, tenant, id).await? {
+            Some(state) if state == "ready" => {}
+            Some(state) => return Err(workspace_store::workspace_not_ready(id, &state)),
+            None => return Err(workspace_store::workspace_not_found(id)),
+        }
+    }
     let input_value = serde_json::to_value(input).map_err(|error| {
         AppError::BadRequest(format!("job input could not be serialized: {error}"))
     })?;
@@ -722,7 +730,9 @@ pub async fn upgrade_in_range(
         upgrade: Some(UpgradeSpec {
             apply: req.apply,
             packages: req.packages.clone(),
-            ecosystem: Some(target),
+            // A runner from before `input.upgrade.ecosystem` refuses a spec that carries it.
+            ecosystem: (req.ecosystem.is_some() || !is_sole_ecosystem(&tree, ecosystem))
+                .then_some(target),
             ..UpgradeSpec::default()
         }),
         ..JobInput::default()
@@ -740,6 +750,40 @@ pub async fn upgrade_in_range(
         note: "Lockfile upgrade submitted as a dependency_upgrade job; submission is not proof the lockfile changed, and the runner supports Cargo.lock, uv.lock and JavaScript manager lockfiles (package-lock.json/pnpm-lock.yaml/bun.lock)."
             .to_owned(),
     })
+}
+
+/// Whether `ecosystem` is the only one this tree declares, so that the runner's own detection at
+/// the workspace root reaches the same answer without being told.
+fn is_sole_ecosystem(tree: &Tree, ecosystem: Ecosystem) -> bool {
+    // Per ecosystem: the root files the runner detects it by, and its lockfiles at any depth.
+    let declares = |candidate: Ecosystem| {
+        let (markers, lockfiles): (&[&str], &[&str]) = match candidate {
+            Ecosystem::Rust => (&["Cargo.toml"], &["Cargo.lock"]),
+            Ecosystem::Python => (
+                &[
+                    "pyproject.toml",
+                    "uv.lock",
+                    "poetry.lock",
+                    "Pipfile",
+                    "Pipfile.lock",
+                    "environment.yml",
+                    "environment.yaml",
+                ],
+                &["uv.lock"],
+            ),
+            Ecosystem::JavaScript => (&["package.json", "tsconfig.json"], JS_LOCKFILES),
+        };
+        let at_root = markers.iter().any(|name| has_lockfile(tree, None, name));
+        let anywhere = lockfiles
+            .iter()
+            .any(|name| manifest::has_lockfile(tree, name));
+        (at_root, anywhere)
+    };
+    let others_absent = [Ecosystem::Rust, Ecosystem::Python, Ecosystem::JavaScript]
+        .into_iter()
+        .filter(|candidate| *candidate != ecosystem)
+        .all(|candidate| declares(candidate) == (false, false));
+    declares(ecosystem).0 && others_absent && !has_lockfile(tree, None, "go.mod")
 }
 
 fn unavailable_in_range(
@@ -1018,14 +1062,12 @@ async fn apply_constraint_upgrade(
             .iter()
             .map(|name| (name.clone(), constraint.clone()))
             .collect();
-        let (new_content, found, missing) =
+        // A package may live in another matching manifest; one found nowhere is refused below.
+        let (new_content, found, _missing) =
             manifest::update_manifest_constraints(file.ecosystem, &file.path, content, &updates)
                 .map_err(|error| map_edit_error(&error, &file.path))?;
         for name in found {
             matched.insert(normalized_name(&name));
-        }
-        if !missing.is_empty() {
-            continue;
         }
         if let Some(new_content) = new_content
             && new_content != content
@@ -1283,6 +1325,9 @@ pub async fn replace(
     let removed =
         manifest::remove_manifest_dependency(file.ecosystem, &file.path, content, &req.old_name)
             .map_err(|error| map_edit_error(&error, &file.path))?;
+    // Checked on the original: removing its only hashed requirement would hide the pinning.
+    manifest::refuse_unhashed_requirement(file.ecosystem, &file.path, content, &req.name)
+        .map_err(|error| map_edit_error(&error, &file.path))?;
     let new_content = manifest::add_manifest_dependency(
         file.ecosystem,
         &file.path,

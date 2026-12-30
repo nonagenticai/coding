@@ -296,7 +296,8 @@ The result carries `parity` beside `checks`: `mode`, `counts` (`routes`, `equal`
 `actual`), and `truncated`. The report states what was computed and adds no judgement; it is
 capped at 96 KiB, and the counts always describe the whole comparison.
 
-The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4). Every claim carries
+The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4); all workers together never
+claim more heavy jobs than that, and a job whose worker died still counts. Every claim carries
 its own fencing token, so a slot that lost its lease can never heartbeat, complete, fail or
 cancel the job a newer claim owns, and a slot that panics cannot leave its lease renewing;
 shutdown drains every in-flight job. A job's Pod lives for that job's own deadline (the request
@@ -317,7 +318,7 @@ Python services read those names.
 
 ## Stack
 
-Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TOOLCHAIN`), edition
+Rust 1.101.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TOOLCHAIN`), edition
 2024, axum 0.8, tokio, sqlx 0.9 (runtime queries only, PostgreSQL, embedded migrations), utoipa
 + utoipa-axum (OpenAPI), tracing (JSON logs), thiserror, serde.
 
@@ -344,7 +345,7 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) and scanners; no `coding-runner` |
+| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#), scanners, and Chromium plus ffmpeg/ffprobe for browser and film tests; no `coding-runner` |
 | `images/runner/` | the thin per-merge job image: the digest-pinned base + the `coding-runner` binary |
 | `Dockerfile` | the control-plane image |
 | `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`): login, jobs UI, BFF proxy, tests, Dockerfile |

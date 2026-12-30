@@ -15,6 +15,8 @@ use tower::ServiceExt;
 use coding::tenant::TenantId;
 use coding::{AppState, app, openapi};
 
+#[path = "support/stored_zip.rs"]
+mod stored_zip;
 #[path = "support/tenant_seed.rs"]
 mod tenant_seed;
 
@@ -1581,6 +1583,20 @@ fn openapi_documents_the_github_gateway() {
     for op in [
         "pulls_list_files",
         "commits_files",
+        "actions_job_logs",
+        "actions_artifact_file_get",
+        "actions_artifact_extract",
+        "actions_runs_rerun_failed",
+        "issues_sub_issues_list",
+        "issues_sub_issues_add",
+        "issues_sub_issues_remove",
+        "issues_search",
+        "pulls_search",
+        "projects_items_list",
+        "projects_item_field_set",
+        "issues_comment_edit",
+        "issues_comment_delete",
+        "issues_comments_list",
         "pulls_files",
         "pulls_commits_list",
         "commits_compare",
@@ -1871,6 +1887,62 @@ async fn job_status_malformed_json_uses_error_envelope() {
     assert_eq!(body["error"]["code"], "invalid_job_input", "{body}");
 }
 
+/// Jobs queued within one second keep their exact order, so no page skips one. The older job has the
+/// higher id: a sort on the rounded time would put it first and leave the second page empty.
+#[tokio::test]
+async fn jobs_list_pages_through_jobs_queued_in_the_same_second() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-list-second");
+    let mut ids: Vec<String> = Vec::new();
+    for (first_digit, millis) in [("f", 100), ("0", 900)] {
+        ids.push(
+            sqlx::query_scalar(
+                "INSERT INTO jobs (id, tenant_id, kind, status, input, queued_at)
+                 VALUES (($2 || substr(gen_random_uuid()::text, 2))::uuid, $1, 'test', 'succeeded',
+                         '{}', date_trunc('hour', now()) + make_interval(secs => $3 / 1000.0))
+                 RETURNING id::text",
+            )
+            .bind(&tenant)
+            .bind(first_digit)
+            .bind(millis)
+            .fetch_one(&pool)
+            .await
+            .expect("insert job"),
+        );
+    }
+
+    let first = body_json(
+        post_json_at(
+            state.clone(),
+            &tenant,
+            "/api/jobs/list",
+            serde_json::json!({"limit": 1}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first["jobs"][0]["id"], ids[1].as_str(), "{first}");
+    let second = body_json(
+        post_json_at(
+            state.clone(),
+            &tenant,
+            "/api/jobs/list",
+            serde_json::json!({"limit": 1, "after": first["next"]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(second["jobs"][0]["id"], ids[0].as_str(), "{second}");
+    assert!(second.get("next").is_none(), "{second}");
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn jobs_list_is_tenant_scoped_and_filtered() {
     let (state, pool) = state_with_db().await;
@@ -1937,6 +2009,137 @@ async fn jobs_list_is_tenant_scoped_and_filtered() {
             .await
             .expect("cleanup");
     }
+    pool.close().await;
+}
+
+/// The runner refuses unknown fields and may be older than the API, so a job that does not use the
+/// test-run options must be stored, and later sent, without them.
+#[tokio::test]
+async fn unused_test_run_options_are_not_stored() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-wire");
+    let resp = post_job(
+        state,
+        &tenant,
+        serde_json::json!({
+            "kind": "test",
+            "input": {
+                "source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]},
+                "options": {"no_fail_fast": false, "skip_doc_tests": true}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let input: serde_json::Value =
+        sqlx::query_scalar("SELECT input FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("stored job");
+    let options = input["options"].as_object().expect("options");
+    assert_eq!(options["skip_doc_tests"], true, "{input}");
+    for field in ["no_fail_fast", "partition", "test_threads"] {
+        assert!(!options.contains_key(field), "{field} was stored: {input}");
+    }
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn jobs_list_is_newest_first_and_filters_by_workspace() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-list-order");
+    let workspace = "00000000-0000-4000-8000-00000000abcd";
+    let mut ids: Vec<String> = Vec::new();
+    // Oldest first; two share a timestamp, so the id must break the tie the same way every time.
+    for (minutes, input) in [
+        (
+            30,
+            serde_json::json!({"source": {"kind": "workspace", "id": workspace}}),
+        ),
+        (20, serde_json::json!({})),
+        (
+            20,
+            serde_json::json!({"source": {"kind": "upload", "id": "other"}}),
+        ),
+        (
+            10,
+            serde_json::json!({"sources": [{"name": "a", "source": {"kind": "workspace", "id": workspace}}]}),
+        ),
+    ] {
+        ids.push(
+            sqlx::query_scalar(
+                "INSERT INTO jobs (tenant_id, kind, status, input, queued_at)
+                 VALUES ($1, 'test', 'succeeded', $2, date_trunc('hour', now()) - make_interval(mins => $3))
+                 RETURNING id::text",
+            )
+            .bind(&tenant)
+            .bind(&input)
+            .bind(minutes)
+            .fetch_one(&pool)
+            .await
+            .expect("insert job"),
+        );
+    }
+    let mut expected = ids.clone();
+    expected[1..3].sort();
+    expected.reverse();
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut body = serde_json::json!({"limit": 1});
+    loop {
+        let resp = post_json_at(state.clone(), &tenant, "/api/jobs/list", body.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page = body_json(resp).await;
+        seen.push(page["jobs"][0]["id"].as_str().expect("id").to_owned());
+        assert!(seen.len() <= ids.len(), "paging never ends: {seen:?}");
+        if page["next"].is_null() {
+            break;
+        }
+        body["after"] = page["next"].clone();
+    }
+    assert_eq!(seen, expected);
+
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"workspace_id": workspace}),
+    )
+    .await;
+    let page = body_json(resp).await;
+    let found: Vec<&str> = page["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .filter_map(|job| job["id"].as_str())
+        .collect();
+    assert_eq!(found, [ids[3].as_str(), ids[0].as_str()], "{page}");
+
+    // A cursor that is not a job of this tenant is an error, not an empty last page.
+    for (owner, cursor) in [
+        (tenant.clone(), "not-a-job".to_owned()),
+        (unique_tenant("http-list-stranger"), ids[0].clone()),
+    ] {
+        let resp = post_json_at(
+            state.clone(),
+            &owner,
+            "/api/jobs/list",
+            serde_json::json!({"after": cursor}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
     pool.close().await;
 }
 
@@ -2773,6 +2976,29 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     assert_eq!(built["body"]["kind"], "dependency_upgrade");
     assert_eq!(built["body"]["input"]["upgrade"]["apply"], true);
     assert_eq!(built["body"]["input"]["upgrade"]["mode"], "latest");
+    assert!(built["body"]["input"]["upgrade"].get("ecosystem").is_none());
+    for (ecosystem, status) in [
+        ("javascript", StatusCode::OK),
+        ("java", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app(state())
+            .oneshot(build(
+                "job.dependency_upgrade",
+                serde_json::json!({
+                    "source": {"kind": "workspace", "id": "ws-1"},
+                    "ecosystem": ecosystem
+                }),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), status, "{ecosystem}");
+        let built = body_json(response).await;
+        if status == StatusCode::OK {
+            assert_eq!(built["body"]["input"]["upgrade"]["ecosystem"], ecosystem);
+        } else {
+            assert_eq!(built["error"]["code"], "invalid_action_fields");
+        }
+    }
     let response = app(state())
         .oneshot(build(
             "job.dependency_upgrade",
@@ -2805,4 +3031,139 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
         body_json(response).await["error"]["code"],
         "invalid_action_fields"
     );
+}
+
+/// Serve one artifact archive and the installation token that fetches it.
+async fn serve_artifact(archive: Vec<u8>) -> String {
+    let router = Router::new()
+        .route(
+            "/app/installations/{id}/access_tokens",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "token": "fixture-installation", "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/fixture/allowed/actions/artifacts/77/zip",
+            get(move || {
+                let archive = archive.clone();
+                async move { ([("content-type", "application/zip")], archive) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake GitHub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    format!("http://{address}")
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey from the archive to the workspace.
+#[tokio::test]
+async fn github_route_extracts_an_artifact_file_into_the_callers_workspace_only() {
+    let (mut state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-artifact-extract");
+    let other = unique_tenant("http-artifact-other");
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        &tenant,
+        "1",
+        "2",
+        &["fixture/allowed"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    let base = serve_artifact(stored_zip::stored_zip(&[(
+        "reports/junit.xml",
+        b"<testsuite/>",
+    )]))
+    .await;
+    state.github_app = Some(std::sync::Arc::new(
+        coding::github_app::GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256])),
+    ));
+    let mut ids = Vec::new();
+    for owner in [&tenant, &other] {
+        let created = post_json_at(
+            state.clone(),
+            owner,
+            "/api/workspaces",
+            serde_json::json!({"from": {"kind": "empty"}}),
+        )
+        .await;
+        assert!(created.status().is_success(), "{}", created.status());
+        let created = body_json(created).await;
+        ids.push(created["id"].as_str().expect("workspace id").to_owned());
+    }
+    let extract = |workspace: &str, target: &str, revision: Option<i64>| {
+        let mut body = serde_json::json!({
+            "op": "actions_artifact_extract", "repo": "fixture/allowed", "artifact_id": 77,
+            "path": "reports/junit.xml", "workspace_id": workspace, "workspace_path": target
+        });
+        if let Some(revision) = revision {
+            body["expected_revision"] = revision.into();
+        }
+        body
+    };
+
+    let resp = post_github(
+        state.clone(),
+        Some(&tenant),
+        extract(&ids[0], "ci/junit.xml", None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let value = body_json(resp).await;
+    assert_eq!(value["workspace_path"], "ci/junit.xml");
+    assert_eq!(value["bytes"], 12);
+    assert!(value.get("content").is_none(), "the file is not echoed");
+    let read = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/workspaces/read",
+        serde_json::json!({"id": ids[0], "path": "ci/junit.xml"}),
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert!(
+        body_json(read).await.to_string().contains("<testsuite/>"),
+        "the extracted file is readable"
+    );
+
+    // Another tenant's workspace, a stale revision and an escaping target write nothing.
+    let refused = [
+        (
+            extract(&ids[1], "ci/junit.xml", None),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            extract(&ids[0], "ci/again.xml", Some(9_999)),
+            StatusCode::CONFLICT,
+        ),
+        (
+            extract(&ids[0], "../junit.xml", None),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (body, expected) in refused {
+        let resp = post_github(state.clone(), Some(&tenant), body.clone()).await;
+        assert_eq!(resp.status(), expected, "{body}");
+    }
+    let tree = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/workspaces/tree",
+        serde_json::json!({"id": ids[0]}),
+    )
+    .await;
+    assert!(!body_json(tree).await.to_string().contains("again.xml"));
+
+    tenant_seed::cleanup_config(&pool, &tenant).await;
+    pool.close().await;
 }

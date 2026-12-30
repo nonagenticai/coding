@@ -1,0 +1,106 @@
+{
+	"Path": "example.com/sample",
+	"Main": true,
+	"Dir": "/work/src",
+	"GoMod": "/work/src/go.mod",
+	"GoVersion": "1.23"
+}
+{
+	"Path": "github.com/cpuguy83/go-md2man/v2",
+	"Version": "v2.0.2",
+	"Time": "2022-04-22T22:25:44Z",
+	"Update": {
+		"Path": "github.com/cpuguy83/go-md2man/v2",
+		"Version": "v2.0.7",
+		"Time": "2025-04-24T23:51:24Z"
+	},
+	"Indirect": true,
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/cpuguy83/go-md2man/v2/@v/v2.0.2.mod",
+	"GoVersion": "1.11",
+	"GoModSum": "h1:tgQtvFlXSQOSOSIRvRPT7W67SCa46tRHOmNcaadrF8o="
+}
+{
+	"Path": "github.com/inconshreveable/mousetrap",
+	"Version": "v1.1.0",
+	"Time": "2022-11-27T22:01:53Z",
+	"Indirect": true,
+	"Dir": "/tmp/go/pkg/mod/github.com/inconshreveable/mousetrap@v1.1.0",
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/inconshreveable/mousetrap/@v/v1.1.0.mod",
+	"GoVersion": "1.18",
+	"Sum": "h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=",
+	"GoModSum": "h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw="
+}
+{
+	"Path": "github.com/pkg/errors",
+	"Version": "v0.8.0",
+	"Time": "2016-09-29T01:48:01Z",
+	"Update": {
+		"Path": "github.com/pkg/errors",
+		"Version": "v0.9.1",
+		"Time": "2020-01-14T19:47:44Z"
+	},
+	"Dir": "/tmp/go/pkg/mod/github.com/pkg/errors@v0.8.0",
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/pkg/errors/@v/v0.8.0.mod",
+	"Sum": "h1:WdK/asTD0HN+q6hsWO3/vpuAkAr+tw6aNJNDFFf0+qw=",
+	"GoModSum": "h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0="
+}
+{
+	"Path": "github.com/russross/blackfriday/v2",
+	"Version": "v2.1.0",
+	"Time": "2020-10-27T03:47:54Z",
+	"Indirect": true,
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/russross/blackfriday/v2/@v/v2.1.0.mod",
+	"GoModSum": "h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM="
+}
+{
+	"Path": "github.com/spf13/cobra",
+	"Version": "v1.7.0",
+	"Time": "2023-03-22T22:41:51Z",
+	"Update": {
+		"Path": "github.com/spf13/cobra",
+		"Version": "v1.10.2",
+		"Time": "2025-12-03T23:51:15Z"
+	},
+	"Dir": "/tmp/go/pkg/mod/github.com/spf13/cobra@v1.7.0",
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/spf13/cobra/@v/v1.7.0.mod",
+	"GoVersion": "1.15",
+	"Sum": "h1:hyqWnYt1ZQShIddO5kBpj3vu05/++x6tJ6dg8EC572I=",
+	"GoModSum": "h1:uLxZILRyS/50WlhOIKD7W6V5bgeIt+4sICxh6uRMrb0="
+}
+{
+	"Path": "github.com/spf13/pflag",
+	"Version": "v1.0.5",
+	"Time": "2019-09-18T19:59:20Z",
+	"Update": {
+		"Path": "github.com/spf13/pflag",
+		"Version": "v1.1.0",
+		"Time": "2026-10-29T22:26:56Z"
+	},
+	"Indirect": true,
+	"Dir": "/tmp/go/pkg/mod/github.com/spf13/pflag@v1.0.5",
+	"GoMod": "/tmp/go/pkg/mod/cache/download/github.com/spf13/pflag/@v/v1.0.5.mod",
+	"GoVersion": "1.12",
+	"Sum": "h1:iy+VFUOCP1a+8yFto/drg2CJ5u0yRoB7fZw3DKv/JXA=",
+	"GoModSum": "h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3An2Bg="
+}
+{
+	"Path": "gopkg.in/check.v1",
+	"Version": "v0.0.0-20161208181325-20d25e280405",
+	"Time": "2016-12-08T18:13:25Z",
+	"Update": {
+		"Path": "gopkg.in/check.v1",
+		"Version": "v1.0.0-20201130134442-10cb98267c6c",
+		"Time": "2020-11-30T13:44:42Z"
+	},
+	"Indirect": true,
+	"GoMod": "/tmp/go/pkg/mod/cache/download/gopkg.in/check.v1/@v/v0.0.0-20161208181325-20d25e280405.mod",
+	"GoModSum": "h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0="
+}
+{
+	"Path": "gopkg.in/yaml.v3",
+	"Version": "v3.0.1",
+	"Time": "2022-05-27T08:35:30Z",
+	"Indirect": true,
+	"GoMod": "/tmp/go/pkg/mod/cache/download/gopkg.in/yaml.v3/@v/v3.0.1.mod",
+	"GoModSum": "h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM="
+}

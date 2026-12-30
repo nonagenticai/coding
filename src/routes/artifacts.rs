@@ -26,7 +26,7 @@ use crate::tenant::{TenantHeader, TenantId};
 
 /// Artifact kinds accepted by this transport.
 ///
-/// `runner_log` is the retained Pod log of a failed job (`coding.log/1`): `{"format":
+/// `runner_log` is the retained Pod log of a job that ran in a Pod (`coding.log/1`): `{"format":
 /// "coding.log/1","truncated":bool,"log":"..."}`. It is written by the worker through the store
 /// before the Pod is deleted and fetched through the same tenant-scoped route.
 const KNOWN_ARTIFACT_KINDS: &[&str] = &[
@@ -242,6 +242,7 @@ pub async fn job_artifact_upload(
         (status = 200, description = "Stored report artifact JSON", body = serde_json::Value),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Job or artifact not found for this tenant"),
+        (status = 410, description = "The runner log expired and its content was deleted"),
         (status = 503, description = "Stored artifact failed verification"),
     )
 )]
@@ -277,6 +278,16 @@ pub async fn job_artifact(
             "no stored artifact for this job, kind and source",
         ));
     };
+    if stored.data.is_empty() {
+        return Err(AppError::coded(
+            StatusCode::GONE,
+            "artifact_expired",
+            format!(
+                "the {} of this job expired and its content was deleted; the job's result is kept",
+                req.kind
+            ),
+        ));
+    }
     if stored.encoding != ARTIFACT_ENCODING {
         return Err(AppError::Unavailable(
             "stored artifact has an unsupported encoding".to_owned(),

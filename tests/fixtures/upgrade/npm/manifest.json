@@ -1,0 +1,11 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "dependencies": {
+    "is-odd": "^2.0.0",
+    "semver": "^7.0.0"
+  },
+  "devDependencies": {
+    "ms": "2.0.0"
+  }
+}

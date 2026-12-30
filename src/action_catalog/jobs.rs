@@ -12,7 +12,7 @@ use crate::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, CommandServices, CommandSpec, EvaluateSpec,
     GithubOperation, GithubSpec, IntelligenceDiagram, IntelligenceSpec, JobKind, NamedSource,
     OutputSpec, ParityAuthMode, ParityBehaviourSpec, ParitySchemaSpec, ParitySpec, Profile,
-    ReadSpec, RepoCreateSpec, UpgradeMode, UpgradeSpec,
+    ReadSpec, RepoCreateSpec, UpgradeEcosystem, UpgradeMode, UpgradeSpec,
 };
 
 const JOB_ENDPOINT: Endpoint = Endpoint {
@@ -22,6 +22,7 @@ const JOB_ENDPOINT: Endpoint = Endpoint {
 const PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
 const EVALUATE_KINDS: &[&str] = &["check", "test", "lint", "build"];
 const UPGRADE_MODES: &[&str] = &["in_range", "latest", "all", "major"];
+const UPGRADE_ECOSYSTEMS: &[&str] = &["rust", "python", "javascript", "go"];
 const ANALYZE_FAMILIES: &[&str] = &[
     "structure",
     "complexity",
@@ -135,6 +136,13 @@ fn option_fields(include_test_options: bool) -> Vec<FieldDescriptor> {
             "Go test only: run go test with -race.",
         ));
     }
+    fields
+}
+
+/// The fields of a kind that runs the test suite; only `test` can be partitioned.
+fn suite_fields(partition: bool) -> Vec<FieldDescriptor> {
+    let mut fields = gate_fields(true);
+    fields.extend(build::test_run_fields(partition));
     fields
 }
 
@@ -314,6 +322,8 @@ fn build_github_op(values: &Map<String, Value>) -> Result<ActionRequest, ActionE
             root: build::string(values, "root"),
             prune: build::boolean(values, "prune").unwrap_or(false),
             mark_ready: build::boolean(values, "mark_ready").unwrap_or(false),
+            allow_moved_base: build::boolean(values, "allow_moved_base").unwrap_or(false),
+            expected_head: build::string(values, "expected_head"),
         };
         input.output = Some(output);
         Ok(())
@@ -332,11 +342,18 @@ fn build_upgrade(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
                 ));
             }
         };
+        let ecosystem = build::string(values, "ecosystem")
+            .map(|raw| {
+                serde_json::from_value::<UpgradeEcosystem>(Value::String(raw)).map_err(|error| {
+                    ActionError::field("ecosystem", format!("invalid value: {error}"))
+                })
+            })
+            .transpose()?;
         input.upgrade = Some(UpgradeSpec {
             apply: build::boolean(values, "apply").unwrap_or(false),
             packages: build::string_list(values, "packages"),
             mode,
-            ecosystem: None,
+            ecosystem,
         });
         Ok(())
     })
@@ -579,7 +596,7 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::Test,
             "Run tests",
             "Run the repository's test suite and return normalized results.",
-            gate_fields(true),
+            suite_fields(true),
             build_test,
         ),
         entry(
@@ -600,7 +617,7 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::Check,
             "Pre-commit check",
             "Format, lint and test the repository in one Pod and one clone.",
-            gate_fields(true),
+            suite_fields(false),
             build_check,
         ),
         entry(
@@ -640,7 +657,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::list(
                     "argv",
                     "argv",
-                    "Program and arguments; argv[0] and its subcommand are allowlisted.",
+                    "Program and arguments; argv[0] and its subcommand are allowlisted. A repository script runs as [\"bash\", \"<relative path>\", args...]; bash -c is refused.",
                 )
                 .required(),
                 FieldDescriptor::path("cwd", "Working directory", "Relative directory inside the source tree."),
@@ -755,7 +772,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             JobKind::GithubOp,
             "Deliver branch and PR",
-            "Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).",
+            "Deliver a bounded tree as a branch and a pull request (worker-side; no Pod). An existing branch keeps its commits: the delivery adds one on top of its head and never forces the ref.",
             vec![
                 source(),
                 FieldDescriptor::repo("repo", "Target repository", "owner/name on github.com.").required(),
@@ -763,7 +780,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::string("branch_prefix", "Branch prefix", "Created branch is <prefix>/<job id>.").default_value(json!("coding/deliver")),
                 FieldDescriptor::string("title", "PR title", "Required PR title.").required(),
                 FieldDescriptor::text("body", "PR body", "Pull request body."),
-                FieldDescriptor::new("branch", "Branch", "Explicit branch name; must start with <branch_prefix>/.", FieldKind::Ref),
+                FieldDescriptor::new("branch", "Branch", "Explicit branch name, new or existing; must start with <branch_prefix>/.", FieldKind::Ref),
                 FieldDescriptor::text("commit_message", "Commit message", "Defaults to title and body."),
                 FieldDescriptor::boolean("draft", "Draft", "Open the PR as a draft."),
                 FieldDescriptor::list("include", "Include globs", "Deliver only paths matching these globs."),
@@ -771,6 +788,8 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::path("root", "Root", "Workspace subtree whose contents become the repository root."),
                 FieldDescriptor::boolean("prune", "Prune", "Delete imported paths absent from the delivered subtree."),
                 FieldDescriptor::boolean("mark_ready", "Mark ready", "Mark a draft PR ready for review after creating it."),
+                FieldDescriptor::boolean("allow_moved_base", "Allow moved base", "Deliver although the base branch moved past the workspace base, as long as no path changed on both sides. Default false: refuse with workspace_base_stale."),
+                FieldDescriptor::string("expected_head", "Expected branch head", "Full SHA the delivery branch must be at; another head is refused with output_branch_moved. With it, a path both sides changed takes the workspace version. Omitted: the commit goes on top of the current head."),
                 timeout_seconds(),
                 idempotency_key(),
             ],
@@ -797,6 +816,12 @@ pub fn entries() -> Vec<ActionEntry> {
                     UPGRADE_MODES,
                 )
                 .default_value(json!("in_range")),
+                FieldDescriptor::choice(
+                    "ecosystem",
+                    "Ecosystem",
+                    "Look up or upgrade only this ecosystem; unsupported when its files are not at the project root. Omitted: one ecosystem is detected from the root.",
+                    UPGRADE_ECOSYSTEMS,
+                ),
             ],
             build_upgrade,
         )
