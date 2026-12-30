@@ -672,6 +672,11 @@ pub async fn fetch(
         git_ref: &req.git_ref,
         branch: &branch_name,
     };
+    // Before anything is stored: GitHub not answering then fails a fetch that changed nothing. If
+    // the fetch fails later, the record only makes the next push stricter.
+    let heads = remote_heads::branches_of(&upstream, &req.git_ref, &fetched.sha).await?;
+    remote_heads::saw_import(pool, tenant, &meta.id, &upstream, &heads, &fetched.sha).await?;
+
     let mut expected = req.expected_revision;
     let mut stored_bases: BTreeSet<String> = BTreeSet::new();
     if relation != Relation::UpToDate {
@@ -710,10 +715,8 @@ pub async fn fetch(
         checkout_head,
         switch: switched && !is_current,
     };
-    let heads = remote_heads::branches_of(&upstream, &req.git_ref, &fetched.sha).await?;
     let recorded = record(pool, tenant, &upstream, &plan, expected).await?;
     let imported = import_check::after_import(pool, tenant, &meta.id, &upstream).await?;
-    remote_heads::saw_import(pool, tenant, &meta.id, &upstream, &heads, &fetched.sha).await?;
 
     let after = workspace_store::get(pool, tenant, &meta.id).await?;
     let status_value = state::status(

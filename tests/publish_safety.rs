@@ -591,6 +591,34 @@ async fn an_import_is_not_applied_without_its_branch_record() {
     bench.finish().await;
 }
 
+/// The fetched commit names its parent, so only the check of the branch record asks for a compare.
+#[tokio::test]
+async fn a_fetch_is_not_applied_without_its_branch_record() {
+    let bench = Bench::new().await;
+    let (_, marker) = claimed_lane(&bench);
+    let workspace = bench.open(LANE).await;
+    let other = other_session(&bench, &marker);
+    let before = bench.status(&workspace).await;
+    let fetch = json!({"workspace_id": workspace, "repo": REPO, "ref": LANE});
+    bench.remote.set_compare_down(true);
+    let (status, failed) = bench.post("/api/git/fetch", fetch.clone()).await;
+    assert!(!status.is_success(), "{failed}");
+    let after = bench.status(&workspace).await;
+    assert_eq!(after["revision"], before["revision"], "{after}");
+    assert_eq!(after["branch"], before["branch"], "{after}");
+    assert_eq!(bench.read(&workspace, "theirs.txt").await, None);
+
+    bench.remote.set_compare_down(false);
+    let fetched = bench.ok("/api/git/fetch", fetch).await;
+    assert_eq!(fetched["fetched_commit"], other.as_str(), "{fetched}");
+    assert_eq!(fetched["head_updated"], true, "{fetched}");
+    assert_eq!(
+        bench.read(&workspace, "theirs.txt").await.as_deref(),
+        Some("new\n")
+    );
+    bench.finish().await;
+}
+
 #[tokio::test]
 async fn a_deleted_branch_is_not_recreated_with_its_old_content() {
     let bench = Bench::new().await;
