@@ -208,19 +208,42 @@ pub const CREATED_AT_ANNOTATION: &str = "coding.io/created-at";
 pub const REAP_AT_ANNOTATION: &str = "coding.io/reap-at";
 /// Image-pull and final-log slack added to a job's deadline before the reaper may delete it.
 pub const REAP_SLACK_SECONDS: u64 = 300;
-/// Fingerprint of the runner Pod's image and normalized job spec. A `409 AlreadyExists` adoption
-/// only accepts an existing Pod whose annotation equals the fingerprint this worker would stamp,
-/// so a Pod left by a worker with a different image or spec shape is deleted and recreated.
+/// Fingerprint of the Pod's job kind and normalized job spec. An existing Pod of a job is adopted
+/// only when this equals what the worker would stamp now, or when the Pod predates the annotation.
 pub const SPEC_FINGERPRINT_ANNOTATION: &str = "coding.io/spec-fingerprint";
+/// The image the Pod was created with. Kept apart from [`SPEC_FINGERPRINT_ANNOTATION`], so a
+/// rollout of the runner image can be told from a changed spec.
+pub const IMAGE_ANNOTATION: &str = "coding.io/runner-image";
 
-/// What a `409 AlreadyExists` means for a job's existing runner Pod. The policy for an orphan
-/// Pod left by a dead or rolled worker is to adopt it only when it is this job's Pod, is not
-/// terminating and carries the same spec/image fingerprint; otherwise it is deleted and recreated.
+/// What to do with the Pod that already holds a job's deterministic name.
+///
+/// A started Pod is doing the job, so a worker rollout must not restart it: it is adopted unless
+/// its spec really differs. A Pod that has not started has done nothing yet, so it is adopted only
+/// when it is exactly the Pod this worker would create.
 enum Reattach {
-    Adopt,
+    Adopt(Adopted),
     Terminating,
     Gone,
-    Mismatch { found: Option<String> },
+    Replace(Replaced),
+}
+
+/// How an adopted Pod relates to the Pod this worker would create.
+enum Adopted {
+    /// The same spec and the same image.
+    Same,
+    /// A started Pod from a worker that did not stamp fingerprints yet. The job row it was built
+    /// from is immutable, so only the spec's shape can differ.
+    Unstamped,
+    /// A started Pod with the same spec on another runner image.
+    OtherImage { found: Option<String> },
+}
+
+/// Why an existing Pod is deleted and created again.
+enum Replaced {
+    /// Its spec differs from what this worker would send.
+    OtherSpec { found: String },
+    /// It has not started, and its fingerprint or image is not the current one.
+    NotStarted,
 }
 
 /// Normalize a job spec for fingerprinting: strip fields that every attempt of the same job
@@ -249,18 +272,15 @@ fn normalized_spec_for_fingerprint(value: &Value) -> Value {
     }
 }
 
-/// Stable fingerprint of the runner Pod's image and normalized job spec. On a `409 AlreadyExists`
-/// adoption the existing Pod must carry this same value, so a rolling worker upgrade (new image
-/// or spec shape) never silently adopts a Pod built from the previous worker's spec. Not a
-/// security boundary — only a deterministic mismatch check.
+/// Stable fingerprint of a Pod's job kind and normalized job spec. A Pod that carries a different
+/// value is never adopted. The image is not part of it: see [`IMAGE_ANNOTATION`]. Not a security
+/// boundary — only a deterministic mismatch check.
 #[must_use]
-pub fn spec_fingerprint(image: &str, kind: JobKind, spec_json: &Value) -> String {
+pub fn spec_fingerprint(kind: JobKind, spec_json: &Value) -> String {
     let normalized = normalized_spec_for_fingerprint(spec_json);
     let text = serde_json::to_string(&normalized).unwrap_or_default();
-    let mut bytes = Vec::with_capacity(image.len() + text.len() + 24);
+    let mut bytes = Vec::with_capacity(text.len() + 24);
     bytes.extend_from_slice(kind.as_str().as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(image.as_bytes());
     bytes.push(0);
     bytes.extend_from_slice(text.as_bytes());
     format!("{:016x}", fnv1a(&bytes))
@@ -1230,21 +1250,16 @@ impl Sandbox {
         }
     }
 
-    /// The spec/image fingerprint this worker stamps on a Pod of `kind` with `spec_json`.
-    fn fingerprint_for(&self, kind: JobKind, spec_json: &Value) -> Result<String, SandboxError> {
-        Ok(spec_fingerprint(self.image_for(kind)?, kind, spec_json))
-    }
-
     /// Probe this job's deterministic Pod name for an existing runner Pod a retry can adopt
     /// without re-packing and re-publishing its workspace archive.
     ///
     /// Returns the Pod name when an earlier attempt left a Pod that is this job's own, is not
-    /// terminating, has started its container and carries the same spec/image fingerprint as
-    /// `spec_json` — the same `Adopt` decision a `409 AlreadyExists` takes in
-    /// [`Self::create_run`]. A `Pending` Pod has not fetched its source archive yet, so it is
-    /// not reported here and the caller still publishes the archive for it. Returns `None` for
-    /// an absent, terminating, `Pending`, mismatched or foreign Pod (the create path makes the
-    /// authoritative decision after the ordinary publish).
+    /// terminating, has started its container and does not carry a different spec fingerprint —
+    /// the same `Adopt` decision a `409 AlreadyExists` takes in [`Self::create_run`]. A `Pending`
+    /// Pod has not fetched its source archive yet, so it is not reported here and the caller still
+    /// publishes the archive for it. Returns `None` for an absent, terminating, `Pending`,
+    /// mismatched or foreign Pod (the create path makes the authoritative decision after the
+    /// ordinary publish).
     ///
     /// # Errors
     ///
@@ -1257,7 +1272,8 @@ impl Sandbox {
         kind: JobKind,
         spec_json: &Value,
     ) -> Result<Option<String>, SandboxError> {
-        let fingerprint = self.fingerprint_for(kind, spec_json)?;
+        let image = self.image_for(kind)?;
+        let fingerprint = spec_fingerprint(kind, spec_json);
         let name = Self::pod_name(job_id);
         let namespace = self.namespace_for(kind);
         let pod = match self.get_pod_in(namespace, &name).await {
@@ -1265,8 +1281,11 @@ impl Sandbox {
             Err(SandboxError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        match Self::reattach_decision(job_id, &name, &fingerprint, &pod) {
-            Ok(Reattach::Adopt) if pod_started(&pod) => Ok(Some(name)),
+        match Self::reattach_decision(job_id, &name, &fingerprint, image, &pod) {
+            Ok(Reattach::Adopt(adopted)) if pod_started(&pod) => {
+                log_adoption(job_id, &name, image, &adopted);
+                Ok(Some(name))
+            }
             Ok(_) | Err(_) => Ok(None),
         }
     }
@@ -1313,7 +1332,8 @@ impl Sandbox {
         let image = self.image_for(kind)?;
         let mut annotations = json!({
             (CREATED_AT_ANNOTATION): created_at.to_string(),
-            (SPEC_FINGERPRINT_ANNOTATION): spec_fingerprint(image, kind, spec_json),
+            (SPEC_FINGERPRINT_ANNOTATION): spec_fingerprint(kind, spec_json),
+            (IMAGE_ANNOTATION): image,
             "coding.io/tenant": tenant,
             "coding.io/kind": kind.as_str(),
         });
@@ -1641,10 +1661,8 @@ impl Sandbox {
         let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
         let name = Self::pod_name(job_id);
         let namespace = self.namespace_for(kind);
-        let fingerprint = manifest["metadata"]["annotations"][SPEC_FINGERPRINT_ANNOTATION]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let image = self.image_for(kind)?;
+        let fingerprint = spec_fingerprint(kind, spec_json);
         let path = format!("/api/v1/namespaces/{namespace}/pods");
         let deadline = tokio::time::Instant::now() + POD_GONE_TIMEOUT;
         let mut terminating_logged = false;
@@ -1661,25 +1679,28 @@ impl Sandbox {
                 break response;
             }
             match self
-                .can_reattach_in(namespace, job_id, &name, &fingerprint)
+                .can_reattach_in(namespace, job_id, &name, &fingerprint, image)
                 .await?
             {
-                Reattach::Adopt => {
-                    tracing::info!(
-                        namespace = %namespace,
-                        pod = %name,
-                        job_id = %job_id,
-                        "sandbox: adopted existing runner pod after 409 AlreadyExists"
-                    );
+                Reattach::Adopt(adopted) => {
+                    log_adoption(job_id, &name, image, &adopted);
                     return Ok(name);
                 }
-                Reattach::Mismatch { found } => {
+                Reattach::Replace(Replaced::OtherSpec { found }) => {
                     tracing::warn!(
                         job_id = %job_id,
                         pod = %name,
                         expected_fingerprint = %fingerprint,
-                        found_fingerprint = ?found,
-                        "sandbox: existing runner pod has a different spec/image; deleting it to recreate"
+                        found_fingerprint = %found,
+                        "sandbox: existing runner pod has a different spec; deleting it to recreate"
+                    );
+                    self.delete_in(namespace, &name).await?;
+                }
+                Reattach::Replace(Replaced::NotStarted) => {
+                    tracing::info!(
+                        job_id = %job_id,
+                        pod = %name,
+                        "sandbox: existing runner pod is outdated and has not started; deleting it to recreate"
                     );
                     self.delete_in(namespace, &name).await?;
                 }
@@ -2012,25 +2033,33 @@ impl Sandbox {
         job_id: &str,
         name: &str,
         fingerprint: &str,
+        image: &str,
     ) -> Result<Reattach, SandboxError> {
         let pod = match self.get_pod_in(namespace, name).await {
             Ok(pod) => pod,
             Err(SandboxError::NotFound(_)) => return Ok(Reattach::Gone),
             Err(error) => return Err(error),
         };
-        Self::reattach_decision(job_id, name, fingerprint, &pod)
+        Self::reattach_decision(job_id, name, fingerprint, image, &pod)
     }
 
     /// Decide what an existing Pod holding this job's deterministic name means.
     ///
-    /// Policy for an orphan Pod left by a dead or rolled worker: **adopt** it only when it is
-    /// this job's Pod, is not being deleted, and carries the same spec/image fingerprint as the
-    /// manifest this worker would create. A mismatched Pod is deleted and recreated; a terminating
-    /// Pod is waited for (`POD_GONE_TIMEOUT` in the caller) and logged there.
+    /// The Pod is an orphan of a dead or rolled worker. Another job's Pod is an error, and a
+    /// terminating Pod is waited for by the caller (`POD_GONE_TIMEOUT`). Otherwise:
+    ///
+    /// | Pod | spec fingerprint | image | decision |
+    /// |---|---|---|---|
+    /// | any | differs | any | replace |
+    /// | started | same | same or other | adopt |
+    /// | started | missing | any | adopt |
+    /// | not started | same | same | adopt; the caller has published its archive again |
+    /// | not started | missing, or same on another image | — | replace; no work is lost |
     fn reattach_decision(
         job_id: &str,
         name: &str,
         fingerprint: &str,
+        image: &str,
         pod: &Value,
     ) -> Result<Reattach, SandboxError> {
         let found = pod["metadata"]["labels"]["coding.io/job"]
@@ -2046,16 +2075,27 @@ impl Sandbox {
         if !pod["metadata"]["deletionTimestamp"].is_null() {
             return Ok(Reattach::Terminating);
         }
-        let pod_fingerprint = pod["metadata"]["annotations"][SPEC_FINGERPRINT_ANNOTATION]
-            .as_str()
-            .map(str::to_owned);
-        if pod_fingerprint.as_deref() == Some(fingerprint) {
-            Ok(Reattach::Adopt)
+        let annotations = &pod["metadata"]["annotations"];
+        let started = pod_started(pod);
+        let adopted = match annotations[SPEC_FINGERPRINT_ANNOTATION].as_str() {
+            Some(found) if found != fingerprint => {
+                return Ok(Reattach::Replace(Replaced::OtherSpec {
+                    found: found.to_owned(),
+                }));
+            }
+            Some(_) => match annotations[IMAGE_ANNOTATION].as_str() {
+                Some(found) if found == image => Adopted::Same,
+                found => Adopted::OtherImage {
+                    found: found.map(str::to_owned),
+                },
+            },
+            None => Adopted::Unstamped,
+        };
+        Ok(if started || matches!(adopted, Adopted::Same) {
+            Reattach::Adopt(adopted)
         } else {
-            Ok(Reattach::Mismatch {
-                found: pod_fingerprint,
-            })
-        }
+            Reattach::Replace(Replaced::NotStarted)
+        })
     }
 
     async fn get_pod_in(&self, namespace: &str, name: &str) -> Result<Value, SandboxError> {
@@ -2081,6 +2121,27 @@ impl Sandbox {
             .json::<Value>()
             .await
             .map_err(|err| SandboxError::Transport(err.to_string()))
+    }
+}
+
+/// Record why an existing Pod was kept, so a job that finished on an older image can be traced.
+fn log_adoption(job_id: &str, pod: &str, image: &str, adopted: &Adopted) {
+    match adopted {
+        Adopted::Same => {
+            tracing::info!(job_id = %job_id, pod = %pod, "sandbox: adopted existing runner pod");
+        }
+        Adopted::Unstamped => tracing::warn!(
+            job_id = %job_id,
+            pod = %pod,
+            "sandbox: adopted a started runner pod that carries no spec fingerprint"
+        ),
+        Adopted::OtherImage { found } => tracing::warn!(
+            job_id = %job_id,
+            pod = %pod,
+            pod_image = ?found,
+            worker_image = %image,
+            "sandbox: adopted a started runner pod on another image; its spec is the same"
+        ),
     }
 }
 
@@ -2657,7 +2718,6 @@ mod tests {
 
     #[test]
     fn spec_fingerprint_is_stable_and_ignores_retry_volatile_fields() {
-        let image = "registry.example.com:5000/coding-runner@sha256:abc";
         let spec = json!({
             "job_id": "job-1",
             "tenant_id": "tenant-1",
@@ -2678,7 +2738,7 @@ mod tests {
                 "token": "files-token-1",
             },
         });
-        let first = spec_fingerprint(image, JobKind::Build, &spec);
+        let first = spec_fingerprint(JobKind::Build, &spec);
         let mut retried = spec.clone();
         retried["attempt"] = json!(2);
         retried["input"]["sources"][0]["id"] = json!("up-2");
@@ -2687,25 +2747,22 @@ mod tests {
         retried["input"]["sources"][0]["token"] = json!("secret-token-2");
         retried["input"]["sources"][0]["sha256"] = json!("bbb");
         retried["files_upload"]["token"] = json!("files-token-2");
-        assert_eq!(first, spec_fingerprint(image, JobKind::Build, &retried));
+        assert_eq!(first, spec_fingerprint(JobKind::Build, &retried));
     }
 
     #[test]
-    fn spec_fingerprint_changes_with_image_kind_or_spec() {
-        let image = "registry.example.com:5000/coding-runner@sha256:abc";
+    fn spec_fingerprint_changes_with_kind_or_spec() {
         let spec = json!({
             "job_id": "job-1",
             "tenant_id": "tenant-1",
             "kind": "build",
             "input": { "command": ["cargo", "test"] },
         });
-        let base = spec_fingerprint(image, JobKind::Build, &spec);
-        let other_image = "registry.example.com:5000/coding-runner@sha256:def";
-        assert_ne!(base, spec_fingerprint(other_image, JobKind::Build, &spec));
-        assert_ne!(base, spec_fingerprint(image, JobKind::Lint, &spec));
+        let base = spec_fingerprint(JobKind::Build, &spec);
+        assert_ne!(base, spec_fingerprint(JobKind::Lint, &spec));
         let mut changed = spec.clone();
         changed["input"]["command"] = json!(["cargo", "check"]);
-        assert_ne!(base, spec_fingerprint(image, JobKind::Build, &changed));
+        assert_ne!(base, spec_fingerprint(JobKind::Build, &changed));
     }
 
     /// The dry pre-publish probe must fingerprint a retry spec the same way attempt 1 did: a
@@ -2713,7 +2770,6 @@ mod tests {
     /// would not — so the probe replaces it with the upload placeholder.
     #[test]
     fn spec_fingerprint_treats_a_published_upload_source_like_its_placeholder() {
-        let image = "registry.example.com:5000/coding-runner@sha256:abc";
         let published = json!({
             "job_id": "job-1",
             "tenant_id": "tenant-1",
@@ -2737,8 +2793,8 @@ mod tests {
             "deadline_seconds": 30,
         });
         assert_eq!(
-            spec_fingerprint(image, JobKind::Check, &published),
-            spec_fingerprint(image, JobKind::Check, &dry)
+            spec_fingerprint(JobKind::Check, &published),
+            spec_fingerprint(JobKind::Check, &dry)
         );
         let workspace = json!({
             "job_id": "job-1",
@@ -2748,8 +2804,8 @@ mod tests {
             "deadline_seconds": 30,
         });
         assert_ne!(
-            spec_fingerprint(image, JobKind::Check, &published),
-            spec_fingerprint(image, JobKind::Check, &workspace)
+            spec_fingerprint(JobKind::Check, &published),
+            spec_fingerprint(JobKind::Check, &workspace)
         );
     }
 

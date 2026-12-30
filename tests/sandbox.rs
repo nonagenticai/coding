@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use coding::domain::JobKind;
 use coding::sandbox::{
-    API_URL_ENV, CREATED_AT_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER, NAMESPACE_ENV,
-    PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
+    API_URL_ENV, CREATED_AT_ANNOTATION, IMAGE_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER,
+    NAMESPACE_ENV, PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
     SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV, spec_fingerprint,
 };
 use coding::store::{JobClaim, LeaseOwner};
@@ -529,7 +529,8 @@ async fn conflict_reattaches_only_to_our_own_pod() {
                 "labels": { "coding.io/job": "job-1" },
                 "annotations": {
                     (SPEC_FINGERPRINT_ANNOTATION):
-                        spec_fingerprint(IMAGE, JobKind::Test, &json!({})),
+                        spec_fingerprint(JobKind::Test, &json!({})),
+                    (IMAGE_ANNOTATION): IMAGE,
                 },
             }
         })),
@@ -563,12 +564,12 @@ async fn conflict_reattaches_only_to_our_own_pod() {
 #[tokio::test]
 async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
     let spec = json!({ "kind": "test" });
-    let fingerprint = spec_fingerprint(IMAGE, JobKind::Test, &spec);
+    let fingerprint = spec_fingerprint(JobKind::Test, &spec);
     let pod = |job: &str, phase: Option<&str>, fp: &str, terminating: bool| {
         let mut metadata = json!({
             "name": "coding-run-job-1",
             "labels": { "coding.io/job": job },
-            "annotations": { (SPEC_FINGERPRINT_ANNOTATION): fp },
+            "annotations": { (SPEC_FINGERPRINT_ANNOTATION): fp, (IMAGE_ANNOTATION): IMAGE },
         });
         if terminating {
             metadata["deletionTimestamp"] = json!("2026-12-29T00:00:00Z");
@@ -685,6 +686,80 @@ async fn conflict_replaces_a_pod_with_a_different_spec_fingerprint() {
         "the mismatched pod must be deleted before recreating"
     );
     assert_eq!(inner.created.len(), 1, "the pod is recreated once");
+}
+
+/// The decision table for a Pod an earlier worker left, through both paths that read it: the probe
+/// before the archive is published, and the `409` of a create.
+#[tokio::test]
+async fn an_existing_pod_is_kept_or_replaced_by_what_it_carries() {
+    const OLD_IMAGE: &str = "registry.example.com:5000/coding-runner@sha256:old";
+    let spec = json!({ "kind": "test" });
+    let same = spec_fingerprint(JobKind::Test, &spec);
+    let differs = "0000000000000000";
+    let cases = [
+        // (phase, spec fingerprint, image, kept)
+        ("Running", None, None, true),
+        ("Succeeded", None, None, true),
+        ("Failed", None, None, true),
+        ("Running", Some(same.as_str()), Some(IMAGE), true),
+        ("Running", Some(same.as_str()), Some(OLD_IMAGE), true),
+        ("Succeeded", Some(same.as_str()), Some(OLD_IMAGE), true),
+        ("Running", Some(differs), Some(IMAGE), false),
+        ("Running", Some(differs), Some(OLD_IMAGE), false),
+        ("Running", Some(differs), None, false),
+        ("Pending", Some(same.as_str()), Some(IMAGE), true),
+        ("Pending", Some(same.as_str()), Some(OLD_IMAGE), false),
+        ("Pending", Some(differs), Some(IMAGE), false),
+        ("Pending", None, None, false),
+    ];
+    for (phase, fingerprint, image, kept) in cases {
+        let case = format!("{phase} fingerprint={fingerprint:?} image={image:?}");
+        let mut annotations = json!({});
+        if let Some(fingerprint) = fingerprint {
+            annotations[SPEC_FINGERPRINT_ANNOTATION] = json!(fingerprint);
+        }
+        if let Some(image) = image {
+            annotations[IMAGE_ANNOTATION] = json!(image);
+        }
+        let stub = stub(StubInner {
+            pod: Some(json!({
+                "metadata": {
+                    "name": "coding-run-job-1",
+                    "labels": { "coding.io/job": "job-1" },
+                    "annotations": annotations,
+                },
+                "status": { "phase": phase },
+            })),
+            pod_on_create: Some(json!({ "status": { "phase": "Pending" } })),
+            gone_after_reads: Some(1),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&stub).await;
+
+        let probed = sandbox
+            .adoptable_pod("job-1", JobKind::Test, &spec)
+            .await
+            .expect("probe");
+        assert_eq!(
+            probed.is_some(),
+            kept && phase != "Pending",
+            "{case}: only a kept Pod that has started needs no new archive"
+        );
+
+        let name = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+            .await
+            .expect("adopted or recreated");
+        assert_eq!(name, "coding-run-job-1", "{case}");
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.deletes.is_empty(), kept, "{case}");
+        assert_eq!(inner.created.len(), usize::from(!kept), "{case}");
+        if let Some(created) = inner.created.first() {
+            let stamped = &created["metadata"]["annotations"];
+            assert_eq!(stamped[SPEC_FINGERPRINT_ANNOTATION], json!(same), "{case}");
+            assert_eq!(stamped[IMAGE_ANNOTATION], json!(IMAGE), "{case}");
+        }
+    }
 }
 
 #[tokio::test]

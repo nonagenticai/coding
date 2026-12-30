@@ -22,6 +22,15 @@ the flag against an old digest is refused at job create (`sandbox_not_configured
 This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
 built for.
 
+**Running jobs during a rollout**: the worker Deployment is replaced, its lease lapses, and the next
+worker claims the job again as a new attempt. A started job Pod is adopted when its
+`coding.io/spec-fingerprint` matches or is missing, also when `coding.io/runner-image` is an older
+image; the adoption is logged. A Pod whose spec differs is replaced and its job starts again, and so
+is an outdated Pod that has not started. Each claim spends one of the job's 3 attempts: when the
+third worker of one job is replaced, the job ends as `lease_expired` even though its Pod still runs.
+A worker older than this rule replaces or adopts by its own rules, so make the first rollout when no
+job is running.
+
 **Rollback**: `git revert` of a digest is undone by the ImagePolicy (it always resolves
 `latest`). Roll the runner back with `gitops-production/scripts/rollback-image.sh --policy
 coding-runner` (suspends the ImageUpdateAutomation, pins the previous thin digest without the
