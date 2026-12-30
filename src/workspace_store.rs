@@ -3591,6 +3591,7 @@ pub async fn stage_files(
     pool: &PgPool,
     tenant: &str,
     ingest_id: &str,
+    attempts: i32,
     files: Vec<IngestFile>,
 ) -> Result<bool, AppError> {
     if files.is_empty() {
@@ -3623,6 +3624,7 @@ pub async fn stage_files(
         UPDATE workspace_ingests i
         SET lease_until = now() + interval '60 minutes', updated_at = now()
         WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND i.attempts = $3
           AND EXISTS (
               SELECT 1 FROM workspaces w
               WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
@@ -3633,6 +3635,7 @@ pub async fn stage_files(
     )
     .bind(ingest_id)
     .bind(tenant)
+    .bind(attempts)
     .fetch_optional(&mut *tx)
     .await?;
     if claimed.is_none() {
@@ -3700,6 +3703,7 @@ pub async fn stage_files(
             lease_until = now() + interval '60 minutes',
             updated_at = now()
         WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND i.attempts = $3
           AND EXISTS (
               SELECT 1 FROM workspaces w
               WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
@@ -3709,6 +3713,7 @@ pub async fn stage_files(
     )
     .bind(ingest_id)
     .bind(tenant)
+    .bind(attempts)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -3729,12 +3734,13 @@ pub async fn renew_ingest_lease(
     pool: &PgPool,
     tenant: &str,
     ingest_id: &str,
+    attempts: i32,
 ) -> Result<bool, AppError> {
     let updated = sqlx::query(
         r"
         UPDATE workspace_ingests i
         SET lease_until = now() + interval '60 minutes', updated_at = now()
-        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running' AND i.attempts = $3
           AND EXISTS (
               SELECT 1 FROM workspaces w
               WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
@@ -3744,6 +3750,7 @@ pub async fn renew_ingest_lease(
     )
     .bind(ingest_id)
     .bind(tenant)
+    .bind(attempts)
     .execute(pool)
     .await?
     .rows_affected();
@@ -3759,6 +3766,7 @@ pub async fn record_ingest_skipped(
     pool: &PgPool,
     tenant: &str,
     ingest_id: &str,
+    attempts: i32,
     skipped: &[crate::source_archive::SkippedEntry],
 ) -> Result<(), AppError> {
     let text = serde_json::to_string(skipped)
@@ -3766,12 +3774,13 @@ pub async fn record_ingest_skipped(
     sqlx::query(
         r"
         UPDATE workspace_ingests
-        SET skipped = $3::text::jsonb, updated_at = now()
-        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running'
+        SET skipped = $4::text::jsonb, updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running' AND attempts = $3
         ",
     )
     .bind(ingest_id)
     .bind(tenant)
+    .bind(attempts)
     .bind(&text)
     .execute(pool)
     .await?;
@@ -3795,33 +3804,8 @@ async fn claim_finalize_tx(
     tenant: &str,
     ingest_id: &str,
     workspace_id: &str,
+    attempts: i32,
 ) -> Result<i64, AppError> {
-    let done: Option<(String,)> = sqlx::query_as(
-        r"
-        UPDATE workspace_ingests i
-        SET state = 'done', finished_at = now(), updated_at = now(),
-            error_code = NULL, error_message = NULL,
-            files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
-            bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id)
-        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
-          AND EXISTS (
-              SELECT 1 FROM workspaces w
-              WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
-                AND w.state = 'creating'
-          )
-        RETURNING workspace_id::text
-        ",
-    )
-    .bind(ingest_id)
-    .bind(tenant)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some((owner,)) = done else {
-        return Err(ingest_stale(ingest_id));
-    };
-    if owner != workspace_id {
-        return Err(ingest_stale(ingest_id));
-    }
     let locked: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 AND state = 'creating' FOR UPDATE",
     )
@@ -3833,6 +3817,30 @@ async fn claim_finalize_tx(
     let Some((revision,)) = locked else {
         return Err(ingest_stale(ingest_id));
     };
+    let done: Option<(String,)> = sqlx::query_as(
+        r"
+        UPDATE workspace_ingests i
+        SET state = 'done', finished_at = now(), updated_at = now(),
+            error_code = NULL, error_message = NULL,
+            files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
+            bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id)
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running' AND i.attempts = $3
+          AND i.workspace_id = $4::uuid
+        RETURNING workspace_id::text
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .bind(attempts)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((owner,)) = done else {
+        return Err(ingest_stale(ingest_id));
+    };
+    if owner != workspace_id {
+        return Err(ingest_stale(ingest_id));
+    }
     Ok(revision)
 }
 
@@ -3863,11 +3871,13 @@ pub async fn finalize_create(
     tenant: &str,
     ingest_id: &str,
     workspace_id: &str,
+    attempts: i32,
     source: &IngestSource,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let revision = match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id).await {
+    let revision = match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id, attempts).await
+    {
         Ok(revision) => revision,
         Err(error) => {
             tx.rollback().await?;
@@ -3981,17 +3991,19 @@ pub async fn finalize_import(
     tenant: &str,
     ingest_id: &str,
     workspace_id: &str,
+    attempts: i32,
     source: &IngestSource,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let current_revision = match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id).await {
-        Ok(revision) => revision,
-        Err(error) => {
-            tx.rollback().await?;
-            return Err(error);
-        }
-    };
+    let current_revision =
+        match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id, attempts).await {
+            Ok(revision) => revision,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
     if let Some(expected) = source.expected_revision
         && expected != current_revision
     {
@@ -4166,6 +4178,7 @@ pub async fn fail_ingest(
     pool: &PgPool,
     tenant: &str,
     ingest_id: &str,
+    attempts: i32,
     kind: &str,
     workspace_id: &str,
     error: &AppError,
@@ -4173,19 +4186,34 @@ pub async fn fail_ingest(
     let code = error.code();
     let message = error.to_string();
     let mut tx = pool.begin().await?;
+    // Lock the workspace row first (same order as delete/reap cascade), then the ingest row.
+    let locked: Option<(String,)> = sqlx::query_as(
+        "SELECT id::text FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        tx.commit().await?;
+        return Ok(());
+    }
     let matched: Option<(String,)> = sqlx::query_as(
         r"
         UPDATE workspace_ingests
-        SET state = 'failed', error_code = $3, error_message = $4,
+        SET state = 'failed', error_code = $4, error_message = $5,
             updated_at = now(), finished_at = now()
-        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running'
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running' AND attempts = $3
+          AND workspace_id = $6::uuid
         RETURNING workspace_id::text
         ",
     )
     .bind(ingest_id)
     .bind(tenant)
+    .bind(attempts)
     .bind(code)
     .bind(&message)
+    .bind(workspace_id)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((owner,)) = matched else {

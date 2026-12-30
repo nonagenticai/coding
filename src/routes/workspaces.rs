@@ -644,6 +644,7 @@ pub async fn run_ingest(state: &AppState, tenant: &str, ingest_id: &str) -> Resu
             &state.pool,
             tenant,
             ingest_id,
+            ingest.attempts,
             &ingest.kind,
             &ingest.workspace_id,
             &error,
@@ -666,6 +667,7 @@ pub async fn run_ingest(state: &AppState, tenant: &str, ingest_id: &str) -> Resu
             &state.pool,
             tenant,
             ingest_id,
+            ingest.attempts,
             &ingest.kind,
             &ingest.workspace_id,
             &error,
@@ -698,7 +700,9 @@ async fn run_ingest_inner(
     } else {
         "workspace_import"
     };
-    if !workspace_store::renew_ingest_lease(&state.pool, tenant, &ingest.id).await? {
+    if !workspace_store::renew_ingest_lease(&state.pool, tenant, &ingest.id, ingest.attempts)
+        .await?
+    {
         return Ok(());
     }
     let upstream =
@@ -789,6 +793,7 @@ async fn run_ingest_inner(
                         &state.pool,
                         tenant,
                         &ingest.id,
+                        ingest.attempts,
                         std::mem::take(&mut batch),
                     )
                     .await?;
@@ -800,7 +805,28 @@ async fn run_ingest_inner(
                 }
             }
             workspace_git::TarballItem::Finished { skipped: streamed } => {
-                skipped = streamed;
+                if let Some(filter) = &filter {
+                    let mut mapped = Vec::with_capacity(streamed.len());
+                    for entry in streamed {
+                        if !filter.matches(&entry.path) {
+                            continue;
+                        }
+                        let target = match prefix {
+                            Some(prefix) => format!("{prefix}/{}", entry.path),
+                            None => entry.path.clone(),
+                        };
+                        validate_path(&target).map_err(|error| ws_error(&error))?;
+                        mapped.push(SkippedEntry {
+                            path: target,
+                            reason: entry.reason,
+                            size: entry.size,
+                        });
+                    }
+                    mapped.sort_by(|left, right| left.path.cmp(&right.path));
+                    skipped = mapped;
+                } else {
+                    skipped = streamed;
+                }
                 finished = true;
                 break;
             }
@@ -819,18 +845,28 @@ async fn run_ingest_inner(
         ));
     }
     if !batch.is_empty() {
-        let active = workspace_store::stage_files(&state.pool, tenant, &ingest.id, batch).await?;
+        let active =
+            workspace_store::stage_files(&state.pool, tenant, &ingest.id, ingest.attempts, batch)
+                .await?;
         if !active {
             return Ok(());
         }
     }
-    workspace_store::record_ingest_skipped(&state.pool, tenant, &ingest.id, &skipped).await?;
+    workspace_store::record_ingest_skipped(
+        &state.pool,
+        tenant,
+        &ingest.id,
+        ingest.attempts,
+        &skipped,
+    )
+    .await?;
     if ingest.kind == "create" {
         workspace_store::finalize_create(
             &state.pool,
             tenant,
             &ingest.id,
             &ingest.workspace_id,
+            ingest.attempts,
             &source,
         )
         .await?;
@@ -887,6 +923,7 @@ async fn run_ingest_inner(
             tenant,
             &ingest.id,
             &ingest.workspace_id,
+            ingest.attempts,
             &source,
         )
         .await?;

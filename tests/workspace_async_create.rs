@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use coding::domain::{JobInput, JobKind, Source};
 use coding::routes::workspaces::run_ingest;
 use coding::workspace_store;
 
@@ -133,6 +134,7 @@ async fn status_reports_monotonic_progress_and_refuses_operations_until_ready() 
         pool,
         TENANT,
         &accepted.ingest_id,
+        claimed.attempts,
         vec![stage("a.txt", b"alpha\n")],
     )
     .await
@@ -149,6 +151,7 @@ async fn status_reports_monotonic_progress_and_refuses_operations_until_ready() 
         pool,
         TENANT,
         &accepted.ingest_id,
+        claimed.attempts,
         vec![stage("b.txt", b"bravo-bravo\n")],
     )
     .await
@@ -454,7 +457,7 @@ async fn gc_keeps_a_blob_referenced_only_by_an_active_ingest() {
     let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
         .await
         .expect("accept");
-    let _ = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
+    let claimed = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
         .await
         .expect("claim")
         .expect("claimed");
@@ -463,6 +466,7 @@ async fn gc_keeps_a_blob_referenced_only_by_an_active_ingest() {
         pool,
         TENANT,
         &accepted.ingest_id,
+        claimed.attempts,
         vec![workspace_store::IngestFile {
             path: "only.txt".to_owned(),
             data: text.to_vec(),
@@ -613,5 +617,83 @@ async fn store_primitives_and_job_sources_refuse_a_creating_workspace() {
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "workspace_not_ready", "{body}");
     assert_eq!(body["error"]["retryable"], true, "{body}");
+    let (scan_code, scan_body) = bench
+        .post(
+            "/api/security/scan",
+            json!({"workspace_id": accepted.workspace_id}),
+        )
+        .await;
+    assert_eq!(scan_code, StatusCode::CONFLICT, "{scan_body}");
+    assert_eq!(
+        scan_body["error"]["code"], "workspace_not_ready",
+        "{scan_body}"
+    );
+    let transfer = coding::workspace_transfer::Transfer::new(None, None);
+    let Err(transfer_error) = transfer
+        .open(pool, TENANT, &accepted.workspace_id, None)
+        .await
+    else {
+        panic!("creating transfer");
+    };
+    assert_eq!(transfer_error.code(), "workspace_not_ready");
+    let package_input = JobInput {
+        source: Some(Source::Workspace {
+            id: accepted.workspace_id.clone(),
+            revision: None,
+        }),
+        ..JobInput::default()
+    };
+    let package_error = coding::routes::packages::engine::runtime::submit_job(
+        &bench.state,
+        TENANT,
+        JobKind::Check,
+        &package_input,
+        60,
+    )
+    .await
+    .expect_err("packages runtime refuses a creating workspace");
+    assert_eq!(package_error.code(), "workspace_not_ready");
+    bench.finish().await;
+}
+
+/// An import's skipped entries carry its prefix and include/exclude filters.
+#[tokio::test]
+async fn import_skipped_entries_carry_prefix_and_filter() {
+    let bench = Bench::new().await;
+    let commit = bench.remote.seed_entries(
+        "base",
+        &[
+            ("escape", "120000", b"../outside"),
+            ("ok.txt", "100644", b"ok\n"),
+        ],
+        &[],
+    );
+    bench.remote.set_ref("main", &commit);
+    let workspace = bench
+        .ok("/api/workspaces", json!({"from": {"kind": "empty"}}))
+        .await["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+    let imported = bench
+        .ok(
+            "/api/workspaces/import",
+            json!({
+                "id": workspace,
+                "from": {"kind": "git", "repo": REPO, "ref": "main"},
+                "prefix": "src",
+                "include": ["escape"]
+            }),
+        )
+        .await;
+    assert_eq!(imported["state"], "creating", "{imported}");
+    let ready = bench.wait_ready(&workspace).await;
+    assert_eq!(ready["files"], 0, "{ready}");
+    let skipped = ready["ingest"]["skipped"]
+        .as_array()
+        .expect("ingest skipped");
+    assert_eq!(skipped.len(), 1, "{ready}");
+    assert_eq!(skipped[0]["path"], "src/escape", "{ready}");
+    assert_eq!(skipped[0]["reason"], "unsafe_symlink", "{ready}");
     bench.finish().await;
 }
