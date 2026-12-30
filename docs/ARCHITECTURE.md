@@ -1054,6 +1054,30 @@ on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`), parsed f
 `nextest` JUnit XML, Bun's JUnit reporter, CTest's `--output-junit` report, and Go's
 `go test -json` event stream.
 
+### Workspace git and GitHub history
+
+`git/fetch` records the fetched commit under its real SHA with its real parents
+(`workspace_git_commits.upstream_repo`/`upstream_ref`), and asks GitHub's compare API how it
+relates to the commits the workspace builds on. The answers are kept as ancestor facts in
+`workspace_git_ancestry`, because the workspace does not store the upstream history itself.
+
+- A branch moves only when that is a fast-forward (`relation: created | fast_forward`), and a
+  checked-out branch must be clean. When both sides have commits the other lacks
+  (`relation: diverged`) the branch and the working tree stay as they are and the response has
+  `merge_required: true`: merge or rebase onto `fetched_commit`.
+- Merge and rebase take the merge base from the recorded history. If the shared commit is one the
+  workspace never had, the fetch stores its tree as well. A merge whose shared commit is not
+  stored is refused with `merge_base_unavailable`; a rebase does not replay upstream commits
+  (`rebase_upstream_commit`).
+- Push accepts a remote head that moved when it is part of the pushed history, and refuses it with
+  `non_fast_forward` otherwise. It never forces a ref. Upstream commits the target repository holds
+  are used as parents; into another repository they are recreated as snapshots, so the pushed ids
+  differ from the workspace ids there.
+- The base a delivery compares with (`workspace_bases`) advances when the working tree takes in an
+  upstream commit of the same ref, not when a ref is only fetched.
+
+Trees are compared by content hash; only files changed on both sides are loaded.
+
 ### Delivery from a workspace
 
 `github_op` accepts a workspace source. Every repository imported into a workspace records its
@@ -1256,7 +1280,7 @@ storage.
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
-| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped); also re-exports `git/state.rs` (branch/commit/revision metadata in Postgres), `git/remote.rs` (explicit allowlisted fetch/push) and `git/pr_validation.rs` (deterministic PR validation) |
+| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped); also re-exports `git/state.rs` (branch/commit/revision metadata in Postgres), `git/fetch.rs` (allowlisted fetch with real upstream ancestry), `git/remote.rs` (explicit allowlisted push) and `git/pr_validation.rs` (deterministic PR validation) |
 | `project_store.rs`, `projects.rs` | tenant-scoped project groups of workspaces; pure combined graph, statistics and architecture composition (`coding.project_graph/1`, `coding.project_stats/1`, `coding.project_architecture/1`) |
 | `contracts.rs`, `contracts/*` | pure-Rust contract scanning (`check`, `dead_surface`, `flow`, `graphql`) and the `coding.contracts/1` report, run inside the runner Pod |
 | `hunt.rs`, `hunt/detectors.rs` | `hunt` job kind: deterministic line-based bug-hunter detectors, normalized findings with fingerprints, and `recheck` against a baseline |

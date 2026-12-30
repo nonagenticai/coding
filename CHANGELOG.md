@@ -45,6 +45,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `POST /api/git/fetch` keeps the fetched commit's real SHA and parents, so a merge or rebase onto
+  it can be pushed as a fast-forward. It used to record a synthetic commit, and a push was refused
+  for good once the remote branch had moved, for example after a branch claim. A fetch no longer
+  replaces the files of a branch that diverged or has uncommitted changes: it reports
+  `relation: diverged` with `merge_required`, or refuses with `workspace_git_dirty`.
+- A fetch into a branch that is not checked out no longer advances the base a delivery compares
+  with, which let a delivery revert the upstream change.
+- Workspace merge, rebase, continue and abort load only the files changed on both sides instead of
+  three whole trees.
 - A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
   down or refusing access. 404 now means GitHub said the repository or ref does not exist; a rate
   limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable
