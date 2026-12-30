@@ -3478,8 +3478,9 @@ pub async fn accept_git_create(
     }
     let (workspace_id,): (String,) = sqlx::query_as(
         r"
-        INSERT INTO workspaces (tenant_id, name, base_kind, base_repo, base_ref, base_commit, state)
-        VALUES ($1, $2, 'git', $3, $4, $5, 'creating')
+        INSERT INTO workspaces
+            (tenant_id, name, base_kind, base_repo, base_ref, base_commit, state, creating_kind)
+        VALUES ($1, $2, 'git', $3, $4, $5, 'creating', 'create')
         RETURNING id::text
         ",
     )
@@ -3669,7 +3670,8 @@ pub async fn accept_git_import(
     sqlx::query(
         r"
         UPDATE workspaces
-        SET state = 'creating', error_code = NULL, error_message = NULL, updated_at = now()
+        SET state = 'creating', creating_kind = 'import', error_code = NULL,
+            error_message = NULL, updated_at = now()
         WHERE id = $1::uuid AND tenant_id = $2
         ",
     )
@@ -4152,7 +4154,8 @@ pub async fn finalize_create(
     sqlx::query(
         r"
         UPDATE workspaces
-        SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+        SET state = 'ready', creating_kind = NULL, error_code = NULL,
+            error_message = NULL, updated_at = now()
         WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
         ",
     )
@@ -4353,7 +4356,8 @@ pub async fn finalize_import(
     sqlx::query(
         r"
         UPDATE workspaces
-        SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+        SET state = 'ready', creating_kind = NULL, error_code = NULL,
+            error_message = NULL, updated_at = now()
         WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
         ",
     )
@@ -4427,7 +4431,8 @@ pub async fn fail_ingest(
         sqlx::query(
             r"
             UPDATE workspaces
-            SET state = 'failed', error_code = $3, error_message = $4, updated_at = now()
+            SET state = 'failed', creating_kind = NULL, error_code = $3,
+                error_message = $4, updated_at = now()
             WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
             ",
         )
@@ -4441,7 +4446,8 @@ pub async fn fail_ingest(
         sqlx::query(
             r"
             UPDATE workspaces
-            SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
+            SET state = 'ready', creating_kind = NULL, error_code = NULL,
+            error_message = NULL, updated_at = now()
             WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
             ",
         )
@@ -4486,10 +4492,10 @@ pub async fn due_ingests(pool: &PgPool) -> Result<Vec<DueIngest>, AppError> {
 
 /// Recover workspaces stuck in `creating` with no queued or running ingest row.
 ///
-/// A creating workspace whose latest ingest is an `import` still holds its old tree and
-/// revision (the import had not finalized), so it is restored to `ready` with the error fields
-/// cleared. A creating workspace whose latest ingest is a `create` — or which has no ingest
-/// row at all — is marked `failed` with `workspace_ingest_lost`.
+/// A creating workspace whose `creating_kind` is `import` still holds its old tree and revision
+/// (the import had not finalized), so it is restored to `ready` with the error fields cleared
+/// even when its ingest row is gone. A creating workspace whose `creating_kind` is `create` —
+/// or is unset — is marked `failed` with `workspace_ingest_lost`.
 ///
 /// # Errors
 ///
@@ -4497,29 +4503,23 @@ pub async fn due_ingests(pool: &PgPool) -> Result<Vec<DueIngest>, AppError> {
 pub async fn fail_orphaned_creating_workspaces(pool: &PgPool) -> Result<u64, AppError> {
     let updated = sqlx::query(
         r"
-        WITH orphan AS (
-            SELECT w.id,
-                   (SELECT i.kind FROM workspace_ingests i
-                    WHERE i.workspace_id = w.id AND i.tenant_id = w.tenant_id
-                    ORDER BY i.created_at DESC, i.id DESC
-                    LIMIT 1) AS kind
-            FROM workspaces w
-            WHERE w.state = 'creating'
-              AND NOT EXISTS (
-                  SELECT 1 FROM workspace_ingests i
-                  WHERE i.workspace_id = w.id AND i.state IN ('queued', 'running')
-              )
-        )
         UPDATE workspaces w
-        SET state = CASE WHEN o.kind = 'import' THEN 'ready' ELSE 'failed' END,
-            error_code = CASE WHEN o.kind = 'import' THEN NULL ELSE 'workspace_ingest_lost' END,
+        SET state = CASE WHEN w.creating_kind = 'import' THEN 'ready' ELSE 'failed' END,
+            creating_kind = NULL,
+            error_code = CASE
+                WHEN w.creating_kind = 'import' THEN NULL
+                ELSE 'workspace_ingest_lost'
+            END,
             error_message = CASE
-                WHEN o.kind = 'import' THEN NULL
+                WHEN w.creating_kind = 'import' THEN NULL
                 ELSE 'the workspace ingest record is missing; create the workspace again'
             END,
             updated_at = now()
-        FROM orphan o
-        WHERE w.id = o.id
+        WHERE w.state = 'creating'
+          AND NOT EXISTS (
+              SELECT 1 FROM workspace_ingests i
+              WHERE i.workspace_id = w.id AND i.state IN ('queued', 'running')
+          )
         ",
     )
     .execute(pool)

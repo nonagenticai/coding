@@ -440,6 +440,60 @@ async fn retry_after_an_idempotency_crash_reuses_the_accepted_workspace_and_inge
     .await
     .expect("count keyed ingests");
     assert_eq!(keyed, 1, "no second import ingest may be created");
+
+    // The HTTP import route plumbs the request Idempotency-Key into the accept: dropping the
+    // stored response (the crash window) and retrying with the same key returns the same
+    // workspace and keeps a single ingest.
+    let workspace_http = bench
+        .ok("/api/workspaces", json!({"from": {"kind": "empty"}}))
+        .await["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+    let import_body = json!({
+        "id": workspace_http,
+        "from": {"kind": "git", "repo": REPO, "ref": "main"}
+    });
+    let (import_status, import_first) = bench
+        .post_headers(
+            "/api/workspaces/import",
+            &[("idempotency-key", "import-http-key")],
+            import_body.clone(),
+        )
+        .await;
+    assert_eq!(import_status, StatusCode::OK, "{import_first}");
+    assert_eq!(import_first["id"], workspace_http, "{import_first}");
+    assert_eq!(import_first["state"], "creating", "{import_first}");
+    sqlx::query("DELETE FROM workspace_idempotency WHERE tenant_id = $1 AND key = $2")
+        .bind(TENANT)
+        .bind("import-http-key")
+        .execute(pool)
+        .await
+        .expect("drop stored import response");
+    let (import_replay_status, import_replay) = bench
+        .post_headers(
+            "/api/workspaces/import",
+            &[("idempotency-key", "import-http-key")],
+            import_body,
+        )
+        .await;
+    assert_eq!(import_replay_status, StatusCode::OK, "{import_replay}");
+    assert_eq!(import_replay["id"], workspace_http, "{import_replay}");
+    let http_keyed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_ingests \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND idempotency_key = $3",
+    )
+    .bind(TENANT)
+    .bind(&workspace_http)
+    .bind("import-http-key")
+    .fetch_one(pool)
+    .await
+    .expect("count http keyed ingests");
+    assert_eq!(
+        http_keyed, 1,
+        "no second import ingest may be created through the HTTP route"
+    );
+    bench.wait_ready(&workspace_http).await;
     bench.finish().await;
 }
 
@@ -453,7 +507,7 @@ async fn orphan_sweeper_restores_a_creating_import_and_fails_a_creating_create()
     let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
     bench.remote.set_ref("main", &commit);
 
-    // Creating import with no active ingest row: the old tree is intact, so it is ready again.
+    // Creating import whose ingest row is gone: the old tree is intact, so it is ready again.
     let workspace = bench
         .ok("/api/workspaces", json!({"from": {"kind": "empty"}}))
         .await["id"]
@@ -469,14 +523,11 @@ async fn orphan_sweeper_restores_a_creating_import_and_fails_a_creating_create()
     workspace_store::accept_git_import(pool, TENANT, &workspace, &ingest_source(&commit), None)
         .await
         .expect("accept import");
-    sqlx::query(
-        "UPDATE workspace_ingests SET state = 'failed', error_code = 'x', error_message = 'x' \
-         WHERE workspace_id = $1::uuid",
-    )
-    .bind(&workspace)
-    .execute(pool)
-    .await
-    .expect("retire active ingest");
+    sqlx::query("DELETE FROM workspace_ingests WHERE workspace_id = $1::uuid")
+        .bind(&workspace)
+        .execute(pool)
+        .await
+        .expect("delete import ingest row");
     let swept = workspace_store::fail_orphaned_creating_workspaces(pool)
         .await
         .expect("sweep import");
@@ -512,7 +563,7 @@ async fn orphan_sweeper_restores_a_creating_import_and_fails_a_creating_create()
         .ok("/api/workspaces/status", json!({"id": orphan.workspace_id}))
         .await;
     assert_eq!(status["state"], "failed", "{status}");
-    assert!(status["error_code"].as_str().is_some(), "{status}");
+    assert_eq!(status["error_code"], "workspace_ingest_lost", "{status}");
     assert!(status["error_message"].as_str().is_some(), "{status}");
     bench.finish().await;
 }
