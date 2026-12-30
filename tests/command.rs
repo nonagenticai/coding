@@ -776,7 +776,10 @@ async fn l10_6_command_timeout_and_cancel_are_reported() {
         started.elapsed()
     );
 
-    // Cancel: spawn the real runner binary and deliver SIGTERM while its command is running.
+    // Cancel: spawn the real runner binary and deliver SIGTERM while its command is running. Its own
+    // work directory matters: the default is `/tmp`, and in a job Pod `/tmp/src` is the source
+    // tree of this very test suite, which the runner would empty.
+    let work = WorkDir::new("cancel");
     let marker = format!("started-{}.flag", std::process::id());
     let job_spec = serde_json::json!({
         "job_id": format!("job-cancel-{}", std::process::id()),
@@ -800,13 +803,15 @@ async fn l10_6_command_timeout_and_cancel_are_reported() {
         }
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_coding-runner"))
+        .arg("--work-dir")
+        .arg(work.path())
         .env("CODING_JOB_SPEC", job_spec.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn coding-runner");
-    let marker_path = Path::new("/tmp/src").join(&marker);
+    let marker_path = work.path().join("src").join(&marker);
     let _ = std::fs::remove_file(&marker_path);
     let mut started_seen = false;
     for _ in 0..600 {
@@ -850,12 +855,12 @@ async fn l10_6_command_timeout_and_cancel_are_reported() {
         value["coding_result"]["status"], "cancelled",
         "SIGTERM must produce cancelled: {stdout}"
     );
-    result_line_survives_a_child_that_keeps_printing();
 }
 
 /// A background process of a finished job still prints partial lines when the result is written.
-/// Part of the test above because the real binary always works in `/tmp/src`.
+#[test]
 fn result_line_survives_a_child_that_keeps_printing() {
+    let work = WorkDir::new("noise");
     // The outer shell keeps the runner's own stdout open for the background loop.
     let runner = env!("CARGO_BIN_EXE_coding-runner");
     let job_id = format!("job-noise-{}", std::process::id());
@@ -870,10 +875,11 @@ fn result_line_survives_a_child_that_keeps_printing() {
             "command": {"argv": ["bash", "ok.sh"]}
         }
     });
-    let noise = "while :; do printf 'partial '; done & noise=$!; \"$0\"; code=$?; \
+    let noise = "while :; do printf 'partial '; done & noise=$!; \"$0\" --work-dir \"$1\"; code=$?; \
                  kill $noise; exit $code";
     let output = Command::new("bash")
         .args(["-c", noise, runner])
+        .arg(work.path())
         .env("CODING_JOB_SPEC", job_spec.to_string())
         .stdin(Stdio::null())
         .output()

@@ -182,11 +182,6 @@ pub(crate) enum Mode {
 /// of a big repository both fit; beyond this the report is truncated and marked so.
 const REPORT_CAPTURE_CAP: usize = 32 * 1024 * 1024;
 
-/// Run a job. Always returns a result; a crash is the only way to get no result line.
-pub async fn run(spec: &RunnerSpec, cancel: &mut Cancellation) -> RunnerResult {
-    run_in(spec, cancel, Path::new(WORK_DIR)).await
-}
-
 /// A scratch file removed when the guard drops, including on an early return from the plan.
 struct ScopedFile(PathBuf);
 
@@ -196,7 +191,8 @@ impl Drop for ScopedFile {
     }
 }
 
-/// [`run`] with the image's scanner binaries.
+/// Run a job in `work_dir` ([`WORK_DIR`] in a Pod) with the image's scanner binaries. Its `src` is
+/// emptied first. Always returns a result; a crash is the only way to get no result line.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
     // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
     // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
@@ -600,7 +596,7 @@ async fn run_test_discovery(
     result
 }
 
-/// [`run`] against an explicit work base. Tests use this; the Pod uses [`WORK_DIR`].
+/// [`run_in`] with the given scanner binaries.
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
 pub async fn run_in_with(
