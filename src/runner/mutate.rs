@@ -492,7 +492,7 @@ fn collect_changed(
 /// Encode `changed` as gzip+base64 result files.
 fn encode_changed(
     dir: &Path,
-    changed: &[(String, (String, u64))],
+    changed: &BTreeMap<String, (String, u64)>,
     root: Option<&str>,
     selection: &PathSelection,
 ) -> Result<Vec<ChangedFile>, String> {
