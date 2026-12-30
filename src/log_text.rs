@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::security::filters::PROVIDER_SHAPE;
+use crate::routes::security::engine::filters::PROVIDER_SHAPE;
 
 /// What a removed value is replaced with.
 const REDACTED: &str = "[redacted]";

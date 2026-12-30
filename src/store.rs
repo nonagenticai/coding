@@ -1009,7 +1009,7 @@ pub async fn record_progress(
 ) -> Result<bool, AppError> {
     let mut tx = pool.begin().await?;
     // The row lock keeps a concurrent cancel or completion from allocating the same `seq`.
-    let owned: Option<i32> = sqlx::query_scalar(
+    let held: Option<i32> = sqlx::query_scalar(
         r"
         SELECT 1 FROM jobs
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
@@ -1020,7 +1020,7 @@ pub async fn record_progress(
     .bind(owner.as_str())
     .fetch_optional(&mut *tx)
     .await?;
-    if owned.is_none() {
+    if held.is_none() {
         return Ok(false);
     }
     append_event_on(&mut tx, job_id, PROGRESS_EVENT, payload).await?;
