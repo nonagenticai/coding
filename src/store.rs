@@ -468,6 +468,23 @@ pub async fn claim_job(
     worker_id: &str,
     lease_seconds: i64,
 ) -> Result<Option<JobClaim>, AppError> {
+    claim_job_of(pool, worker_id, lease_seconds, None).await
+}
+
+/// [`claim_job`] restricted to `kinds`, oldest first; `None` claims any kind. It is the same
+/// single statement, so a restricted and an unrestricted claim can never take the same row.
+///
+/// # Errors
+///
+/// As [`claim_job`].
+pub async fn claim_job_of(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    kinds: Option<&[JobKind]>,
+) -> Result<Option<JobClaim>, AppError> {
+    let kinds: Option<Vec<&str>> =
+        kinds.map(|kinds| kinds.iter().map(|kind| kind.as_str()).collect());
     let row: Option<ClaimRow> = sqlx::query_as(
         r"
         UPDATE jobs
@@ -481,6 +498,7 @@ pub async fn claim_job(
             SELECT id FROM jobs
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
+              AND ($3::text[] IS NULL OR kind = ANY($3))
             ORDER BY queued_at
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -491,6 +509,7 @@ pub async fn claim_job(
     )
     .bind(worker_id)
     .bind(lease_seconds)
+    .bind(kinds)
     .fetch_optional(pool)
     .await?;
 

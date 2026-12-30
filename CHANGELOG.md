@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Short jobs (`format`, `lock`, scans, SBOMs, GitHub calls) have their own worker slot and no
+  longer wait behind a long test. `CODING_WORKER_LIGHT_CONCURRENCY` sets how many (default 1, `0`
+  turns it off); the number of heavy jobs that run at once is unchanged.
 - The runner base image carries `chromium`, `ffmpeg`, `ffprobe` and the DejaVu fonts, with
   `CHROME_BIN` set, so browser and film tests run in a job Pod (#320).
 - Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and

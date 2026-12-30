@@ -123,16 +123,21 @@ fn fast_settings() -> WorkerSettings {
         reap_interval: Duration::from_secs(30),
         pod_deadline_seconds: 900,
         concurrency: 4,
+        light_concurrency: 0,
     }
 }
 
 async fn enqueue(pool: &PgPool, count: usize) -> Vec<String> {
+    enqueue_kind(pool, JobKind::Test, count).await
+}
+
+async fn enqueue_kind(pool: &PgPool, kind: JobKind, count: usize) -> Vec<String> {
     let mut ids = Vec::with_capacity(count);
     for index in 0..count {
         let job = store::create_job(
             pool,
             TENANT,
-            JobKind::Test,
+            kind,
             None,
             &json!({ "index": index }),
             None,
@@ -312,6 +317,7 @@ async fn a_killed_worker_lease_is_reaped_and_the_job_completes_on_the_second_att
         reap_interval: Duration::from_secs(60),
         pod_deadline_seconds: 900,
         concurrency: 1,
+        light_concurrency: 0,
     };
 
     let mut worker_fut = Box::pin(worker::run_with(
@@ -756,6 +762,144 @@ async fn cancel_deletes_the_running_pods_pod() {
     db.finish().await;
 }
 
+/// An executor whose `test` jobs block until `release` is signalled and whose other jobs finish at
+/// once. `peak` records the most `test` jobs that ever ran together.
+fn blocking_test_executor(
+    release: &Arc<tokio::sync::Semaphore>,
+    peak: &Arc<AtomicUsize>,
+) -> Box<worker::JobExecutor> {
+    let release = Arc::clone(release);
+    let peak = Arc::clone(peak);
+    let running = Arc::new(AtomicUsize::new(0));
+    Box::new(move |claim: JobClaim| -> ExecutorFuture {
+        let release = Arc::clone(&release);
+        let peak = Arc::clone(&peak);
+        let running = Arc::clone(&running);
+        Box::pin(async move {
+            if claim.kind == JobKind::Test {
+                peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let _permit = release.acquire().await.expect("release stays open");
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(json!({"status": "succeeded"}))
+        })
+    })
+}
+
+/// The reported fault: with one slot, a format job waited 34-52 minutes behind a long test.
+#[tokio::test]
+async fn a_light_job_finishes_while_a_long_test_holds_the_only_general_slot() {
+    let db = TestDb::new().await;
+    let tests = enqueue(&db.pool, 2).await;
+    let formats = enqueue_kind(&db.pool, JobKind::Format, 3).await;
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut settings = fast_settings();
+    settings.concurrency = 1;
+    settings.light_concurrency = 1;
+    let (mut handle, stop) = spawn_worker(
+        &db.pool,
+        "w-light",
+        settings,
+        blocking_test_executor(&release, &peak),
+    );
+
+    tokio::select! {
+        result = &mut handle => panic!("worker exited early: {result:?}"),
+        () = wait_terminal(&db.pool, &formats, Duration::from_secs(20)) => {}
+    }
+    let unfinished: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE id::text = ANY($1) AND status IN ('queued', 'running')",
+    )
+    .bind(tests.clone())
+    .fetch_one(&db.pool)
+    .await
+    .expect("count unfinished tests");
+    assert_eq!(unfinished, 2, "both tests are still waiting or blocked");
+
+    release.add_permits(2);
+    tokio::select! {
+        result = &mut handle => panic!("worker exited early: {result:?}"),
+        () = wait_terminal(&db.pool, &tests, Duration::from_secs(20)) => {}
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "the light slot must never run a heavy job"
+    );
+    let attempts: Vec<i32> =
+        sqlx::query_scalar("SELECT attempts FROM jobs WHERE id::text = ANY($1)")
+            .bind([tests, formats].concat())
+            .fetch_all(&db.pool)
+            .await
+            .expect("read attempts");
+    assert_eq!(attempts, vec![1; 5], "every job was claimed exactly once");
+    db.finish().await;
+}
+
+/// With the light slots turned off the worker is the strict queue it was.
+#[tokio::test]
+async fn without_light_slots_a_format_job_waits_for_the_test_ahead_of_it() {
+    let db = TestDb::new().await;
+    let tests = enqueue(&db.pool, 1).await;
+    let formats = enqueue_kind(&db.pool, JobKind::Format, 1).await;
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut settings = fast_settings();
+    settings.concurrency = 1;
+    settings.light_concurrency = 0;
+    let (handle, stop) = spawn_worker(
+        &db.pool,
+        "w-strict",
+        settings,
+        blocking_test_executor(&release, &peak),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while peak.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the test never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(job_summary(&db.pool, &formats).await, "queued:0");
+
+    release.add_permits(1);
+    wait_terminal(
+        &db.pool,
+        &[tests, formats].concat(),
+        Duration::from_secs(20),
+    )
+    .await;
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_restricted_claim_skips_other_kinds_and_never_takes_a_row_twice() {
+    let db = TestDb::new().await;
+    let tests = enqueue(&db.pool, 1).await;
+    let formats = enqueue_kind(&db.pool, JobKind::Format, 1).await;
+
+    let (light, any) = tokio::join!(
+        store::claim_job_of(&db.pool, "w-a", 60, Some(worker::LIGHT_KINDS)),
+        store::claim_job(&db.pool, "w-b", 60),
+    );
+    let light = light.expect("light claim");
+    let any = any.expect("general claim").expect("a general job");
+    assert_eq!(any.id, tests[0], "a general slot takes the oldest job");
+    assert_eq!(light.expect("a light job").id, formats[0]);
+
+    let more = enqueue(&db.pool, 1).await;
+    let none = store::claim_job_of(&db.pool, "w-a", 60, Some(worker::LIGHT_KINDS))
+        .await
+        .expect("light claim");
+    assert!(none.is_none(), "a light slot must leave {more:?} queued");
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn jobs_overlap_up_to_the_concurrency_limit() {
     let db = TestDb::new().await;
@@ -906,6 +1050,7 @@ async fn a_panicking_slot_stops_its_heartbeat_and_the_job_is_reclaimed() {
         reap_interval: Duration::from_secs(60),
         pod_deadline_seconds: 900,
         concurrency: 1,
+        light_concurrency: 0,
     };
     let (handle, stop) = spawn_worker(&db.pool, "w-panic", settings, executor);
 
@@ -938,6 +1083,7 @@ fn quick_lease_settings() -> WorkerSettings {
         reap_interval: Duration::from_secs(60),
         pod_deadline_seconds: 900,
         concurrency: 1,
+        light_concurrency: 0,
     }
 }
 

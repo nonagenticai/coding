@@ -55,8 +55,11 @@ pub struct WorkerSettings {
     /// `coding.io/reap-at` annotation (an older build). A Pod created by this version is reaped
     /// by its own job deadline instead, so a long job is never killed by this fallback.
     pub pod_deadline_seconds: u64,
-    /// How many jobs this process runs at once. Each slot has its own fencing token.
+    /// How many jobs of any kind this process runs at once. Each slot has its own fencing token.
     pub concurrency: usize,
+    /// Extra slots that claim only [`LIGHT_KINDS`], so a short job does not wait behind a long
+    /// one. They never run a heavy job; zero turns them off.
+    pub light_concurrency: usize,
 }
 
 impl Default for WorkerSettings {
@@ -68,6 +71,7 @@ impl Default for WorkerSettings {
             reap_interval: Duration::from_secs(30),
             pod_deadline_seconds: 900,
             concurrency: DEFAULT_CONCURRENCY,
+            light_concurrency: DEFAULT_LIGHT_CONCURRENCY,
         }
     }
 }
@@ -81,39 +85,87 @@ const MAX_CONCURRENCY: usize = 8;
 /// `CODING_WORKER_CONCURRENCY`: how many jobs this worker process runs at once.
 const CONCURRENCY_ENV: &str = "CODING_WORKER_CONCURRENCY";
 
-/// Parse `CODING_WORKER_CONCURRENCY`. Unset/empty keeps the default; zero, a non-integer or an
+/// The default number of light slots: one, so a short job no longer waits behind a long one.
+const DEFAULT_LIGHT_CONCURRENCY: usize = 1;
+/// Upper bound on `CODING_WORKER_LIGHT_CONCURRENCY`; each light Pod is limited to 2 GiB.
+const MAX_LIGHT_CONCURRENCY: usize = 4;
+/// `CODING_WORKER_LIGHT_CONCURRENCY`: extra slots that claim only [`LIGHT_KINDS`]. Zero turns
+/// them off.
+const LIGHT_CONCURRENCY_ENV: &str = "CODING_WORKER_LIGHT_CONCURRENCY";
+
+/// The kinds a light slot may claim: Pods of the small resource tier, and GitHub calls the worker
+/// makes itself. Everything else waits for a general slot, because it is either a heavy Pod
+/// (`evaluate` runs a check plan, parity builds two services), a wait with no work of its own
+/// (`ci_wait`), or a whole-repository analysis inside this process.
+pub const LIGHT_KINDS: &[JobKind] = &[
+    JobKind::Format,
+    JobKind::Lock,
+    JobKind::Scan,
+    JobKind::Sbom,
+    JobKind::SbomVulns,
+    JobKind::ImageScan,
+    JobKind::DependencyUpgrade,
+    JobKind::CrateMap,
+    JobKind::Contract,
+    JobKind::GithubOp,
+    JobKind::Github,
+    JobKind::RepoCreate,
+    JobKind::RepoTree,
+    JobKind::RepoFile,
+];
+
+/// Parse `CODING_WORKER_CONCURRENCY`.
+fn concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        CONCURRENCY_ENV,
+        raw,
+        DEFAULT_CONCURRENCY,
+        1,
+        MAX_CONCURRENCY,
+    )
+}
+
+/// Parse `CODING_WORKER_LIGHT_CONCURRENCY`.
+fn light_concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        LIGHT_CONCURRENCY_ENV,
+        raw,
+        DEFAULT_LIGHT_CONCURRENCY,
+        0,
+        MAX_LIGHT_CONCURRENCY,
+    )
+}
+
+/// Parse a slot count. Unset/empty keeps the default; a value below `min`, a non-integer or an
 /// oversized value is a warning and a fallback, never a refusal to start — a mistyped env var
 /// must not take the worker down.
-fn concurrency_from(raw: Option<&str>) -> usize {
+fn slots_from(env: &str, raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return DEFAULT_CONCURRENCY;
+        return default;
     };
     match raw.parse::<usize>() {
-        Ok(0) => {
+        Ok(value) if value < min => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                "must be positive; using the default"
+                min,
+                "below the minimum; using the default"
             );
-            DEFAULT_CONCURRENCY
+            default
         }
-        Ok(value) if value > MAX_CONCURRENCY => {
+        Ok(value) if value > max => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                max = MAX_CONCURRENCY,
+                max,
                 "above the supported maximum; clamped"
             );
-            MAX_CONCURRENCY
+            max
         }
         Ok(value) => value,
         Err(_) => {
-            tracing::warn!(
-                env = CONCURRENCY_ENV,
-                value = raw,
-                "not an integer; using the default"
-            );
-            DEFAULT_CONCURRENCY
+            tracing::warn!(env, value = raw, "not an integer; using the default");
+            default
         }
     }
 }
@@ -2459,7 +2511,8 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
 }
 
 /// Run until `shutdown` resolves. Every in-flight job is allowed to finish; no new one is
-/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4).
+/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4), and
+/// `CODING_WORKER_LIGHT_CONCURRENCY` how many short jobs run beside them (default 1).
 ///
 /// The sandbox is built before the loop starts: an unset namespace or a non-digest-pinned
 /// image is a startup failure, never a stream of failing jobs.
@@ -2512,6 +2565,9 @@ pub async fn run(
     let transfer = Transfer::from_env(api_url.as_deref()).await;
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
+        light_concurrency: light_concurrency_from(
+            std::env::var(LIGHT_CONCURRENCY_ENV).ok().as_deref(),
+        ),
         ..WorkerSettings::default()
     };
     run_with_sandbox(
@@ -2573,6 +2629,7 @@ async fn run_inner(
         worker_id = %worker_id,
         lease_seconds = settings.lease_seconds,
         concurrency = settings.concurrency,
+        light_concurrency = settings.light_concurrency,
         "worker started"
     );
 
@@ -2617,6 +2674,16 @@ async fn run_inner(
     let executor: Arc<JobExecutor> = Arc::from(executor);
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
+    // The light slots come first, so a light job leaves the general slot to whatever else waits.
+    // A general slot still takes the oldest job of any kind. A task holds its permit until it
+    // ends, however it ends, so a panicked slot is freed too.
+    let slots = [
+        (
+            Arc::new(Semaphore::new(settings.light_concurrency)),
+            Some(LIGHT_KINDS),
+        ),
+        (Arc::new(Semaphore::new(settings.concurrency)), None),
+    ];
 
     loop {
         // Poll shutdown once, without consuming it: the select below polls it again only while
@@ -2637,19 +2704,35 @@ async fn run_inner(
             continue;
         }
 
-        if in_flight.len() < settings.concurrency {
+        // Both kinds of slot get a turn in every pass, so a steady stream of light jobs cannot keep
+        // the general slots from claiming.
+        let mut claimed = false;
+        for (permits, kinds) in &slots {
+            let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+                continue;
+            };
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
             // mid-flight can leave its pooled connection unusable.
-            if let Some(claim) = claim_or_backoff(&pool, &worker_id, settings.lease_seconds).await {
+            if let Some(claim) =
+                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *kinds).await
+            {
+                claimed = true;
                 let pool = pool.clone();
                 let worker_id = worker_id.clone();
                 let settings = settings.clone();
                 let executor = Arc::clone(&executor);
                 in_flight.spawn(async move {
+                    let _permit = permit;
                     execute_claim(&pool, &worker_id, claim, &settings, executor.as_ref()).await
                 });
-                continue;
             }
+            if shutdown_requested(&mut shutdown).await {
+                stopping = true;
+                break;
+            }
+        }
+        if claimed || stopping {
+            continue;
         }
 
         tokio::select! {
@@ -2711,8 +2794,13 @@ where
 
 /// Claim one job, or log and back off. A database blip must not terminate the worker: the
 /// in-flight lease lapses and the reaper retries it.
-async fn claim_or_backoff(pool: &PgPool, worker_id: &str, lease_seconds: i64) -> Option<JobClaim> {
-    match store::claim_job(pool, worker_id, lease_seconds).await {
+async fn claim_or_backoff(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    kinds: Option<&[JobKind]>,
+) -> Option<JobClaim> {
+    match store::claim_job_of(pool, worker_id, lease_seconds, kinds).await {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error = %error, "claim failed; backing off");
@@ -3157,6 +3245,44 @@ mod tests {
         assert_eq!(concurrency_from(Some("-2")), 4);
         assert_eq!(concurrency_from(Some("many")), 4);
         assert_eq!(concurrency_from(Some("99")), 8);
+    }
+
+    #[test]
+    fn light_slots_default_to_one_and_can_be_turned_off() {
+        assert_eq!(light_concurrency_from(None), 1);
+        assert_eq!(light_concurrency_from(Some("0")), 0);
+        assert_eq!(light_concurrency_from(Some("2")), 2);
+        assert_eq!(light_concurrency_from(Some("99")), 4);
+        assert_eq!(light_concurrency_from(Some("-1")), 1);
+        assert_eq!(light_concurrency_from(Some("many")), 1);
+    }
+
+    /// A light slot runs beside the heavy one, so a kind whose Pod is not small must not be in it.
+    #[test]
+    fn light_kinds_are_the_small_resource_tier() {
+        let small = crate::sandbox::resources_for(JobKind::Format);
+        for kind in LIGHT_KINDS {
+            assert_eq!(
+                crate::sandbox::resources_for(*kind),
+                small,
+                "{}",
+                kind.as_str()
+            );
+        }
+        for kind in [
+            JobKind::Test,
+            JobKind::Check,
+            JobKind::Build,
+            JobKind::Lint,
+            JobKind::Analyze,
+            JobKind::Command,
+            JobKind::DevEnvBuild,
+            JobKind::Evaluate,
+            JobKind::CiWait,
+            JobKind::ParityBehaviour,
+        ] {
+            assert!(!LIGHT_KINDS.contains(&kind), "{}", kind.as_str());
+        }
     }
 
     fn failed_pod(exit_code: Option<i32>, reason: &str, message: Option<&str>) -> PodFailure {

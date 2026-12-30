@@ -213,6 +213,7 @@ fn fast_settings() -> WorkerSettings {
         reap_interval: Duration::from_secs(30),
         pod_deadline_seconds: 900,
         concurrency: 1,
+        light_concurrency: 0,
     }
 }
 
