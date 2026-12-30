@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
 use crate::workspace::{
-    DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, sha256_hex, validate_path,
+    DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, merge_diff, sha256_hex, validate_path,
 };
 use crate::workspace_store::{self, WorkspaceMeta};
 
@@ -1982,6 +1982,62 @@ pub async fn status(
     }))
 }
 
+/// Bytes of file content one batch of a diff loads.
+const DIFF_BATCH_BYTES: i64 = 16 * 1024 * 1024;
+
+/// Diff two stored trees. Files are compared by content hash, so only changed files are loaded,
+/// in batches of about [`DIFF_BATCH_BYTES`].
+async fn diff_rows(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    (from, to): (TreeSource, TreeSource),
+    filter: Option<&BTreeSet<String>>,
+) -> Result<DiffSummary, AppError> {
+    let base = tree_rows::load_rows(&mut *conn, tenant, workspace_id, from).await?;
+    let head = tree_rows::load_rows(&mut *conn, tenant, workspace_id, to).await?;
+    let mut summary = diff_trees(&BTreeMap::new(), &BTreeMap::new(), None);
+    let mut batch: BTreeSet<String> = BTreeSet::new();
+    let mut batch_bytes = 0i64;
+    let paths: BTreeSet<&String> = base.keys().chain(head.keys()).collect();
+    for path in paths {
+        let (old, new) = (base.get(path), head.get(path));
+        if filter.is_some_and(|filter| !filter.contains(path))
+            || old.map(|file| &file.sha256) == new.map(|file| &file.sha256)
+        {
+            continue;
+        }
+        batch.insert(path.clone());
+        batch_bytes += old.map_or(0, |file| file.size) + new.map_or(0, |file| file.size);
+        if batch_bytes >= DIFF_BATCH_BYTES {
+            let piece = diff_batch(&mut *conn, tenant, workspace_id, (&base, &head), &batch);
+            merge_diff(&mut summary, piece.await?);
+            batch.clear();
+            batch_bytes = 0;
+        }
+    }
+    let piece = diff_batch(&mut *conn, tenant, workspace_id, (&base, &head), &batch);
+    merge_diff(&mut summary, piece.await?);
+    Ok(summary)
+}
+
+async fn diff_batch(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    (base, head): (&RowTree, &RowTree),
+    paths: &BTreeSet<String>,
+) -> Result<DiffSummary, AppError> {
+    let bytes = |tree: Tree| -> BTreeMap<String, Vec<u8>> {
+        tree.into_iter()
+            .map(|(path, file)| (path, file.data))
+            .collect()
+    };
+    let old = tree_rows::load_files(&mut *conn, tenant, workspace_id, base, paths).await?;
+    let new = tree_rows::load_files(&mut *conn, tenant, workspace_id, head, paths).await?;
+    Ok(diff_trees(&bytes(old), &bytes(new), None))
+}
+
 /// `POST /api/git/diff`: compare branch/revisions/working tree.
 ///
 /// # Errors
@@ -2018,27 +2074,19 @@ pub async fn diff(
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let head = branch_head(pool, tenant, &meta.id, &branch).await?;
     let mode = req.mode.as_deref().unwrap_or("working");
-    let (from_revision, to_revision, base_tree, head_tree) = match mode {
-        "working" => {
-            let from = head.as_ref().map_or(0, |commit| commit.revision);
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(from)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
-            (Some(from), Some(meta.revision), base_tree, head_tree)
-        }
-        "base" => {
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(0)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Working).await?;
-            (Some(0), Some(meta.revision), base_tree, head_tree)
-        }
+    let (from, to) = match mode {
+        "working" => (
+            head.as_ref().map_or(0, |commit| commit.revision),
+            TreeSource::Working,
+        ),
+        "base" => (0, TreeSource::Working),
         "revisions" => {
             let from = req.from_revision.unwrap_or(0);
             let to = req.to_revision.unwrap_or(meta.revision);
             if from < 0 || to < 0 {
                 return Err(git_invalid("revision numbers must be >= 0"));
             }
-            let base_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(from)).await?;
-            let head_tree = load_tree(pool, tenant, &meta.id, TreeSource::Revision(to)).await?;
-            (Some(from), Some(to), base_tree, head_tree)
+            (from, TreeSource::Revision(to))
         }
         other => {
             return Err(git_invalid(format!(
@@ -2046,22 +2094,27 @@ pub async fn diff(
             )));
         }
     };
-    let base_bytes: BTreeMap<String, Vec<u8>> = base_tree
-        .iter()
-        .map(|(path, file)| (path.clone(), file.data.clone()))
-        .collect();
-    let head_bytes: BTreeMap<String, Vec<u8>> = head_tree
-        .iter()
-        .map(|(path, file)| (path.clone(), file.data.clone()))
-        .collect();
-    let summary: DiffSummary = diff_trees(&base_bytes, &head_bytes, filter.as_ref());
+    let to_revision = match to {
+        TreeSource::Working => meta.revision,
+        TreeSource::Revision(revision) => revision,
+    };
+    let mut conn = pool.acquire().await?;
+    let summary = diff_rows(
+        &mut conn,
+        tenant,
+        &meta.id,
+        (TreeSource::Revision(from), to),
+        filter.as_ref(),
+    )
+    .await?;
+    drop(conn);
     let summary = serde_json::to_value(&summary)
         .map_err(|_| AppError::Unavailable("diff summary could not be serialised".to_owned()))?;
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
         "mode": mode,
-        "from_revision": from_revision,
+        "from_revision": from,
         "to_revision": to_revision,
         "head_commit": head.as_ref().map(commit_json),
         "base_repo": branch.base_repo,

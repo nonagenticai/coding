@@ -137,6 +137,15 @@ impl Bench {
         value
     }
 
+    /// Call an action the way an MCP client does: through its catalog entry.
+    async fn act(&self, id: &str, values: Value) -> (StatusCode, Value) {
+        let entry = coding::action_catalog::find(id).unwrap_or_else(|| panic!("no action {id}"));
+        let request = entry
+            .build_request(values.as_object().expect("action values"))
+            .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+        self.post(request.path, request.body).await
+    }
+
     /// Open a workspace on a branch of the repository.
     async fn open(&self, git_ref: &str) -> String {
         let meta = self
@@ -438,5 +447,66 @@ async fn a_rebase_onto_the_fetched_tip_builds_on_the_real_commit() {
     let pushed_id = pushed["commit"].as_str().expect("pushed commit");
     assert_eq!(rebased["commit"]["commit_id"], pushed_id);
     assert_eq!(remote.history(pushed_id), [pushed_id.to_owned(), tip, base]);
+    bench.finish().await;
+}
+
+/// A diff must not read files that did not change: with their content gone it still answers.
+#[tokio::test]
+async fn a_diff_loads_only_changed_files() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit(
+        "base",
+        &[("a.txt", "a\n"), ("b.txt", "b\n"), ("same.txt", "same\n")],
+        &[],
+    );
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    bench.write(&workspace, "a.txt", "a2\n").await;
+    bench.write(&workspace, "b.txt", "b2\n").await;
+
+    let constraints: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, conname::text FROM pg_constraint \
+         WHERE contype = 'f' AND confrelid = 'workspace_blobs'::regclass",
+    )
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("list blob references");
+    for (table, constraint) in constraints {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT \"{constraint}\""
+        )))
+        .execute(&bench.state.pool)
+        .await
+        .expect("drop blob reference");
+    }
+    let forget = async |text: &str| {
+        let gone = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND bytes = $2")
+            .bind(TENANT)
+            .bind(text.as_bytes())
+            .execute(&bench.state.pool)
+            .await
+            .expect("delete blob");
+        assert_eq!(gone.rows_affected(), 1, "{text:?}");
+    };
+    forget("same\n").await;
+    let all = bench
+        .ok("/api/git/diff", json!({"workspace_id": workspace}))
+        .await;
+    assert_eq!(all["summary"]["modified"], json!(["a.txt", "b.txt"]));
+
+    // With a path filter, a changed file outside the filter is not read either.
+    forget("b2\n").await;
+    let (status, one) = bench
+        .act(
+            "git.diff",
+            json!({"workspace_id": workspace, "paths": ["a.txt"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["summary"]["files_changed"], 1);
+    assert_eq!(one["summary"]["insertions"], 1);
+    assert_eq!(one["summary"]["deletions"], 1);
+    let diff = one["summary"]["diff"].as_str().expect("diff text");
+    assert!(diff.contains("-a\n+a2\n"), "{diff}");
     bench.finish().await;
 }
