@@ -462,3 +462,48 @@ async fn a_fetch_sends_only_the_changed_contents() {
     );
     bench.finish().await;
 }
+
+/// The files belong to the checked-out branch, so a fetch into another one leaves them clean.
+///
+/// @verify=BD-7
+#[tokio::test]
+async fn a_fetch_into_another_branch_reports_the_checked_out_files() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n"), ("b.txt", "b\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let tip = remote.seed_commit("two", &[("a.txt", "a2\n"), ("b.txt", "b2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let fetched = bench.fetch(&workspace, "main", Some("origin-main")).await;
+    let status = &fetched["status"];
+    assert_eq!(status["current_branch"], "main", "{fetched}");
+    assert_eq!(status["branch"]["name"], "origin-main");
+    assert_eq!(head(status), tip);
+    assert_eq!(status["dirty"], false);
+    assert_eq!(status["branch"]["dirty"], false);
+    assert_eq!(status["working_tree"]["files_changed"], 0);
+
+    // A real edit shows, but as a change of the checked-out branch.
+    bench.write(&workspace, "a.txt", "mine\n").await;
+    let asked = bench
+        .ok(
+            "/api/git/status",
+            json!({"workspace_id": workspace, "branch": "origin-main"}),
+        )
+        .await;
+    assert_eq!(asked["dirty"], true);
+    assert_eq!(asked["branch"]["dirty"], false);
+    assert_eq!(asked["working_tree"]["files_changed"], 1);
+    let list = bench
+        .ok(
+            "/api/git/branch",
+            json!({"workspace_id": workspace, "operation": "list"}),
+        )
+        .await;
+    for branch in list["branches"].as_array().expect("branches") {
+        assert_eq!(branch["dirty"], branch["name"] == "main", "{list}");
+    }
+    bench.finish().await;
+}

@@ -2049,6 +2049,9 @@ pub async fn status(
     pool: &sqlx::PgPool,
     tenant: &str,
     req: &GitStatusRequest,
+/// `dirty` and `working_tree` compare the files with the checked-out branch, also when another
+/// branch is asked for.
+///
 ) -> Result<Value, AppError> {
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -2064,7 +2067,17 @@ pub async fn status(
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let head = branch_head(pool, tenant, &meta.id, &branch).await?;
     let working = working_meta(pool, tenant, &meta.id).await?;
-    let reference = match &head {
+    // The files belong to the checked-out branch, whichever branch was asked for.
+    let is_current = branch_name == current_branch;
+    let checked_out = if is_current {
+        head.clone()
+    } else {
+        let current = get_branch(pool, tenant, &meta.id, &current_branch)
+            .await?
+            .ok_or_else(|| branch_not_found(&current_branch))?;
+        branch_head(pool, tenant, &meta.id, &current).await?
+    };
+    let reference = match &checked_out {
         Some(commit) => revision_meta(pool, tenant, &meta.id, commit.revision).await?,
         None => revision_meta(pool, tenant, &meta.id, 0)
             .await
@@ -2088,7 +2101,7 @@ pub async fn status(
         "files_changed": delta.total,
         "truncated": delta.truncated,
     });
-    let branch_info = branch_json(&branch, head.as_ref(), dirty);
+    let branch_info = branch_json(&branch, head.as_ref(), dirty && is_current);
     let pushed = branch_info
         .get("pushed")
         .cloned()
@@ -2530,7 +2543,8 @@ pub async fn branch(
             let mut branches = Vec::with_capacity(rows.len());
             for row in &rows {
                 let head = branch_head(pool, tenant, &meta.id, row).await?;
-                let dirty = dirty_for_branch(pool, tenant, &meta.id, row, &working).await?;
+                let dirty = row.name == current_branch
+                    && dirty_for_branch(pool, tenant, &meta.id, row, &working).await?;
                 branches.push(branch_json(row, head.as_ref(), dirty));
             }
             Ok(json!({
@@ -2675,7 +2689,7 @@ pub async fn branch(
                 "workspace_id": meta.id,
                 "operation": "create",
                 "current_branch": current_branch,
-                "branch": branch_json(&created, head.as_ref(), head.is_none()),
+                "branch": branch_json(&created, head.as_ref(), false),
             }))
         }
         "switch" => {

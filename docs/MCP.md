@@ -459,7 +459,7 @@ The workspace git routes are catalog actions (`git.status` … `git.push`), also
 tools. To keep a branch in sync with GitHub:
 
 1. `git.fetch` `{repo, ref: "main", branch: "origin-main"}` stores the real commit in a branch of
-   its own. The branch being worked on does not change.
+   its own. The branch being worked on does not change, and `status.dirty` describes its files.
 2. `git.merge` `{from: "origin-main"}` brings it in. The merge commit has the upstream commit as a
    parent. `git.rebase` `{onto: "origin-main"}` replays the branch's commits instead; use it only
    for commits that were never pushed.

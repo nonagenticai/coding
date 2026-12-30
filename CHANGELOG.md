@@ -102,6 +102,9 @@ All notable changes to this project are documented here. The format follows
   minutes although nearly all of it was stored already. (#323)
 - `409 idempotency_in_flight` is `retryable: true` with `Retry-After`, also as an MCP tool error: wait
   and send the same request with the same key again. Every other conflict stays not retryable. (#323)
+- `git.fetch` into another branch, `git.status` of another branch and the branch list no longer call
+  the files modified because that branch differs: `dirty` and `working_tree` describe the checked-out
+  branch. (#323)
 - Cancelling a dev-container command, and reading the state of a background one, treat a process group
   as gone when every thread of its processes is dead, zombies included. Where PID 1 does not reap
   orphans, a cancel waited five seconds and answered `process_group_gone: false`.
