@@ -527,7 +527,8 @@ async fn only_reading_a_commit_returns_its_whole_message() {
         assert!(long.starts_with(commit["message"].as_str().expect("message")));
     }
     let status = bench.status(&workspace).await;
-    assert_eq!(status["head"]["message"], long.as_str());
+    // A fetched upstream message is stored trimmed (src/git/fetch.rs clean()).
+    assert_eq!(status["head"]["message"], long.trim_end());
     assert!(status["head"]["message_truncated"].is_null());
     assert_eq!(status["commits"][0]["message_truncated"], true);
 
