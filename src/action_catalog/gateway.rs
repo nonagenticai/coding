@@ -138,6 +138,15 @@ fn message() -> FieldDescriptor {
     .limits(build::string_limits(10_000))
 }
 
+fn marker_message() -> FieldDescriptor {
+    FieldDescriptor::text(
+        "message",
+        "Marker commit message",
+        "Marker commit message (default \"lane: start\"); the Signed-off-by trailer is appended.",
+    )
+    .limits(build::string_limits(10_000))
+}
+
 fn commit_title() -> FieldDescriptor {
     FieldDescriptor::string(
         "commit_title",
@@ -442,9 +451,47 @@ fn max_bytes() -> FieldDescriptor {
     FieldDescriptor::integer(
         "max_bytes",
         "Max bytes",
-        "Byte cap for the bounded artifact download (1..=1048576).",
+        "Byte cap for the returned part (1..=1048576).",
         1,
         1_048_576,
+    )
+}
+
+fn log_max_bytes() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "max_bytes",
+        "Max bytes",
+        "Byte cap for the returned log text (1..=524288, default 65536); the oldest lines drop first.",
+        1,
+        524_288,
+    )
+}
+
+fn artifact_path() -> FieldDescriptor {
+    FieldDescriptor::path(
+        "path",
+        "File path",
+        "Path of the file inside the artifact, as listed.",
+    )
+    .limits(build::string_limits(512))
+}
+
+fn search_query() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "query",
+        "Query",
+        "Words, quoted phrases and narrowing qualifiers such as is:open, label:, author: or in:title. repo:, org:, user:, OR and parentheses are refused.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn own_comment_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "comment_id",
+        "Comment id",
+        "Id of an issue or pull request conversation comment.",
+        1,
+        i64::MAX,
     )
 }
 
@@ -464,6 +511,142 @@ fn query_field() -> FieldDescriptor {
         "Free-text GitHub code search query scoped to the repository.",
     )
     .limits(build::string_limits(256))
+}
+
+fn job_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "job_id",
+        "Job id",
+        "Actions job id from actions_runs_jobs_get (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn tail_lines() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "tail_lines",
+        "Tail lines",
+        "Newest selected log lines to return (1..=2000, default 200).",
+        1,
+        2_000,
+    )
+}
+
+fn pattern() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "pattern",
+        "Pattern",
+        "Keep only log lines containing this text, plus context_lines around each match.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn regex() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "regex",
+        "Regular expression",
+        "Treat pattern as a regular expression instead of literal text.",
+    )
+}
+
+fn ignore_case() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "ignore_case",
+        "Ignore case",
+        "Match pattern without regard to case.",
+    )
+}
+
+fn context_lines() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "context_lines",
+        "Context lines",
+        "Lines kept before and after each match (0..=20).",
+        0,
+        20,
+    )
+}
+
+fn offset() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "offset",
+        "Offset",
+        "First byte to return (default 0); continue with next_offset.",
+        0,
+        i64::MAX,
+    )
+}
+
+fn workspace_id() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "workspace_id",
+        "Workspace id",
+        "Workspace that receives the file.",
+    )
+    .limits(build::string_limits(64))
+}
+
+fn workspace_path() -> FieldDescriptor {
+    FieldDescriptor::path(
+        "workspace_path",
+        "Workspace path",
+        "Workspace-relative path to write; defaults to path.",
+    )
+    .limits(build::string_limits(512))
+}
+
+fn expected_revision() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "expected_revision",
+        "Expected revision",
+        "Refuse the write unless the workspace is still at this revision.",
+        0,
+        i64::MAX,
+    )
+}
+
+fn sub_issue_number() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "sub_issue_number",
+        "Sub-issue number",
+        "Number of the child issue in the same repository.",
+        1,
+        i64::from(u32::MAX),
+    )
+}
+
+fn project_number() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "project_number",
+        "Project number",
+        "Number of a Projects v2 project owned by the owner of repo.",
+        1,
+        2_147_483_647,
+    )
+}
+
+fn project_field() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "project_field",
+        "Project field",
+        "Name of the project field, for example Status.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn project_value() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "project_value",
+        "Project value",
+        "Value of project_field, for example Ready.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn cursor() -> FieldDescriptor {
+    FieldDescriptor::string("cursor", "Cursor", "next_cursor of the previous page.")
+        .limits(build::string_limits(512))
 }
 
 #[allow(clippy::too_many_lines)] // reason: one flat required/optional field table per operation.
@@ -534,7 +717,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             vec![repo().required(), branch().required()]
         }
         GithubOp::BranchesCreate => vec![repo().required(), branch().required(), sha(), base()],
-        GithubOp::BranchesClaim => vec![repo().required(), branch().required(), base()],
+        GithubOp::BranchesClaim => vec![
+            repo().required(),
+            branch().required(),
+            base(),
+            marker_message(),
+        ],
         GithubOp::CommitsGet | GithubOp::CommitsFiles => {
             vec![repo().required(), sha().required()]
         }
@@ -619,7 +807,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::ActionsRunsGet | GithubOp::ActionsRunsLogs | GithubOp::ActionsRunsCancel => {
             vec![repo().required(), run_id().required()]
         }
-        GithubOp::ActionsRunsRerun => vec![
+        GithubOp::ActionsRunsRerun | GithubOp::ActionsRunsRerunFailed => vec![
             repo().required(),
             run_id().required(),
             enable_debug_logging(),
@@ -700,9 +888,12 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::ChecksAnnotationsList => vec![repo().required(), check_run_id(), sha()],
         GithubOp::ActionsRunsJobsGet => vec![repo().required(), run_id().required()],
         GithubOp::ActionsArtifactsList => vec![repo().required(), run_id(), page(), per_page()],
-        GithubOp::ActionsArtifactDownload => {
-            vec![repo().required(), artifact_id().required(), max_bytes()]
-        }
+        GithubOp::ActionsArtifactDownload => vec![
+            repo().required(),
+            artifact_id().required(),
+            offset(),
+            max_bytes(),
+        ],
         GithubOp::TagsCreate => vec![repo().required(), tag().required(), sha().required()],
         GithubOp::ReleasesCreate => vec![
             repo().required(),
@@ -715,6 +906,70 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         ],
         GithubOp::RulesetsGet => vec![repo().required(), ruleset_id().required()],
         GithubOp::BranchProtectionGet => vec![repo().required(), branch().required()],
+        GithubOp::ActionsJobLogs => vec![
+            repo().required(),
+            job_id().required(),
+            tail_lines(),
+            pattern(),
+            regex(),
+            ignore_case(),
+            context_lines(),
+            log_max_bytes(),
+        ],
+        GithubOp::ActionsArtifactFileGet => vec![
+            repo().required(),
+            artifact_id().required(),
+            artifact_path(),
+            offset(),
+            max_bytes(),
+        ],
+        GithubOp::ActionsArtifactExtract => vec![
+            repo().required(),
+            artifact_id().required(),
+            artifact_path().required(),
+            workspace_id().required(),
+            workspace_path(),
+            expected_revision(),
+        ],
+        GithubOp::IssuesSubIssuesList => vec![
+            repo().required(),
+            issue_number().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => vec![
+            repo().required(),
+            issue_number().required(),
+            sub_issue_number().required(),
+        ],
+        GithubOp::IssuesSearch | GithubOp::PullsSearch => vec![
+            repo().required(),
+            search_query().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::ProjectsItemsList => vec![
+            repo().required(),
+            project_number().required(),
+            project_field(),
+            project_value(),
+            per_page(),
+            cursor(),
+        ],
+        GithubOp::ProjectsItemFieldSet => vec![
+            repo().required(),
+            project_number().required(),
+            issue_number(),
+            pull_number(),
+            project_field().required(),
+            project_value().required(),
+        ],
+        GithubOp::IssuesCommentEdit => vec![
+            repo().required(),
+            own_comment_id().required(),
+            body().required(),
+        ],
+        GithubOp::IssuesCommentDelete => vec![repo().required(), own_comment_id().required()],
     }
 }
 
@@ -800,6 +1055,19 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::RulesetsList => "List rulesets",
         GithubOp::RulesetsGet => "Get ruleset",
         GithubOp::BranchProtectionGet => "Get branch protection",
+        GithubOp::ActionsJobLogs => "Read workflow job log",
+        GithubOp::ActionsArtifactFileGet => "Read workflow artifact file",
+        GithubOp::ActionsArtifactExtract => "Extract workflow artifact file",
+        GithubOp::IssuesSubIssuesList => "List sub-issues",
+        GithubOp::IssuesSubIssuesAdd => "Add sub-issue",
+        GithubOp::IssuesSubIssuesRemove => "Remove sub-issue",
+        GithubOp::ActionsRunsRerunFailed => "Re-run failed jobs",
+        GithubOp::IssuesSearch => "Search issues",
+        GithubOp::PullsSearch => "Search pull requests",
+        GithubOp::ProjectsItemsList => "List project items",
+        GithubOp::ProjectsItemFieldSet => "Set project item field",
+        GithubOp::IssuesCommentEdit => "Edit own comment",
+        GithubOp::IssuesCommentDelete => "Delete own comment",
     }
 }
 
@@ -841,9 +1109,10 @@ fn op_intent(op: GithubOp) -> &'static str {
              exclusive)."
         }
         GithubOp::BranchesClaim => {
-            "Claims a lane branch by creating an empty marker commit (message \"lane: start\", \
-             identical tree, one parent at base) and pointing the new branch at it; refuses an \
-             existing branch with 409 branch_exists naming the existing head sha."
+            "Claims a lane branch by creating an empty marker commit (message \"lane: start\" unless \
+             message is given, signed off as the commit's own author, identical tree, one parent \
+             at base) and pointing the new branch at it; refuses an existing branch with 409 \
+             branch_exists naming the existing head sha."
         }
         GithubOp::BranchesDelete => "Deletes a non-default branch.",
         GithubOp::CommitsGet => "Reads one commit by sha or ref.",
@@ -980,8 +1249,9 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Lists workflow artifacts for an Actions run or the repository, bounded."
         }
         GithubOp::ActionsArtifactDownload => {
-            "Downloads one workflow artifact as base64, byte-capped and reporting truncated when \
-             clipped."
+            "Downloads one part of a workflow artifact's zip archive as base64 (at most 1 MiB); \
+             continue at next_offset while truncated. To read a file in the archive use \
+             actions_artifact_file_get."
         }
         GithubOp::TagsList => "Lists repository tags, bounded and paged.",
         GithubOp::TagsCreate => "Creates a tag ref at a commit sha and returns the read-back ref.",
@@ -1000,11 +1270,53 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Reads branch protection with required checks, required approvals, allowed merge \
              methods and auto-merge setting."
         }
+        GithubOp::ActionsJobLogs => {
+            "Reads one Actions job's log as plain text: the newest lines, or the lines matching a literal or regular-expression pattern with context. The whole log is searched, not only the tail. Credentials are redacted and omitted or clipped lines are counted. Get job ids and conclusions from actions_runs_jobs_get."
+        }
+        GithubOp::ActionsArtifactFileGet => {
+            "Lists the files inside a workflow artifact, or with path returns one of them: text as is, other content as base64, continuing at next_offset while truncated. Archives over 32 MiB and files over 16 MiB are refused."
+        }
+        GithubOp::ActionsArtifactExtract => {
+            "Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read."
+        }
+        GithubOp::IssuesSubIssuesList => {
+            "Lists the sub-issues of an issue in their order, with number, title, state and repository."
+        }
+        GithubOp::IssuesSubIssuesAdd => {
+            "Links an existing issue as a sub-issue of issue_number. Both issues must be in repo; a child that already has a parent is refused by GitHub."
+        }
+        GithubOp::IssuesSubIssuesRemove => {
+            "Unlinks a sub-issue from issue_number. The issue itself is kept."
+        }
+        GithubOp::ActionsRunsRerunFailed => {
+            "Re-runs only the failed jobs of an Actions workflow run and the jobs that depend on them, optionally enabling debug logging. Jobs that passed are kept."
+        }
+        GithubOp::IssuesSearch => {
+            "Searches the issues of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo."
+        }
+        GithubOp::PullsSearch => {
+            "Searches the pull requests of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo."
+        }
+        GithubOp::ProjectsItemsList => {
+            "Lists the issues and pull requests of repo on a Projects v2 project with their field values, optionally only those where project_field has project_value. Continue with next_cursor: a page can hold fewer items than asked for. Needs the organization permission Projects (read)."
+        }
+        GithubOp::ProjectsItemFieldSet => {
+            "Sets one single-select field, such as Status, of an issue or pull request of repo that is already on the project, and returns the previous value. An unknown option is refused with the valid ones. Needs the organization permission Projects (read and write)."
+        }
+        GithubOp::IssuesCommentEdit => {
+            "Replaces the body of an issue or pull request conversation comment. Only comments written by this GitHub App can be edited."
+        }
+        GithubOp::IssuesCommentDelete => {
+            "Deletes an issue or pull request conversation comment for good. Only comments written by this GitHub App can be deleted."
+        }
     }
 }
 
 fn op_description(op: GithubOp) -> String {
     let access = match op.access() {
+        GithubAccess::Read if op == GithubOp::ActionsArtifactExtract => {
+            "Writes the workspace: the repository must be on the source allowlist (CODING_SOURCE_REPOS)."
+        }
         GithubAccess::Read => {
             "Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS)."
         }
@@ -1117,6 +1429,21 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         target_commitish: build::string(values, "target_commitish"),
         expected_head_sha: build::string(values, "expected_head_sha"),
         max_bytes: build::u32_field(values, "max_bytes")?,
+        job_id: build::u64_field(values, "job_id")?,
+        tail_lines: build::u32_field(values, "tail_lines")?,
+        pattern: build::string(values, "pattern"),
+        regex: build::boolean(values, "regex"),
+        ignore_case: build::boolean(values, "ignore_case"),
+        context_lines: build::u32_field(values, "context_lines")?,
+        offset: build::u64_field(values, "offset")?,
+        workspace_id: build::string(values, "workspace_id"),
+        workspace_path: build::string(values, "workspace_path"),
+        expected_revision: build::i64_field(values, "expected_revision")?,
+        sub_issue_number: build::u32_field(values, "sub_issue_number")?,
+        project_number: build::u32_field(values, "project_number")?,
+        project_field: build::string(values, "project_field"),
+        project_value: build::string(values, "project_value"),
+        cursor: build::string(values, "cursor"),
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -1224,6 +1551,19 @@ gateway_ops! {
     RulesetsList => build_rulesets_list,
     RulesetsGet => build_rulesets_get,
     BranchProtectionGet => build_branch_protection_get,
+    ActionsJobLogs => build_actions_job_logs,
+    ActionsArtifactFileGet => build_actions_artifact_file_get,
+    ActionsArtifactExtract => build_actions_artifact_extract,
+    IssuesSubIssuesList => build_issues_sub_issues_list,
+    IssuesSubIssuesAdd => build_issues_sub_issues_add,
+    IssuesSubIssuesRemove => build_issues_sub_issues_remove,
+    ActionsRunsRerunFailed => build_actions_runs_rerun_failed,
+    IssuesSearch => build_issues_search,
+    PullsSearch => build_pulls_search,
+    ProjectsItemsList => build_projects_items_list,
+    ProjectsItemFieldSet => build_projects_item_field_set,
+    IssuesCommentEdit => build_issues_comment_edit,
+    IssuesCommentDelete => build_issues_comment_delete,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {
@@ -1241,7 +1581,7 @@ fn entry(op: GithubOp) -> ActionEntry {
     if op != GithubOp::ReposList {
         entry = entry.requires_repo();
     }
-    if op.access() != GithubAccess::Read {
+    if op.access() != GithubAccess::Read || op == GithubOp::ActionsArtifactExtract {
         entry = entry.destructive();
     }
     entry

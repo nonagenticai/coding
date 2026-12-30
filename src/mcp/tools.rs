@@ -374,14 +374,17 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "workspace_blob",
-            "description": "Read a base64 byte range of one workspace file (binaries, large files).",
+            "description": "Read a base64 byte range of one workspace file (binaries, large files). Returns 64 KiB unless length is set; while truncated is true, repeat with offset set to next_offset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": workspace,
                     "path": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "length": {"type": "integer"},
+                    "length": {
+                        "type": "integer",
+                        "description": "Bytes to return (default 65536)."
+                    },
                     "revision": {"type": "integer"}
                 },
                 "required": ["path"],
@@ -417,7 +420,10 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "path_prefix": {"type": "string"},
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
-                    "context_lines": {"type": "integer"},
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "Lines before and after each hit (0..=20); above 5, lower max_results."
+                    },
                     "max_results": {"type": "integer"},
                     "cursor": {"type": "string"}
                 },

@@ -1054,7 +1054,8 @@ pub struct BlobRequest {
     /// Byte offset to start from; default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// Bytes to return; default and inline chunk cap 512 KiB, at most the 32 MiB file cap.
+    /// Bytes to return; default 64 KiB, at most the 32 MiB file cap. `truncated` and
+    /// `next_offset` say whether and where more follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
     /// Read the file as recorded at this revision; omitted reads the current tree.
@@ -1122,7 +1123,7 @@ pub async fn workspace_blob(
     let offset = req.offset.unwrap_or(0);
     let length = req
         .length
-        .unwrap_or(u64::try_from(workspace::MAX_READ_FILE_BYTES).unwrap_or(u64::MAX));
+        .unwrap_or(u64::try_from(workspace::DEFAULT_BLOB_BYTES).unwrap_or(u64::MAX));
     let max_length = u64::try_from(workspace::MAX_WORKSPACE_FILE_BYTES).unwrap_or(u64::MAX);
     if length == 0 || length > max_length {
         return Err(AppError::coded(
@@ -1252,6 +1253,8 @@ pub struct SearchRequest {
     pub include: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// Lines before and after each hit (0..=20). Above 5, `max_results` must be low enough that
+    /// hits and context stay within 5500 lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

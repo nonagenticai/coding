@@ -15,6 +15,8 @@ use tower::ServiceExt;
 use coding::tenant::TenantId;
 use coding::{AppState, app, openapi};
 
+#[path = "support/stored_zip.rs"]
+mod stored_zip;
 #[path = "support/tenant_seed.rs"]
 mod tenant_seed;
 
@@ -1581,6 +1583,19 @@ fn openapi_documents_the_github_gateway() {
     for op in [
         "pulls_list_files",
         "commits_files",
+        "actions_job_logs",
+        "actions_artifact_file_get",
+        "actions_artifact_extract",
+        "actions_runs_rerun_failed",
+        "issues_sub_issues_list",
+        "issues_sub_issues_add",
+        "issues_sub_issues_remove",
+        "issues_search",
+        "pulls_search",
+        "projects_items_list",
+        "projects_item_field_set",
+        "issues_comment_edit",
+        "issues_comment_delete",
         "pulls_files",
         "pulls_commits_list",
         "commits_compare",
@@ -2959,4 +2974,139 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
         body_json(response).await["error"]["code"],
         "invalid_action_fields"
     );
+}
+
+/// Serve one artifact archive and the installation token that fetches it.
+async fn serve_artifact(archive: Vec<u8>) -> String {
+    let router = Router::new()
+        .route(
+            "/app/installations/{id}/access_tokens",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "token": "fixture-installation", "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/fixture/allowed/actions/artifacts/77/zip",
+            get(move || {
+                let archive = archive.clone();
+                async move { ([("content-type", "application/zip")], archive) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake GitHub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    format!("http://{address}")
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey from the archive to the workspace.
+#[tokio::test]
+async fn github_route_extracts_an_artifact_file_into_the_callers_workspace_only() {
+    let (mut state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-artifact-extract");
+    let other = unique_tenant("http-artifact-other");
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        &tenant,
+        "1",
+        "2",
+        &["fixture/allowed"],
+        &[],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    let base = serve_artifact(stored_zip::stored_zip(&[(
+        "reports/junit.xml",
+        b"<testsuite/>",
+    )]))
+    .await;
+    state.github_app = Some(std::sync::Arc::new(
+        coding::github_app::GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256])),
+    ));
+    let mut ids = Vec::new();
+    for owner in [&tenant, &other] {
+        let created = post_json_at(
+            state.clone(),
+            owner,
+            "/api/workspaces",
+            serde_json::json!({"from": {"kind": "empty"}}),
+        )
+        .await;
+        assert!(created.status().is_success(), "{}", created.status());
+        let created = body_json(created).await;
+        ids.push(created["id"].as_str().expect("workspace id").to_owned());
+    }
+    let extract = |workspace: &str, target: &str, revision: Option<i64>| {
+        let mut body = serde_json::json!({
+            "op": "actions_artifact_extract", "repo": "fixture/allowed", "artifact_id": 77,
+            "path": "reports/junit.xml", "workspace_id": workspace, "workspace_path": target
+        });
+        if let Some(revision) = revision {
+            body["expected_revision"] = revision.into();
+        }
+        body
+    };
+
+    let resp = post_github(
+        state.clone(),
+        Some(&tenant),
+        extract(&ids[0], "ci/junit.xml", None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let value = body_json(resp).await;
+    assert_eq!(value["workspace_path"], "ci/junit.xml");
+    assert_eq!(value["bytes"], 12);
+    assert!(value.get("content").is_none(), "the file is not echoed");
+    let read = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/workspaces/read",
+        serde_json::json!({"id": ids[0], "path": "ci/junit.xml"}),
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert!(
+        body_json(read).await.to_string().contains("<testsuite/>"),
+        "the extracted file is readable"
+    );
+
+    // Another tenant's workspace, a stale revision and an escaping target write nothing.
+    let refused = [
+        (
+            extract(&ids[1], "ci/junit.xml", None),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            extract(&ids[0], "ci/again.xml", Some(9_999)),
+            StatusCode::CONFLICT,
+        ),
+        (
+            extract(&ids[0], "../junit.xml", None),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (body, expected) in refused {
+        let resp = post_github(state.clone(), Some(&tenant), body.clone()).await;
+        assert_eq!(resp.status(), expected, "{body}");
+    }
+    let tree = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/workspaces/tree",
+        serde_json::json!({"id": ids[0]}),
+    )
+    .await;
+    assert!(!body_json(tree).await.to_string().contains("again.xml"));
+
+    tenant_seed::cleanup_config(&pool, &tenant).await;
+    pool.close().await;
 }

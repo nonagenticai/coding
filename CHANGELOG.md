@@ -26,6 +26,24 @@ All notable changes to this project are documented here. The format follows
 - Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and
   `options.test_threads` (1..=8), on `run_test`, `job_submit` and the generated test actions. The
   defaults are unchanged. Off until the worker sets `CODING_RUNNER_TEST_RUN_OPTIONS=1`.
+- GitHub gateway `issues_search` and `pulls_search`: text search that cannot leave the allowlisted
+  repository.
+- GitHub gateway `projects_items_list` and `projects_item_field_set` for Projects v2. They need the
+  App's organization permission "Projects" (read, or read and write) and say so when it is missing.
+- GitHub gateway `issues_comment_edit` and `issues_comment_delete`, for comments the App itself
+  wrote.
+- GitHub gateway sub-issue operations: `issues_sub_issues_list`, `issues_sub_issues_add` and
+  `issues_sub_issues_remove`, by issue number and within one repository.
+- GitHub gateway `actions_runs_rerun_failed` re-runs only a run's failed jobs and their dependents.
+- Workflow artifacts can be read in full over the GitHub gateway. `actions_artifact_download` takes
+  an `offset` and returns `next_offset` and `total_bytes`, so an archive over 1 MiB can be paged;
+  `actions_artifact_file_get` lists an artifact's files or returns one of them; and
+  `actions_artifact_extract` writes one file into a workspace. Archives over 32 MiB, files over
+  16 MiB, symbolic links, encrypted entries and paths that escape are refused.
+- GitHub gateway `actions_job_logs`: one Actions job's log as plain text. Returns the newest lines
+  (`tail_lines`), or the lines matching a literal or regular-expression `pattern` with context,
+  searched over the whole log. Known credential shapes are redacted before the pattern is applied,
+  and omitted, shortened or unread text is reported.
 - `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
   (source archive, changed files, report artifact, builder archive), each checked with its per-job
   token. The deployment points the worker's `CODING_API_URL` at it.
@@ -66,6 +84,9 @@ All notable changes to this project are documented here. The format follows
 - A worker rollout no longer restarts a running job. A started runner Pod is adopted when it carries
   no spec fingerprint or only the runner image changed; it is still replaced when its spec differs.
   The image is recorded in its own annotation, `coding.io/runner-image`.
+- `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
+  recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
+  no branch is created. An optional `message` replaces `lane: start`.
 - `dependency_upgrade` with `mode: "latest"` handles renamed Cargo dependencies, no longer calls a
   direct dependency current because a transitive one is locked at a newer version, and fails when a
   constraint is written in a form it cannot rewrite instead of reporting it as upgraded.
@@ -131,6 +152,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
+  512 KiB); `truncated` and `next_offset` say how to continue.
+- Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must
+  keep hits and context within 5,500 lines.
 - A job on a workspace no longer moves the whole tree every time. The worker keeps workspace blobs
   in a size-bounded, hash-verified disk cache per tenant and reads only missing ones from Postgres,
   reads the tree without holding the blob-GC advisory lock or blocking edits, and serves the packed
