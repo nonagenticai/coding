@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use coding::domain::JobKind;
 use coding::sandbox::{
     API_URL_ENV, CREATED_AT_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER, NAMESPACE_ENV,
-    PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV, Sandbox, SandboxConfig,
-    SandboxError, TOKEN_ENV,
+    PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
+    SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV, spec_fingerprint,
 };
 use coding::store::{JobClaim, LeaseOwner};
 use coding::worker::execute_sandbox;
@@ -527,6 +527,10 @@ async fn conflict_reattaches_only_to_our_own_pod() {
             "metadata": {
                 "name": "coding-run-job-1",
                 "labels": { "coding.io/job": "job-1" },
+                "annotations": {
+                    (SPEC_FINGERPRINT_ANNOTATION):
+                        spec_fingerprint(IMAGE, JobKind::Test, &json!({})),
+                },
             }
         })),
         ..Default::default()
@@ -554,6 +558,133 @@ async fn conflict_reattaches_only_to_our_own_pod() {
         .await
         .expect_err("a 409 for another job's pod must be refused");
     assert!(matches!(error, SandboxError::ForeignPod { .. }));
+}
+
+#[tokio::test]
+async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
+    let spec = json!({ "kind": "test" });
+    let fingerprint = spec_fingerprint(IMAGE, JobKind::Test, &spec);
+    let pod = |job: &str, phase: Option<&str>, fp: &str, terminating: bool| {
+        let mut metadata = json!({
+            "name": "coding-run-job-1",
+            "labels": { "coding.io/job": job },
+            "annotations": { (SPEC_FINGERPRINT_ANNOTATION): fp },
+        });
+        if terminating {
+            metadata["deletionTimestamp"] = json!("2026-12-29T00:00:00Z");
+        }
+        let mut pod = json!({ "metadata": metadata });
+        if let Some(phase) = phase {
+            pod["status"] = json!({ "phase": phase });
+        }
+        pod
+    };
+
+    // A Running or Succeeded Pod of this job with the same fingerprint is adoptable: the retry
+    // needs no re-published archive.
+    for phase in ["Running", "Succeeded", "Failed"] {
+        let started = stub(StubInner {
+            pod: Some(pod("job-1", Some(phase), &fingerprint, false)),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&started).await;
+        assert_eq!(
+            sandbox
+                .adoptable_pod("job-1", JobKind::Test, &spec)
+                .await
+                .expect("probe"),
+            Some("coding-run-job-1".to_owned()),
+            "{phase}"
+        );
+    }
+
+    // A Pending Pod (or one with no status yet) has not fetched its archive: not reported, so
+    // the caller publishes the archive for it as before.
+    for phase in [Some("Pending"), None] {
+        let not_started = stub(StubInner {
+            pod: Some(pod("job-1", phase, &fingerprint, false)),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&not_started).await;
+        assert_eq!(
+            sandbox
+                .adoptable_pod("job-1", JobKind::Test, &spec)
+                .await
+                .expect("probe"),
+            None,
+            "{phase:?}"
+        );
+    }
+
+    // Mismatched fingerprint, terminating, another job's Pod and an absent Pod are all "no
+    // adoptable Pod": the ordinary publish-and-create path decides what happens next.
+    for (case, fixture) in [
+        (
+            "mismatch",
+            pod("job-1", Some("Running"), "0000000000000000", false),
+        ),
+        (
+            "terminating",
+            pod("job-1", Some("Running"), &fingerprint, true),
+        ),
+        (
+            "foreign",
+            pod("someone-else", Some("Running"), &fingerprint, false),
+        ),
+    ] {
+        let probe_stub = stub(StubInner {
+            pod: Some(fixture),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&probe_stub).await;
+        assert_eq!(
+            sandbox
+                .adoptable_pod("job-1", JobKind::Test, &spec)
+                .await
+                .expect("probe"),
+            None,
+            "{case}"
+        );
+    }
+    let absent = stub(StubInner::default());
+    let sandbox = sandbox_for(&absent).await;
+    assert_eq!(
+        sandbox
+            .adoptable_pod("job-1", JobKind::Test, &spec)
+            .await
+            .expect("probe"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn conflict_replaces_a_pod_with_a_different_spec_fingerprint() {
+    let stub = stub(StubInner {
+        pod: Some(json!({
+            "metadata": {
+                "name": "coding-run-job-1",
+                "labels": { "coding.io/job": "job-1" },
+                "annotations": {
+                    (SPEC_FINGERPRINT_ANNOTATION): "0000000000000000",
+                },
+            }
+        })),
+        pod_on_create: Some(json!({ "status": { "phase": "Pending" } })),
+        gone_after_reads: Some(1),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let name = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Test, &json!({}))
+        .await
+        .expect("a pod with a different fingerprint is deleted and recreated");
+    assert_eq!(name, "coding-run-job-1");
+    let inner = stub.inner.lock().expect("stub lock");
+    assert!(
+        !inner.deletes.is_empty(),
+        "the mismatched pod must be deleted before recreating"
+    );
+    assert_eq!(inner.created.len(), 1, "the pod is recreated once");
 }
 
 #[tokio::test]

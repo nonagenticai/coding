@@ -706,6 +706,223 @@ async fn a_pod_that_is_still_starting_survives_a_worker_restart() {
     db.finish().await;
 }
 
+/// The number of `sources` rows: every archive publish leaves one behind (a relayed publish
+/// leaves none), so a retry that publishes again increases the count.
+async fn source_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM sources")
+        .fetch_one(pool)
+        .await
+        .expect("count sources")
+}
+
+/// Mark the stub's Pod Succeeded with a success log, keeping its metadata annotations.
+fn finish_pod(stub: &support::Stub) {
+    let mut inner = stub.inner.lock().expect("stub lock");
+    inner.log =
+        "{\"coding_result\": {\"status\": \"succeeded\", \"summary\": \"ok\"}}\n".to_owned();
+    if let Some(pod) = inner.pod.as_mut() {
+        pod["status"] = json!({
+            "phase": "Succeeded",
+            "containerStatuses": [{ "state": { "terminated": { "exitCode": 0 } } }]
+        });
+    }
+}
+
+/// Expire the job's lease and run the reaper, returning the job to the queue for a retry.
+async fn requeue_after_worker_death(pool: &PgPool) {
+    sqlx::query("UPDATE jobs SET lease_expires_at = now() - interval '1 second'")
+        .execute(pool)
+        .await
+        .expect("expire the lease");
+    assert_eq!(
+        store::reap_expired(pool).await.expect("reap"),
+        (1, 0),
+        "the job goes back to the queue"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_adopts_a_started_pod_without_republishing_the_archive() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        ..Default::default()
+    });
+
+    let first_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (first, _stop) = spawn_worker(&db.pool, first_executor);
+    let _source = wait_for_pod(&stub).await;
+    assert_eq!(
+        source_count(&db.pool).await,
+        1,
+        "attempt 1 published the archive"
+    );
+    // The worker dies mid-job: its lease lapses and the reaper requeues the job while the
+    // runner Pod has started.
+    first.abort();
+    let _ = first.await;
+    requeue_after_worker_death(&db.pool).await;
+    finish_pod(&stub);
+
+    let second_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (second, stop) = spawn_worker(&db.pool, second_executor);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["workspaces"][0]["revision"], 1);
+    assert_eq!(
+        source_count(&db.pool).await,
+        1,
+        "the retry must not re-publish the archive for the Pod it adopts"
+    );
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").created.len(),
+        1,
+        "the adopted Pod is the only Pod the job ever created"
+    );
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_retry_with_a_mismatched_pod_publishes_and_recreates() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        gone_after_reads: Some(1),
+        ..Default::default()
+    });
+    let first_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (first, _stop) = spawn_worker(&db.pool, first_executor);
+    let _source = wait_for_pod(&stub).await;
+    first.abort();
+    let _ = first.await;
+    // The orphaned Pod carries a different spec/image fingerprint.
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        let pod = inner.pod.as_mut().expect("existing pod");
+        pod["metadata"]["annotations"][coding::sandbox::SPEC_FINGERPRINT_ANNOTATION] =
+            json!("0000000000000000");
+    }
+    requeue_after_worker_death(&db.pool).await;
+
+    let second_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (second, stop) = spawn_worker(&db.pool, second_executor);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if stub.inner.lock().expect("stub lock").created.len() == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mismatched Pod was never replaced"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        source_count(&db.pool).await,
+        2,
+        "a retry against a mismatched Pod still publishes the archive"
+    );
+    finish_pod(&stub);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    assert_eq!(status, "succeeded", "{result:?}");
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(
+            !inner.deletes.is_empty(),
+            "the mismatched Pod was deleted before the recreate"
+        );
+        assert_eq!(inner.created.len(), 2);
+    }
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_retry_with_no_existing_pod_publishes_and_creates() {
+    let db = TestDb::new().await;
+    let (api, workspace) = served_workspace(&db).await;
+    let input = json!({"source": {"kind": "workspace", "id": workspace}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(pod_in("Running", &id)),
+        ..Default::default()
+    });
+    let first_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (first, _stop) = spawn_worker(&db.pool, first_executor);
+    let _source = wait_for_pod(&stub).await;
+    first.abort();
+    let _ = first.await;
+    // The Pod is gone before the retry starts.
+    stub.inner.lock().expect("stub lock").pod = None;
+    requeue_after_worker_death(&db.pool).await;
+
+    let second_executor = worker::sandbox_executor(
+        sandbox_for(&stub).await,
+        db.pool.clone(),
+        Some(api.clone()),
+        None,
+    );
+    let (second, stop) = spawn_worker(&db.pool, second_executor);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if stub.inner.lock().expect("stub lock").created.len() == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the retry never created a new Pod"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        source_count(&db.pool).await,
+        2,
+        "a retry with no existing Pod still publishes the archive"
+    );
+    finish_pod(&stub);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(stub.inner.lock().expect("stub lock").created.len(), 2);
+    let _ = stop.send(());
+    second.await.expect("worker").expect("loop");
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn a_source_that_cannot_be_fetched_is_retried_once_with_a_new_pod() {
     let db = TestDb::new().await;
