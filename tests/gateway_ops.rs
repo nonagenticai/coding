@@ -1694,19 +1694,19 @@ async fn actions_workflow_and_repo_reads_build_and_parse_requests() {
     .await;
     assert_eq!(value["repo"], REPO);
     assert_eq!(value["query"], "fn main");
-    assert_eq!(value["total_count"], 2);
+    assert_eq!(value["total_count"], Value::Null);
     assert_eq!(value["page"], 2);
     assert_eq!(value["per_page"], 50);
     let items = value["items"].as_array().expect("search items");
     assert_eq!(items.len(), 1, "foreign repository filtered: {value}");
     assert_eq!(items[0]["path"], "src/lib.rs");
     assert_eq!(items[0]["text_matches"][0]["fragment"], "fn main");
-    assert_eq!(value["truncated"], true);
+    assert_eq!(value["truncated"], false);
     assert_eq!(requests.len(), 1);
     assert_request(
         &requests[0],
         "GET",
-        "/search/code?q=fn%20main%20repo%3Aacme%2Fapp&per_page=50&page=2",
+        "/search/code?q=repo%3Aacme%2Fapp%20fn%20main&per_page=50&page=2",
     );
     assert_eq!(mock.unexpected(), 0);
 }
@@ -2113,7 +2113,7 @@ async fn sub_issues_are_listed_linked_and_unlinked_by_number() {
     mock.route(
         "GET",
         "/repos/acme/app/issues/1/sub_issues",
-        Reply::json(200, json!([issue(2, REPO)])),
+        Reply::json(200, json!([issue(2, REPO), issue(8, "other/secret")])),
     );
     let (value, requests) = run_ok(
         &mock,
@@ -2127,6 +2127,7 @@ async fn sub_issues_are_listed_linked_and_unlinked_by_number() {
     assert_eq!(value["count"], 1);
     assert_eq!(value["sub_issues"][0]["number"], 2);
     assert_eq!(value["sub_issues"][0]["repo"], REPO);
+    assert!(!value.to_string().contains("other/secret"));
     assert_request(
         requests.last().expect("list request"),
         "GET",
@@ -2217,6 +2218,67 @@ async fn a_sub_issue_link_stays_inside_the_repository() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn code_search_reveals_nothing_about_another_repository() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    let hit = |repo: &str| json!({"path": "a.rs", "repository": {"full_name": repo}});
+    let search = json!({"op": "code_search", "repo": REPO, "query": "path:src token"});
+    for (items, count, total, truncated) in [
+        (json!([hit(REPO)]), 1, json!(7), true),
+        (
+            json!([hit(REPO), hit("other/secret")]),
+            1,
+            Value::Null,
+            false,
+        ),
+        (json!([hit("other/secret")]), 0, Value::Null, false),
+        (json!([{"path": "unnamed.rs"}]), 0, Value::Null, false),
+        // Beyond the last page, or a scope GitHub resolved to a repository of another name.
+        (json!([]), 0, Value::Null, false),
+    ] {
+        mock.route(
+            "GET",
+            "/search/code",
+            Reply::json(200, json!({"total_count": 7, "items": items})),
+        );
+        let (value, _) = run_ok(&mock, &base, search.clone()).await;
+        assert_eq!(value["items"].as_array().map(Vec::len), Some(count));
+        assert_eq!(value["total_count"], total, "{value}");
+        assert_eq!(value["truncated"], truncated, "{value}");
+        let text = value.to_string();
+        assert!(!text.contains("other/secret") && !text.contains("unnamed.rs"));
+    }
+
+    mock.take_requests();
+    for query in [
+        "token repo:other/secret",
+        "token REPO:other/secret",
+        "-repo:acme/app token",
+        "org:other token",
+        "user:other token",
+        "fork:true token",
+        "x OR token",
+        "NOT token",
+        "(token)",
+        "language:\"rust\"repo:other/secret",
+        "\"open",
+    ] {
+        let error = invoke(
+            &mock,
+            &base,
+            json!({"op": "code_search", "repo": REPO, "query": query}),
+        )
+        .await
+        .expect_err("a query that could leave the repository is refused");
+        assert!(
+            matches!(error, AppError::BadRequest(_)),
+            "{query}: {error:?}"
+        );
+    }
+    assert!(mock.take_requests().is_empty(), "refused before any call");
+}
+
+#[tokio::test]
 async fn issue_and_pull_search_stay_inside_the_repository() {
     let mock = Mock::new();
     let base = serve(mock.clone()).await;
@@ -2268,6 +2330,19 @@ async fn issue_and_pull_search_stay_inside_the_repository() {
     assert_eq!(value["count"], 1);
     assert_eq!(value["total_count"], Value::Null);
     assert!(!value.to_string().contains("other/secret"));
+    mock.route(
+        "GET",
+        "/search/issues",
+        Reply::json(200, json!({"total_count": 7, "items": []})),
+    );
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "issues_search", "repo": REPO, "query": "flaky"}),
+    )
+    .await;
+    assert_eq!(value["count"], 0);
+    assert_eq!(value["total_count"], Value::Null);
 
     mock.take_requests();
     for query in [

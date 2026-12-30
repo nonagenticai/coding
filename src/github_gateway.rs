@@ -1406,7 +1406,9 @@ impl GithubRequest {
             GithubOp::IssuesSubIssuesList
             | GithubOp::IssuesSubIssuesAdd
             | GithubOp::IssuesSubIssuesRemove => sub_issues::validate(self)?,
-            GithubOp::IssuesSearch | GithubOp::PullsSearch => search::validate(self)?,
+            GithubOp::CodeSearch | GithubOp::IssuesSearch | GithubOp::PullsSearch => {
+                search::validate(self)?;
+            }
             GithubOp::ProjectsItemsList => projects::validate_list(self)?,
             GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
             GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
@@ -1460,9 +1462,6 @@ impl GithubRequest {
                 if self.sha.is_some() && self.git_ref.is_some() {
                     return Err(bad("repo_tree takes sha or ref, not both".to_owned()));
                 }
-            }
-            GithubOp::CodeSearch => {
-                required_text("query", self.query.as_deref(), MAX_CODE_QUERY_BYTES)?;
             }
         }
         Ok(())
@@ -1713,6 +1712,7 @@ pub async fn execute(
         GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => {
             sub_issues::change(&api, req).await
         }
+        GithubOp::CodeSearch => search::code(&api, req).await,
         GithubOp::IssuesSearch | GithubOp::PullsSearch => search::document(&api, req).await,
         GithubOp::ProjectsItemsList => projects::list(&api, req).await,
         GithubOp::ProjectsItemFieldSet => projects::set_field(&api, req).await,
@@ -1729,9 +1729,7 @@ pub async fn execute(
         | GithubOp::WorkflowsDisable => workflows_group(&api, req).await,
         GithubOp::ReposGet => repos_get_group(&api, req).await,
         GithubOp::ReposList => repos_list_group(&api, req, lists).await,
-        GithubOp::RepoTree | GithubOp::RepoContents | GithubOp::CodeSearch => {
-            repo_content_group(&api, req).await
-        }
+        GithubOp::RepoTree | GithubOp::RepoContents => repo_content_group(&api, req).await,
         GithubOp::TagsList
         | GithubOp::TagsCreate
         | GithubOp::ReleasesList
@@ -1742,8 +1740,8 @@ pub async fn execute(
     }
 }
 
-/// `repo_tree`, `repo_contents` and `code_search`: bounded reads over one allowlisted repository.
-#[allow(clippy::too_many_lines)] // reason: three flat read operations over the same API.
+/// `repo_tree` and `repo_contents`: bounded reads over one allowlisted repository.
+#[allow(clippy::too_many_lines)] // reason: two flat read operations over the same API.
 async fn repo_content_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
     let repo = req.repo.as_str();
     match req.op {
@@ -1860,57 +1858,6 @@ async fn repo_content_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value,
                     "GitHub returned an unexpected contents document".to_owned(),
                 )),
             }
-        }
-        GithubOp::CodeSearch => {
-            let query = req
-                .query
-                .as_deref()
-                .ok_or_else(|| bad("code_search requires query".to_owned()))?;
-            let per_page = req.per_page.unwrap_or(30).min(MAX_PER_PAGE);
-            let page = req.page.unwrap_or(1);
-            let scoped = format!("{query} repo:{repo}");
-            let pairs = [
-                ("q", scoped),
-                ("per_page", per_page.to_string()),
-                ("page", page.to_string()),
-            ];
-            let path = format!("/search/code{}", query_string(&pairs));
-            let body = api.expect_ok(Method::GET, &path, None).await?;
-            let total_count = body.get("total_count").and_then(Value::as_u64).unwrap_or(0);
-            let items = array_field(&body, "items");
-            let mut results: Vec<Value> = Vec::with_capacity(items.len().min(MAX_SEARCH_ITEMS));
-            for item in items.iter().take(MAX_SEARCH_ITEMS) {
-                let full_name = item
-                    .get("repository")
-                    .and_then(|repository| repository.get("full_name"))
-                    .and_then(Value::as_str);
-                if let Some(name) = full_name
-                    && !name.eq_ignore_ascii_case(repo)
-                {
-                    continue;
-                }
-                results.push(json!({
-                    "path": item.get("path").cloned().unwrap_or(Value::Null),
-                    "name": item.get("name").cloned().unwrap_or(Value::Null),
-                    "sha": item.get("sha").cloned().unwrap_or(Value::Null),
-                    "repository": full_name,
-                    "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
-                    "text_matches": item
-                        .get("text_matches")
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                }));
-            }
-            Ok(json!({
-                "repo": repo,
-                "query": query,
-                "total_count": total_count,
-                "items": results,
-                "page": page,
-                "per_page": per_page,
-                "truncated": total_count > u64::try_from(results.len()).unwrap_or(u64::MAX)
-                    || items.len() > MAX_SEARCH_ITEMS,
-            }))
         }
         _ => Err(unexpected_op(req.op)),
     }

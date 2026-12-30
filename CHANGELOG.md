@@ -63,6 +63,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- GitHub gateway `code_search` accepted a caller's own `repo:`, `org:` and `user:` qualifiers and
+  returned GitHub's unfiltered `total_count`, which could count matches in repositories outside the
+  allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page
+  shows that it counts the requested repository. Unquoted text with a colon or parentheses is
+  refused; quote it.
 - `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
   recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
   no branch is created. An optional `message` replaces `lane: start`.

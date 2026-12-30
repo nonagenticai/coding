@@ -33,12 +33,19 @@ pub(super) async fn list(api: &Api<'_>, req: &GithubRequest) -> Result<Value, Ap
         query_string(&pairs)
     );
     let children = api.expect_ok(Method::GET, &path, None).await?;
-    let children = children.as_array().map_or(&[][..], Vec::as_slice);
+    // A child can be an issue of a repository the caller may not read.
+    let children: Vec<Value> = children
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|child| repository(child).is_some_and(|home| home.eq_ignore_ascii_case(repo)))
+        .map(summary)
+        .collect();
     Ok(json!({
         "repo": repo,
         "issue_number": parent,
         "count": children.len(),
-        "sub_issues": children.iter().map(summary).collect::<Vec<_>>(),
+        "sub_issues": children,
     }))
 }
 

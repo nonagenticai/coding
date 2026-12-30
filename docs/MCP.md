@@ -407,8 +407,9 @@ To manage issues, pull requests and projects:
 
 | op | what it does |
 |---|---|
-| `issues_search`, `pulls_search` | text search inside `repo`. Words, quoted phrases and narrowing qualifiers (`is:open`, `label:`, `author:`, `in:title`, ...) are accepted. `repo:`, `org:`, `user:`, `OR`, `NOT` and parentheses are refused, and an item of another repository is dropped |
-| `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository |
+| `code_search` | code search inside `repo`. Words, quoted phrases and the qualifiers `extension:`, `filename:`, `in:`, `language:`, `path:` and `size:` are accepted; quote text that contains a colon or parentheses, such as `"std::fs"`. Everything else is refused as for `issues_search` |
+| `issues_search`, `pulls_search` | text search inside `repo`. Words, quoted phrases and narrowing qualifiers (`is:open`, `label:`, `author:`, `in:title`, ...) are accepted. `repo:`, `org:`, `user:`, `OR`, `NOT` and parentheses are refused, and an item of another repository is dropped. In all three searches `total_count` is null when the page has no match, or when GitHub returned an item of another repository |
+| `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository; the list leaves out children in other repositories |
 | `projects_items_list` | items of the Projects v2 project `project_number` (owned by the owner of `repo`) that are in `repo`, with their field values; optionally only those where `project_field` has `project_value` |
 | `projects_item_field_set` | sets a single-select field, such as Status, of an `issue_number` or `pull_number` that is already on the project |
 | `issues_comment_edit`, `issues_comment_delete` | changes a conversation comment that this GitHub App wrote; any other author's comment is refused |

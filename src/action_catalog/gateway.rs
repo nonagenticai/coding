@@ -508,7 +508,7 @@ fn query_field() -> FieldDescriptor {
     FieldDescriptor::string(
         "query",
         "Query",
-        "Free-text GitHub code search query scoped to the repository.",
+        "Words, quoted phrases and the qualifiers extension, filename, in, language, path and size. Quote text that contains a colon or parentheses.",
     )
     .limits(build::string_limits(256))
 }
@@ -1177,7 +1177,7 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Reads a file or directory listing from an allowlisted repository at an optional ref."
         }
         GithubOp::CodeSearch => {
-            "Searches code inside one allowlisted repository with bounded results."
+            "Searches code inside one allowlisted repository with bounded results. Other scope qualifiers and boolean operators are refused, and total_count is null when the page has no match."
         }
         GithubOp::CommitsChecks => {
             "Reads a commit's check runs and combined status with a three-valued verdict."
@@ -1280,7 +1280,7 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read."
         }
         GithubOp::IssuesSubIssuesList => {
-            "Lists the sub-issues of an issue in their order, with number, title, state and repository."
+            "Lists the sub-issues of an issue that are in repo, in their order, with number, title and state. Children in other repositories are left out."
         }
         GithubOp::IssuesSubIssuesAdd => {
             "Links an existing issue as a sub-issue of issue_number. Both issues must be in repo; a child that already has a parent is refused by GitHub."

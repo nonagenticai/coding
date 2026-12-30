@@ -12036,7 +12036,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'List sub-issues',
 			description:
-				'Lists the sub-issues of an issue in their order, with number, title, state and repository. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+				'Lists the sub-issues of an issue that are in repo, in their order, with number, title and state. Children in other repositories are left out. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -12766,7 +12766,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Code search',
 			description:
-				'Searches code inside one allowlisted repository with a bounded query and page size; results from other repositories are filtered out.',
+				'Searches code inside one allowlisted repository with bounded results. Other scope qualifiers and boolean operators are refused, and total_count is null when the page has no match. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -12783,7 +12783,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'repo',
 					title: 'Repository',
-					description: 'Allowlisted source repository.',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
 					kind: 'repo',
 					required: true,
 					limits: {
@@ -12793,7 +12794,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'query',
 					title: 'Query',
-					description: 'Free-text GitHub code search query scoped to the repository.',
+					description:
+						'Words, quoted phrases and the qualifiers extension, filename, in, language, path and size. Quote text that contains a colon or parentheses.',
 					kind: 'string',
 					required: true,
 					limits: {
@@ -12803,7 +12805,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'page',
 					title: 'Page',
-					description: '1-based page number.',
+					description: '1-based page number (at most 10000).',
 					kind: 'integer',
 					required: false,
 					limits: {
