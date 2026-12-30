@@ -877,9 +877,12 @@ Every adapter failure carries one stable class in `structuredContent.error.class
 | `infra_transient` | network/5xx/timeouts, runner failure, timeout or cancellation (`retryable` where transient) |
 | `stale_snapshot` | `job_apply_files` has no recorded revision or the job result names a different snapshot |
 
-The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs
-no blind retries of write calls. Tool-execution errors are returned as MCP tool results with
-`isError: true`; JSON-RPC protocol errors use standard codes with `error.data.class`.
+The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs no
+blind retries of write calls. A conflict is not `retryable`, with one exception: the server
+code `idempotency_in_flight` means that the first, identical call is still running. Wait
+`details.retry_after_seconds` and make the same call again to get its answer. Tool-execution errors
+are returned as MCP tool results with `isError: true`; JSON-RPC protocol errors use standard codes
+with `error.data.class`.
 
 ## Install in Claude Code (owner-applied)
 

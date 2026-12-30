@@ -965,6 +965,12 @@ and apply/import/restore record the resulting revision with cause `apply`/`impor
 No-op restores write no manifest and do not move the revision. Blob garbage collection retains
 blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
+A write first asks Postgres which of its content hashes are missing and sends only those contents
+(`workspace_store::store_blobs_tx`, in batches of at most 512 files or about 8 MiB for a whole tree).
+The transaction holds the shared blob lock from before the question until it commits, so the garbage
+collection cannot delete a content that was found. A tree whose contents are mostly new still has to
+send them once.
+
 - `POST /api/workspaces/read` and `POST /api/workspaces/blob` accept an optional `revision` to
   read the files as recorded in the immutable revision manifest (`workspace_store::list_revision_files`);
   omitted reads the current tree, an unknown revision is `404 revision_not_found`, a negative
@@ -1039,6 +1045,8 @@ blobs referenced by revision manifests as well as by the current tree and base s
 - `create`, `apply`, `import`, `delete`, `restore` and `checkpoint` accept an `Idempotency-Key`
   header: a replay with the same key and request returns the stored response without running
   again; the same key with a different request is `409 idempotency_conflict`.
+  While the first request runs, a repeat is `409 idempotency_in_flight` with `retryable: true` and
+  `Retry-After`: wait and send the same request again to get its answer.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
   exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the

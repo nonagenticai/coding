@@ -97,6 +97,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Opening, importing, editing, fetching or merging a workspace sends Postgres only the file contents it
+  does not have yet. Every content was sent before and then dropped, so opening a large repository took
+  minutes although nearly all of it was stored already. (#323)
+- `409 idempotency_in_flight` is `retryable: true` with `Retry-After`, also as an MCP tool error: wait
+  and send the same request with the same key again. Every other conflict stays not retryable. (#323)
 - Cancelling a dev-container command, and reading the state of a background one, treat a process group
   as gone when every thread of its processes is dead, zombies included. Where PID 1 does not reap
   orphans, a cancel waited five seconds and answered `process_group_gone: false`.
