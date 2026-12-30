@@ -338,7 +338,8 @@ a protected root fails with class `path_protected` (see error classes below).
 Git-sourced `workspace_open` and `workspace_import` answer immediately with `state: "creating"`
 (the initial response's `skipped` is `[]`); `workspace_status` reports `state`, `error_code`,
 `error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and the tarball
-stream's `skipped` entries once streaming finished). While a workspace is `creating` or `failed`,
+stream's `skipped` entries once streaming finished; `skipped` is always an array, `[]` when
+nothing was skipped or before streaming finishes). While a workspace is `creating` or `failed`,
 workspace operations except status, list and delete answer `409 workspace_not_ready`, class
 `conflict_content`, retryable with `details.retry_after_seconds: 5`. A recovery sweeper re-drives
 interrupted ingests (60-minute lease) and fails orphaned creating workspaces.

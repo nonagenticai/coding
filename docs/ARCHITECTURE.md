@@ -990,7 +990,8 @@ was still `running`), marks a create workspace `failed`, restores an import work
 with its old tree intact, and clears staging. A sweeper spawned in the serve path runs every 30 s:
 it re-drives queued or lease-expired ingests, fails ingests past 5 attempts, and fails creating
 workspaces with no active ingest row. `workspace_status` exposes `state`, error fields and
-`ingest` progress (`kind`, `state`, `files_done`, `bytes_done`, `skipped`). While `state != "ready"`
+`ingest` progress (`kind`, `state`, `files_done`, `bytes_done`, `skipped`, the last always an
+array, `[]` when nothing was skipped). While `state != "ready"`
 every operation except status, list and delete refuses `409 workspace_not_ready` (retryable,
 `retry_after_seconds: 5`), enforced in the store primitives: `SnapshotStream::open` (every snapshot
 reader), `apply_batch`, the job route's workspace-source validation, and the dev-container and

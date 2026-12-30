@@ -16,8 +16,8 @@ All notable changes to this project are documented here. The format follows
   60-minute lease renewed per batch; a recovery sweeper re-drives queued or lease-expired
   ingests and fails orphaned creating workspaces). `/api/workspaces/status` reports `state`,
   `error_code`, `error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and
-  the tarball stream's `skipped` entries once streaming finished; the initial 201 still returns
-  `skipped: []`). Every workspace operation except status, list and delete answers
+  the tarball stream's `skipped` entries once streaming finished (always an array, `[]` when
+  nothing was skipped; the initial 201 still returns `skipped: []`). Every workspace operation except status, list and delete answers
   `409 workspace_not_ready` (retryable, `retry_after_seconds: 5`) until the workspace is ready,
   enforced at the store primitives (`SnapshotStream::open`, `apply_batch`, job source
   validation).

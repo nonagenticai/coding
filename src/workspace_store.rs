@@ -71,8 +71,9 @@ pub struct IngestProgress {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    /// Source entries the tarball stream skipped, once it finished streaming.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Source entries the tarball stream skipped, once it finished streaming (always an
+    /// array; `[]` when nothing was skipped).
+    #[serde(default)]
     pub skipped: Vec<crate::source_archive::SkippedEntry>,
 }
 
