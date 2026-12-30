@@ -1887,6 +1887,62 @@ async fn job_status_malformed_json_uses_error_envelope() {
     assert_eq!(body["error"]["code"], "invalid_job_input", "{body}");
 }
 
+/// Jobs queued within one second keep their exact order, so no page skips one. The older job has the
+/// higher id: a sort on the rounded time would put it first and leave the second page empty.
+#[tokio::test]
+async fn jobs_list_pages_through_jobs_queued_in_the_same_second() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-list-second");
+    let mut ids: Vec<String> = Vec::new();
+    for (first_digit, millis) in [("f", 100), ("0", 900)] {
+        ids.push(
+            sqlx::query_scalar(
+                "INSERT INTO jobs (id, tenant_id, kind, status, input, queued_at)
+                 VALUES (($2 || substr(gen_random_uuid()::text, 2))::uuid, $1, 'test', 'succeeded',
+                         '{}', date_trunc('hour', now()) + make_interval(secs => $3 / 1000.0))
+                 RETURNING id::text",
+            )
+            .bind(&tenant)
+            .bind(first_digit)
+            .bind(millis)
+            .fetch_one(&pool)
+            .await
+            .expect("insert job"),
+        );
+    }
+
+    let first = body_json(
+        post_json_at(
+            state.clone(),
+            &tenant,
+            "/api/jobs/list",
+            serde_json::json!({"limit": 1}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first["jobs"][0]["id"], ids[1].as_str(), "{first}");
+    let second = body_json(
+        post_json_at(
+            state.clone(),
+            &tenant,
+            "/api/jobs/list",
+            serde_json::json!({"limit": 1, "after": first["next"]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(second["jobs"][0]["id"], ids[0].as_str(), "{second}");
+    assert!(second.get("next").is_none(), "{second}");
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn jobs_list_is_tenant_scoped_and_filtered() {
     let (state, pool) = state_with_db().await;

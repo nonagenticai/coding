@@ -330,6 +330,8 @@ pub async fn list_jobs(
             )));
         }
     }
+    // The sort names the table: a bare `queued_at` is the output column, which is text rounded to
+    // seconds, while the cursor compares the exact time.
     let sql = format!(
         r"
         SELECT {JOB_SUMMARY_COLUMNS} FROM jobs
@@ -344,7 +346,7 @@ pub async fn list_jobs(
           AND ($8::text IS NULL OR workspace_id::text = $8 OR input->'source'->>'id' = $8
                OR input->'sources' @> jsonb_build_array(
                    jsonb_build_object('source', jsonb_build_object('id', $8::text))))
-        ORDER BY queued_at DESC, id DESC
+        ORDER BY jobs.queued_at DESC, jobs.id DESC
         LIMIT $2
         "
     );
