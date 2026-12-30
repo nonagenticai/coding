@@ -978,6 +978,9 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
                 "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
                 "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
+                "no_fail_fast": {"type": "boolean", "description": "Rust test/check only: run every test even after one failed"},
+                "partition": {"type": "string", "description": "Rust test only: one shard, count:M/N or hash:M/N (N <= 64); doctests run in shard 1"},
+                "test_threads": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Rust test/check only: concurrent test processes"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -3325,6 +3328,9 @@ const RUN_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
     "profile",
     "changes",
     "expected_revision",
@@ -3357,6 +3363,9 @@ const RUN_UPGRADE_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
     "profile",
     "changes",
     "expected_revision",
@@ -3441,10 +3450,16 @@ fn apply_options(
     if let Some(filter) = opt_str(map, "test_filter")? {
         options.insert("test_filter".to_owned(), json!(filter));
     }
-    for key in ["coverage", "list_tests", "race"] {
+    for key in ["coverage", "list_tests", "race", "no_fail_fast"] {
         if let Some(value) = opt_bool(map, key)? {
             options.insert(key.to_owned(), json!(value));
         }
+    }
+    if let Some(partition) = opt_str(map, "partition")? {
+        options.insert("partition".to_owned(), json!(partition));
+    }
+    if let Some(threads) = opt_u64(map, "test_threads")? {
+        options.insert("test_threads".to_owned(), json!(threads));
     }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));
@@ -3539,6 +3554,9 @@ const GATE_ONLY_KEYS: &[&str] = &[
     "coverage",
     "list_tests",
     "race",
+    "no_fail_fast",
+    "partition",
+    "test_threads",
 ];
 
 fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {

@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and
+  `options.test_threads` (1..=8), on `run_test`, `job_submit` and the generated test actions. The
+  defaults are unchanged. Off until the worker sets `CODING_RUNNER_TEST_RUN_OPTIONS=1`.
 - `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
   (source archive, changed files, report artifact, builder archive), each checked with its per-job
   token. The deployment points the worker's `CODING_API_URL` at it.

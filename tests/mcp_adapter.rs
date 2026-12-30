@@ -953,7 +953,10 @@ async fn run_helpers_cover_gates_and_reports() {
                 "test_filter": "name",
                 "coverage": true,
                 "list_tests": true,
-                "race": true
+                "race": true,
+                "no_fail_fast": true,
+                "partition": "count:1/4",
+                "test_threads": 2
             }),
         )
         .await;
@@ -1019,6 +1022,12 @@ async fn run_helpers_cover_gates_and_reports() {
         json!(true)
     );
     assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
+    assert_eq!(submits[1].body["input"]["options"]["no_fail_fast"], true);
+    assert_eq!(
+        submits[1].body["input"]["options"]["partition"],
+        "count:1/4"
+    );
+    assert_eq!(submits[1].body["input"]["options"]["test_threads"], 2);
     assert_eq!(submits[1].body["input"]["options"]["coverage"], json!(true));
     assert_eq!(
         submits[1].body["input"]["options"]["list_tests"],
@@ -1245,11 +1254,15 @@ async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
         "race",
         "test_filter",
         "skip_doc_tests",
+        "no_fail_fast",
+        "partition",
+        "test_threads",
     ] {
-        let value = if key == "test_filter" {
-            json!("name")
-        } else {
-            json!(true)
+        let value = match key {
+            "test_filter" => json!("name"),
+            "partition" => json!("count:1/2"),
+            "test_threads" => json!(2),
+            _ => json!(true),
         };
         let mut report_args = serde_json::Map::new();
         report_args.insert("workspace".to_owned(), json!("w"));

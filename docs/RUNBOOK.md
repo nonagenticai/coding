@@ -59,6 +59,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_RUNNER_ANALYZE_BLOCKS` | worker | `1` enables AST statement-block duplication (`input.analyze.duplication.granularity` block/both and block thresholds); off by default, refused pre-Pod as `sandbox_not_configured` (`AnalyzeBlocksNotEnabled`) |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
+| `CODING_RUNNER_TEST_RUN_OPTIONS` | worker | `1` enables `input.options.no_fail_fast`, `partition` and `test_threads`. Raise it only together with a runner image that has them: an older runner refuses the unknown fields |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA`, `CODING_RUNNER_CSHARP` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format, `java` jdk/mvn/gradle/google-java-format, `csharp` dotnet SDK); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`) for every profile including `js`/`go`/`c`; off by default |

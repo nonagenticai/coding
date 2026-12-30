@@ -1275,6 +1275,41 @@ async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
     );
 }
 
+/// `no_fail_fast`, `partition` and `test_threads` are refused before any Pod unless the image
+/// understands them: an older runner denies the unknown field.
+#[tokio::test]
+async fn test_run_options_are_refused_before_any_pod_when_the_image_lacks_them() {
+    for options in [
+        json!({"no_fail_fast": true}),
+        json!({"partition": "count:1/2"}),
+        json!({"test_threads": 2}),
+    ] {
+        let spec = json!({
+            "input": {"source": {"kind": "git", "url": "https://x/y"}, "options": options}
+        });
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| config.test_run_options = false).await;
+        let error = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+            .await
+            .expect_err("options the image does not understand must be refused");
+        assert!(
+            matches!(error, SandboxError::TestRunOptionsNotEnabled),
+            "unexpected refusal {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(coding::sandbox::TEST_RUN_OPTIONS_ENV),
+            "the refusal must name the flag: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "no Pod may be created before the refusal"
+        );
+    }
+}
+
 /// `dependency_upgrade` with `apply: true` is refused before any Pod without the mutate flag.
 #[tokio::test]
 async fn dependency_upgrade_apply_is_refused_before_any_pod_without_mutate() {

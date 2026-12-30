@@ -104,6 +104,10 @@ pub const ROOTS_ENV: &str = "CODING_RUNNER_ROOTS";
 /// `CODING_RUNNER_TEST_FILTER`: whether the pinned runner image understands
 /// `input.options.test_filter`. Off unless set: an older runner denies the unknown field.
 pub const TEST_FILTER_ENV: &str = "CODING_RUNNER_TEST_FILTER";
+/// `CODING_RUNNER_TEST_RUN_OPTIONS`: whether the pinned runner image understands
+/// `input.options.no_fail_fast`, `partition` and `test_threads`. Off unless set, for the same
+/// reason as [`TEST_FILTER_ENV`].
+pub const TEST_RUN_OPTIONS_ENV: &str = "CODING_RUNNER_TEST_RUN_OPTIONS";
 /// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
 /// hook reads as a request error.
@@ -412,6 +416,13 @@ pub enum SandboxError {
          when it does)"
     )]
     TestFilterNotEnabled,
+    /// The job carries `no_fail_fast`, `partition` or `test_threads` and the pinned runner image
+    /// predates them.
+    #[error(
+        "this worker's runner image does not understand no_fail_fast, partition or test_threads \
+         (set {TEST_RUN_OPTIONS_ENV}=1 when it does)"
+    )]
+    TestRunOptionsNotEnabled,
     /// The job carries `input.options` and the pinned runner image predates the field.
     #[error(
         "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
@@ -559,6 +570,9 @@ pub struct SandboxConfig {
     /// Whether that image understands `input.options.test_filter`. `false` unless
     /// `CODING_RUNNER_TEST_FILTER` says so.
     pub test_filter: bool,
+    /// Whether that image understands `no_fail_fast`, `partition` and `test_threads`. `false`
+    /// unless `CODING_RUNNER_TEST_RUN_OPTIONS` says so.
+    pub test_run_options: bool,
     /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
     /// says so.
     pub options: bool,
@@ -675,6 +689,7 @@ impl SandboxConfig {
         let mutate = flag_from(get(MUTATE_ENV).as_deref());
         let command = flag_from(get(COMMAND_ENV).as_deref());
         let test_filter = flag_from(get(TEST_FILTER_ENV).as_deref());
+        let test_run_options = flag_from(get(TEST_RUN_OPTIONS_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
         let roots = flag_from(get(ROOTS_ENV).as_deref());
         let js = flag_from(get(JS_ENV).as_deref());
@@ -819,6 +834,7 @@ impl SandboxConfig {
             mutate,
             command,
             test_filter,
+            test_run_options,
             options,
             roots,
             js,
@@ -1564,6 +1580,17 @@ impl Sandbox {
                 .is_some_and(|filter| !filter.is_null())
         {
             return Err(SandboxError::TestFilterNotEnabled);
+        }
+        if !self.config.test_run_options
+            && ["no_fail_fast", "partition", "test_threads"]
+                .iter()
+                .any(|field| {
+                    spec_json
+                        .pointer(&format!("/input/options/{field}"))
+                        .is_some_and(|value| !value.is_null())
+                })
+        {
+            return Err(SandboxError::TestRunOptionsNotEnabled);
         }
         if kind == JobKind::DependencyUpgrade
             && spec_json.pointer("/input/upgrade/apply") == Some(&serde_json::Value::Bool(true))

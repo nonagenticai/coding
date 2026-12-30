@@ -2432,6 +2432,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::MutateNotEnabled
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
+        | SandboxError::TestRunOptionsNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled

@@ -1595,6 +1595,7 @@ pub async fn run_in_with(
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
                 );
+                crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a

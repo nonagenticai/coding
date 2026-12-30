@@ -203,6 +203,14 @@ cancellation within one 200 ms cancel poll.
   conventions; JUnit `src/test/java` classes and `@Test` methods). Makefile-only C passes validation (the C profile supports listing through
   `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
   `status: unsupported` at run rather than at validation.
+- `input.options.no_fail_fast`, `partition` and `test_threads` (`rust` profile only; `test` and
+  `check`, `partition` on `test` alone; exclusive with `list_tests`): `no_fail_fast` passes
+  `--no-fail-fast` to nextest and to the doctest step, so one failure no longer cancels the rest
+  of the suite. `partition` (`count:M/N` or `hash:M/N`, N ≤ 64) runs one shard; doctests run in
+  shard 1 only, so N jobs together equal one whole run, and a shard that selects no test fails.
+  It is refused with `coverage`. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
+  test processes. Without them the argv is unchanged. Gated on the runner image's
+  `CODING_RUNNER_TEST_RUN_OPTIONS` flag.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
   with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B

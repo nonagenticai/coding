@@ -138,6 +138,13 @@ fn option_fields(include_test_options: bool) -> Vec<FieldDescriptor> {
     fields
 }
 
+/// The fields of a kind that runs the test suite; only `test` can be partitioned.
+fn suite_fields(partition: bool) -> Vec<FieldDescriptor> {
+    let mut fields = gate_fields(true);
+    fields.extend(build::test_run_fields(partition));
+    fields
+}
+
 fn gate_fields(include_test_options: bool) -> Vec<FieldDescriptor> {
     let mut fields = vec![source(), profile(), timeout_seconds(), idempotency_key()];
     fields.extend(option_fields(include_test_options));
@@ -579,7 +586,7 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::Test,
             "Run tests",
             "Run the repository's test suite and return normalized results.",
-            gate_fields(true),
+            suite_fields(true),
             build_test,
         ),
         entry(
@@ -600,7 +607,7 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::Check,
             "Pre-commit check",
             "Format, lint and test the repository in one Pod and one clone.",
-            gate_fields(true),
+            suite_fields(false),
             build_check,
         ),
         entry(
