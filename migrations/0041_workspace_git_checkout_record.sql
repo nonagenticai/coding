@@ -16,7 +16,7 @@ CREATE TABLE workspace_git_lineage (
     workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
     revision     bigint NOT NULL CHECK (revision >= 0),
     follows      bigint CHECK (follows >= 0 AND follows < revision),
-    commit_id    text CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    commit_id    text CHECK (commit_id <> ''),
     PRIMARY KEY (workspace_id, revision)
 );
 
@@ -35,7 +35,7 @@ CREATE TABLE workspace_git_remotes (
     workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
     repo         text NOT NULL,
     branch       text NOT NULL,
-    commit_id    text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    commit_id    text NOT NULL CHECK (commit_id <> ''),
     updated_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (workspace_id, repo, branch)
 );
@@ -50,7 +50,10 @@ CREATE TABLE workspace_git_import_checks (
     tenant_id    text NOT NULL,
     workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
     revision     bigint NOT NULL,
-    commit_id    text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    commit_id    text NOT NULL CHECK (commit_id <> ''),
+    repo         text NOT NULL,
+    -- The import was the whole commit, not a part of it below a root.
+    whole        boolean NOT NULL,
     differs      text[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (workspace_id, revision, commit_id)
 );
@@ -65,7 +68,7 @@ CREATE TABLE delivered_branch_heads (
     tenant_id  text NOT NULL,
     repo       text NOT NULL,
     branch     text NOT NULL,
-    commit_id  text NOT NULL CHECK (char_length(commit_id) BETWEEN 40 AND 64),
+    commit_id  text NOT NULL CHECK (commit_id <> ''),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, repo, branch)
 );

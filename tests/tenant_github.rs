@@ -245,6 +245,28 @@ fn add_tar_file<W: std::io::Write>(builder: &mut tar::Builder<W>, path: &str, da
         .expect("append tar entry");
 }
 
+const REPO_FILES: [(&str, &str); 2] = [
+    (
+        "src/lib.rs",
+        "pub fn one() -> u32 { 1 }\npub fn two() -> u32 { 2 }\n",
+    ),
+    ("README.md", "# private\n"),
+];
+
+/// The tree of the fetched commit, as the git API lists it.
+fn repo_entries() -> Vec<(String, String, String)> {
+    REPO_FILES
+        .iter()
+        .map(|(path, text)| {
+            (
+                (*path).to_owned(),
+                "100644".to_owned(),
+                git_fake::blob_sha(text.as_bytes()),
+            )
+        })
+        .collect()
+}
+
 fn repo_tarball() -> Vec<u8> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -253,12 +275,9 @@ fn repo_tarball() -> Vec<u8> {
         let encoder = GzEncoder::new(&mut bytes, Compression::default());
         let mut builder = tar::Builder::new(encoder);
         let root = format!("private-{FETCHED_COMMIT}");
-        add_tar_file(
-            &mut builder,
-            &format!("{root}/src/lib.rs"),
-            b"pub fn one() -> u32 { 1 }\npub fn two() -> u32 { 2 }\n",
-        );
-        add_tar_file(&mut builder, &format!("{root}/README.md"), b"# private\n");
+        for (path, text) in REPO_FILES {
+            add_tar_file(&mut builder, &format!("{root}/{path}"), text.as_bytes());
+        }
         builder.finish().expect("finish tar");
     }
     bytes
@@ -329,14 +348,22 @@ async fn gh_handler(State(stub): State<GhStub>, request: Request) -> Response {
     if method == Method::GET
         && path == format!("/repos/tenant-a/private/git/commits/{FETCHED_COMMIT}")
     {
-        return Json(json!({"tree": {"sha": "treebase"}})).into_response();
+        return Json(json!({"tree": {"sha": git_fake::tree_sha(&repo_entries())}})).into_response();
     }
-    if method == Method::GET && path == "/repos/tenant-a/private/git/trees/treebase" {
-        return Json(json!({
-            "truncated": false,
-            "tree": [{"path": "old.txt", "mode": "100644", "type": "blob", "sha": "oldblob"}]
-        }))
-        .into_response();
+    if method == Method::GET
+        && path
+            == format!(
+                "/repos/tenant-a/private/git/trees/{}",
+                git_fake::tree_sha(&repo_entries())
+            )
+    {
+        let tree: Vec<Value> = repo_entries()
+            .iter()
+            .map(
+                |(path, mode, sha)| json!({"path": path, "mode": mode, "type": "blob", "sha": sha}),
+            )
+            .collect();
+        return Json(json!({"truncated": false, "tree": tree})).into_response();
     }
     if method == Method::POST && path == "/repos/tenant-a/private/git/blobs" {
         let content = body_value

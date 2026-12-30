@@ -888,6 +888,11 @@ impl UpstreamRepo {
         }
     }
 
+    /// `owner/name`.
+    pub(crate) fn name(&self) -> &str {
+        &self.repo
+    }
+
     pub(crate) fn is_repo(&self, repo: &str) -> bool {
         self.repo.eq_ignore_ascii_case(repo)
     }

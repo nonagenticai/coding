@@ -742,7 +742,7 @@ pub async fn push(
     }
 
     let upstream = UpstreamRepo::with_token(&client, &api, &token, &req.repo);
-    import_check::ensure_exact(pool, tenant, &meta.id, &upstream).await?;
+    import_check::ensure_exact(pool, tenant, &meta.id, &upstream, true).await?;
 
     let ref_path = format!(
         "/repos/{}/git/ref/heads/{}",
@@ -989,6 +989,7 @@ pub async fn push(
     let trees_path = format!("/repos/{}/git/trees", req.repo);
     let commits_path = format!("/repos/{}/git/commits", req.repo);
     if let Some(first) = chain.first()
+        && first.upstream_repo.is_none()
         && state::commit_parents(first).is_empty()
     {
         refuse_unseen_deletions(pool, tenant, &meta.id, first.revision, &base_entries).await?;

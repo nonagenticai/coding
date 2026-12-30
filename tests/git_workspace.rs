@@ -574,6 +574,14 @@ fn add_tar_file<W: std::io::Write>(builder: &mut tar::Builder<W>, path: &str, da
         .expect("append tar entry");
 }
 
+const FETCHED_FILES: [(&str, &str); 2] = [
+    (
+        "src/lib.rs",
+        "pub fn one() -> u32 { 1 }\npub fn fetched() -> u32 { 42 }\n",
+    ),
+    ("README.md", "# fetched\n"),
+];
+
 fn repo_tarball() -> Vec<u8> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -582,12 +590,9 @@ fn repo_tarball() -> Vec<u8> {
         let encoder = GzEncoder::new(&mut bytes, Compression::default());
         let mut builder = tar::Builder::new(encoder);
         let root = format!("read-repo-{FETCHED_COMMIT}");
-        add_tar_file(
-            &mut builder,
-            &format!("{root}/src/lib.rs"),
-            b"pub fn one() -> u32 { 1 }\npub fn fetched() -> u32 { 42 }\n",
-        );
-        add_tar_file(&mut builder, &format!("{root}/README.md"), b"# fetched\n");
+        for (path, text) in FETCHED_FILES {
+            add_tar_file(&mut builder, &format!("{root}/{path}"), text.as_bytes());
+        }
         builder.finish().expect("finish tar");
     }
     bytes
@@ -617,6 +622,19 @@ async fn git_stub_api(AxumState(stub): AxumState<GitStub>, request: Request<Body
             repo_tarball(),
         )
             .into_response();
+    }
+    if method == Method::GET && path == format!("/repos/read/repo/git/commits/{FETCHED_COMMIT}") {
+        let entries: Vec<(String, String, String)> = FETCHED_FILES
+            .iter()
+            .map(|(path, text)| {
+                (
+                    (*path).to_owned(),
+                    "100644".to_owned(),
+                    git_fake::blob_sha(text.as_bytes()),
+                )
+            })
+            .collect();
+        return Json(json!({"tree": {"sha": git_fake::tree_sha(&entries)}})).into_response();
     }
     if method == Method::GET && path == "/repos/write/repo" {
         return Json(json!({"private": false, "default_branch": "main"})).into_response();

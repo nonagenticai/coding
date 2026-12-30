@@ -442,7 +442,7 @@ pub(super) async fn refuse_rewound(
 }
 
 /// Whether `ancestor` is part of the history of `head`.
-async fn contains(
+pub(super) async fn contains(
     context: &DeliveryContext<'_>,
     repo: &str,
     head: &str,

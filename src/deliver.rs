@@ -372,18 +372,6 @@ async fn deliver_one(
         });
     }
 
-    if let Some(workspace_id) = context.workspace_id {
-        let upstream = UpstreamRepo::with_token(context.client, context.api, context.token, &repo);
-        import_check::ensure_exact(
-            context.pool,
-            &context.claim.tenant_id,
-            workspace_id,
-            &upstream,
-        )
-        .await
-        .map_err(deliver_app_error)?;
-    }
-
     let base_path = format!("/repos/{repo}/git/ref/heads/{}", output.base);
     ensure_time(context.deadline)?;
     let base_ref = github(
@@ -416,12 +404,14 @@ async fn deliver_one(
     // refused before any write: the workspace cannot know what changed upstream, so syncing or
     // pruning against it could delete another change. With `allow_moved_base` it is allowed
     // only when the delivered paths do not intersect what changed upstream since the base;
-    // that check runs after both trees are fetched. An empty/upload workspace has no base;
+    // that check runs after both trees are fetched. A base the workspace already took in is not
+    // moved: the workspace was opened from a branch on top of it, or merged it. An empty/upload workspace has no base;
     // overlay is allowed, prune is not.
     let base_root = output_root;
     let mut tracked: BTreeSet<String> = BTreeSet::new();
     let mut pinned_base: Option<String> = None;
     let mut moved_base: Option<String> = None;
+    let mut newer_base: Option<String> = None;
     if let Some(workspace_id) = context.workspace_id {
         let stored = workspace_store::base_for(
             context.pool,
@@ -456,22 +446,30 @@ async fn deliver_one(
                 });
             }
             if base.commit != base_sha {
-                if !output.allow_moved_base {
-                    return Err(JobError {
-                        code: "workspace_base_stale".to_owned(),
-                        message: format!(
-                            "workspace base for {repo} at root {base_root:?} is commit {}, but {} \
+                let merged = base_root.is_empty()
+                    && context
+                        .descent
+                        .is_some_and(|descent| descent.holds_commit(&base_sha));
+                if merged || branch::contains(context, &repo, &base.commit, &base_sha).await? {
+                    newer_base = Some(base.commit.clone());
+                } else {
+                    if !output.allow_moved_base {
+                        return Err(JobError {
+                            code: "workspace_base_stale".to_owned(),
+                            message: format!(
+                                "workspace base for {repo} at root {base_root:?} is commit {}, but {} \
                              now points at {base_sha}; refusing a delivery against a moved base",
-                            base.commit, output.base
-                        ),
-                        details: Some(json!({
-                            "workspace_base": base.commit,
-                            "remote_base": base_sha,
-                        })),
-                        retryable: false,
-                    });
+                                base.commit, output.base
+                            ),
+                            details: Some(json!({
+                                "workspace_base": base.commit,
+                                "remote_base": base_sha,
+                            })),
+                            retryable: false,
+                        });
+                    }
+                    moved_base = Some(base.commit.clone());
                 }
-                moved_base = Some(base.commit.clone());
             }
             pinned_base = Some(base.commit.clone());
         } else if output.prune {
@@ -496,6 +494,19 @@ async fn deliver_one(
             .await
             .map_err(deliver_app_error)?;
         }
+    }
+
+    if let Some(workspace_id) = context.workspace_id {
+        let upstream = UpstreamRepo::with_token(context.client, context.api, context.token, &repo);
+        import_check::ensure_exact(
+            context.pool,
+            &context.claim.tenant_id,
+            workspace_id,
+            &upstream,
+            false,
+        )
+        .await
+        .map_err(deliver_app_error)?;
     }
 
     // The base commit's tree: the tree POST names it as `base_tree`, so the entries are an
@@ -529,7 +540,16 @@ async fn deliver_one(
     let kept_bytes: u64;
     if context.workspace_source {
         let base_entries = branch::tree_entries(context, &repo, &base_tree).await?;
-        let recorded_entries = match &moved_base {
+        // Files from commits between the base and the workspace's own start are only known to be
+        // on a branch that has those commits.
+        let started_on_branch = match (&newer_base, &existing) {
+            (Some(start), Some(head)) => branch::contains(context, &repo, &head.sha, start).await?,
+            _ => false,
+        };
+        let recorded = moved_base
+            .as_ref()
+            .or_else(|| newer_base.as_ref().filter(|_| started_on_branch));
+        let recorded_entries = match recorded {
             Some(recorded) => {
                 let recorded = branch::commit(context, &repo, recorded).await?;
                 Some(branch::tree_entries(context, &repo, &recorded.tree).await?)

@@ -699,20 +699,39 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
         TENANT,
         None,
         NewWorkspaceBase {
-            kind: "git",
-            repo: Some(REPO),
-            git_ref: Some("main"),
-            commit: Some("base-sha"),
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
         },
-        &tree,
+        &WorkspaceTree::new(),
     )
     .await
     .expect("create workspace");
+    // A filtered import: `upstream.txt` was not asked for.
+    let entries: Vec<String> = tree.keys().cloned().collect();
+    workspace_store::import(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        None,
+        &tree,
+        false,
+        Some(&workspace_store::ImportBase {
+            repo: REPO,
+            git_ref: Some("main"),
+            commit: "base-sha",
+            root: "",
+            entries: &entries,
+        }),
+    )
+    .await
+    .expect("import a part of the repository");
     workspace_store::apply(
         &db.pool,
         TENANT,
         &workspace.id,
-        Some(1),
+        Some(2),
         &[
             EditOp::Delete {
                 path: "old.txt".to_owned(),
@@ -735,7 +754,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
         .expect("the first workspace delivery succeeds");
     assert_eq!(first["pr_number"], 7);
     assert_eq!(first["branch"], "coding/deliver/lane-1");
-    assert_eq!(first["workspaces"][0]["revision"], 2);
+    assert_eq!(first["workspaces"][0]["revision"], 3);
 
     {
         let inner = stub.inner.lock().expect("stub lock");
@@ -771,7 +790,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
         &db.pool,
         TENANT,
         &workspace.id,
-        Some(2),
+        Some(3),
         &[EditOp::Write {
             path: "new.txt".to_owned(),
             text: Some("v2\n".to_owned()),
@@ -786,7 +805,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
         .await
         .expect("the second workspace delivery succeeds");
     assert_eq!(second["pr_number"], 7);
-    assert_eq!(second["workspaces"][0]["revision"], 3);
+    assert_eq!(second["workspaces"][0]["revision"], 4);
     {
         let inner = stub.inner.lock().expect("stub lock");
         assert_eq!(inner.ref_updates, 1, "the existing branch was moved");
@@ -1014,6 +1033,7 @@ async fn prune_deletes_only_base_paths() {
     let db = TestDb::new().await;
     let stub = Stub::default();
     stub.inner.lock().expect("stub lock").base_tree_listing = vec![
+        json!({"path": "keep.txt", "sha": coding::deliver::git_blob_sha1(b"keep\n"), "mode": "100644", "type": "blob"}),
         json!({"path": "tracked.txt", "sha": coding::deliver::git_blob_sha1(b"tracked\n"), "mode": "100644", "type": "blob"}),
         json!({"path": "upstream.txt", "sha": coding::deliver::git_blob_sha1(b"upstream\n"), "mode": "100644", "type": "blob"}),
     ];
@@ -1047,20 +1067,39 @@ async fn prune_deletes_only_base_paths() {
         TENANT,
         None,
         NewWorkspaceBase {
-            kind: "git",
-            repo: Some(REPO),
-            git_ref: Some("main"),
-            commit: Some("base-sha"),
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
         },
-        &tree,
+        &WorkspaceTree::new(),
     )
     .await
     .expect("create workspace");
+    // A filtered import: `upstream.txt` was not asked for.
+    let entries: Vec<String> = tree.keys().cloned().collect();
+    workspace_store::import(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        None,
+        &tree,
+        false,
+        Some(&workspace_store::ImportBase {
+            repo: REPO,
+            git_ref: Some("main"),
+            commit: "base-sha",
+            root: "",
+            entries: &entries,
+        }),
+    )
+    .await
+    .expect("import a part of the repository");
     workspace_store::apply(
         &db.pool,
         TENANT,
         &workspace.id,
-        Some(1),
+        Some(2),
         &[EditOp::Delete {
             path: "tracked.txt".to_owned(),
         }],
@@ -1071,7 +1110,7 @@ async fn prune_deletes_only_base_paths() {
         &db.pool,
         TENANT,
         &workspace.id,
-        Some(2),
+        Some(3),
         &[EditOp::Write {
             path: "added.txt".to_owned(),
             text: Some("added\n".to_owned()),
@@ -1116,6 +1155,9 @@ async fn multi_root_outputs_deliver_per_repo() {
     const REPO_B: &str = "fixture/third";
     let db = TestDb::new().await;
     let stub = Stub::default();
+    stub.inner.lock().expect("stub lock").base_tree_listing = ["a.py", "b.py"]
+        .map(|path| json!({"path": path, "sha": coding::deliver::git_blob_sha1(b"x = 1\n"), "mode": "100644", "type": "blob"}))
+        .to_vec();
     let api = serve(stub.clone()).await;
     let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
     let allow = vec![REPO_A.to_owned(), REPO_B.to_owned()];
@@ -1175,6 +1217,16 @@ async fn multi_root_outputs_deliver_per_repo() {
         )
         .await
         .expect("import root");
+        let edit = EditOp::Write {
+            path: format!("{root}/{file}"),
+            text: Some("x = 2\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        };
+        workspace_store::apply(&db.pool, TENANT, &workspace.id, None, &[edit])
+            .await
+            .expect("edit the imported file");
     }
 
     let claim = JobClaim {
@@ -1630,16 +1682,17 @@ async fn moved_base_allowed_when_paths_are_disjoint() {
     let api = serve(stub.clone()).await;
     let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
     let allow = vec![REPO.to_owned()];
-    let tree: WorkspaceTree = [(
-        "a.txt".to_owned(),
-        TreeFile {
-            data: b"a\n".to_vec(),
-            executable: false,
-            symlink: false,
-        },
-    )]
-    .into_iter()
-    .collect();
+    let tree: WorkspaceTree = [("a.txt", "a\n"), ("up.txt", "up-v1\n")]
+        .map(|(path, text)| {
+            let file = TreeFile {
+                data: text.as_bytes().to_vec(),
+                executable: false,
+                symlink: false,
+            };
+            (path.to_owned(), file)
+        })
+        .into_iter()
+        .collect();
     let workspace = workspace_store::create(
         &db.pool,
         TENANT,

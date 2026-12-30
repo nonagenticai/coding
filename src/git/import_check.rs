@@ -15,7 +15,7 @@ use utoipa::ToSchema;
 
 use crate::dev_container::git_checkout::GitTreeFile;
 use crate::error::AppError;
-use crate::workspace_git::{ListedLeaf, UpstreamRepo, is_commit_sha};
+use crate::workspace_git::{ListedLeaf, UpstreamRepo};
 
 use super::state::{self, TreeSource};
 
@@ -197,14 +197,16 @@ async fn compare(
     differs.truncate(MAX_NAMED_PATHS);
     sqlx::query(
         "INSERT INTO workspace_git_import_checks \
-             (tenant_id, workspace_id, revision, commit_id, differs) \
-         VALUES ($1, $2::uuid, $3, $4, $5) \
+             (tenant_id, workspace_id, revision, commit_id, repo, whole, differs) \
+         VALUES ($1, $2::uuid, $3, $4, $5, $6, $7) \
          ON CONFLICT (workspace_id, revision, commit_id) DO UPDATE SET differs = EXCLUDED.differs",
     )
     .bind(tenant)
     .bind(workspace_id)
     .bind(revision)
     .bind(&import.commit_id)
+    .bind(&import.repo)
+    .bind(import.whole)
     .bind(&differs)
     .execute(pool)
     .await?;
@@ -225,10 +227,7 @@ async fn settle(
         let Some(revision) = import.revision else {
             continue;
         };
-        if import.differs.is_some()
-            || !upstream.is_repo(&import.repo)
-            || !is_commit_sha(&import.commit_id)
-        {
+        if import.differs.is_some() || !upstream.is_repo(&import.repo) {
             continue;
         }
         match compare(pool, tenant, workspace_id, upstream, import, revision).await {
@@ -271,20 +270,47 @@ fn verdict(imports: &[Import], recorded: Vec<String>) -> Option<ImportCheck> {
     })
 }
 
+/// Which imports matter to a publication.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    /// The repository published to; `None` = any.
+    repo: Option<&'a str>,
+    /// A push also carries the whole trees it took from other repositories.
+    whole: bool,
+}
+
+impl Scope<'_> {
+    const ANY: Scope<'static> = Scope {
+        repo: None,
+        whole: true,
+    };
+
+    fn covers(self, repo: &str, whole: bool) -> bool {
+        self.repo.is_none_or(|own| own.eq_ignore_ascii_case(repo)) || (self.whole && whole)
+    }
+}
+
 /// Every differing path on record, also for an import that a later one replaced.
 async fn recorded_differences(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
+    scope: Scope<'_>,
 ) -> Result<Vec<String>, AppError> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT path FROM workspace_git_import_checks, unnest(differs) AS path \
-         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path LIMIT 50",
+    let rows: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT repo, whole, differs FROM workspace_git_import_checks \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND cardinality(differs) > 0",
     )
     .bind(tenant)
     .bind(workspace_id)
     .fetch_all(pool)
-    .await?)
+    .await?;
+    let paths: BTreeSet<String> = rows
+        .into_iter()
+        .filter(|(repo, whole, _)| scope.covers(repo, *whole))
+        .flat_map(|(_, _, differs)| differs)
+        .collect();
+    Ok(paths.into_iter().take(MAX_NAMED_PATHS).collect())
 }
 
 /// What blocks a push or delivery from this workspace, from the records alone.
@@ -298,7 +324,7 @@ pub async fn status(
     workspace_id: &str,
 ) -> Result<Option<ImportCheck>, AppError> {
     let imports = imports(pool, tenant, workspace_id).await?;
-    let recorded = recorded_differences(pool, tenant, workspace_id).await?;
+    let recorded = recorded_differences(pool, tenant, workspace_id, Scope::ANY).await?;
     Ok(verdict(&imports, recorded))
 }
 
@@ -318,11 +344,13 @@ pub async fn after_import(
     if let Some(error) = reason {
         tracing::warn!(%error, workspace_id, "an imported tree could not be compared yet");
     }
-    let recorded = recorded_differences(pool, tenant, workspace_id).await?;
+    let recorded = recorded_differences(pool, tenant, workspace_id, Scope::ANY).await?;
     Ok(verdict(&imports, recorded))
 }
 
 /// Refuse to publish from a workspace whose imported files are not known to be their commits'.
+/// A push carries every whole tree it was built on; a delivery (`push` false) only writes files of
+/// the repository it goes to.
 ///
 /// # Errors
 ///
@@ -332,9 +360,15 @@ pub(crate) async fn ensure_exact(
     tenant: &str,
     workspace_id: &str,
     upstream: &UpstreamRepo,
+    push: bool,
 ) -> Result<(), AppError> {
-    let (imports, reason) = settle(pool, tenant, workspace_id, upstream).await?;
-    let recorded = recorded_differences(pool, tenant, workspace_id).await?;
+    let scope = Scope {
+        repo: Some(upstream.name()),
+        whole: push,
+    };
+    let (mut imports, reason) = settle(pool, tenant, workspace_id, upstream).await?;
+    imports.retain(|import| scope.covers(&import.repo, import.whole));
+    let recorded = recorded_differences(pool, tenant, workspace_id, scope).await?;
     let Some(check) = verdict(&imports, recorded) else {
         return Ok(());
     };
