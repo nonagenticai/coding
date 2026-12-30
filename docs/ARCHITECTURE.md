@@ -374,20 +374,26 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   `go list -m -u -json all` for a `go.mod` tree. The check is green only when the lookup
   completed; an unreachable index, a failed tool or unparseable output is `failed`, never an
   empty "everything is current". C/C++, Java and C# answer `unsupported` with a reason (no
-  allowlisted outdated/update task; no C package manager). With `input.upgrade.apply: true` it
-  runs the ecosystem's in-range update (`cargo update [-p]`, `uv lock --upgrade[-package]`,
+  allowlisted outdated/update task; no C package manager). `input.upgrade.ecosystem` (`rust`,
+  `python`, `javascript` or `go`) selects the ecosystem in a tree that declares several: only that
+  one is looked up or upgraded, and the job is `unsupported` when its files are not at the project
+  root. Without it the runner detects one ecosystem from the root. With
+  `input.upgrade.apply: true` it runs the ecosystem's in-range update
+  (`cargo update [-p]`, `uv lock --upgrade[-package]`,
   `<pm> update [pkg]`, `go get -u …` + `go mod tidy`) and returns the changed files gzip+base64
   in `result.files` (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode:
   "latest"}` (aliases `all`/`major`) it bumps every outdated direct dependency to its newest
   stable release: Rust rewrites `Cargo.toml` constraints and runs `cargo update`; Python
   rewrites `pyproject.toml`/`requirements*.txt` constraints to `>=<latest>` and runs `uv lock
-  --upgrade[-package]` (toolchain pins `requires-python`/`.python-version` are never touched);
+  --upgrade[-package]` (toolchain pins `requires-python`/`.python-version` are never touched; a
+  selected requirement pinned with `--hash` fails the job before any rewrite);
   JavaScript/TypeScript rewrites `package.json` constraints to `^<latest>` and runs `<pm>
   install`; Go runs `go get <module>@latest` per outdated direct module plus `go mod tidy`.
   Findings list the outdated dependencies beside the changed manifests and lockfiles. The
-  runner image toolchains are fixed (Rust 1.100.0, uv with CPython 3.12/3.13/3.14, Node 26.15.1
-  + npm/pnpm/bun, Go 1.23.4 with `GOTOOLCHAIN=local`, JDK 21/Maven/Gradle, .NET 8): toolchain
-  bumps are explicit workspace edits, documented in `docs/MCP.md`.
+  runner image toolchains are fixed (Rust as pinned in this repository's `rust-toolchain.toml`,
+  uv with CPython 3.12/3.13/3.14, Node 26.15.1 + npm/pnpm/bun, Go 1.23.4 with `GOTOOLCHAIN=local`,
+  JDK 21/Maven/Gradle, .NET 8): toolchain bumps are explicit workspace edits, documented in
+  `docs/MCP.md`.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
 - `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
   `unsupported`, an unparseable report or nonzero exit is `failed`, never green.
@@ -630,8 +636,9 @@ commit `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`. Every download is pinned by r
 sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, so a stale image
 cannot serve a stale DB silently.
 
-The language profiles pin their toolchains too: Rust 1.100.0 (`RUSTUP_TOOLCHAIN`; ignores a
-repository's `rust-toolchain.toml`), uv 0.13.7 with CPython 3.12, 3.13 and 3.14
+The language profiles pin their toolchains too: Rust at the version in this
+repository's `rust-toolchain.toml` (`RUSTUP_TOOLCHAIN`; a target repository's own
+`rust-toolchain.toml` is ignored), uv 0.13.7 with CPython 3.12, 3.13 and 3.14
 (`UV_PYTHON_DOWNLOADS=never`; any other Python version fails with uv's own message), Node.js
 26.15.1 (with npm), pnpm 9.15.3, Bun 1.1.38 (no yarn), Go 1.23.4 (go + gofmt,
 `GOTOOLCHAIN=local`; a `go`/`toolchain` directive above 1.23.4 fails with Go's message),

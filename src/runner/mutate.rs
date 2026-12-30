@@ -33,8 +33,8 @@ use crate::runner::result::{
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
 use crate::runner::upgrade::{
-    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, OutdatedCrate, OutdatedPackage,
-    PythonOutdated, RustOutdated,
+    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, LookupStop, OutdatedCrate,
+    OutdatedPackage, PythonOutdated, RustOutdated, rust_update_specs,
 };
 use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
@@ -537,10 +537,10 @@ fn upgrade_plan<'a>(
             steps: if packages.is_empty() {
                 vec![vec!["update"]]
             } else {
-                packages
-                    .iter()
-                    .map(|package| vec!["update", "-p", package.as_str()])
-                    .collect()
+                // One command: a first `cargo update` can drop the version a second one names.
+                let mut step = vec!["update"];
+                step.extend(packages.iter().flat_map(|spec| ["-p", spec.as_str()]));
+                vec![step]
             },
             env: Vec::new(),
         },
@@ -759,41 +759,21 @@ fn js_has_supported_lockfile(dir: &Path) -> bool {
     .any(|name| dir.join(name).is_file())
 }
 
-/// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
-/// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
-/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest`, every outdated
-/// direct dependency is moved to its newest stable release: manifest version constraints are
-/// rewritten, the lockfile is refreshed, and the outdated list is reported as check findings
-/// beside the changed files. Supported ecosystems: Rust (`Cargo.lock`), Python (`uv.lock`),
-/// JavaScript/TypeScript (`npm`/`pnpm`/`bun` lockfiles) and Go (`go.mod`); C/C++, Java and C#
-/// answer `unsupported`.
-// reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-#[must_use]
-pub async fn run_upgrade(
-    tools: &Tools,
-    dir: &Path,
-    source: Option<&str>,
-    packages: &[String],
-    mode: UpgradeMode,
-    root: Option<&str>,
-    options: &JobOptions,
-    target_dir: &Path,
-    deadline: Instant,
-    cancel: &mut Cancellation,
-) -> Outcome {
+/// The ecosystem a `dependency_upgrade` apply without an explicit one works on, or why this tree
+/// has none.
+fn detect_upgrade_ecosystem(dir: &Path) -> Result<UpgradeEcosystem, String> {
     let Some(ecosystem) = detect_ecosystem(dir) else {
-        return Outcome::Unsupported(format!(
+        return Err(format!(
             "dependency_upgrade has no command for this tree: detected {}",
             describe_tree(dir)
         ));
     };
-    let upgrade_ecosystem = match ecosystem {
+    Ok(match ecosystem {
         MutateEcosystem::Rust => UpgradeEcosystem::Rust,
         MutateEcosystem::Python => {
             let manager = crate::runner::security::python_manager(dir);
             if manager != "uv" {
-                return Outcome::Unsupported(format!(
+                return Err(format!(
                     "dependency_upgrade apply has no command for {manager} projects: Python \
                      dependency_upgrade supports uv.lock projects only"
                 ));
@@ -803,13 +783,13 @@ pub async fn run_upgrade(
         MutateEcosystem::Js(manager) => {
             if !js_has_supported_lockfile(dir) {
                 if dir.join("yarn.lock").is_file() {
-                    return Outcome::Unsupported(
+                    return Err(
                         "dependency_upgrade has no command for Yarn projects: yarn is not \
                          installed in the runner image (only npm, pnpm and bun are available)"
                             .to_owned(),
                     );
                 }
-                return Outcome::Unsupported(
+                return Err(
                     "dependency_upgrade needs a resolved package-lock.json, pnpm-lock.yaml or \
                      bun.lock for JavaScript/TypeScript trees"
                         .to_owned(),
@@ -819,26 +799,61 @@ pub async fn run_upgrade(
         }
         MutateEcosystem::Go => UpgradeEcosystem::Go,
         MutateEcosystem::C(_) => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for C/C++ trees: the runner image has no \
                  package manager or lockfile for C/C++"
                     .to_owned(),
             );
         }
         MutateEcosystem::Java => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for Java trees: the runner image has Maven \
                  3.9.9 and Gradle 8.10.2 but no allowlisted outdated/update task"
                     .to_owned(),
             );
         }
         MutateEcosystem::CSharp => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for C# trees: the runner image has .NET SDK \
                  8.0.404 and no allowlisted outdated/package-update command"
                     .to_owned(),
             );
         }
+    })
+}
+
+/// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
+/// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
+/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest`, every outdated
+/// direct dependency is moved to its newest stable release: manifest version constraints are
+/// rewritten, the lockfile is refreshed, and the outdated list is reported as check findings
+/// beside the changed files. Supported ecosystems: Rust (`Cargo.lock`), Python (`uv.lock`),
+/// JavaScript/TypeScript (`npm`/`pnpm`/`bun` lockfiles) and Go (`go.mod`); C/C++, Java and C#
+/// answer `unsupported`. With `requested`, only that ecosystem is upgraded or the unit is
+/// `unsupported`.
+// reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+pub async fn run_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    mode: UpgradeMode,
+    requested: Option<crate::domain::UpgradeEcosystem>,
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let resolved = match requested {
+        Some(target) => UpgradeEcosystem::requested(dir, target),
+        None => detect_upgrade_ecosystem(dir),
+    };
+    let upgrade_ecosystem = match resolved {
+        Ok(ecosystem) => ecosystem,
+        Err(reason) => return Outcome::Unsupported(reason),
     };
     if mode == UpgradeMode::Latest {
         return match upgrade_ecosystem {
@@ -873,14 +888,26 @@ pub async fn run_upgrade(
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
     };
+    let started = Instant::now();
+    let specs = if upgrade_ecosystem == UpgradeEcosystem::Rust {
+        match rust_update_specs(tools, dir, target_dir, deadline, cancel, packages).await {
+            Ok(specs) => specs,
+            Err(LookupStop::TimedOut(summary)) => return Outcome::TimedOut(summary),
+            Err(LookupStop::Cancelled(summary)) => return Outcome::Cancelled(summary),
+            Err(LookupStop::Failed { reason, tail }) => {
+                return lookup_failure_outcome(source, started, reason, &tail);
+            }
+        }
+    } else {
+        packages.to_vec()
+    };
     let UpgradePlan {
         program,
         steps: commands,
         env,
-    } = upgrade_plan(tools, upgrade_ecosystem, packages);
+    } = upgrade_plan(tools, upgrade_ecosystem, &specs);
 
     let before = snapshot(dir);
-    let started = Instant::now();
     if let Err(failure) =
         run_command_steps(program, &commands, &env, dir, target_dir, deadline, cancel).await
     {
@@ -891,8 +918,8 @@ pub async fn run_upgrade(
 
 /// Apply `dependency_upgrade` in `latest` mode for a Rust workspace: look up every outdated
 /// direct crates.io dependency, rewrite each manifest constraint to its newest stable release,
-/// run `cargo update` (or `cargo update -p <crate>` for a named subset), and return the outdated
-/// list as findings plus the changed files (manifests and lockfile).
+/// run `cargo update` (or `cargo update -p <crate>@<version>` for a named subset), and return the
+/// outdated list as findings plus the changed files (manifests and lockfile).
 // reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
@@ -929,16 +956,17 @@ async fn run_latest_rust_upgrade(
         if let Err(reason) = crate::runner::upgrade::rewrite_manifests_for_latest(dir, &entries) {
             return failed_outcome(source, "upgrade", reason, started);
         }
-        let steps: Vec<Vec<&str>> = if packages.is_empty() {
-            vec![vec!["update"]]
-        } else {
-            entries
-                .iter()
-                .map(|entry| vec!["update", "-p", entry.name.as_str()])
-                .collect()
-        };
+        let mut step = vec!["update".to_owned()];
+        if !packages.is_empty() {
+            // The version keeps the spec unambiguous when the crate is locked more than once.
+            step.extend(
+                entries.iter().flat_map(|entry| {
+                    ["-p".to_owned(), format!("{}@{}", entry.name, entry.current)]
+                }),
+            );
+        }
         if let Err(failure) =
-            run_command_steps(tools.cargo, &steps, &[], dir, target_dir, deadline, cancel).await
+            run_command_steps(tools.cargo, &[step], &[], dir, target_dir, deadline, cancel).await
         {
             return step_failure_outcome(source, started, failure);
         }
