@@ -476,6 +476,25 @@ fn artifact_path() -> FieldDescriptor {
     .limits(build::string_limits(512))
 }
 
+fn search_query() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "query",
+        "Query",
+        "Words, quoted phrases and narrowing qualifiers such as is:open, label:, author: or in:title. repo:, org:, user:, OR and parentheses are refused.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn own_comment_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "comment_id",
+        "Comment id",
+        "Id of an issue or pull request conversation comment.",
+        1,
+        i64::MAX,
+    )
+}
+
 fn path_field() -> FieldDescriptor {
     FieldDescriptor::path(
         "path",
@@ -595,6 +614,39 @@ fn sub_issue_number() -> FieldDescriptor {
         1,
         i64::from(u32::MAX),
     )
+}
+
+fn project_number() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "project_number",
+        "Project number",
+        "Number of a Projects v2 project owned by the owner of repo.",
+        1,
+        2_147_483_647,
+    )
+}
+
+fn project_field() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "project_field",
+        "Project field",
+        "Name of the project field, for example Status.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn project_value() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "project_value",
+        "Project value",
+        "Value of project_field, for example Ready.",
+    )
+    .limits(build::string_limits(256))
+}
+
+fn cursor() -> FieldDescriptor {
+    FieldDescriptor::string("cursor", "Cursor", "next_cursor of the previous page.")
+        .limits(build::string_limits(512))
 }
 
 #[allow(clippy::too_many_lines)] // reason: one flat required/optional field table per operation.
@@ -900,6 +952,40 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             run_id().required(),
             enable_debug_logging(),
         ],
+        GithubOp::IssuesSearch => vec![
+            repo().required(),
+            search_query().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::PullsSearch => vec![
+            repo().required(),
+            search_query().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::ProjectsItemsList => vec![
+            repo().required(),
+            project_number().required(),
+            project_field(),
+            project_value(),
+            per_page(),
+            cursor(),
+        ],
+        GithubOp::ProjectsItemFieldSet => vec![
+            repo().required(),
+            project_number().required(),
+            issue_number(),
+            pull_number(),
+            project_field().required(),
+            project_value().required(),
+        ],
+        GithubOp::IssuesCommentEdit => vec![
+            repo().required(),
+            own_comment_id().required(),
+            body().required(),
+        ],
+        GithubOp::IssuesCommentDelete => vec![repo().required(), own_comment_id().required()],
     }
 }
 
@@ -992,6 +1078,12 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::IssuesSubIssuesAdd => "Add sub-issue",
         GithubOp::IssuesSubIssuesRemove => "Remove sub-issue",
         GithubOp::ActionsRunsRerunFailed => "Re-run failed jobs",
+        GithubOp::IssuesSearch => "Search issues",
+        GithubOp::PullsSearch => "Search pull requests",
+        GithubOp::ProjectsItemsList => "List project items",
+        GithubOp::ProjectsItemFieldSet => "Set project item field",
+        GithubOp::IssuesCommentEdit => "Edit own comment",
+        GithubOp::IssuesCommentDelete => "Delete own comment",
     }
 }
 
@@ -1215,11 +1307,32 @@ fn op_intent(op: GithubOp) -> &'static str {
         GithubOp::ActionsRunsRerunFailed => {
             "Re-runs only the failed jobs of an Actions workflow run and the jobs that depend on them, optionally enabling debug logging. Jobs that passed are kept."
         }
+        GithubOp::IssuesSearch => {
+            "Searches the issues of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo."
+        }
+        GithubOp::PullsSearch => {
+            "Searches the pull requests of repo by text and narrowing qualifiers, and returns a bounded page of summaries. The search never leaves repo."
+        }
+        GithubOp::ProjectsItemsList => {
+            "Lists the issues and pull requests of repo on a Projects v2 project with their field values, optionally only those where project_field has project_value. Continue with next_cursor: a page can hold fewer items than asked for. Needs the organization permission Projects (read)."
+        }
+        GithubOp::ProjectsItemFieldSet => {
+            "Sets one single-select field, such as Status, of an issue or pull request of repo that is already on the project, and returns the previous value. An unknown option is refused with the valid ones. Needs the organization permission Projects (read and write)."
+        }
+        GithubOp::IssuesCommentEdit => {
+            "Replaces the body of an issue or pull request conversation comment. Only comments written by this GitHub App can be edited."
+        }
+        GithubOp::IssuesCommentDelete => {
+            "Deletes an issue or pull request conversation comment for good. Only comments written by this GitHub App can be deleted."
+        }
     }
 }
 
 fn op_description(op: GithubOp) -> String {
     let access = match op.access() {
+        GithubAccess::Read if op == GithubOp::ActionsArtifactExtract => {
+            "Writes the workspace: the repository must be on the source allowlist (CODING_SOURCE_REPOS)."
+        }
         GithubAccess::Read => {
             "Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS)."
         }
@@ -1343,6 +1456,10 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         workspace_path: build::string(values, "workspace_path"),
         expected_revision: build::i64_field(values, "expected_revision")?,
         sub_issue_number: build::u32_field(values, "sub_issue_number")?,
+        project_number: build::u32_field(values, "project_number")?,
+        project_field: build::string(values, "project_field"),
+        project_value: build::string(values, "project_value"),
+        cursor: build::string(values, "cursor"),
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -1457,6 +1574,12 @@ gateway_ops! {
     IssuesSubIssuesAdd => build_issues_sub_issues_add,
     IssuesSubIssuesRemove => build_issues_sub_issues_remove,
     ActionsRunsRerunFailed => build_actions_runs_rerun_failed,
+    IssuesSearch => build_issues_search,
+    PullsSearch => build_pulls_search,
+    ProjectsItemsList => build_projects_items_list,
+    ProjectsItemFieldSet => build_projects_item_field_set,
+    IssuesCommentEdit => build_issues_comment_edit,
+    IssuesCommentDelete => build_issues_comment_delete,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {

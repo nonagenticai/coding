@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- GitHub gateway `issues_search` and `pulls_search`: text search that cannot leave the allowlisted
+  repository.
+- GitHub gateway `projects_items_list` and `projects_item_field_set` for Projects v2. They need the
+  App's organization permission "Projects" (read, or read and write) and say so when it is missing.
+- GitHub gateway `issues_comment_edit` and `issues_comment_delete`, for comments the App itself
+  wrote.
 - GitHub gateway sub-issue operations: `issues_sub_issues_list`, `issues_sub_issues_add` and
   `issues_sub_issues_remove`, by issue number and within one repository.
 - GitHub gateway `actions_runs_rerun_failed` re-runs only a run's failed jobs and their dependents.
@@ -113,6 +119,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
+  512 KiB); `truncated` and `next_offset` say how to continue.
+- Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must
+  keep hits and context within 5,500 lines.
 - A job on a workspace no longer moves the whole tree every time. The worker keeps workspace blobs
   in a size-bounded, hash-verified disk cache per tenant and reads only missing ones from Postgres,
   reads the tree without holding the blob-GC advisory lock or blocking edits, and serves the packed

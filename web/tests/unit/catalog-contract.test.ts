@@ -23,7 +23,7 @@ const GROUP_COUNTS: Record<string, number> = {
 	execution: 30,
 	analysis: 36,
 	security: 14,
-	github: 99,
+	github: 112,
 	workspace: 27,
 	contracts: 6,
 	testing: 31,
@@ -74,7 +74,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 	it('parses into the documented catalog shape', () => {
 		expect(parsed).not.toBeNull();
 		expect(parsed?.version).toBe('1');
-		expect(actions).toHaveLength(307);
+		expect(actions).toHaveLength(320);
 		expect(rawActions()).toHaveLength(actions.length);
 	});
 
@@ -221,7 +221,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 				}
 			}
 		}
-		expect(ids.size).toBe(307);
+		expect(ids.size).toBe(320);
 	});
 
 	it('covers every execution target and destructive flag in all four target classes', () => {

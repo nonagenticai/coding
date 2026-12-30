@@ -2204,10 +2204,355 @@ async fn a_sub_issue_link_stays_inside_the_repository() {
             "{child}: {error:?}"
         );
         assert!(
-            mock.take_requests()
+            mock.take_api_requests()
                 .iter()
                 .all(|request| request.method == "GET"),
             "nothing is linked for {child}"
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Search
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn issue_and_pull_search_stay_inside_the_repository() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route(
+        "GET",
+        "/search/issues",
+        Reply::json(
+            200,
+            json!({"total_count": 1, "incomplete_results": false, "items": [issue(2, REPO)]}),
+        ),
+    );
+    for (op, kind) in [("issues_search", "issue"), ("pulls_search", "pull-request")] {
+        let (value, requests) = run_ok(
+            &mock,
+            &base,
+            json!({"op": op, "repo": REPO, "query": "flaky is:open", "per_page": 5}),
+        )
+        .await;
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["total_count"], 1);
+        assert_eq!(value["items"][0]["number"], 2);
+        assert_request(
+            requests.last().expect("search request"),
+            "GET",
+            &format!(
+                "/search/issues?q=repo%3Aacme%2Fapp%20is%3A{kind}%20flaky%20is%3Aopen&per_page=5"
+            ),
+        );
+    }
+
+    // Whatever GitHub answers, another repository's item and its count are withheld.
+    mock.route(
+        "GET",
+        "/search/issues",
+        Reply::json(
+            200,
+            json!({
+                "total_count": 7, "incomplete_results": false,
+                "items": [issue(2, REPO), issue(3, "other/secret"), {"number": 4}]
+            }),
+        ),
+    );
+    let (value, _) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "issues_search", "repo": REPO, "query": "flaky"}),
+    )
+    .await;
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["total_count"], Value::Null);
+    assert!(!value.to_string().contains("other/secret"));
+
+    mock.take_requests();
+    for query in [
+        "repo:other/secret",
+        "x org:other",
+        "-user:acme",
+        "x) OR (y",
+        "\"open",
+    ] {
+        let error = invoke(
+            &mock,
+            &base,
+            json!({"op": "issues_search", "repo": REPO, "query": query}),
+        )
+        .await
+        .expect_err("a query that could leave the repository is refused");
+        assert!(
+            matches!(error, AppError::BadRequest(_)),
+            "{query}: {error:?}"
+        );
+    }
+    assert!(mock.take_requests().is_empty(), "refused before any call");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Projects v2
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn project_item(number: u32, repo: &str, status: &str) -> Value {
+    json!({
+        "isArchived": false,
+        "content": {
+            "__typename": "Issue", "number": number, "title": "T", "state": "OPEN",
+            "url": "https://example.test", "repository": {"nameWithOwner": repo},
+            "labels": {"nodes": [{"name": "unit"}]}
+        },
+        "fieldValues": {"nodes": [{}, {"name": status, "field": {"name": "Status"}}]}
+    })
+}
+
+fn project_answer(project: &Value) -> Reply {
+    Reply::json(
+        200,
+        json!({"data": {"repositoryOwner": {"projectV2": project}}}),
+    )
+}
+
+#[tokio::test]
+async fn project_items_of_other_repositories_are_not_listed() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route(
+        "POST",
+        "/graphql",
+        project_answer(&json!({
+            "title": "Board",
+            "items": {
+                "pageInfo": {"hasNextPage": true, "endCursor": "next"},
+                "nodes": [
+                    project_item(1, REPO, "Ready"),
+                    project_item(2, "other/secret", "Ready"),
+                    project_item(3, REPO, "Done"),
+                    {"isArchived": false, "content": null, "fieldValues": {"nodes": []}}
+                ]
+            }
+        })),
+    );
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "projects_items_list", "repo": REPO, "project_number": 2,
+            "project_field": "Status", "project_value": "Ready", "cursor": "here"
+        }),
+    )
+    .await;
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["items"][0]["number"], 1);
+    assert_eq!(value["items"][0]["fields"], json!({"Status": "Ready"}));
+    assert_eq!(value["items"][0]["labels"], json!(["unit"]));
+    assert_eq!(value["next_cursor"], "next");
+    assert_eq!(value["truncated"], true);
+    let sent = requests.last().and_then(|request| request.body.as_ref());
+    assert_eq!(
+        sent.expect("graphql body")["variables"],
+        json!({
+            "owner": "acme", "number": 2, "first": 50, "after": "here",
+            "filter": "repo:acme/app status:\"Ready\""
+        })
+    );
+
+    // A hidden project and a refused one both name the permission to grant.
+    let forbidden = json!({"errors": [{
+        "type": "FORBIDDEN", "message": "Resource not accessible by integration"
+    }]});
+    for (reply, status, code) in [
+        (
+            project_answer(&Value::Null),
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+        ),
+        (
+            Reply::json(200, forbidden),
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+        ),
+    ] {
+        mock.route("POST", "/graphql", reply);
+        let error = invoke(
+            &mock,
+            &base,
+            json!({"op": "projects_items_list", "repo": REPO, "project_number": 2}),
+        )
+        .await
+        .expect_err("an unusable project is an error");
+        assert!(
+            error
+                .to_string()
+                .contains("organization permission \"Projects\" (read)"),
+            "{error}"
+        );
+        assert_coded(error, status, code, false);
+    }
+}
+
+#[tokio::test]
+async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    // One reply serves the lookup and the mutation: each reads only its own part.
+    let answer = |typename: &str, project: &str, stored: &str| {
+        Reply::json(
+            200,
+            json!({"data": {
+                "repositoryOwner": {"projectV2": {
+                    "id": "P", "title": "Board",
+                    "field": {"id": "F", "name": "Status", "options": [
+                        {"id": "o1", "name": "Ready"}, {"id": "o2", "name": "In Progress"}
+                    ]}
+                }},
+                "repository": {"issueOrPullRequest": {
+                    "__typename": typename,
+                    "projectItems": {"nodes": [{
+                        "id": "I", "project": {"id": project},
+                        "fieldValueByName": {"name": "Ready"}
+                    }]}
+                }},
+                "updateProjectV2ItemFieldValue": {"projectV2Item": {
+                    "fieldValueByName": {"name": stored}
+                }}
+            }}),
+        )
+    };
+    let set = |value: &str| {
+        json!({
+            "op": "projects_item_field_set", "repo": REPO, "project_number": 2,
+            "issue_number": 5, "project_field": "Status", "project_value": value
+        })
+    };
+    let mutations = |requests: &[RecordedRequest]| {
+        requests
+            .iter()
+            .filter_map(|request| request.body.as_ref())
+            .filter(|body| {
+                body["query"]
+                    .as_str()
+                    .is_some_and(|query| query.trim_start().starts_with("mutation"))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    mock.route("POST", "/graphql", answer("Issue", "P", "In Progress"));
+    let (value, requests) = run_ok(&mock, &base, set("In Progress")).await;
+    assert_eq!(value["previous"], "Ready");
+    assert_eq!(value["value"], "In Progress");
+    assert_eq!(value["changed"], true);
+    let sent = mutations(&requests);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["variables"],
+        json!({"project": "P", "item": "I", "fieldId": "F", "option": "o2", "field": "Status"})
+    );
+
+    let (value, requests) = run_ok(&mock, &base, set("Ready")).await;
+    assert_eq!(value["changed"], false);
+    assert!(mutations(&requests).is_empty(), "already set");
+
+    let error = invoke(&mock, &base, set("Shipped"))
+        .await
+        .expect_err("an unknown option is refused");
+    assert!(error.to_string().contains("Ready, In Progress"), "{error}");
+
+    for reply in [
+        answer("Issue", "another project", "In Progress"),
+        answer("PullRequest", "P", "In Progress"),
+    ] {
+        mock.route("POST", "/graphql", reply);
+        let error = invoke(&mock, &base, set("In Progress"))
+            .await
+            .expect_err("an item that is not on the project is refused");
+        assert_coded(error, StatusCode::NOT_FOUND, "github_not_found", false);
+    }
+    assert!(
+        mutations(&mock.take_requests()).is_empty(),
+        "nothing is written"
+    );
+
+    // A write GitHub accepts but does not apply is an error.
+    mock.route("POST", "/graphql", answer("Issue", "P", "Ready"));
+    let error = invoke(&mock, &base, set("In Progress"))
+        .await
+        .expect_err("an unapplied change is an error");
+    assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", false);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Own comments
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn only_the_apps_own_comments_can_be_edited_or_deleted() {
+    const COMMENT: &str = "/repos/acme/app/issues/comments/50";
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "POST",
+        "/graphql",
+        Reply::json(200, json!({"data": {"viewer": {"login": "our-app[bot]"}}})),
+    );
+    mock.route(
+        "PATCH",
+        COMMENT,
+        Reply::json(200, json!({"html_url": "https://example.test/c"})),
+    );
+    mock.route("DELETE", COMMENT, Reply::empty(204));
+    let edit = json!({
+        "op": "issues_comment_edit", "repo": REPO, "comment_id": 50, "body": "corrected"
+    });
+    let delete = json!({"op": "issues_comment_delete", "repo": REPO, "comment_id": 50});
+
+    mock.route(
+        "GET",
+        COMMENT,
+        Reply::json(
+            200,
+            json!({"user": {"login": "our-app[bot]", "type": "Bot"}}),
+        ),
+    );
+    let (value, requests) = run_ok(&mock, &base, edit.clone()).await;
+    assert_eq!(value["edited"], true);
+    let sent = requests.last().expect("edit request");
+    assert_request(sent, "PATCH", COMMENT);
+    assert_body(sent, json!({"body": "corrected"}));
+    let (value, requests) = run_ok(&mock, &base, delete.clone()).await;
+    assert_eq!(value["deleted"], true);
+    assert_request(requests.last().expect("delete request"), "DELETE", COMMENT);
+
+    // A person, another bot, a person with a look-alike name and a deleted account.
+    for author in [
+        json!({"login": "octo", "type": "User"}),
+        json!({"login": "other-app[bot]", "type": "Bot"}),
+        json!({"login": "our-app[bot]", "type": "User"}),
+        Value::Null,
+    ] {
+        mock.route("GET", COMMENT, Reply::json(200, json!({"user": author})));
+        for body in [&edit, &delete] {
+            mock.take_requests();
+            let error = invoke(&mock, &base, body.clone())
+                .await
+                .expect_err("another author's comment is refused");
+            assert_coded(
+                error,
+                StatusCode::FORBIDDEN,
+                "github_permission_denied",
+                false,
+            );
+            assert!(
+                mock.take_requests()
+                    .iter()
+                    .all(|request| request.method != "PATCH" && request.method != "DELETE"),
+                "nothing is written"
+            );
+        }
     }
 }

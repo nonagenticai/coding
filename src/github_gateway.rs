@@ -27,7 +27,10 @@ use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 
 mod artifact;
+mod comments;
 mod job_log;
+mod projects;
+mod search;
 mod signoff;
 mod sub_issues;
 
@@ -412,10 +415,28 @@ pub enum GithubOp {
     /// Re-run only the failed jobs of a workflow run and the jobs that depend on them.
     #[serde(rename = "actions_runs_rerun_failed")]
     ActionsRunsRerunFailed,
+    /// Search the issues of the repository by text.
+    #[serde(rename = "issues_search")]
+    IssuesSearch,
+    /// Search the pull requests of the repository by text.
+    #[serde(rename = "pulls_search")]
+    PullsSearch,
+    /// List the items of a Projects v2 project that belong to the repository.
+    #[serde(rename = "projects_items_list")]
+    ProjectsItemsList,
+    /// Set a single-select field of an issue or pull request on a Projects v2 project.
+    #[serde(rename = "projects_item_field_set")]
+    ProjectsItemFieldSet,
+    /// Replace the body of an issue or pull request comment this App wrote.
+    #[serde(rename = "issues_comment_edit")]
+    IssuesCommentEdit,
+    /// Delete an issue or pull request comment this App wrote.
+    #[serde(rename = "issues_comment_delete")]
+    IssuesCommentDelete,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 87] = [
+pub const ALL_OPS: [GithubOp; 93] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -503,6 +524,12 @@ pub const ALL_OPS: [GithubOp; 87] = [
     GithubOp::IssuesSubIssuesAdd,
     GithubOp::IssuesSubIssuesRemove,
     GithubOp::ActionsRunsRerunFailed,
+    GithubOp::IssuesSearch,
+    GithubOp::PullsSearch,
+    GithubOp::ProjectsItemsList,
+    GithubOp::ProjectsItemFieldSet,
+    GithubOp::IssuesCommentEdit,
+    GithubOp::IssuesCommentDelete,
 ];
 
 /// Which authority an operation needs.
@@ -608,6 +635,12 @@ impl GithubOp {
             Self::IssuesSubIssuesAdd => "issues_sub_issues_add",
             Self::IssuesSubIssuesRemove => "issues_sub_issues_remove",
             Self::ActionsRunsRerunFailed => "actions_runs_rerun_failed",
+            Self::IssuesSearch => "issues_search",
+            Self::PullsSearch => "pulls_search",
+            Self::ProjectsItemsList => "projects_items_list",
+            Self::ProjectsItemFieldSet => "projects_item_field_set",
+            Self::IssuesCommentEdit => "issues_comment_edit",
+            Self::IssuesCommentDelete => "issues_comment_delete",
         }
     }
 
@@ -658,6 +691,9 @@ impl GithubOp {
             | Self::RulesetsList
             | Self::RulesetsGet
             | Self::BranchProtectionGet
+            | Self::ProjectsItemsList
+            | Self::PullsSearch
+            | Self::IssuesSearch
             | Self::IssuesSubIssuesList
             | Self::ActionsArtifactExtract
             | Self::ActionsArtifactFileGet
@@ -887,7 +923,7 @@ pub struct GithubRequest {
     /// file inside the artifact for `actions_artifact_file_get` and `actions_artifact_extract`.
     #[serde(default)]
     pub path: Option<String>,
-    /// Free-text query for `code_search`.
+    /// Text query for `code_search`, `issues_search` and `pulls_search`.
     #[serde(default)]
     pub query: Option<String>,
     /// Ref for workflow dispatch.
@@ -935,7 +971,8 @@ pub struct GithubRequest {
     /// Reviewer logins to request (or re-request) on a pull request.
     #[serde(default)]
     pub reviewers: Option<Vec<String>>,
-    /// Review comment id for `pulls_review_thread_reply`.
+    /// Review comment id for `pulls_review_thread_reply`, or conversation comment id for
+    /// `issues_comment_edit` and `issues_comment_delete`.
     #[serde(default)]
     pub comment_id: Option<u64>,
     /// Review thread node id for review thread operations.
@@ -999,6 +1036,18 @@ pub struct GithubRequest {
     /// Child issue for `issues_sub_issues_add` and `issues_sub_issues_remove`, in the same repo.
     #[serde(default)]
     pub sub_issue_number: Option<u32>,
+    /// Projects v2 number, of a project owned by the owner of `repo`.
+    #[serde(default)]
+    pub project_number: Option<u32>,
+    /// Project field name: the filter of `projects_items_list`, the field of `projects_item_field_set`.
+    #[serde(default)]
+    pub project_field: Option<String>,
+    /// Value of `project_field`.
+    #[serde(default)]
+    pub project_value: Option<String>,
+    /// `next_cursor` of the previous `projects_items_list` page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 impl GithubRequest {
@@ -1357,6 +1406,12 @@ impl GithubRequest {
             GithubOp::IssuesSubIssuesList
             | GithubOp::IssuesSubIssuesAdd
             | GithubOp::IssuesSubIssuesRemove => sub_issues::validate(self)?,
+            GithubOp::IssuesSearch | GithubOp::PullsSearch => search::validate(self)?,
+            GithubOp::ProjectsItemsList => projects::validate_list(self)?,
+            GithubOp::ProjectsItemFieldSet => projects::validate_set(self)?,
+            GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
+                comments::validate(self)?
+            }
             GithubOp::ActionsJobLogs => job_log::validate(self)?,
             GithubOp::ChecksAnnotationsList => {
                 if self.check_run_id.is_some() == self.sha.is_some() {
@@ -1657,6 +1712,12 @@ pub async fn execute(
         GithubOp::IssuesSubIssuesList => sub_issues::list(&api, req).await,
         GithubOp::IssuesSubIssuesAdd | GithubOp::IssuesSubIssuesRemove => {
             sub_issues::change(&api, req).await
+        }
+        GithubOp::IssuesSearch | GithubOp::PullsSearch => search::document(&api, req).await,
+        GithubOp::ProjectsItemsList => projects::list(&api, req).await,
+        GithubOp::ProjectsItemFieldSet => projects::set_field(&api, req).await,
+        GithubOp::IssuesCommentEdit | GithubOp::IssuesCommentDelete => {
+            comments::change(&api, req).await
         }
         GithubOp::ActionsJobLogs => job_log::document(&api, req).await,
         GithubOp::ActionsArtifactDownload => artifact::download(&api, req).await,
