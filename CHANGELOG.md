@@ -97,6 +97,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- GitHub gateway answers no longer describe a fork outside the allowlist. The repository objects of
+  pull requests, workflow runs and check runs (`head.repo`, `base.repo`, `head_repository`) are null
+  unless the repository is on `CODING_SOURCE_REPOS` or is the requested one.
 - A retry that adopts a Pod which is still running publishes the source archive again. The Pod could
   not fetch its source from the dead worker, and the job ended in `source_unavailable`.
 - Every attempt of a job runs on the workspace revision of its first attempt, so a verdict is no

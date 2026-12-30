@@ -2269,6 +2269,97 @@ async fn a_transferred_issue_is_not_followed() {
 }
 
 #[tokio::test]
+async fn a_fork_outside_the_allowlist_is_not_described() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    let full = |name: &str| json!({"full_name": name, "private": true, "description": "about"});
+    let short = |name: &str| json!({"id": 1, "name": "app", "url": format!("https://api.github.com/repos/{name}")});
+    for (home, fork, kept) in [
+        (full(REPO), short(REPO), true),
+        (full("octo/secret"), short("octo/secret"), false),
+        // GitHub sends null for a deleted fork.
+        (Value::Null, Value::Null, true),
+    ] {
+        let pull = |head: &Value, base: &Value| {
+            json!({
+                "number": 7,
+                "head": {"sha": SHA40, "ref": "topic", "repo": head},
+                "base": {"sha": SHA40, "ref": "main", "repo": base}
+            })
+        };
+        let given = pull(&home, &full(REPO));
+        let run = json!({
+            "id": 9, "head_sha": SHA40, "head_repository": home,
+            "pull_requests": [pull(&fork, &short(REPO))]
+        });
+        let check = json!({
+            "name": "ci", "status": "completed", "conclusion": "success",
+            "pull_requests": [pull(&fork, &short(REPO))]
+        });
+        for (path, reply) in [
+            ("/pulls/7", given.clone()),
+            ("/pulls", json!([given])),
+            (
+                "/actions/runs",
+                json!({"total_count": 1, "workflow_runs": [run]}),
+            ),
+            ("/actions/runs/9", run.clone()),
+            (
+                "/actions/runs/9/jobs",
+                json!({"total_count": 0, "jobs": []}),
+            ),
+        ] {
+            mock.route(
+                "GET",
+                &format!("/repos/acme/app{path}"),
+                Reply::json(200, reply),
+            );
+        }
+        let commit = format!("/repos/acme/app/commits/{SHA40}");
+        mock.route(
+            "GET",
+            &format!("{commit}/check-runs"),
+            Reply::json(200, json!({"total_count": 1, "check_runs": [check]})),
+        );
+        mock.route(
+            "GET",
+            &format!("{commit}/status"),
+            Reply::json(200, json!({"state": "success", "statuses": []})),
+        );
+
+        let shown = |repository: &Value| {
+            if kept {
+                repository.clone()
+            } else {
+                Value::Null
+            }
+        };
+        let expected = pull(&shown(&home), &full(REPO));
+        let embedded = pull(&shown(&fork), &short(REPO));
+        let call = async |op: &str, extra: Value| {
+            let mut body = extra;
+            body["op"] = json!(op);
+            body["repo"] = json!(REPO);
+            let (value, _) = run_ok(&mock, &base, body).await;
+            assert!(!value.to_string().contains("octo/secret"), "{op}: {value}");
+            value
+        };
+        assert_eq!(call("pulls_get", json!({"pull_number": 7})).await, expected);
+        assert_eq!(call("pulls_list", json!({})).await, json!([expected]));
+        let list = call("actions_runs_list", json!({})).await;
+        let one = call("actions_runs_get", json!({"run_id": 9})).await;
+        for answer in [&list["workflow_runs"][0], &one] {
+            assert_eq!(answer["head_sha"], SHA40);
+            assert_eq!(answer["head_repository"], shown(&home));
+            assert_eq!(answer["pull_requests"], json!([embedded]));
+        }
+        let checks = call("pulls_checks", json!({"pull_number": 7})).await;
+        assert_eq!(checks["head_sha"], SHA40);
+        assert_eq!(checks["checks"][0]["pull_requests"], json!([embedded]));
+    }
+}
+
+#[tokio::test]
 async fn an_issue_document_names_no_other_repository() {
     let mock = Mock::new();
     let base = serve(mock.clone()).await;
