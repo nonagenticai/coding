@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::domain::{
-    CommandSpec, InputError, Job, JobInput, JobKind, Profile, Source, UpgradeSpec,
+    CommandSpec, InputError, Job, JobInput, JobKind, Profile, Source, UpgradeEcosystem, UpgradeSpec,
 };
 use crate::error::AppError;
 use crate::routes::packages::{
@@ -271,6 +271,15 @@ fn manifest_dir_for(
         )),
     }
 }
+
+/// The JavaScript lockfiles the runner image has a package manager for.
+const JS_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
 
 fn has_lockfile(tree: &Tree, dir: Option<&str>, name: &str) -> bool {
     let path = match dir {
@@ -633,15 +642,9 @@ pub async fn upgrade_in_range(
     .await?;
     let has_rust = manifest::has_lockfile(&tree, "Cargo.lock");
     let has_python = manifest::has_lockfile(&tree, "uv.lock");
-    let has_js = [
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        "pnpm-lock.yaml",
-        "bun.lock",
-        "bun.lockb",
-    ]
-    .into_iter()
-    .any(|name| manifest::has_lockfile(&tree, name));
+    let has_js = JS_LOCKFILES
+        .iter()
+        .any(|name| manifest::has_lockfile(&tree, name));
     let has_yarn = manifest::has_yarn_lock(&tree);
     let ecosystem = match req.ecosystem {
         Some(Ecosystem::Rust) if has_rust => Ecosystem::Rust,
@@ -694,11 +697,22 @@ pub async fn upgrade_in_range(
             }
         },
     };
-    let profile = match ecosystem {
-        Ecosystem::Rust => Profile::Rust,
-        Ecosystem::Python => Profile::Python,
-        Ecosystem::JavaScript => Profile::Js,
+    let (profile, target, lockfiles): (_, _, &[&str]) = match ecosystem {
+        Ecosystem::Rust => (Profile::Rust, UpgradeEcosystem::Rust, &["Cargo.lock"][..]),
+        Ecosystem::Python => (Profile::Python, UpgradeEcosystem::Python, &["uv.lock"][..]),
+        Ecosystem::JavaScript => (Profile::Js, UpgradeEcosystem::JavaScript, JS_LOCKFILES),
     };
+    // The job upgrades the workspace root, so a lockfile further down cannot be served.
+    if !lockfiles.iter().any(|name| has_lockfile(&tree, None, name)) {
+        return Ok(unavailable_in_range(
+            req,
+            revision,
+            format!(
+                "the {} lockfile is only in a subdirectory and the in-range upgrade works on the workspace root; no upgrade was run (this is not an up-to-date verdict)",
+                ecosystem.as_str()
+            ),
+        ));
+    }
     let input = JobInput {
         profile,
         source: Some(Source::Workspace {
@@ -708,6 +722,7 @@ pub async fn upgrade_in_range(
         upgrade: Some(UpgradeSpec {
             apply: req.apply,
             packages: req.packages.clone(),
+            ecosystem: Some(target),
             ..UpgradeSpec::default()
         }),
         ..JobInput::default()

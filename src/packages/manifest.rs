@@ -2261,7 +2261,7 @@ mod tests {
         )
         .expect("update");
         assert_eq!(matched, vec!["bar".to_owned()]);
-        assert!(missing.is_empty());
+        assert_eq!(missing, Vec::<String>::new());
         assert_eq!(
             updated.expect("changed"),
             content.replace("bar==1.0", "bar>=2.0")
@@ -2291,18 +2291,18 @@ mod tests {
             // A comment ending in a backslash does not swallow the next requirement.
             ("# note \\\nfoo==1.0\n", "# note \\\nfoo>=2.0\n"),
         ] {
-            let (updated, matched, _) =
+            let (rewritten, matched, _) =
                 requirements_update_constraints("requirements.txt", content, &updates)
                     .expect(content);
             assert_eq!(matched, vec!["foo".to_owned()], "{content}");
-            assert_eq!(updated.as_deref(), Some(expected));
+            assert_eq!(rewritten.as_deref(), Some(expected));
         }
         // A direct URL on a continuation line is still a direct-URL requirement.
         let direct = "foo \\\n    @ https://example.invalid/foo.whl \\\n    --hash=sha256:aaaa\n";
-        let (updated, matched, missing) =
+        let (rewritten, matched, missing) =
             requirements_update_constraints("requirements.txt", direct, &updates).expect("direct");
-        assert!(updated.is_none());
-        assert!(matched.is_empty());
+        assert_eq!(rewritten, None);
+        assert_eq!(matched, Vec::<String>::new());
         assert_eq!(missing, vec!["foo".to_owned()]);
     }
 

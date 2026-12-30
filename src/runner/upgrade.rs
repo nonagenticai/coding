@@ -31,6 +31,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::domain::UpgradeEcosystem;
 use crate::routes::packages::engine::manifest as manifest_helpers;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
@@ -91,6 +92,41 @@ const JS_LOCKFILES: &[&str] = &[
 ];
 
 impl Ecosystem {
+    /// The requested ecosystem, when `dir` itself carries the files its upgrade needs. A tree that
+    /// declares several ecosystems is served for the requested one only.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when `dir` cannot serve the request; the caller must not
+    /// fall back to another ecosystem.
+    pub fn requested(dir: &Path, target: UpgradeEcosystem) -> Result<Self, String> {
+        let has = |name: &str| dir.join(name).is_file();
+        let (served, needs) = match target {
+            UpgradeEcosystem::Rust if has("Cargo.toml") && has("Cargo.lock") => {
+                (Some(Self::Rust), "")
+            }
+            UpgradeEcosystem::Rust => (None, "rust, which needs Cargo.toml and Cargo.lock"),
+            UpgradeEcosystem::Python if has("uv.lock") => (Some(Self::Python), ""),
+            UpgradeEcosystem::Python => (None, "python, which needs uv.lock"),
+            UpgradeEcosystem::JavaScript if JS_LOCKFILES.iter().any(|name| has(name)) => {
+                (Some(Self::Js(detect_js_manager(dir))), "")
+            }
+            UpgradeEcosystem::JavaScript => (
+                None,
+                "javascript, which needs package-lock.json, pnpm-lock.yaml or bun.lock (yarn is \
+                 not installed in the runner image)",
+            ),
+            UpgradeEcosystem::Go if has("go.mod") => (Some(Self::Go), ""),
+            UpgradeEcosystem::Go => (None, "go, which needs go.mod"),
+        };
+        served.ok_or_else(|| {
+            format!(
+                "dependency_upgrade was asked for {needs} at the project root; nothing was \
+                 upgraded"
+            )
+        })
+    }
+
     /// Detect the ecosystem from the tree's own resolved lockfile. `Err` carries an honest reason
     /// for a recognized manager this lookup does not support (Poetry, Pipenv, Conda, Yarn,
     /// Maven/Gradle, `NuGet`, C/C++) or for a tree with no resolved lockfile at all.

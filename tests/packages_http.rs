@@ -440,6 +440,67 @@ async fn in_range_upgrade_defaults_to_rust_or_python_beside_a_javascript_lockfil
         assert_eq!(body["state"], "submitted", "{body}");
         assert_eq!(body["ecosystem"], expected, "{body}");
         assert_eq!(body["job"]["kind"], "dependency_upgrade", "{body}");
+        assert_eq!(submitted_upgrade_ecosystem(&db.pool, &body).await, expected);
+    }
+    db.finish().await;
+}
+
+/// The ecosystem the submitted job tells the runner to upgrade.
+async fn submitted_upgrade_ecosystem(pool: &PgPool, body: &Value) -> Value {
+    let input: Value = sqlx::query_scalar("SELECT input FROM jobs WHERE id = $1::uuid")
+        .bind(body["job"]["id"].as_str().expect("job id"))
+        .fetch_one(pool)
+        .await
+        .expect("job input");
+    input["upgrade"]["ecosystem"].clone()
+}
+
+#[tokio::test]
+async fn in_range_upgrade_serves_only_the_named_ecosystem() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    for (package, lock, served) in [
+        ("package.json", "package-lock.json", true),
+        ("web/package.json", "web/package-lock.json", false),
+    ] {
+        let (workspace_id, revision) = create_workspace(
+            &db.pool,
+            TENANT,
+            &[
+                ("Cargo.toml", CARGO_TOML),
+                ("Cargo.lock", CARGO_LOCK),
+                (package, PACKAGE_JSON),
+                (lock, PACKAGE_LOCK),
+            ],
+        )
+        .await;
+        let response = post_json(
+            &state,
+            TENANT,
+            "/api/packages/upgrade/in-range",
+            json!({
+                "workspace_id": workspace_id,
+                "expected_revision": revision,
+                "ecosystem": "javascript"
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = body_json(response).await;
+        if served {
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(body["ecosystem"], "javascript", "{body}");
+            assert_eq!(
+                submitted_upgrade_ecosystem(&db.pool, &body).await,
+                "javascript"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["state"], "unavailable", "{body}");
+            assert!(body["job"].is_null(), "{body}");
+            let reason = body["reason"].as_str().expect("reason");
+            assert!(reason.contains("only in a subdirectory"), "{reason}");
+        }
     }
     db.finish().await;
 }

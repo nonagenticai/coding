@@ -374,8 +374,12 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   `go list -m -u -json all` for a `go.mod` tree. The check is green only when the lookup
   completed; an unreachable index, a failed tool or unparseable output is `failed`, never an
   empty "everything is current". C/C++, Java and C# answer `unsupported` with a reason (no
-  allowlisted outdated/update task; no C package manager). With `input.upgrade.apply: true` it
-  runs the ecosystem's in-range update (`cargo update [-p]`, `uv lock --upgrade[-package]`,
+  allowlisted outdated/update task; no C package manager). `input.upgrade.ecosystem` (`rust`,
+  `python`, `javascript` or `go`) selects the ecosystem in a tree that declares several: only that
+  one is looked up or upgraded, and the job is `unsupported` when its files are not at the project
+  root. Without it the runner detects one ecosystem from the root. With
+  `input.upgrade.apply: true` it runs the ecosystem's in-range update
+  (`cargo update [-p]`, `uv lock --upgrade[-package]`,
   `<pm> update [pkg]`, `go get -u …` + `go mod tidy`) and returns the changed files gzip+base64
   in `result.files` (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode:
   "latest"}` (aliases `all`/`major`) it bumps every outdated direct dependency to its newest
@@ -388,7 +392,8 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   Findings list the outdated dependencies beside the changed manifests and lockfiles. The
   runner image toolchains are fixed (Rust as pinned in this repository's `rust-toolchain.toml`,
   uv with CPython 3.12/3.13/3.14, Node 26.15.1 + npm/pnpm/bun, Go 1.23.4 with `GOTOOLCHAIN=local`,
-  JDK 21/Maven/Gradle, .NET 8): toolchain bumps are explicit workspace edits, documented in `docs/MCP.md`.
+  JDK 21/Maven/Gradle, .NET 8): toolchain bumps are explicit workspace edits, documented in
+  `docs/MCP.md`.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
 - `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
   `unsupported`, an unparseable report or nonzero exit is `failed`, never green.
