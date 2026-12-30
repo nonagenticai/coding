@@ -543,3 +543,41 @@ async fn only_reading_a_commit_returns_its_whole_message() {
     assert!(committed.to_string().len() < 8 * 1024, "{committed}");
     bench.finish().await;
 }
+
+/// A fetched upstream commit message longer than the 10,000-character storage cap is clipped
+/// to fit `workspace_git_commits`' CHECK constraint and ends with the ellipsis; fetching it
+/// succeeds instead of failing the database insert.
+#[tokio::test]
+async fn fetch_clips_a_message_longer_than_the_storage_cap() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let long = "x".repeat(12_000);
+    let tip = remote.seed_commit(&long, &[("a.txt", "a2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(fetched["fetched_commit"], tip.as_str(), "{fetched}");
+    let stored: String = sqlx::query_scalar(
+        "SELECT message FROM workspace_git_commits \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND commit_id = $3",
+    )
+    .bind(TENANT)
+    .bind(&workspace)
+    .bind(&tip)
+    .fetch_one(&bench.state.pool)
+    .await
+    .expect("stored fetched commit");
+    assert_eq!(
+        stored.chars().count(),
+        10_000,
+        "clipped message fits the cap"
+    );
+    assert!(
+        stored.ends_with('…'),
+        "clipped message ends with an ellipsis"
+    );
+    bench.finish().await;
+}

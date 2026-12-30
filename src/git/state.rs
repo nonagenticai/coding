@@ -1086,7 +1086,10 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(max).collect();
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
     out.push('…');
     out
 }
@@ -4215,6 +4218,17 @@ mod tests {
                 "{bad:?} should be refused"
             );
         }
+    }
+
+    #[test]
+    fn clip_chars_keeps_the_result_within_max_characters() {
+        assert_eq!(clip_chars("short", 10), "short");
+        assert_eq!(clip_chars("abcdefghij", 10), "abcdefghij");
+        let clipped = clip_chars(&"x".repeat(20), 10);
+        assert_eq!(clipped.chars().count(), 10);
+        assert_eq!(clipped, format!("{}…", "x".repeat(9)));
+        assert_eq!(clip_chars("abcdef", 0), "");
+        assert_eq!(clip_chars("éééééé", 4).chars().count(), 4);
     }
 
     #[test]
