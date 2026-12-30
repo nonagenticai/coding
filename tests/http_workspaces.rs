@@ -1731,6 +1731,20 @@ async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker(
     assert_eq!(accepted["state"], "creating", "{accepted}");
     let ready = wait_workspace_ready(&state, &id).await;
     assert_eq!(ready["files"], 2, "{ready}");
+    let skipped = ready["ingest"]["skipped"]
+        .as_array()
+        .expect("ingest skipped");
+    assert_eq!(skipped.len(), 2, "{ready}");
+    let escape = skipped
+        .iter()
+        .find(|entry| entry["path"] == "escape")
+        .expect("escape skipped");
+    assert_eq!(escape["reason"], "unsafe_symlink", "{ready}");
+    let hard = skipped
+        .iter()
+        .find(|entry| entry["path"] == "hard")
+        .expect("hard skipped");
+    assert_eq!(hard["reason"], "unsupported_type", "{ready}");
 
     let resp = post_json(
         &state,

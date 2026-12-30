@@ -10,6 +10,7 @@ CREATE TABLE workspace_ingests (
     workspace_id  uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
     kind          text NOT NULL CHECK (kind IN ('create', 'import')),
     source        jsonb NOT NULL,
+    skipped       jsonb NOT NULL DEFAULT '[]',
     state         text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
     files_done    bigint NOT NULL DEFAULT 0,
     bytes_done    bigint NOT NULL DEFAULT 0,

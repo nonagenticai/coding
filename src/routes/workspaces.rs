@@ -652,6 +652,10 @@ pub async fn run_ingest(state: &AppState, tenant: &str, ingest_id: &str) -> Resu
         return Ok(());
     }
     if let Err(error) = run_ingest_inner(state, tenant, &ingest).await {
+        if error.code() == "workspace_ingest_stale" {
+            tracing::warn!(error = %error, ingest = %ingest_id, "workspace ingest was superseded");
+            return Ok(());
+        }
         tracing::warn!(
             error = %error,
             ingest = %ingest_id,
@@ -694,6 +698,9 @@ async fn run_ingest_inner(
     } else {
         "workspace_import"
     };
+    if !workspace_store::renew_ingest_lease(&state.pool, tenant, &ingest.id).await? {
+        return Ok(());
+    }
     let upstream =
         open_upstream_for_tenant(state, tenant, op, &source.repo, &source.git_ref).await?;
     let streamed = upstream.tree_stream(&source.commit).await;
@@ -720,6 +727,7 @@ async fn run_ingest_inner(
     let mut batch_bytes: usize = 0;
     let mut total_files: usize = 0;
     let mut total_bytes: u64 = 0;
+    let mut skipped: Vec<SkippedEntry> = Vec::new();
     let mut finished = false;
     let mut aborted = false;
     loop {
@@ -752,15 +760,15 @@ async fn run_ingest_inner(
                     return Err(ws_error(&error));
                 }
                 total_files = total_files.saturating_add(1);
-                if total_files > crate::workspace::MAX_WORKSPACE_FILES {
+                total_bytes = total_bytes.saturating_add(size);
+                if ingest.kind == "create" && total_files > crate::workspace::MAX_WORKSPACE_FILES {
                     let error = WorkspaceError::TooLarge(format!(
                         "the source carries {total_files} files, over the {}-file cap",
                         crate::workspace::MAX_WORKSPACE_FILES
                     ));
                     return Err(ws_error(&error));
                 }
-                total_bytes = total_bytes.saturating_add(size);
-                if total_bytes > crate::workspace::MAX_WORKSPACE_BYTES {
+                if ingest.kind == "create" && total_bytes > crate::workspace::MAX_WORKSPACE_BYTES {
                     let error = WorkspaceError::TooLarge(format!(
                         "the source carries {total_bytes} bytes, over the {}-byte cap",
                         crate::workspace::MAX_WORKSPACE_BYTES
@@ -791,7 +799,8 @@ async fn run_ingest_inner(
                     }
                 }
             }
-            workspace_git::TarballItem::Finished { .. } => {
+            workspace_git::TarballItem::Finished { skipped: streamed } => {
+                skipped = streamed;
                 finished = true;
                 break;
             }
@@ -815,6 +824,7 @@ async fn run_ingest_inner(
             return Ok(());
         }
     }
+    workspace_store::record_ingest_skipped(&state.pool, tenant, &ingest.id, &skipped).await?;
     if ingest.kind == "create" {
         workspace_store::finalize_create(
             &state.pool,

@@ -971,6 +971,32 @@ The transaction holds the shared blob lock from before the question until it com
 collection cannot delete a content that was found. A tree whose contents are mostly new still has to
 send them once.
 
+### Async create and import
+
+Git-sourced `POST /api/workspaces` and `POST /api/workspaces/import` are accept-then-ingest
+(migration `0042_workspace_async_ingest.sql`): the handler validates static input, resolves the ref
+to an immutable commit, inserts a workspace row in state `creating` plus one `workspace_ingests`
+row (`kind` `create` or `import`, `source` jsonb, `state` `queued`) in one transaction, spawns the
+in-process ingest task and returns immediately (201/200 with `state: "creating"` and `skipped: []`;
+upload/empty creates stay synchronous and `ready`). The ingest claims the row with a 60-minute
+lease (renewed per batch and before opening the tarball stream), streams the pinned commit into
+`workspace_ingest_files` + `workspace_ingest_blobs` in bounded batches (one short transaction per
+batch under the shared blob lock, storing only missing blobs), records the stream's skipped
+entries, and finalizes in one transaction that first asserts the ingest is still `running` and the
+workspace is still `creating`. Create copies the staged tree into `workspace_files` and
+`workspace_base_files` with revision 0/1; import applies the staged rows with the existing
+filter/replace semantics and bumps the revision. Failure marks the ingest `failed` (only when it
+was still `running`), marks a create workspace `failed`, restores an import workspace to `ready`
+with its old tree intact, and clears staging. A sweeper spawned in the serve path runs every 30 s:
+it re-drives queued or lease-expired ingests, fails ingests past 5 attempts, and fails creating
+workspaces with no active ingest row. `workspace_status` exposes `state`, error fields and
+`ingest` progress (`kind`, `state`, `files_done`, `bytes_done`, `skipped`). While `state != "ready"`
+every operation except status, list and delete refuses `409 workspace_not_ready` (retryable,
+`retry_after_seconds: 5`), enforced in the store primitives: `SnapshotStream::open` (every snapshot
+reader), `apply_batch`, the job route's workspace-source validation, and the dev-container and
+session open paths. Blob GC retains blobs referenced by `workspace_ingest_blobs` of an active
+ingest.
+
 - `POST /api/workspaces/read` and `POST /api/workspaces/blob` accept an optional `revision` to
   read the files as recorded in the immutable revision manifest (`workspace_store::list_revision_files`);
   omitted reads the current tree, an unknown revision is `404 revision_not_found`, a negative

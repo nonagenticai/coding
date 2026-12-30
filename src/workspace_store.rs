@@ -71,6 +71,9 @@ pub struct IngestProgress {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Source entries the tarball stream skipped, once it finished streaming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<crate::source_archive::SkippedEntry>,
 }
 
 /// One root of a workspace: its prefix, where its tree came from, and whether it is read-only.
@@ -254,6 +257,7 @@ struct MetaRow {
     ingest_bytes_done: Option<i64>,
     ingest_error_code: Option<String>,
     ingest_error_message: Option<String>,
+    ingest_skipped: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -279,6 +283,7 @@ impl From<MetaRow> for WorkspaceMeta {
             ingest_bytes_done,
             ingest_error_code,
             ingest_error_message,
+            ingest_skipped,
             created_at,
             updated_at,
         } = row;
@@ -289,6 +294,10 @@ impl From<MetaRow> for WorkspaceMeta {
             bytes_done: ingest_bytes_done.unwrap_or(0),
             error_code: ingest_error_code,
             error_message: ingest_error_message,
+            skipped: ingest_skipped
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default(),
         });
         Self {
             id,
@@ -1350,12 +1359,13 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<WorkspaceMeta,
                i.bytes_done AS ingest_bytes_done,
                i.error_code AS ingest_error_code,
                i.error_message AS ingest_error_message,
+               i.skipped AS ingest_skipped,
                to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM workspaces w
         LEFT JOIN LATERAL (
             SELECT x.kind, x.state, x.files_done, x.bytes_done,
-                   x.error_code, x.error_message
+                   x.error_code, x.error_message, x.skipped::text AS skipped
             FROM workspace_ingests x
             WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
             ORDER BY x.created_at DESC, x.id DESC
@@ -1408,12 +1418,13 @@ pub async fn list(
                i.bytes_done AS ingest_bytes_done,
                i.error_code AS ingest_error_code,
                i.error_message AS ingest_error_message,
+               i.skipped AS ingest_skipped,
                to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM workspaces w
         LEFT JOIN LATERAL (
             SELECT x.kind, x.state, x.files_done, x.bytes_done,
-                   x.error_code, x.error_message
+                   x.error_code, x.error_message, x.skipped::text AS skipped
             FROM workspace_ingests x
             WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
             ORDER BY x.created_at DESC, x.id DESC
@@ -2106,12 +2117,13 @@ impl SnapshotStream {
                    i.bytes_done AS ingest_bytes_done,
                    i.error_code AS ingest_error_code,
                    i.error_message AS ingest_error_message,
+                   i.skipped AS ingest_skipped,
                    to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                    to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
             FROM workspaces w
             LEFT JOIN LATERAL (
                 SELECT x.kind, x.state, x.files_done, x.bytes_done,
-                       x.error_code, x.error_message
+                       x.error_code, x.error_message, x.skipped::text AS skipped
                 FROM workspace_ingests x
                 WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
                 ORDER BY x.created_at DESC, x.id DESC
@@ -2128,6 +2140,9 @@ impl SnapshotStream {
         let meta = meta_row
             .map(WorkspaceMeta::from)
             .ok_or_else(|| workspace_not_found(id))?;
+        if meta.state != "ready" {
+            return Err(workspace_not_ready(&meta.id, &meta.state));
+        }
         Ok(Self {
             pool: pool.clone(),
             tx,
@@ -2328,17 +2343,20 @@ async fn apply_batch(
 
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    let locked: Option<(i64, String)> = sqlx::query_as(
+        "SELECT revision, state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
     .bind(tenant)
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| map_uuid(error, "workspace", id))?;
-    let Some((current_revision,)) = locked else {
+    let Some((current_revision, state)) = locked else {
         return Err(workspace_not_found(id));
     };
+    if state != "ready" {
+        return Err(workspace_not_ready(id, &state));
+    }
     if let Some(expected) = expected_revision
         && expected != current_revision
     {
@@ -3355,8 +3373,11 @@ pub fn workspace_not_ready(workspace_id: &str, state: &str) -> AppError {
     AppError::coded_retryable(
         StatusCode::CONFLICT,
         "workspace_not_ready",
-        format!("workspace {workspace_id} is {state}; wait until it is ready"),
+        format!(
+            "workspace {workspace_id} is {state}; wait until it is ready and retry after 5 seconds"
+        ),
     )
+    .with_retry_after(5)
 }
 
 /// Ensure the workspace exists and is `ready`.
@@ -3377,6 +3398,22 @@ pub async fn ensure_ready(pool: &PgPool, tenant: &str, id: &str) -> Result<(), A
         Some((state,)) if state == "ready" => Ok(()),
         Some((state,)) => Err(workspace_not_ready(id, &state)),
     }
+}
+
+/// The workspace's state (`creating`, `ready` or `failed`), or `None` when it does not exist.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed id and `AppError::Database` when the query fails.
+pub async fn state(pool: &PgPool, tenant: &str, id: &str) -> Result<Option<String>, AppError> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1")
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| map_uuid(error, "workspace", id))?;
+    Ok(row.map(|(state,)| state))
 }
 
 /// Record a git-sourced workspace create and its queued ingest in one transaction.
@@ -3519,11 +3556,16 @@ pub async fn claim_ingest(
         r"
         UPDATE workspace_ingests
         SET state = 'running', attempts = attempts + 1,
-            lease_until = now() + interval '20 minutes', updated_at = now()
+            lease_until = now() + interval '60 minutes', updated_at = now()
         WHERE id = $1::uuid AND tenant_id = $2
           AND state IN ('queued', 'running')
           AND (lease_until IS NULL OR lease_until < now())
-          AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = workspace_ingests.workspace_id)
+          AND EXISTS (
+              SELECT 1 FROM workspaces w
+              WHERE w.id = workspace_ingests.workspace_id
+                AND w.tenant_id = workspace_ingests.tenant_id
+                AND w.state = 'creating'
+          )
         RETURNING id::text AS id, tenant_id, workspace_id::text AS workspace_id, kind,
                   source::text AS source, state, attempts
         ",
@@ -3575,6 +3617,27 @@ pub async fn stage_files(
     }
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
+    let claimed: Option<(String,)> = sqlx::query_as(
+        r"
+        UPDATE workspace_ingests i
+        SET lease_until = now() + interval '60 minutes', updated_at = now()
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND EXISTS (
+              SELECT 1 FROM workspaces w
+              WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
+                AND w.state = 'creating'
+          )
+        RETURNING i.workspace_id::text
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if claimed.is_none() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let mut batch = BlobBatch::new();
     for (file, row) in files.iter().zip(rows.iter()) {
         if !batch.seen.contains(&row.1) {
@@ -3628,15 +3691,19 @@ pub async fn stage_files(
     .bind(&unique_shas)
     .execute(&mut *tx)
     .await?;
-    let active = sqlx::query(
+    let updated = sqlx::query(
         r"
         UPDATE workspace_ingests i
         SET files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
             bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
-            lease_until = now() + interval '20 minutes',
+            lease_until = now() + interval '60 minutes',
             updated_at = now()
         WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
-          AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = i.workspace_id)
+          AND EXISTS (
+              SELECT 1 FROM workspaces w
+              WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
+                AND w.state = 'creating'
+          )
         ",
     )
     .bind(ingest_id)
@@ -3644,30 +3711,128 @@ pub async fn stage_files(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    if updated == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     tx.commit().await?;
-    Ok(active > 0)
+    Ok(true)
 }
 
-async fn mark_ingest_done(
+/// Renew the lease of a running ingest whose workspace is still creating.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn renew_ingest_lease(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+) -> Result<bool, AppError> {
+    let updated = sqlx::query(
+        r"
+        UPDATE workspace_ingests i
+        SET lease_until = now() + interval '60 minutes', updated_at = now()
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND EXISTS (
+              SELECT 1 FROM workspaces w
+              WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
+                AND w.state = 'creating'
+          )
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated > 0)
+}
+
+/// Persist the skipped entries the tarball stream reported, so status can return them.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn record_ingest_skipped(
+    pool: &PgPool,
+    tenant: &str,
+    ingest_id: &str,
+    skipped: &[crate::source_archive::SkippedEntry],
+) -> Result<(), AppError> {
+    let text = serde_json::to_string(skipped)
+        .map_err(|error| AppError::BadRequest(format!("invalid skipped list: {error}")))?;
+    sqlx::query(
+        r"
+        UPDATE workspace_ingests
+        SET skipped = $3::text::jsonb, updated_at = now()
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running'
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .bind(&text)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The refusal for a worker whose ingest was superseded or is no longer active.
+fn ingest_stale(ingest_id: &str) -> AppError {
+    AppError::coded(
+        StatusCode::CONFLICT,
+        "workspace_ingest_stale",
+        format!("workspace ingest {ingest_id} is no longer active"),
+    )
+}
+
+/// Mark the ingest done inside a finalize transaction and lock its creating workspace row.
+/// Returns the workspace revision. A superseded worker gets a non-retryable
+/// `workspace_ingest_stale` and writes nothing.
+async fn claim_finalize_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
     ingest_id: &str,
-) -> Result<(), AppError> {
-    sqlx::query(
+    workspace_id: &str,
+) -> Result<i64, AppError> {
+    let done: Option<(String,)> = sqlx::query_as(
         r"
         UPDATE workspace_ingests i
         SET state = 'done', finished_at = now(), updated_at = now(),
             error_code = NULL, error_message = NULL,
             files_done = (SELECT count(*) FROM workspace_ingest_files f WHERE f.ingest_id = i.id),
             bytes_done = (SELECT COALESCE(sum(f.size), 0)::bigint FROM workspace_ingest_files f WHERE f.ingest_id = i.id)
-        WHERE i.id = $1::uuid AND i.tenant_id = $2
+        WHERE i.id = $1::uuid AND i.tenant_id = $2 AND i.state = 'running'
+          AND EXISTS (
+              SELECT 1 FROM workspaces w
+              WHERE w.id = i.workspace_id AND w.tenant_id = i.tenant_id
+                AND w.state = 'creating'
+          )
+        RETURNING workspace_id::text
         ",
     )
     .bind(ingest_id)
     .bind(tenant)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    Ok(())
+    let Some((owner,)) = done else {
+        return Err(ingest_stale(ingest_id));
+    };
+    if owner != workspace_id {
+        return Err(ingest_stale(ingest_id));
+    }
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 AND state = 'creating' FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    let Some((revision,)) = locked else {
+        return Err(ingest_stale(ingest_id));
+    };
+    Ok(revision)
 }
 
 async fn clear_staging(
@@ -3701,18 +3866,33 @@ pub async fn finalize_create(
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
-    let Some((revision,)) = locked else {
-        tx.commit().await?;
-        return Ok(());
+    let revision = match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id).await {
+        Ok(revision) => revision,
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
+        }
     };
+    let (staged_files, staged_bytes): (i64, i64) = sqlx::query_as(
+        r"
+        SELECT count(*), COALESCE(sum(size), 0)::bigint
+        FROM workspace_ingest_files
+        WHERE ingest_id = $1::uuid AND tenant_id = $2
+        ",
+    )
+    .bind(ingest_id)
+    .bind(tenant)
+    .fetch_one(&mut *tx)
+    .await?;
+    if usize::try_from(staged_files).unwrap_or(usize::MAX) > crate::workspace::MAX_WORKSPACE_FILES
+        || u64::try_from(staged_bytes).unwrap_or(u64::MAX) > crate::workspace::MAX_WORKSPACE_BYTES
+    {
+        tx.rollback().await?;
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {staged_files} files and {staged_bytes} bytes, over the workspace cap"
+        ));
+        return Err(ws_err(&error));
+    }
     let entries: Vec<String> = sqlx::query_scalar(
         "SELECT path FROM workspace_ingest_files WHERE ingest_id = $1::uuid ORDER BY path",
     )
@@ -3764,14 +3944,13 @@ pub async fn finalize_create(
         r"
         UPDATE workspaces
         SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
-        WHERE id = $1::uuid AND tenant_id = $2
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
         ",
     )
     .bind(workspace_id)
     .bind(tenant)
     .execute(&mut *tx)
     .await?;
-    mark_ingest_done(&mut tx, tenant, ingest_id).await?;
     clear_staging(&mut tx, ingest_id).await?;
     tx.commit().await?;
     Ok(())
@@ -3805,17 +3984,12 @@ pub async fn finalize_import(
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     lock_blobs_shared(&mut tx).await?;
-    let locked: Option<(i64,)> = sqlx::query_as(
-        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
-    let Some((current_revision,)) = locked else {
-        tx.commit().await?;
-        return Ok(());
+    let current_revision = match claim_finalize_tx(&mut tx, tenant, ingest_id, workspace_id).await {
+        Ok(revision) => revision,
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
+        }
     };
     if let Some(expected) = source.expected_revision
         && expected != current_revision
@@ -3969,14 +4143,13 @@ pub async fn finalize_import(
         r"
         UPDATE workspaces
         SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
-        WHERE id = $1::uuid AND tenant_id = $2
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
         ",
     )
     .bind(workspace_id)
     .bind(tenant)
     .execute(&mut *tx)
     .await?;
-    mark_ingest_done(&mut tx, tenant, ingest_id).await?;
     clear_staging(&mut tx, ingest_id).await?;
     tx.commit().await?;
     Ok(())
@@ -3999,26 +4172,36 @@ pub async fn fail_ingest(
     let code = error.code();
     let message = error.to_string();
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    let matched: Option<(String,)> = sqlx::query_as(
         r"
         UPDATE workspace_ingests
         SET state = 'failed', error_code = $3, error_message = $4,
             updated_at = now(), finished_at = now()
-        WHERE id = $1::uuid AND tenant_id = $2 AND state IN ('queued', 'running')
+        WHERE id = $1::uuid AND tenant_id = $2 AND state = 'running'
+        RETURNING workspace_id::text
         ",
     )
     .bind(ingest_id)
     .bind(tenant)
     .bind(code)
     .bind(&message)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((owner,)) = matched else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    if owner != workspace_id {
+        tx.commit().await?;
+        return Ok(());
+    }
+    clear_staging(&mut tx, ingest_id).await?;
     if kind == "create" {
         sqlx::query(
             r"
             UPDATE workspaces
             SET state = 'failed', error_code = $3, error_message = $4, updated_at = now()
-            WHERE id = $1::uuid AND tenant_id = $2
+            WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
             ",
         )
         .bind(workspace_id)
@@ -4032,7 +4215,7 @@ pub async fn fail_ingest(
             r"
             UPDATE workspaces
             SET state = 'ready', error_code = NULL, error_message = NULL, updated_at = now()
-            WHERE id = $1::uuid AND tenant_id = $2
+            WHERE id = $1::uuid AND tenant_id = $2 AND state = 'creating'
             ",
         )
         .bind(workspace_id)
@@ -4040,7 +4223,6 @@ pub async fn fail_ingest(
         .execute(&mut *tx)
         .await?;
     }
-    clear_staging(&mut tx, ingest_id).await?;
     tx.commit().await?;
     Ok(())
 }

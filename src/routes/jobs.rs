@@ -106,9 +106,12 @@ pub async fn create_job(
     // The same rule for a workspace source: a foreign or missing workspace is a 404 before a row
     // exists, never a 202 that the worker refuses at claim time.
     for id in req.input.workspace_source_ids() {
-        match workspace_store::exists(&state.pool, tenant.as_str(), id).await {
-            Ok(true) => {}
-            Ok(false) => {
+        match workspace_store::state(&state.pool, tenant.as_str(), id).await {
+            Ok(Some(state)) if state == "ready" => {}
+            Ok(Some(state)) => {
+                return workspace_store::workspace_not_ready(id, &state).into_response();
+            }
+            Ok(None) => {
                 return AppError::coded(
                     StatusCode::NOT_FOUND,
                     "workspace_not_found",

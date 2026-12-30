@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Async workspace create and import for git sources (migration
+  `0042_workspace_async_ingest.sql`): `POST /api/workspaces` and `POST /api/workspaces/import`
+  from a git repository resolve the ref and answer immediately with 201/200 and
+  `state: "creating"`, then stream the pinned commit's blobs into staging and finalize in the
+  background (`workspace_ingests`, `workspace_ingest_files`, `workspace_ingest_blobs`; a
+  60-minute lease renewed per batch; a recovery sweeper re-drives queued or lease-expired
+  ingests and fails orphaned creating workspaces). `/api/workspaces/status` reports `state`,
+  `error_code`, `error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and
+  the tarball stream's `skipped` entries once streaming finished; the initial 201 still returns
+  `skipped: []`). Every workspace operation except status, list and delete answers
+  `409 workspace_not_ready` (retryable, `retry_after_seconds: 5`) until the workspace is ready,
+  enforced at the store primitives (`SnapshotStream::open`, `apply_batch`, job source
+  validation).
 - The content of a `runner_log` artifact is deleted after 30 days
   (`CODING_RUNNER_LOG_RETENTION_SECONDS`); reading it then answers `410 artifact_expired`. Results
   and every other artifact are kept.

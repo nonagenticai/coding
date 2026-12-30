@@ -105,6 +105,18 @@ async fn status_reports_monotonic_progress_and_refuses_operations_until_ready() 
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "workspace_not_ready", "{body}");
     assert_eq!(body["error"]["retryable"], true, "{body}");
+    assert_eq!(body["error"]["details"]["retry_after_seconds"], 5, "{body}");
+    let (apply_code, apply_body) = bench
+        .post(
+            "/api/workspaces/apply",
+            json!({"id": id, "ops": [{"op": "write", "path": "x.txt", "text": "x\n"}]}),
+        )
+        .await;
+    assert_eq!(apply_code, StatusCode::CONFLICT, "{apply_body}");
+    assert_eq!(
+        apply_body["error"]["code"], "workspace_not_ready",
+        "{apply_body}"
+    );
 
     let claimed = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
         .await
@@ -397,5 +409,207 @@ async fn git_import_accepts_then_applies_new_files_and_keeps_the_old_tree_on_fai
         bench.read(&workspace, "keep.txt").await.as_deref(),
         Some("keep\n")
     );
+    bench.finish().await;
+}
+
+/// A live lease is claimed by one worker only; a second claim returns None and cannot run.
+#[tokio::test]
+async fn a_live_lease_claim_is_single_worker() {
+    let bench = Bench::new().await;
+    let pool = &bench.state.pool;
+    let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &commit);
+    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    let first = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
+        .await
+        .expect("claim");
+    assert!(first.is_some());
+    let second = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
+        .await
+        .expect("claim again");
+    assert!(second.is_none(), "a live lease must not be claimed twice");
+    run_ingest(&bench.state, TENANT, &accepted.ingest_id)
+        .await
+        .expect("run");
+    let status = bench
+        .ok(
+            "/api/workspaces/status",
+            json!({"id": accepted.workspace_id}),
+        )
+        .await;
+    assert_eq!(status["state"], "creating", "{status}");
+    assert_eq!(status["ingest"]["state"], "running", "{status}");
+    bench.finish().await;
+}
+
+/// Blob GC keeps a blob referenced only by an active ingest's staging rows.
+#[tokio::test]
+async fn gc_keeps_a_blob_referenced_only_by_an_active_ingest() {
+    let bench = Bench::new().await;
+    let pool = &bench.state.pool;
+    let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &commit);
+    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    let _ = workspace_store::claim_ingest(pool, TENANT, &accepted.ingest_id)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    let text = b"kept-only-by-ingest\n";
+    let active = workspace_store::stage_files(
+        pool,
+        TENANT,
+        &accepted.ingest_id,
+        vec![workspace_store::IngestFile {
+            path: "only.txt".to_owned(),
+            data: text.to_vec(),
+            executable: false,
+            symlink: false,
+        }],
+    )
+    .await
+    .expect("stage");
+    assert!(active);
+    let sha = coding::workspace::sha256_hex(text);
+    for _ in 0..20 {
+        workspace_store::reap_expired(pool, 3600)
+            .await
+            .expect("reap");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2)",
+    )
+    .bind(TENANT)
+    .bind(&sha)
+    .fetch_one(pool)
+    .await
+    .expect("blob exists");
+    assert!(kept, "an active ingest's blob must survive GC");
+    bench.finish().await;
+}
+
+/// Status, list and delete stay allowed while a workspace is creating.
+#[tokio::test]
+async fn status_list_and_delete_stay_allowed_while_creating() {
+    let bench = Bench::new().await;
+    let pool = &bench.state.pool;
+    let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &commit);
+    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    let status = bench
+        .ok(
+            "/api/workspaces/status",
+            json!({"id": accepted.workspace_id}),
+        )
+        .await;
+    assert_eq!(status["state"], "creating", "{status}");
+    let list = bench.ok("/api/workspaces/list", json!({})).await;
+    let ids: Vec<&str> = list["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert!(ids.contains(&accepted.workspace_id.as_str()), "{list}");
+    let deleted = bench
+        .ok(
+            "/api/workspaces/delete",
+            json!({"id": accepted.workspace_id}),
+        )
+        .await;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    let (code, _) = bench
+        .post(
+            "/api/workspaces/status",
+            json!({"id": accepted.workspace_id}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    bench.finish().await;
+}
+
+/// The claim-attempt cap fails an ingest and the orphan sweeper fails a creating workspace whose
+/// ingest row is gone.
+#[tokio::test]
+async fn ingest_attempt_cap_fails_and_orphan_sweeper_fails_creating_workspaces() {
+    let bench = Bench::new().await;
+    let pool = &bench.state.pool;
+    let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &commit);
+    let capped = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    sqlx::query("UPDATE workspace_ingests SET attempts = $2 WHERE id = $1::uuid")
+        .bind(&capped.ingest_id)
+        .bind(workspace_store::MAX_INGEST_ATTEMPTS)
+        .execute(pool)
+        .await
+        .expect("set attempts");
+    run_ingest(&bench.state, TENANT, &capped.ingest_id)
+        .await
+        .expect("run capped");
+    let failed = bench
+        .ok("/api/workspaces/status", json!({"id": capped.workspace_id}))
+        .await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error_code"], "workspace_ingest_failed", "{failed}");
+    assert_eq!(failed["ingest"]["state"], "failed", "{failed}");
+
+    let orphan = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    sqlx::query("DELETE FROM workspace_ingests WHERE workspace_id = $1::uuid")
+        .bind(&orphan.workspace_id)
+        .execute(pool)
+        .await
+        .expect("delete ingest");
+    let swept = workspace_store::fail_orphaned_creating_workspaces(pool)
+        .await
+        .expect("sweep");
+    assert!(swept >= 1);
+    let status = bench
+        .ok("/api/workspaces/status", json!({"id": orphan.workspace_id}))
+        .await;
+    assert_eq!(status["state"], "failed", "{status}");
+    assert_eq!(status["error_code"], "workspace_ingest_lost", "{status}");
+    bench.finish().await;
+}
+
+/// The store's snapshot and apply primitives refuse a creating workspace; a job cannot name one.
+#[tokio::test]
+async fn store_primitives_and_job_sources_refuse_a_creating_workspace() {
+    let bench = Bench::new().await;
+    let pool = &bench.state.pool;
+    let commit = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &commit);
+    let accepted = workspace_store::accept_git_create(pool, TENANT, None, &create_source(&commit))
+        .await
+        .expect("accept");
+    let snapshot = workspace_store::SnapshotStream::open(pool, TENANT, &accepted.workspace_id)
+        .await
+        .expect_err("creating snapshot");
+    assert_eq!(snapshot.code(), "workspace_not_ready");
+    let apply = workspace_store::apply(pool, TENANT, &accepted.workspace_id, None, &[])
+        .await
+        .expect_err("creating apply");
+    assert_eq!(apply.code(), "workspace_not_ready");
+    let (code, body) = bench
+        .post(
+            "/api/jobs",
+            json!({
+                "kind": "check",
+                "input": {"source": {"kind": "workspace", "id": accepted.workspace_id}}
+            }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_not_ready", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
     bench.finish().await;
 }

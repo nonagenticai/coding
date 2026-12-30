@@ -1075,6 +1075,14 @@ async fn an_inexact_import_is_reported_and_not_published() {
         assert_eq!(status["import_check"]["state"], "incomplete", "{status}");
         assert_eq!(status["import_check"]["paths"], json!([path]), "{status}");
         assert_eq!(created["skipped"], json!([]), "{created}");
+        let skipped = status["ingest"]["skipped"]
+            .as_array()
+            .expect("ingest skipped");
+        assert_eq!(
+            skipped.iter().any(|entry| entry["path"] == path),
+            listed_as_skipped,
+            "{status}"
+        );
         if listed_as_skipped {
             assert_eq!(bench.read(&workspace, path).await, None, "{path}");
         }
