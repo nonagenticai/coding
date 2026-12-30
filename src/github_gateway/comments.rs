@@ -1,4 +1,4 @@
-//! `issues_comment_edit` and `issues_comment_delete`: change a comment the App itself wrote.
+//! Conversation comments of issues and pull requests: list them, and change the App's own.
 //!
 //! GitHub lets an App with issue write access change anybody's comment. The gateway compares the
 //! comment's author with the token's own identity first and refuses every other comment.
@@ -6,8 +6,63 @@
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::{Api, GithubOp, GithubRequest, MAX_BODY_BYTES, need, permission_denied, required_text};
+use super::{
+    Api, GithubOp, GithubRequest, MAX_BODY_BYTES, MAX_PAGE, MAX_PER_PAGE, clip_text, need,
+    permission_denied, query_string, required_text,
+};
 use crate::error::AppError;
+
+/// Most comment text in one answer. GitHub's longest comment, 65,536 characters, always fits.
+const MAX_LIST_BODY_BYTES: usize = 256 * 1024;
+
+/// `issues_comments_list`: one page of comments, oldest first.
+pub(super) async fn list(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    let number = need(req.issue_number, "issue_number")?;
+    let page = req.page.unwrap_or(1);
+    let per_page = req.per_page.unwrap_or(30).min(MAX_PER_PAGE);
+    let path = format!(
+        "/repos/{repo}/issues/{number}/comments{}",
+        query_string(&[
+            ("page", page.to_string()),
+            ("per_page", per_page.to_string()),
+        ])
+    );
+    let answer = api.expect_ok(Method::GET, &path, None).await?;
+    let found = answer.as_array().map_or(&[][..], Vec::as_slice);
+    let mut room = MAX_LIST_BODY_BYTES;
+    let mut shortened = 0usize;
+    let mut comments = Vec::with_capacity(found.len());
+    for comment in found {
+        let text = comment["body"].as_str().unwrap_or_default();
+        let (body, clipped) = clip_text(text, room);
+        room -= body.len();
+        shortened += usize::from(clipped);
+        comments.push(json!({
+            "id": comment["id"],
+            "author": comment["user"]["login"],
+            "author_type": comment["user"]["type"],
+            "author_association": comment["author_association"],
+            "created_at": comment["created_at"],
+            "updated_at": comment["updated_at"],
+            "url": comment["html_url"],
+            "body": body,
+            "body_bytes": text.len(),
+            "body_truncated": clipped,
+        }));
+    }
+    let full = u64::try_from(found.len()).is_ok_and(|count| count >= u64::from(per_page));
+    Ok(json!({
+        "repo": repo,
+        "issue_number": number,
+        "count": comments.len(),
+        "comments": comments,
+        "page": page,
+        "per_page": per_page,
+        "next": (full && page < MAX_PAGE).then_some(page + 1),
+        "shortened_bodies": shortened,
+    }))
+}
 
 /// Check the comment id, and the body of an edit.
 pub(super) fn validate(req: &GithubRequest) -> Result<(), AppError> {

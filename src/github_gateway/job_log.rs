@@ -322,7 +322,8 @@ static CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
     static_regex(concat!(
         r"(?i:(authorization['\x22]?\s*[:=]\s*['\x22]?(?:basic|bearer|token)\s+))[^\s'\x22]+",
         r"|(?i:(bearer\s+))[A-Za-z0-9._~+/-]{20,}=*",
-        r"|\bgh[pousr]_[A-Za-z0-9_]{16,}",
+        // An installation token can be `ghs_<app id>_<JWT>`, with dots and dashes.
+        r"|\bgh[pousr]_[A-Za-z0-9_.-]{15,}[A-Za-z0-9_-]",
         r"|\bgithub_pat_[A-Za-z0-9_]{20,}",
         r"|\bnpm_[A-Za-z0-9]{30,}",
         r"|\bsk-[A-Za-z0-9_-]{20,}",
@@ -363,9 +364,17 @@ impl Redactor {
             return REDACTED.to_owned();
         }
         let mut found = 0usize;
-        let mut cleaned = CREDENTIALS
+        // The exact token goes first: a pattern that removed only a part of it would hide the rest
+        // from this comparison.
+        let line = if !self.own_token.is_empty() && line.contains(&self.own_token) {
+            found += 1;
+            line.replace(&self.own_token, REDACTED)
+        } else {
+            line.into_owned()
+        };
+        let cleaned = CREDENTIALS
             .replace_all(&line, |captures: &regex::Captures<'_>| {
-                found += 1;
+                found += usize::from(!captures[0].contains(REDACTED));
                 let label = captures
                     .iter()
                     .skip(1)
@@ -376,10 +385,6 @@ impl Redactor {
                 format!("{label}{REDACTED}{suffix}")
             })
             .into_owned();
-        if !self.own_token.is_empty() && cleaned.contains(&self.own_token) {
-            cleaned = cleaned.replace(&self.own_token, REDACTED);
-            found += 1;
-        }
         self.count += found;
         cleaned
     }
@@ -527,6 +532,67 @@ mod tests {
             assert_eq!(clean(&line), expected);
         }
         assert_eq!(redactor.count, 6);
+    }
+
+    #[test]
+    fn a_dotted_installation_token_is_removed_whole() {
+        // `ghs_<app id>_<header>.<payload>.<signature>`, built here so it is no credential.
+        let parts = ["hEad-1".repeat(6), "pAy_2".repeat(20), "sIg-3".repeat(12)];
+        let token = format!("ghs_12345_eyJ{}.{}.{}", parts[0], parts[1], parts[2]);
+        let leaks = |text: &str| {
+            ["hEad", "pAy", "sIg"]
+                .iter()
+                .any(|part| text.contains(part))
+        };
+        for own in [token.as_str(), "another-token", ""] {
+            for (line, expected) in [
+                (format!("use {token}."), "use [redacted]."),
+                (format!("x={token} y"), "x=[redacted] y"),
+                (
+                    format!("Authorization: Bearer {token}"),
+                    "Authorization: Bearer [redacted]",
+                ),
+                (
+                    format!("https://x-access-token:{token}@github.com/o/r"),
+                    "https://x-access-token:[redacted]@github.com/o/r",
+                ),
+            ] {
+                let mut redactor = Redactor::new(own);
+                assert_eq!(redactor.clean(&line), expected);
+                assert_eq!(redactor.count, 1, "{expected}");
+            }
+
+            // Split between any two chunks, and with the line selected by a tail.
+            let log = format!("before\nuse {token} now\nafter\n");
+            for size in 1..log.len() {
+                let req = request(&json!({"tail_lines": 2}));
+                let mut redactor = Redactor::new(own);
+                let mut lines = LineSplitter::default();
+                let mut selection = Selection::new(&req, None);
+                for chunk in log.as_bytes().chunks(size) {
+                    lines.push(chunk, |line| selection.take(&redactor.clean(line)));
+                }
+                lines.finish(|line| selection.take(&redactor.clean(line)));
+                assert_eq!(
+                    selection.into_document()["content"],
+                    "2:use [redacted] now\n3:after\n"
+                );
+            }
+
+            // Cut by the bound on a returned line, and by the bound on a raw line.
+            for bound in [MAX_LINE_BYTES, MAX_RAW_LINE_BYTES] {
+                for kept in [20, 47, 60, 150, token.len()] {
+                    let line = format!("{} {token} end", "x".repeat(bound - kept - 1));
+                    let mut redactor = Redactor::new(own);
+                    let mut lines = LineSplitter::default();
+                    let mut seen = Vec::new();
+                    lines.push(line.as_bytes(), |line| seen.push(redactor.clean(line)));
+                    lines.finish(|line| seen.push(redactor.clean(line)));
+                    assert_eq!(seen.len(), 1);
+                    assert!(!leaks(&seen[0]), "{bound} {kept}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -508,7 +508,7 @@ fn query_field() -> FieldDescriptor {
     FieldDescriptor::string(
         "query",
         "Query",
-        "Free-text GitHub code search query scoped to the repository.",
+        "Words, quoted phrases and the qualifiers extension, filename, in, language, path and size. Quote text that contains a colon or parentheses.",
     )
     .limits(build::string_limits(256))
 }
@@ -931,7 +931,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             workspace_path(),
             expected_revision(),
         ],
-        GithubOp::IssuesSubIssuesList => vec![
+        GithubOp::IssuesSubIssuesList | GithubOp::IssuesCommentsList => vec![
             repo().required(),
             issue_number().required(),
             page(),
@@ -1068,6 +1068,7 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::ProjectsItemFieldSet => "Set project item field",
         GithubOp::IssuesCommentEdit => "Edit own comment",
         GithubOp::IssuesCommentDelete => "Delete own comment",
+        GithubOp::IssuesCommentsList => "List issue comments",
     }
 }
 
@@ -1156,7 +1157,7 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::ActionsRunsGet => "Reads an Actions workflow run together with its jobs.",
         GithubOp::ActionsRunsLogs => {
-            "Downloads an Actions workflow run's log archive as base64 (at most 8 MiB)."
+            "Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). The archive is not redacted; use actions_job_logs to read a log."
         }
         GithubOp::ActionsRunsRerun => {
             "Re-runs an Actions workflow run, optionally enabling debug logging."
@@ -1177,7 +1178,7 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Reads a file or directory listing from an allowlisted repository at an optional ref."
         }
         GithubOp::CodeSearch => {
-            "Searches code inside one allowlisted repository with bounded results."
+            "Searches code inside one allowlisted repository with bounded results. Other scope qualifiers and boolean operators are refused, and total_count is null when the page has no match."
         }
         GithubOp::CommitsChecks => {
             "Reads a commit's check runs and combined status with a three-valued verdict."
@@ -1280,7 +1281,7 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Writes one file of a workflow artifact into a workspace as a new revision and returns that revision; an existing file at the path is replaced. Archives over 32 MiB and files over 16 MiB are refused. GitHub itself is only read."
         }
         GithubOp::IssuesSubIssuesList => {
-            "Lists the sub-issues of an issue in their order, with number, title, state and repository."
+            "Lists the sub-issues of an issue that are in repo, in their order, with number, title and state. Children in other repositories are left out."
         }
         GithubOp::IssuesSubIssuesAdd => {
             "Links an existing issue as a sub-issue of issue_number. Both issues must be in repo; a child that already has a parent is refused by GitHub."
@@ -1308,6 +1309,9 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::IssuesCommentDelete => {
             "Deletes an issue or pull request conversation comment for good. Only comments written by this GitHub App can be deleted."
+        }
+        GithubOp::IssuesCommentsList => {
+            "Lists the conversation comments of an issue or pull request, oldest first, with id, author, times and body. A page returns at most 256 KiB of comment text; shortened bodies are marked, and per_page 1 returns any comment whole. For a pull request, pass its number as issue_number."
         }
     }
 }
@@ -1564,6 +1568,7 @@ gateway_ops! {
     ProjectsItemFieldSet => build_projects_item_field_set,
     IssuesCommentEdit => build_issues_comment_edit,
     IssuesCommentDelete => build_issues_comment_delete,
+    IssuesCommentsList => build_issues_comments_list,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {

@@ -87,18 +87,18 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 376 tools: 52 fixed + 324 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 377 tools: 52 fixed + 325 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
 
-`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 376 definitions (52 fixed +
-324 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 377 definitions (52 fixed +
+325 generated, ~395 KB of compact JSON, about 99k tokens a client loads before it can call
 anything), so a client that only needs the fixed workspace/edit/job tools sets
 `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52 fixed definitions instead (~38 KB,
 about 9k tokens). The recommended Claude Code set is
-`fixed,github,workspace,execution,sessions,dev_env`: 250 tools (~257 KB, about 64k tokens) —
-the 52 fixed tools plus 198 generated tools: 186 `git.*`/`github.gateway.*`/`workspace.*`/
+`fixed,github,workspace,execution,sessions,dev_env`: 255 tools (~257 KB, about 64k tokens) —
+the 52 fixed tools plus 203 generated tools: 191 `git.*`/`github.gateway.*`/`workspace.*`/
 `job.*`/`session.*`/`dev_env.*` recipes (the `git.*` actions live in the `github` group;
 `job.*` in `execution`) and 12 other `github`-group actions — `github.pr_*` (5), `github.issue*`
 (3), `github.branch`, `github.compare`, `validation.pr` and `webhooks.list`. Add a group token
@@ -399,19 +399,25 @@ To read a CI failure without `gh`:
 
 Job logs are redacted before the pattern is applied: private-key blocks, `Authorization` values,
 passwords in URLs, and tokens of known shapes (GitHub, npm, AWS, Slack, `sk-` keys, JWTs). A secret
-of an unknown shape that GitHub did not mask is not recognised. `actions_runs_logs` returns
-GitHub's archive unchanged. The file operations accept archives up to 32 MiB and files up to
+of an unknown shape that GitHub did not mask is not recognised. **`actions_runs_logs` returns
+GitHub's archive as it is, without this redaction: read logs with `actions_job_logs`.** The file operations accept archives up to 32 MiB and files up to
 16 MiB, and refuse symbolic links, encrypted entries, duplicate names and paths that escape.
 
 To manage issues, pull requests and projects:
 
 | op | what it does |
 |---|---|
-| `issues_search`, `pulls_search` | text search inside `repo`. Words, quoted phrases and narrowing qualifiers (`is:open`, `label:`, `author:`, `in:title`, ...) are accepted. `repo:`, `org:`, `user:`, `OR`, `NOT` and parentheses are refused, and an item of another repository is dropped |
-| `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository |
+| `code_search` | code search inside `repo`. Words, quoted phrases and the qualifiers `extension:`, `filename:`, `in:`, `language:`, `path:` and `size:` are accepted; quote text that contains a colon or parentheses, such as `"std::fs"`. Everything else is refused as for `issues_search` |
+| `issues_search`, `pulls_search` | text search inside `repo`. Words, quoted phrases and narrowing qualifiers (`is:open`, `label:`, `author:`, `in:title`, ...) are accepted. `repo:`, `org:`, `user:`, `OR`, `NOT` and parentheses are refused, and an item of another repository is dropped. In all three searches `total_count` is null when the page has no match, or when GitHub returned an item of another repository |
+| `issues_sub_issues_list`, `issues_sub_issues_add`, `issues_sub_issues_remove` | an issue's children, by `sub_issue_number` in the same repository; the list leaves out children in other repositories |
 | `projects_items_list` | items of the Projects v2 project `project_number` (owned by the owner of `repo`) that are in `repo`, with their field values; optionally only those where `project_field` has `project_value` |
 | `projects_item_field_set` | sets a single-select field, such as Status, of an `issue_number` or `pull_number` that is already on the project |
+| `issues_comments_list` | the conversation comments of an issue or pull request (`issue_number` takes either), oldest first, 30 a page by default. Continue at `next`; it is null on the last page. `body_truncated` marks a body cut by the 256 KiB bound of an answer: ask with a smaller `per_page` |
 | `issues_comment_edit`, `issues_comment_delete` | changes a conversation comment that this GitHub App wrote; any other author's comment is refused |
+
+Issue operations stay in `repo`: an issue that was transferred to another repository answers
+`github_not_found`, and an issue document leaves out a parent in another repository and GitHub's
+sub-issue totals, which count children in every repository.
 
 The project operations need the GitHub App's organization permission "Projects": read to list, read
 and write to set a field. Without it they answer `github_not_found` or `github_permission_denied`
@@ -853,14 +859,14 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
 - `headers.Authorization` is the coding licence bearer — never commit or print it.
 - `headers["X-Coding-Mcp-Tools"]` is the per-request tool filter (same grammar as
   `CODING_MCP_TOOLS`; a bad value is `400` `-32602`). The recommended set is
-  `fixed,github,workspace,execution,sessions,dev_env` — 250 tools (~257 KB, ~64k tokens): the 52
-  fixed tools plus 198 generated tools — 186 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
+  `fixed,github,workspace,execution,sessions,dev_env` — 255 tools (~257 KB, ~64k tokens): the 52
+  fixed tools plus 203 generated tools — 191 `git.*`/`github.gateway.*`/`workspace.*`/`job.*`/
   `session.*`/`dev_env.*` recipes, plus 12 other `github`-group actions (`github.pr_*` 5,
   `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
   13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
   `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
-  the server lists the full 376 tools (~395 KB, ~99k tokens).
+  the server lists the full 377 tools (~395 KB, ~99k tokens).
 - Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
   stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded
   source instead.

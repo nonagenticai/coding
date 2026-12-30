@@ -787,7 +787,7 @@ the JSON body):
 - **listener for job Pods** (`CODING_SANDBOX_BIND_ADDR`, `src/sandbox_listener.rs`): only
   `GET /api/sources/{id}/blob` and `POST /api/jobs/{files,artifacts,dev-env-build}/upload`. Each
   takes the job and tenant from its per-job token; tenant headers have no effect there.
-- **github**: `POST /api/github` (typed gateway, 93 closed operations).
+- **github**: `POST /api/github` (typed gateway, 94 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
   `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,
   `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`, `/revisions`,
@@ -861,8 +861,8 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 324 actions grouped as `execution` (30), `analysis` (36), `security`
-(14), `github` (116), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
+contract version `1`): 325 actions grouped as `execution` (30), `analysis` (36), `security`
+(14), `github` (117), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
 `sessions` (10), `packages` (13), `annotations` (10), `projects` (9) and
 `dev_env` (19). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
@@ -1152,7 +1152,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 
 ### GitHub gateway (`POST /api/github`)
 
-The typed gateway runs 93 closed operations in the worker: issues/labels/assignees/milestones,
+The typed gateway runs 94 closed operations in the worker: issues/labels/assignees/milestones,
 branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
 `repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
 organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
@@ -1304,7 +1304,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 324 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 325 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -1340,7 +1340,7 @@ storage.
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `imports.rs` (multi-language internal import resolver with explicit unresolved/dynamic issues); `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules over graph edges with `not_computed` for unresolved imports) |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
-| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 93 closed operations, read/write/admin allowlists) |
+| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 94 closed operations, read/write/admin allowlists) |
 | `routes/webhooks.rs` | GitHub App webhook intake (HMAC-SHA256 over raw bytes, idempotent by delivery id) and tenant-scoped stored-events list in `github_webhook_events` (migration `0020_github.sql`) |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
