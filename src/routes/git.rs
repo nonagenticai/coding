@@ -170,7 +170,8 @@ pub async fn git_restore(
     ))
 }
 
-/// Create, list or switch workspace branches.
+/// Create, list or switch workspace branches. `switch` checks the branch out: it writes the
+/// branch's files and needs a clean working tree, unless both branches have the same files.
 ///
 /// # Errors
 ///

@@ -830,7 +830,9 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "git.branch",
             "Workspace branches",
-            "Creates, lists or switches workspace branches over durable git metadata.",
+            "Creates, lists or switches workspace branches. switch checks the branch out: it writes \
+             the branch's files into the workspace and needs a clean working tree unless both \
+             have the same files.",
             GIT_BRANCH_ENDPOINT,
             vec![
                 workspace_id(),

@@ -135,7 +135,8 @@ fn build_tree_graph(entries: &[(String, String, String)]) -> (String, Vec<BuiltT
         let mut listing: Vec<(Vec<u8>, String, String, String)> = Vec::new();
         let mut relative: TreeEntries = BTreeMap::new();
         for (name, (mode, sha)) in &node.files {
-            relative.insert(name.clone(), (mode.clone(), "blob".to_owned(), sha.clone()));
+            let kind = if mode == "160000" { "commit" } else { "blob" };
+            relative.insert(name.clone(), (mode.clone(), kind.to_owned(), sha.clone()));
             listing.push((
                 name.as_bytes().to_vec(),
                 mode.clone(),
@@ -396,12 +397,30 @@ struct RemoteObjects {
     parents: BTreeMap<String, Vec<String>>,
     messages: BTreeMap<String, String>,
     blobs: BTreeMap<String, Vec<u8>>,
-    /// Behave like GitHub: refuse unknown blobs, a ref that exists and a non-fast-forward update.
-    /// Set by [`PushRemote::seed_commit`]; the other fixtures only record what they are sent.
-    strict: bool,
 }
 
 impl RemoteObjects {
+    /// Store the files of one tree and return its SHA. The data of a `160000` entry is the SHA of
+    /// the submodule's commit, which this repository does not hold.
+    fn store_files(&mut self, files: &[SeedFile<'_>]) -> String {
+        let mut entries = Vec::new();
+        for (path, mode, data) in files {
+            let sha = if *mode == "160000" {
+                String::from_utf8(data.to_vec()).expect("submodule commit")
+            } else {
+                let sha = blob_sha(data);
+                self.blobs.insert(sha.clone(), data.to_vec());
+                sha
+            };
+            entries.push(((*path).to_owned(), (*mode).to_owned(), sha));
+        }
+        let (root, graph) = build_tree_graph(&entries);
+        for tree in graph {
+            self.trees.insert(tree.sha, tree.entries);
+        }
+        root
+    }
+
     /// Every known commit reachable from `start`, `start` included, newest first.
     fn reachable(&self, start: &str) -> Vec<String> {
         let mut seen: Vec<String> = Vec::new();
@@ -421,17 +440,71 @@ fn refusal(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"message": message}))).into_response()
 }
 
-/// The gzipped tarball GitHub serves for a commit: one root directory, then the files.
-fn tarball(root: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
+/// One file to seed: `(path, git mode, content)`.
+pub type SeedFile<'a> = (&'a str, &'a str, &'a [u8]);
+
+/// Whether the root `.gitattributes` sets `attribute` on `path`. Knows exact paths, directories,
+/// base names and `*suffix` patterns, which is what the fixtures use.
+fn has_attribute(attributes: &str, path: &str, attribute: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    attributes.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        let Some(pattern) = words.next() else {
+            return false;
+        };
+        let pattern = pattern.trim_matches('/');
+        let matches = pattern == path
+            || pattern == name
+            || path.starts_with(&format!("{pattern}/"))
+            || pattern
+                .strip_prefix('*')
+                .is_some_and(|suffix| name.ends_with(suffix));
+        matches && words.any(|word| word == attribute)
+    })
+}
+
+/// The gzipped tarball GitHub serves for a commit: `git archive`, so one root directory, files
+/// marked `export-ignore` left out, `$Format:%H$` filled in where `export-subst` is set, and an
+/// empty directory for a submodule.
+fn tarball(commit: &str, entries: &TreeEntries, blobs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let attributes = entries
+        .get(".gitattributes")
+        .and_then(|(_, _, sha)| blobs.get(sha))
+        .map(|data| String::from_utf8_lossy(data).into_owned())
+        .unwrap_or_default();
     let encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
-    for (path, data) in files {
+    for (path, (mode, _, sha)) in entries {
+        if has_attribute(&attributes, path, "export-ignore") {
+            continue;
+        }
+        let name = format!("repo-{commit}/{path}");
         let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(if mode == "100755" { 0o755 } else { 0o644 });
+        if mode == "160000" {
+            header.set_entry_type(tar::EntryType::Directory);
+            builder
+                .append_data(&mut header, format!("{name}/"), std::io::empty())
+                .expect("append submodule directory");
+            continue;
+        }
+        let mut data = blobs.get(sha).cloned().expect("stored blob");
+        if mode == "120000" {
+            header.set_entry_type(tar::EntryType::Symlink);
+            let target = String::from_utf8(data).expect("link target");
+            builder
+                .append_link(&mut header, name, target)
+                .expect("append link");
+            continue;
+        }
+        if has_attribute(&attributes, path, "export-subst") {
+            let text = String::from_utf8(data).expect("export-subst text");
+            data = text.replace("$Format:%H$", commit).into_bytes();
+        }
         header.set_size(u64::try_from(data.len()).expect("size"));
-        header.set_mode(0o644);
-        header.set_cksum();
         builder
-            .append_data(&mut header, format!("{root}/{path}"), data.as_slice())
+            .append_data(&mut header, name, data.as_slice())
             .expect("append tar entry");
     }
     let encoder = builder.into_inner().expect("finish tar");
@@ -448,13 +521,16 @@ struct PushRemoteState {
     objects: Arc<Mutex<RemoteObjects>>,
     /// Whether the one pull request was opened.
     pull_open: Arc<Mutex<bool>>,
+    default_branch: Arc<Mutex<String>>,
     race: Race,
 }
 
 /// A commit someone else pushes to a branch just before the next ref update.
 type Race = Arc<Mutex<Option<(String, String)>>>;
 
-/// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
+/// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects. It
+/// refuses what GitHub refuses: objects that name objects it does not hold, the deletion of a path
+/// that is not there, a ref that exists or points nowhere, and a non-fast-forward update.
 #[derive(Clone)]
 pub struct PushRemote {
     /// `METHOD /path` for every request received.
@@ -466,6 +542,7 @@ pub struct PushRemote {
     /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
     pub patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    default_branch: Arc<Mutex<String>>,
     race: Race,
 }
 
@@ -483,21 +560,12 @@ impl PushRemote {
         refs: BTreeMap<String, String>,
         base_files: &[(&str, &str)],
     ) -> (Self, String) {
-        let entries: Vec<(String, String, String)> = base_files
+        let files: Vec<SeedFile<'_>> = base_files
             .iter()
-            .map(|(path, text)| {
-                (
-                    (*path).to_owned(),
-                    "100644".to_owned(),
-                    blob_sha(text.as_bytes()),
-                )
-            })
+            .map(|(path, text)| (*path, "100644", text.as_bytes()))
             .collect();
-        let (root_tree, graph) = build_tree_graph(&entries);
         let mut objects = RemoteObjects::default();
-        for tree in graph {
-            objects.trees.insert(tree.sha, tree.entries);
-        }
+        let root_tree = objects.store_files(&files);
         for sha in refs.values() {
             objects.commits.insert(sha.clone(), root_tree.clone());
         }
@@ -506,6 +574,7 @@ impl PushRemote {
         let refs = Arc::new(Mutex::new(refs));
         let patch_status = Arc::new(Mutex::new(None));
         let objects = Arc::new(Mutex::new(objects));
+        let default_branch = Arc::new(Mutex::new("main".to_owned()));
         let race = Race::default();
         let state = PushRemoteState {
             repo: repo.to_owned(),
@@ -515,6 +584,7 @@ impl PushRemote {
             patch_status: Arc::clone(&patch_status),
             objects: Arc::clone(&objects),
             pull_open: Arc::new(Mutex::new(false)),
+            default_branch: Arc::clone(&default_branch),
             race: Arc::clone(&race),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
@@ -532,26 +602,26 @@ impl PushRemote {
                 refs,
                 patch_status,
                 objects,
+                default_branch,
                 race,
             },
             format!("http://{address}"),
         )
     }
 
-    /// Add a commit to the repository's history and return its canonical SHA. From here on the
-    /// fake enforces what GitHub enforces.
+    /// Add a commit of regular files to the repository's history and return its canonical SHA.
     pub fn seed_commit(&self, message: &str, files: &[(&str, &str)], parents: &[&str]) -> String {
-        let entries: Vec<(String, String, String)> = files
+        let files: Vec<SeedFile<'_>> = files
             .iter()
-            .map(|(path, text)| {
-                (
-                    (*path).to_owned(),
-                    "100644".to_owned(),
-                    blob_sha(text.as_bytes()),
-                )
-            })
+            .map(|(path, text)| (*path, "100644", text.as_bytes()))
             .collect();
-        let (root, graph) = build_tree_graph(&entries);
+        self.seed_entries(message, &files, parents)
+    }
+
+    /// [`Self::seed_commit`] for entries of any mode.
+    pub fn seed_entries(&self, message: &str, files: &[SeedFile<'_>], parents: &[&str]) -> String {
+        let mut objects = self.objects.lock().expect("objects");
+        let root = objects.store_files(files);
         let parents: Vec<String> = parents.iter().map(|sha| (*sha).to_owned()).collect();
         let (sha, _) = commit_sha_at(
             message,
@@ -561,16 +631,6 @@ impl PushRemote {
             "upstream@example.com",
             1_700_000_000,
         );
-        let mut objects = self.objects.lock().expect("objects");
-        objects.strict = true;
-        for (_, text) in files {
-            objects
-                .blobs
-                .insert(blob_sha(text.as_bytes()), text.as_bytes().to_vec());
-        }
-        for tree in graph {
-            objects.trees.insert(tree.sha, tree.entries);
-        }
         objects.commits.insert(sha.clone(), root);
         objects.parents.insert(sha.clone(), parents);
         objects.messages.insert(sha.clone(), message.to_owned());
@@ -583,6 +643,11 @@ impl PushRemote {
             .lock()
             .expect("refs")
             .insert(branch.to_owned(), sha.to_owned());
+    }
+
+    /// Make `branch` the repository's default branch.
+    pub fn set_default_branch(&self, branch: &str) {
+        branch.clone_into(&mut self.default_branch.lock().expect("default"));
     }
 
     /// Let someone else move `branch` to `sha` just before the next ref update arrives.
@@ -658,7 +723,8 @@ async fn push_remote_api(
     }
     let repo_prefix = format!("/repos/{}", state.repo);
     if method == Method::GET && path == repo_prefix {
-        return Json(json!({"private": false, "default_branch": "main"})).into_response();
+        let default_branch = state.default_branch.lock().expect("default").clone();
+        return Json(json!({"private": false, "default_branch": default_branch})).into_response();
     }
     if method == Method::GET
         && let Some(reference) = path.strip_prefix(&format!("{repo_prefix}/commits/"))
@@ -704,17 +770,10 @@ async fn push_remote_api(
         else {
             return refusal(StatusCode::NOT_FOUND, "Not Found");
         };
-        let files: Vec<(String, Vec<u8>)> = entries
-            .iter()
-            .map(|(path, (_, _, blob))| {
-                let data = objects.blobs.get(blob).cloned().expect("seeded blob");
-                (path.clone(), data)
-            })
-            .collect();
         return (
             StatusCode::OK,
             [("content-type", "application/gzip")],
-            tarball(&format!("repo-{sha}"), &files),
+            tarball(sha, entries, &objects.blobs),
         )
             .into_response();
     }
@@ -723,6 +782,12 @@ async fn push_remote_api(
             .strip_prefix(&format!("{repo_prefix}/compare/"))
             .and_then(|range| range.split_once("..."))
     {
+        let resolve = |name: &str| {
+            let head = state.refs.lock().expect("refs").get(name).cloned();
+            head.unwrap_or_else(|| name.to_owned())
+        };
+        let (left, right) = (resolve(left), resolve(right));
+        let (left, right) = (left.as_str(), right.as_str());
         let objects = state.objects.lock().expect("objects");
         if !objects.commits.contains_key(left) || !objects.commits.contains_key(right) {
             return refusal(StatusCode::NOT_FOUND, "Not Found");
@@ -768,8 +833,10 @@ async fn push_remote_api(
     if method == Method::GET
         && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/trees/"))
     {
-        let tree_sha = rest.split('?').next().unwrap_or(rest);
+        let named = rest.split('?').next().unwrap_or(rest);
         let objects = state.objects.lock().expect("objects");
+        // GitHub also takes a commit here.
+        let tree_sha = objects.commits.get(named).map_or(named, String::as_str);
         return match objects.trees.get(tree_sha) {
             Some(entries) => {
                 let tree: Vec<Value> = entries
@@ -780,6 +847,7 @@ async fn push_remote_api(
                             "mode": mode,
                             "type": kind,
                             "sha": sha,
+                            "size": objects.blobs.get(sha).map(Vec::len),
                         })
                     })
                     .collect();
@@ -847,9 +915,14 @@ async fn push_remote_api(
             };
             if item["sha"].is_null() {
                 // GitHub deletion entry: the path (or directory prefix) leaves the tree.
-                merged.remove(entry_path);
+                let before = merged.len();
                 let prefix = format!("{entry_path}/");
-                merged.retain(|existing, _| !existing.starts_with(prefix.as_str()));
+                merged.retain(|existing, _| {
+                    existing != entry_path && !existing.starts_with(prefix.as_str())
+                });
+                if merged.len() == before {
+                    return refusal(StatusCode::UNPROCESSABLE_ENTITY, "GitRPC::BadObjectState");
+                }
                 continue;
             }
             let Some(entry_sha) = item["sha"].as_str() else {
@@ -878,7 +951,7 @@ async fn push_remote_api(
                     merged.insert(format!("{entry_path}/{sub_path}"), entry);
                 }
             } else {
-                if objects.strict && !objects.blobs.contains_key(entry_sha) {
+                if kind == "blob" && !objects.blobs.contains_key(entry_sha) {
                     return refusal(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         &format!("tree.sha {entry_sha} is not a valid blob"),
@@ -936,6 +1009,15 @@ async fn push_remote_api(
             committer_date,
         );
         let mut objects = state.objects.lock().expect("objects");
+        if !objects.trees.contains_key(tree) {
+            return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Tree SHA does not exist");
+        }
+        if parents.iter().any(|sha| !objects.commits.contains_key(sha)) {
+            return refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Parent SHA does not exist or is not a commit object",
+            );
+        }
         objects.commits.insert(sha.clone(), tree.to_owned());
         objects.parents.insert(sha.clone(), parents);
         objects.messages.insert(sha.clone(), message.to_owned());
@@ -951,9 +1033,16 @@ async fn push_remote_api(
             && let (Some(reference), Some(sha)) = (body["ref"].as_str(), body["sha"].as_str())
             && let Some(branch) = reference.strip_prefix("refs/heads/")
         {
-            if state.objects.lock().expect("objects").strict
-                && state.refs.lock().expect("refs").contains_key(branch)
-            {
+            let known = state
+                .objects
+                .lock()
+                .expect("objects")
+                .commits
+                .contains_key(sha);
+            if !known {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Object does not exist");
+            }
+            if state.refs.lock().expect("refs").contains_key(branch) {
                 return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Reference already exists");
             }
             state
@@ -979,12 +1068,14 @@ async fn push_remote_api(
         if let Some(body) = body_value.as_ref()
             && let Some(sha) = body["sha"].as_str()
         {
-            let head = state.refs.lock().expect("refs").get(branch).cloned();
+            let Some(head) = state.refs.lock().expect("refs").get(branch).cloned() else {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Reference does not exist");
+            };
             let objects = state.objects.lock().expect("objects");
-            if objects.strict
-                && body["force"] != true
-                && head.is_some_and(|head| !objects.reachable(sha).contains(&head))
-            {
+            if !objects.commits.contains_key(sha) {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Object does not exist");
+            }
+            if body["force"] != true && !objects.reachable(sha).contains(&head) {
                 return refusal(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Update is not a fast forward",

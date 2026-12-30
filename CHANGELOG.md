@@ -117,6 +117,24 @@ All notable changes to this project are documented here. The format follows
   allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page
   shows that it counts the requested repository. Unquoted text with a colon or parentheses is
   refused; quote it.
+- A push or delivery no longer undoes commits the workspace did not take in. `git.branch` `switch`
+  now checks the branch's files out instead of moving a pointer, a restore no longer counts as
+  having the merged work, and a commit on older files is refused (`commit_undoes_upstream`).
+- Commit, push and delivery are refused during an unfinished merge or rebase
+  (`operation_in_progress`), and a merge or rebase on a branch that is not checked out is refused
+  (`branch_not_checked_out`).
+- Commits that were removed from a remote branch are not brought back by the next push or delivery
+  (`remote_branch_rewound`, `output_branch_rewound`).
+- A merge, rebase, switch or fetch that overlaps with another change of the workspace is refused
+  instead of dropping it (`branch_moved`, `revision_conflict`).
+- An import is compared with its commit's tree. When files are missing or rewritten (submodules,
+  `export-ignore`, `export-subst`, skipped entries), push and delivery are refused with the paths.
+  `POST /api/workspaces` returns `skipped`, and it and the workspace status return `import_check`.
+- `github_op` never delivers to a protected or default branch (`output_branch_protected`). An upload
+  or inline delivery over an existing branch needs `expected_head`, unless the branch head is this
+  service's own last delivery. A base that was merged into the workspace is no longer
+  `workspace_base_stale`.
+- A line of only `=======` in a resolved file no longer counts as an unresolved conflict.
 - `POST /api/git/fetch` keeps the fetched commit's real SHA and parents, so a merge or rebase onto
   it can be pushed as a fast-forward. It used to record a synthetic commit, and a push was refused
   for good once the remote branch had moved, for example after a branch claim. A fetch no longer

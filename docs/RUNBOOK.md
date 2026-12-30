@@ -279,6 +279,10 @@ run.
   `allow_moved_base` is set and no file changed on both sides. `output_branch_conflict` and
   `output_branch_moved` mean the delivery branch has commits the workspace does not know: fetch and
   merge the branch, or deliver with `expected_head` set to the head you have reviewed.
+  `output_branch_rewound` means commits were removed from the branch that the workspace still has.
+  `workspace_import_incomplete` names files the workspace does not hold as the commit does; such a
+  repository is changed from a git clone. `workspace_import_unverified` is retried, or solved with
+  a new workspace.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.

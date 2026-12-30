@@ -462,7 +462,26 @@ tools. To keep a branch in sync with GitHub:
 3. On `409 merge_conflict`, `details.conflicts` lists the files. Edit them with the normal file
    tools, then call `git.continue`, or `git.abort` to go back.
 4. `git.push`. It is refused with `non_fast_forward` when the remote branch has commits this branch
-   does not contain: fetch that branch and merge it the same way. A push never forces.
+   does not contain: fetch that branch and merge it the same way. Do not rebase then: that can drop
+   commits of the remote branch, such as the marker that claims a lane. A push never forces.
+
+`git.branch` `switch` checks a branch out: the workspace gets that branch's files, and
+uncommitted edits block it (`workspace_git_dirty`) unless both branches have the same files. Merge
+and rebase work on the checked-out branch only (`branch_not_checked_out`).
+
+These refusals protect work that the workspace does not have. Nothing is written when one occurs:
+
+| code | meaning and way out |
+|---|---|
+| `operation_in_progress` | a merge or rebase is unfinished: `git.continue` or `git.abort` first |
+| `commit_undoes_upstream` | the files are older than the branch, for example after a restore: switch to the branch or restore its head revision |
+| `remote_branch_rewound`, `output_branch_rewound` | somebody removed commits from the remote branch that this workspace still has: find out why before publishing again |
+| `branch_moved` | another request changed the branch at the same time: read `git.status` and repeat |
+| `workspace_import_incomplete` | GitHub's archive did not hold the exact files of the commit (submodules, `export-ignore`, `export-subst`, skipped files): change this repository from a git clone |
+| `workspace_import_unverified` | the import could not be compared with GitHub yet: try again, or open a new workspace |
+
+`workspace_open` and `workspace_status` already show the last two as `import_check`, and
+`workspace_open` returns the `skipped` entries, so read them before starting work.
 
 `git.commit` accepts `committer` and `trailers`; sign off with
 `trailers: ["Signed-off-by: Name <email>"]`. `git.diff` accepts `paths`.
@@ -655,8 +674,12 @@ A Rust toolchain and dependency bump, end to end:
   `output_branch_conflict`, and a branch that moves during the delivery with
   `output_branch_moved`. `expected_head` pins the head SHA the branch must have; with it, a
   conflicting file takes the workspace's version.
+  An upload or inline source has no base to compare with. It may change files of an existing branch
+  only while the branch head is the last delivery from this service, or with `expected_head`.
+  A protected or default branch is never delivered to (`output_branch_protected`).
   `allow_moved_base` (default `false`) delivers although the base branch moved past the workspace
-  base, as long as no file changed on both sides; otherwise `workspace_base_stale`.
+  base, as long as no file changed on both sides; otherwise `workspace_base_stale`. A base commit
+  that was merged into the workspace is not moved.
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
 

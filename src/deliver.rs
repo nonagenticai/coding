@@ -405,8 +405,8 @@ async fn deliver_one(
     // pruning against it could delete another change. With `allow_moved_base` it is allowed
     // only when the delivered paths do not intersect what changed upstream since the base;
     // that check runs after both trees are fetched. A base the workspace already took in is not
-    // moved: the workspace was opened from a branch on top of it, or merged it. An empty/upload workspace has no base;
-    // overlay is allowed, prune is not.
+    // moved: the workspace was opened from a branch on top of it, or merged it. An empty/upload
+    // workspace has no base; overlay is allowed, prune is not.
     let base_root = output_root;
     let mut tracked: BTreeSet<String> = BTreeSet::new();
     let mut pinned_base: Option<String> = None;

@@ -1101,7 +1101,7 @@ relates to the commits the workspace builds on. The answers are kept as ancestor
 - A branch moves only when that is a fast-forward (`relation: created | fast_forward`), and a
   checked-out branch must be clean. When both sides have commits the other lacks
   (`relation: diverged`) the branch and the working tree stay as they are and the response has
-  `merge_required: true`: merge or rebase onto `fetched_commit`.
+  `merge_required: true`: merge `fetched_commit`.
 - Merge and rebase take the merge base from the recorded history. If the shared commit is one the
   workspace never had, the fetch stores its tree as well. A merge whose shared commit is not
   stored is refused with `merge_base_unavailable`; a rebase does not replay upstream commits
@@ -1110,6 +1110,17 @@ relates to the commits the workspace builds on. The answers are kept as ancestor
   `non_fast_forward` otherwise. It never forces a ref. Upstream commits the target repository holds
   are used as parents; into another repository they are recreated as snapshots, so the pushed ids
   differ from the workspace ids there.
+- What the files contain is recorded apart from the branch pointers: `workspace_git_lineage` says
+  for a revision which revision it follows and which commit it took in. `git/branch` `switch`
+  writes the branch's files, as git does, because a pointer that moves alone would make the next
+  commit or delivery undo that branch. A restore goes back to the older revision's contents, so
+  commits merged since then no longer count as taken in.
+- `workspace_git_remotes` keeps the last head seen per remote branch. A push or delivery is refused
+  when that head is no longer in the remote branch and its commits would come back.
+- Commit, merge, rebase, switch and fetch lock the workspace and the branch, and compare the
+  revision and head they read before they write (`revision_conflict`, `branch_moved`).
+- Every import is compared with the tree of its commit (`workspace_git_import_checks`), at import
+  or at the first push or delivery. A difference blocks publishing and names the paths.
 - The base a delivery compares with (`workspace_bases`) advances when the working tree takes in an
   upstream commit of the same ref, not when a ref is only fetched.
 
@@ -1121,7 +1132,8 @@ Trees are compared by content hash; only files changed on both sides are loaded.
 pinned base commit (`workspace_bases`) and the repo-relative paths that import carried
 (`workspace_base_entries`). A workspace delivery resolves `output.repo` plus `output.root` (a
 workspace subtree mapped to the repository root) to that base and refuses with
-`workspace_base_stale` when the target branch has moved, before any write. The default is
+`workspace_base_stale` when the target branch has moved to a commit the workspace did not take in,
+before any write. The default is
 **overlay** (add/modify only); `output.prune: true` adds `sha: null` deletions only for paths
 recorded in the base's entries that are absent from the delivered subtree, and requires a base
 (`workspace_base_missing` otherwise). `output.include`/`exclude` filter the delivered tree and
@@ -1138,7 +1150,9 @@ else moved it first). `workspace_deliveries` records which workspace revision a 
 received, so the next delivery applies only what changed in the workspace since then: a file only
 the branch changed keeps the branch's version (`branch_changes_kept`), a file both changed is
 refused (`output_branch_conflict`) unless `output.expected_head` names the current head. The same
-content again creates no commit. With `output.allow_moved_base` a moved base is accepted when no
+content again creates no commit. A source without a base (upload, inline) may only change files of
+an existing branch while its head is the commit in `delivered_branch_heads`, this tenant's last
+delivery there; any other head needs `output.expected_head`. With `output.allow_moved_base` a moved base is accepted when no
 file changed both in the workspace and upstream.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`

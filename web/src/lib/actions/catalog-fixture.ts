@@ -13457,7 +13457,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'git.branch',
 			group: 'github',
 			title: 'Workspace branches',
-			description: 'Creates, lists or switches workspace branches over durable git metadata.',
+			description: "Creates, lists or switches workspace branches. switch checks the branch out: it writes the branch's files into the workspace and needs a clean working tree unless both have the same files.",
 			target: 'workspace',
 			binding: {
 				surface: 'route',

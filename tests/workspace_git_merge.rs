@@ -267,6 +267,8 @@ struct FetchStub {
     /// The real parents GitHub reports for the fetched commit.
     parents: Arc<Mutex<Vec<String>>>,
     tarball: Vec<u8>,
+    /// The tree of the fetched commit.
+    tree: String,
 }
 
 async fn fetch_stub_api(AxumState(stub): AxumState<FetchStub>, request: Request<Body>) -> Response {
@@ -288,6 +290,9 @@ async fn fetch_stub_api(AxumState(stub): AxumState<FetchStub>, request: Request<
             .map(|sha| json!({"sha": sha}))
             .collect();
         return Json(json!({"sha": FETCHED_COMMIT, "parents": parents})).into_response();
+    }
+    if method == Method::GET && path == format!("/repos/read/repo/git/commits/{FETCHED_COMMIT}") {
+        return Json(json!({"sha": FETCHED_COMMIT, "tree": {"sha": stub.tree}})).into_response();
     }
     if method == Method::GET && path == format!("/repos/read/repo/tarball/{FETCHED_COMMIT}") {
         return (
@@ -321,6 +326,7 @@ async fn serve_fetch_history(files: &[(&str, &str)]) -> (String, Requests, Reque
             requests: Arc::clone(&requests),
             parents: Arc::clone(&parents),
             tarball,
+            tree: tree_sha_for_files(files),
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -337,14 +343,16 @@ async fn serve_push_remote(base_files: &[(&str, &str)]) -> (git_fake::PushRemote
     git_fake::PushRemote::spawn_with_base("write/repo", refs, base_files).await
 }
 
-async fn serve_push_stub() -> (
+async fn serve_push_stub(
+    base_files: &[(&str, &str)],
+) -> (
     String,
     Requests,
     Bodies,
     RemoteRefs,
     Arc<Mutex<Option<u16>>>,
 ) {
-    let (remote, api) = serve_push_remote(&[("old.txt", "old\n")]).await;
+    let (remote, api) = serve_push_remote(base_files).await;
     (
         api,
         Arc::clone(&remote.requests),
@@ -854,8 +862,9 @@ async fn rebase_and_non_fast_forward_recovery() {
     .await;
     fetch_state.github_key_root = Some(root.path().to_path_buf());
     fetch_state.github_app = Some(app_for(&fetch_api));
-    let (push_api, push_requests, push_bodies, remote_refs, _patch_status) =
-        serve_push_stub().await;
+    // The workspace started from the files of the repository it pushes to.
+    let (remote, push_api) = serve_push_remote(&[("src/lib.rs", "base\n")]).await;
+    let (push_requests, push_bodies) = (&remote.requests, &remote.bodies);
     let mut push_state = state_for(&pool);
     push_state.github_key_root = Some(root.path().to_path_buf());
     push_state.github_app = Some(app_for(&push_api));
@@ -1033,11 +1042,8 @@ async fn rebase_and_non_fast_forward_recovery() {
     )
     .await;
     let _later = commit_branch(&push_state, &workspace_id, "feature", "later", revision).await;
-    let moved = "9999999999999999999999999999999999999999";
-    remote_refs
-        .lock()
-        .expect("refs")
-        .insert("feature/x".to_owned(), moved.to_owned());
+    let moved = remote.seed_commit("someone else", &[("theirs.txt", "x\n")], &[&pushed_head]);
+    remote.set_ref("feature/x", &moved);
     let (status, refused) = post_json_at(
         &push_state,
         TENANT,
@@ -1055,10 +1061,10 @@ async fn rebase_and_non_fast_forward_recovery() {
     assert_eq!(refused["error"]["code"], "non_fast_forward");
     let details = &refused["error"]["details"];
     assert_eq!(details["reason"], "non_fast_forward");
-    assert_eq!(details["remote_head"], moved);
+    assert_eq!(details["remote_head"], moved.as_str());
     assert_eq!(details["recorded_base"], pushed_head.as_str());
     let recovery = details["recovery"].as_array().expect("recovery");
-    for step in ["fetch", "merge", "rebase", "push"] {
+    for step in ["fetch", "merge", "push"] {
         assert!(
             recovery.iter().any(|value| value == step),
             "recovery names {step}: {refused}"
@@ -1067,7 +1073,7 @@ async fn rebase_and_non_fast_forward_recovery() {
     let message = refused["error"]["message"].as_str().expect("message");
     assert!(message.contains("fetch"), "{message}");
     assert!(message.contains("merge"), "{message}");
-    assert!(message.contains("rebase"), "{message}");
+    assert!(message.contains("do not rebase"), "{message}");
 
     db.finish().await;
 }
@@ -1082,7 +1088,8 @@ async fn protected_branch_push_refused() {
     let db = TestDb::new().await;
     let pool = db.pool.clone();
     let workspace_id = seed_workspace(&pool, TENANT, &[("src/lib.rs", "base\n")]).await;
-    let (api, requests, _bodies, _refs, _patch_status) = serve_push_stub().await;
+    let (api, requests, _bodies, _refs, _patch_status) =
+        serve_push_stub(&[("README.md", "# base\n")]).await;
     let mut state = state_for(&pool);
     let root =
         tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
@@ -1495,7 +1502,8 @@ async fn push_preserves_commit_chain() {
     let db = TestDb::new().await;
     let pool = db.pool.clone();
     let workspace_id = seed_workspace(&pool, TENANT, &[("README.md", "# base\n")]).await;
-    let (api, _requests, bodies, refs, _patch_status) = serve_push_stub().await;
+    let (api, _requests, bodies, refs, _patch_status) =
+        serve_push_stub(&[("README.md", "# base\n")]).await;
     let mut state = state_for(&pool);
     let root =
         tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
@@ -1612,7 +1620,8 @@ async fn ref_race_maps_to_non_fast_forward() {
     let db = TestDb::new().await;
     let pool = db.pool.clone();
     let workspace_id = seed_workspace(&pool, TENANT, &[("README.md", "# base\n")]).await;
-    let (api, requests, _bodies, refs, patch_status) = serve_push_stub().await;
+    let (api, requests, _bodies, refs, patch_status) =
+        serve_push_stub(&[("README.md", "# base\n")]).await;
     let mut state = state_for(&pool);
     let root =
         tenant_seed::seed_tenant(&pool, TENANT, "1", "2", &[], &["write/repo"], None, &[]).await;
@@ -1701,7 +1710,7 @@ async fn ref_race_maps_to_non_fast_forward() {
     assert_eq!(details["reason"], "non_fast_forward");
     assert_eq!(details["branch"], "feature/race");
     let recovery = details["recovery"].as_array().expect("recovery");
-    for step in ["fetch", "merge", "rebase", "push"] {
+    for step in ["fetch", "merge", "push"] {
         assert!(
             recovery.iter().any(|value| value == step),
             "recovery names {step}: {refused}"
@@ -1711,7 +1720,7 @@ async fn ref_race_maps_to_non_fast_forward() {
     assert!(hint.contains("POST /api/git/fetch"), "{hint}");
     let message = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("fetch") && message.contains("merge") && message.contains("rebase"),
+        message.contains("fetch") && message.contains("merge") && message.contains("do not rebase"),
         "{message}"
     );
     assert_eq!(

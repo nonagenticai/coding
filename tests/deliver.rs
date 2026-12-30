@@ -1029,6 +1029,7 @@ async fn workspace_without_base_refuses() {
 
 /// L1.3: prune deletes only paths imported from the workspace's recorded base.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one delivery journey over a partial import.
 async fn prune_deletes_only_base_paths() {
     let db = TestDb::new().await;
     let stub = Stub::default();

@@ -357,8 +357,9 @@ fn non_fast_forward_error(
     let expected = recorded_base.unwrap_or("(unrecorded)");
     let message = format!(
         "non-fast-forward push refused for branch {remote_branch:?} on {repo}: {cause}; the \
-         remote head is not the recorded base {expected} — fetch the remote branch, merge or \
-         rebase it into your branch, then push again"
+         remote head is not the recorded base {expected} — fetch the remote branch, merge it \
+         into your branch, then push again; do not rebase, which can drop commits that the \
+         remote branch has, such as the marker that claims a lane"
     );
     AppError::coded(StatusCode::CONFLICT, "non_fast_forward", message).with_details(json!({
         "reason": "non_fast_forward",
@@ -366,8 +367,8 @@ fn non_fast_forward_error(
         "remote_head": remote_head,
         "branch": remote_branch,
         "repo": repo,
-        "recovery": ["fetch", "merge", "rebase", "push"],
-        "recovery_hint": "fetch the remote branch (POST /api/git/fetch), merge or rebase it into your branch (POST /api/git/merge or POST /api/git/rebase), then push again",
+        "recovery": ["fetch", "merge", "push"],
+        "recovery_hint": "fetch the remote branch (POST /api/git/fetch), merge it into your branch (POST /api/git/merge), then push again; do not rebase, which can drop commits of the remote branch",
     }))
 }
 
@@ -617,7 +618,7 @@ async fn commit_blobs(
 /// protected/default branch refusal before any GitHub call when the name is main/master or the
 /// repository default branch, `workspace_git_dirty` (409) when the working tree has uncommitted
 /// changes, `non_fast_forward` (409) when the remote head moved and is not part of the pushed
-/// history or GitHub refused the ref update with 422 (naming fetch + merge/rebase as the
+/// history or GitHub refused the ref update with 422 (naming fetch + merge as the
 /// recovery), `workspace_not_found` (404), `branch_not_found` (404), `github_not_configured`
 /// (503), `github_api_error` (retryable on upstream failure) or a database error.
 #[allow(clippy::too_many_lines)] // reason: guards, chain upload, ref write and metadata in one flow.

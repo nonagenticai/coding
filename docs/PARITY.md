@@ -385,7 +385,8 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   `/api/validation/pr` (`src/workspace_git.rs`, `src/git/{state,fetch,remote,pr_validation}.rs`).
   Branches/commits map to immutable workspace revisions in Postgres; there is no local git
   worktree. `push` is the only remote write, requires `CODING_OUTPUT_REPOS`, a private target,
-  and refuses protected/default branches or a remote head the branch does not contain; `fetch` requires
+  and refuses protected/default branches, a remote head the branch does not contain, a remote branch
+  that was reset, an unfinished merge and an inexact import; `fetch` requires
   `CODING_SOURCE_REPOS`. PR validation is deterministic and rule-based, with no semantic model
   review.
 - **Sessions** — `/api/sessions/*` (`src/sessions/`, migration `0018_sessions.sql`): opt-in

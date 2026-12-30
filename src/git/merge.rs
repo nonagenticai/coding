@@ -149,14 +149,17 @@ fn parse_conflict_hunks(
     (hunks, truncated)
 }
 
-/// Whether bytes contain conflict marker lines.
+/// Whether bytes contain a conflict block: an opening, a separator and a closing marker line, in
+/// that order. A single `=======` is ordinary text, such as a heading underline.
 #[must_use]
 pub fn has_conflict_markers(data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(data) else {
         return false;
     };
-    text.lines()
-        .any(|line| line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>") || line == "=======")
+    let mut lines = text.lines();
+    lines.any(|line| line.starts_with("<<<<<<<"))
+        && lines.any(|line| line == "=======")
+        && lines.any(|line| line.starts_with(">>>>>>>"))
 }
 
 fn text_of(file: Option<&TreeFile>) -> Option<&str> {
@@ -380,5 +383,18 @@ mod tests {
         assert!(text.contains("TWO THEIRS"));
         assert!(text.contains(">>>>>>> main"));
         assert!(has_conflict_markers(&outcome.tree["a.txt"].data));
+    }
+
+    #[test]
+    fn only_a_whole_block_is_a_conflict() {
+        let block = b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> main\n";
+        assert!(has_conflict_markers(block));
+        for text in [
+            "Title\n=======\n\nbody\n",
+            "<<<<<<< an example\ntext\n",
+            ">>>>>>> main\n=======\n<<<<<<< HEAD\n",
+        ] {
+            assert!(!has_conflict_markers(text.as_bytes()), "{text}");
+        }
     }
 }
