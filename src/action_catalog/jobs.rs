@@ -337,6 +337,7 @@ fn build_upgrade(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
             apply: build::boolean(values, "apply").unwrap_or(false),
             packages: build::string_list(values, "packages"),
             mode,
+            ecosystem: None,
         });
         Ok(())
     })

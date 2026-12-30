@@ -859,6 +859,10 @@ pub async fn run_in_with(
             match crate::runner::reports::run_unit(
                 tools,
                 spec.kind,
+                spec.input
+                    .upgrade
+                    .as_ref()
+                    .and_then(|upgrade| upgrade.ecosystem),
                 &plan_dir,
                 unit.name,
                 &target_dir,
@@ -947,6 +951,7 @@ pub async fn run_in_with(
                     unit.name,
                     packages,
                     mode,
+                    upgrade.and_then(|upgrade| upgrade.ecosystem),
                     unit.root,
                     &spec.input.options,
                     &target_dir,

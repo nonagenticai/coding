@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::domain::JobKind;
+use crate::domain::{JobKind, UpgradeEcosystem};
 use crate::runner::crate_map;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
 use crate::runner::result::{
@@ -76,11 +76,15 @@ pub enum Outcome {
     Cancelled(String),
 }
 
-/// Run one report kind for one materialised tree.
+/// Run one report kind for one materialised tree. `requested` names the ecosystem a
+/// `dependency_upgrade` lookup must answer for; the other kinds ignore it.
+// reason: the unit's tree, limits and cancellation are separate inputs, as in the other runners.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub async fn run_unit(
     tools: &Tools,
     kind: JobKind,
+    requested: Option<UpgradeEcosystem>,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
@@ -90,7 +94,7 @@ pub async fn run_unit(
     match kind {
         JobKind::CrateMap => crate_map_outcome(dir, source),
         JobKind::DependencyUpgrade => {
-            upgrade_outcome(tools, dir, source, target_dir, deadline, cancel).await
+            upgrade_outcome(tools, requested, dir, source, target_dir, deadline, cancel).await
         }
         JobKind::Sbom => sbom_outcome(tools, dir, source, target_dir, deadline, cancel).await,
         JobKind::SbomVulns => {
@@ -117,23 +121,29 @@ fn crate_map_outcome(dir: &Path, source: Option<&str>) -> Outcome {
     }
 }
 
-/// `dependency_upgrade`: the outdated lookup for the tree's detected ecosystem.
+/// `dependency_upgrade`: the outdated lookup for the requested ecosystem, or the tree's detected
+/// one.
 async fn upgrade_outcome(
     tools: &Tools,
+    requested: Option<UpgradeEcosystem>,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Outcome {
-    let ecosystem = match Ecosystem::detect(dir) {
-        Ok(ecosystem) => ecosystem,
-        Err(reason) => {
-            return Outcome::Unsupported(format!(
+    let resolved = match requested {
+        Some(target) => Ecosystem::requested(dir, target),
+        None => Ecosystem::detect(dir).map_err(|reason| {
+            format!(
                 "dependency_upgrade has no lookup for this tree: {reason} ({})",
                 describe_tree(dir)
-            ));
-        }
+            )
+        }),
+    };
+    let ecosystem = match resolved {
+        Ok(ecosystem) => ecosystem,
+        Err(reason) => return Outcome::Unsupported(reason),
     };
     match upgrade::outdated(tools, ecosystem, dir, source, target_dir, deadline, cancel).await {
         upgrade::Verdict::Checks(checks) => {

@@ -3389,6 +3389,7 @@ async fn dependency_upgrade_latest_bumps_all_direct_dependencies_and_reports_out
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3447,6 +3448,7 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
         apply: true,
         packages: vec!["serde".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3484,6 +3486,7 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
         apply: true,
         packages: vec!["nope".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3514,6 +3517,7 @@ async fn dependency_upgrade_latest_fails_when_index_is_unreachable_and_marks_jav
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3545,6 +3549,7 @@ async fn dependency_upgrade_latest_fails_when_index_is_unreachable_and_marks_jav
             apply: true,
             packages: Vec::new(),
             mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: None,
         });
         let mut cancel = Cancellation::new().expect("signal handler");
         let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3605,6 +3610,7 @@ async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_re
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3661,6 +3667,59 @@ async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_re
 }
 
 #[tokio::test]
+async fn dependency_upgrade_latest_python_refuses_hash_pinned_requirements() {
+    const PINNED: &str = "httpx==0.27.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+    for (name, packages, succeeds) in [
+        ("upgrade-latest-python-hashes", vec![], false),
+        (
+            "upgrade-latest-python-hashes-other",
+            vec!["fastapi".to_owned()],
+            true,
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("uv-lines");
+        let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
+        let source = inline_source(&[
+            ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
+            ("requirements.txt", PINNED),
+            ("uv.lock", "version = 1\n"),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages,
+            mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: None,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        let requirements = std::fs::read_to_string(work.source().join("src/requirements.txt"))
+            .expect("requirements.txt");
+        assert_eq!(
+            requirements, PINNED,
+            "a hash-pinned file is never rewritten"
+        );
+        if succeeds {
+            assert_eq!(result.status, Status::Succeeded, "{result:?}");
+            continue;
+        }
+        assert_eq!(result.status, Status::Failed, "{result:?}");
+        let reason = result.checks[0].reason.as_deref().expect("reason");
+        assert!(
+            reason.contains("requirements.txt pins `httpx` with --hash"),
+            "{reason}"
+        );
+        assert!(result.files.is_empty(), "{result:?}");
+        let pyproject = std::fs::read_to_string(work.source().join("src/pyproject.toml"))
+            .expect("pyproject.toml");
+        assert_eq!(pyproject, PYTHON_LATEST_PYPROJECT, "no partial rewrite");
+        let invocations = std::fs::read_to_string(&log).expect("uv invocations");
+        assert!(!invocations.contains("lock"), "{invocations}");
+    }
+}
+
+#[tokio::test]
 async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown() {
     let work = WorkDir::new("upgrade-latest-python-selected");
     let log = work.source().join("uv-lines");
@@ -3674,6 +3733,7 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
         apply: true,
         packages: vec!["fastapi".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3714,6 +3774,7 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
         apply: true,
         packages: vec!["nope".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3773,6 +3834,7 @@ async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfi
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3800,6 +3862,98 @@ async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfi
         invocations.lines().collect::<Vec<_>>(),
         vec!["outdated --json", "install"]
     );
+}
+
+#[tokio::test]
+async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
+    use coding::domain::{UpgradeEcosystem, UpgradeMode, UpgradeSpec};
+    let cargo_toml = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n";
+    let npm_lock = "{\"lockfileVersion\":3}\n";
+    for (name, js_dir, apply, mode, npm_calls) in [
+        (
+            "req-js-lookup",
+            "",
+            false,
+            UpgradeMode::InRange,
+            vec!["outdated --json"],
+        ),
+        (
+            "req-js-in-range",
+            "",
+            true,
+            UpgradeMode::InRange,
+            vec!["update"],
+        ),
+        (
+            "req-js-latest",
+            "",
+            true,
+            UpgradeMode::Latest,
+            vec!["outdated --json", "install"],
+        ),
+        (
+            "req-js-nested-lookup",
+            "web/",
+            false,
+            UpgradeMode::InRange,
+            vec![],
+        ),
+        (
+            "req-js-nested-apply",
+            "web/",
+            true,
+            UpgradeMode::InRange,
+            vec![],
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("npm-lines");
+        let cargo_log = work.source().join("cargo-lines");
+        let mut tools = npm_latest_tool(work.source(), &log);
+        tools.cargo = fake_tool(
+            &work.source().join(".tools"),
+            "cargo-logged",
+            &format!("echo \"$*\" >> '{}'; exit 1", cargo_log.display()),
+        );
+        let (package, lock) = (
+            format!("{js_dir}package.json"),
+            format!("{js_dir}package-lock.json"),
+        );
+        let source = inline_source(&[
+            ("Cargo.toml", cargo_toml),
+            ("Cargo.lock", "version = 4\n"),
+            (package.as_str(), JS_PACKAGE_JSON),
+            (lock.as_str(), npm_lock),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(UpgradeSpec {
+            apply,
+            packages: Vec::new(),
+            mode,
+            ecosystem: Some(UpgradeEcosystem::JavaScript),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert!(
+            !cargo_log.exists(),
+            "{name}: cargo must not run: {result:?}"
+        );
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.lines().collect::<Vec<_>>(), npm_calls, "{name}");
+        if npm_calls.is_empty() {
+            assert_eq!(result.status, Status::Unsupported, "{name}: {result:?}");
+            assert!(result.summary.contains("javascript"), "{}", result.summary);
+        } else {
+            assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        }
+        assert!(
+            result
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with("Cargo")),
+            "{name}: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3874,6 +4028,7 @@ async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3936,6 +4091,7 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
         apply: true,
         packages: vec!["github.com/pkg/errors".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3962,6 +4118,7 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
         apply: true,
         packages: vec!["example.com/nope".to_owned()],
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
@@ -3995,6 +4152,7 @@ exit 1"#,
         apply: true,
         packages: Vec::new(),
         mode: coding::domain::UpgradeMode::Latest,
+        ecosystem: None,
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
