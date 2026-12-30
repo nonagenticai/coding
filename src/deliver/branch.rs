@@ -344,11 +344,11 @@ pub(super) async fn reference(
         && let Some(revision) = state::merged_revision(context.pool, tenant, workspace_id, head)
             .await
             .map_err(deliver_app_error)?
-        && let Some(held) = revision_entries(context, workspace_id, revision, root).await?
+        && let Some(carried) = revision_entries(context, workspace_id, revision, root).await?
     {
         return Ok(Some(Reference {
-            held: held.keys().cloned().collect(),
-            entries: held,
+            held: carried.keys().cloned().collect(),
+            entries: carried,
         }));
     }
     let last: Option<(String, i64, Vec<String>, Vec<String>)> = sqlx::query_as(
@@ -373,17 +373,17 @@ pub(super) async fn reference(
     }
     let filter = PathFilter::for_delivery(&include, &exclude)
         .map_err(|error| invalid(format!("recorded delivery filter: {error}")))?;
-    let Some(mut held) = revision_entries(context, workspace_id, revision, root).await? else {
+    let Some(mut carried) = revision_entries(context, workspace_id, revision, root).await? else {
         return Ok(None);
     };
-    held.retain(|path, _| filter.matches(path));
+    carried.retain(|path, _| filter.matches(path));
     let mut entries: Entries = base
         .iter()
         .filter(|(path, _)| !filter.matches(path))
         .map(|(path, entry)| (path.clone(), entry.clone()))
         .collect();
-    let paths = held.keys().cloned().collect();
-    entries.append(&mut held);
+    let paths = carried.keys().cloned().collect();
+    entries.append(&mut carried);
     Ok(Some(Reference {
         entries,
         held: paths,

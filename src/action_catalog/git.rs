@@ -687,7 +687,7 @@ fn build_webhook_list(values: &Map<String, Value>) -> Result<ActionRequest, Acti
     route_request(WEBHOOK_LIST_ENDPOINT, values, Value::Object(map))
 }
 
-fn person(name: &str, title: &str, description: &str) -> FieldDescriptor {
+fn person(name: &'static str, title: &'static str, description: &'static str) -> FieldDescriptor {
     FieldDescriptor::string(name, title, description).limits(build::string_limits(200))
 }
 
