@@ -389,7 +389,8 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   --outdated` for a `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
   `Cargo.lock` tree, `npm outdated --json` / `pnpm outdated --json` or the `bun outdated` table
   for a JavaScript/TypeScript tree (kept to direct `package.json` dependencies, manager
-  `package-lock.json`/`pnpm-lock.yaml`/`bun.lock` selected by lockfile or `packageManager`), and
+  `package-lock.json`/`pnpm-lock.yaml`/`bun.lock` selected by lockfile or `packageManager`; npm and
+  pnpm install the locked tree first, without scripts, because they compare what is installed), and
   `go list -m -u -json all` for a `go.mod` tree. The check is green only when the lookup
   completed; an unreachable index, a failed tool or unparseable output is `failed`, never an
   empty "everything is current". C/C++, Java and C# answer `unsupported` with a reason (no
@@ -399,7 +400,8 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   root. Without it the runner detects one ecosystem from the root. With
   `input.upgrade.apply: true` it runs the ecosystem's in-range update
   (`cargo update [-p]`, `uv lock --upgrade[-package]`,
-  `<pm> update [pkg]`, `go get -u …` + `go mod tidy`) and returns the changed files gzip+base64
+  `<pm> update [-- pkg]`, `go get -u …` + `go mod tidy`; a named package must be a direct
+  dependency and its locked version must move, else the job is `failed`) and returns the changed files gzip+base64
   in `result.files` (gated on `CODING_RUNNER_MUTATE`). With `input.upgrade {apply: true, mode:
   "latest"}` (aliases `all`/`major`) it bumps every outdated direct dependency to its newest
   stable release: Rust rewrites `Cargo.toml` constraints and runs `cargo update`; Python
