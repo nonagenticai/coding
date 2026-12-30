@@ -1,0 +1,8 @@
+[project]
+name = "sample"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["idna==3.4", "requests[socks]>=2.31.0"]
+
+[dependency-groups]
+dev = ["iniconfig==1.1.1"]

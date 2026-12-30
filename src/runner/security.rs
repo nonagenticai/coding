@@ -60,6 +60,9 @@ pub const IMAGE_SEMGREP_RULES: &str = "/opt/semgrep-rules";
 /// The SBOM cataloguer and the image vulnerability scanner, both on the image's `PATH`.
 pub const IMAGE_SYFT: &str = "syft";
 pub const IMAGE_TRIVY: &str = "trivy";
+/// The crates.io sparse index base URL the Rust outdated lookup reads. A field on [`Tools`] so
+/// tests can point the lookup at a local fixture without inventing a payload-chosen URL.
+pub const IMAGE_CRATES_INDEX: &str = "https://index.crates.io";
 
 /// trivy's cache path inside the Pod's `/tmp`, shared by the `IaC` and dependency scans.
 const TRIVY_CACHE: &str = "/tmp/trivy-cache";
@@ -97,6 +100,7 @@ pub struct Tools {
     pub gradle: &'static str,
     pub google_java_format: &'static str,
     pub dotnet: &'static str,
+    pub crates_index: &'static str,
 }
 
 impl Tools {
@@ -159,6 +163,7 @@ impl Default for Tools {
             gradle: "gradle",
             google_java_format: "google-java-format",
             dotnet: "dotnet",
+            crates_index: IMAGE_CRATES_INDEX,
         }
     }
 }

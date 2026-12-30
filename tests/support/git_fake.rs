@@ -135,7 +135,8 @@ fn build_tree_graph(entries: &[(String, String, String)]) -> (String, Vec<BuiltT
         let mut listing: Vec<(Vec<u8>, String, String, String)> = Vec::new();
         let mut relative: TreeEntries = BTreeMap::new();
         for (name, (mode, sha)) in &node.files {
-            relative.insert(name.clone(), (mode.clone(), "blob".to_owned(), sha.clone()));
+            let kind = if mode == "160000" { "commit" } else { "blob" };
+            relative.insert(name.clone(), (mode.clone(), kind.to_owned(), sha.clone()));
             listing.push((
                 name.as_bytes().to_vec(),
                 mode.clone(),
@@ -393,6 +394,120 @@ impl FixtureRepo {
 struct RemoteObjects {
     trees: BTreeMap<String, TreeEntries>,
     commits: BTreeMap<String, String>,
+    parents: BTreeMap<String, Vec<String>>,
+    messages: BTreeMap<String, String>,
+    blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl RemoteObjects {
+    /// Store the files of one tree and return its SHA. The data of a `160000` entry is the SHA of
+    /// the submodule's commit, which this repository does not hold.
+    fn store_files(&mut self, files: &[SeedFile<'_>]) -> String {
+        let mut entries = Vec::new();
+        for (path, mode, data) in files {
+            let sha = if *mode == "160000" {
+                String::from_utf8(data.to_vec()).expect("submodule commit")
+            } else {
+                let sha = blob_sha(data);
+                self.blobs.insert(sha.clone(), data.to_vec());
+                sha
+            };
+            entries.push(((*path).to_owned(), (*mode).to_owned(), sha));
+        }
+        let (root, graph) = build_tree_graph(&entries);
+        for tree in graph {
+            self.trees.insert(tree.sha, tree.entries);
+        }
+        root
+    }
+
+    /// Every known commit reachable from `start`, `start` included, newest first.
+    fn reachable(&self, start: &str) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut queue = std::collections::VecDeque::from([start.to_owned()]);
+        while let Some(sha) = queue.pop_front() {
+            if seen.contains(&sha) {
+                continue;
+            }
+            queue.extend(self.parents.get(&sha).into_iter().flatten().cloned());
+            seen.push(sha);
+        }
+        seen
+    }
+}
+
+fn refusal(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"message": message}))).into_response()
+}
+
+/// One file to seed: `(path, git mode, content)`.
+pub type SeedFile<'a> = (&'a str, &'a str, &'a [u8]);
+
+/// Whether the root `.gitattributes` sets `attribute` on `path`. Knows exact paths, directories,
+/// base names and `*suffix` patterns, which is what the fixtures use.
+fn has_attribute(attributes: &str, path: &str, attribute: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    attributes.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        let Some(pattern) = words.next() else {
+            return false;
+        };
+        let pattern = pattern.trim_matches('/');
+        let matches = pattern == path
+            || pattern == name
+            || path.starts_with(&format!("{pattern}/"))
+            || pattern
+                .strip_prefix('*')
+                .is_some_and(|suffix| name.ends_with(suffix));
+        matches && words.any(|word| word == attribute)
+    })
+}
+
+/// The gzipped tarball GitHub serves for a commit: `git archive`, so one root directory, files
+/// marked `export-ignore` left out, `$Format:%H$` filled in where `export-subst` is set, and an
+/// empty directory for a submodule.
+fn tarball(commit: &str, entries: &TreeEntries, blobs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let attributes = entries
+        .get(".gitattributes")
+        .and_then(|(_, _, sha)| blobs.get(sha))
+        .map_or_default(|data| String::from_utf8_lossy(data).into_owned());
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (path, (mode, _, sha)) in entries {
+        if has_attribute(&attributes, path, "export-ignore") {
+            continue;
+        }
+        let name = format!("repo-{commit}/{path}");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(if mode == "100755" { 0o755 } else { 0o644 });
+        if mode == "160000" {
+            header.set_entry_type(tar::EntryType::Directory);
+            builder
+                .append_data(&mut header, format!("{name}/"), std::io::empty())
+                .expect("append submodule directory");
+            continue;
+        }
+        let mut data = blobs.get(sha).cloned().expect("stored blob");
+        if mode == "120000" {
+            header.set_entry_type(tar::EntryType::Symlink);
+            let target = String::from_utf8(data).expect("link target");
+            builder
+                .append_link(&mut header, name, target)
+                .expect("append link");
+            continue;
+        }
+        if has_attribute(&attributes, path, "export-subst") {
+            let text = String::from_utf8(data).expect("export-subst text");
+            data = text.replace("$Format:%H$", commit).into_bytes();
+        }
+        header.set_size(u64::try_from(data.len()).expect("size"));
+        builder
+            .append_data(&mut header, name, data.as_slice())
+            .expect("append tar entry");
+    }
+    let encoder = builder.into_inner().expect("finish tar");
+    encoder.finish().expect("finish gzip")
 }
 
 #[derive(Clone)]
@@ -403,9 +518,20 @@ struct PushRemoteState {
     refs: Arc<Mutex<BTreeMap<String, String>>>,
     patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    /// Whether the one pull request was opened.
+    pull_open: Arc<Mutex<bool>>,
+    default_branch: Arc<Mutex<String>>,
+    race: Race,
+    compare_down: Arc<Mutex<bool>>,
+    download_down: Arc<Mutex<bool>>,
 }
 
-/// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects.
+/// A commit someone else pushes to a branch just before the next ref update.
+type Race = Arc<Mutex<Option<(String, String)>>>;
+
+/// A fake GitHub push/fetch API whose blob, tree and commit SHAs are canonical git objects. It
+/// refuses what GitHub refuses: objects that name objects it does not hold, the deletion of a path
+/// that is not there, a ref that exists or points nowhere, and a non-fast-forward update.
 #[derive(Clone)]
 pub struct PushRemote {
     /// `METHOD /path` for every request received.
@@ -417,6 +543,10 @@ pub struct PushRemote {
     /// When set, PATCH ref updates answer this HTTP status (e.g. 422 ref race).
     pub patch_status: Arc<Mutex<Option<u16>>>,
     objects: Arc<Mutex<RemoteObjects>>,
+    default_branch: Arc<Mutex<String>>,
+    race: Race,
+    compare_down: Arc<Mutex<bool>>,
+    download_down: Arc<Mutex<bool>>,
 }
 
 impl PushRemote {
@@ -433,21 +563,12 @@ impl PushRemote {
         refs: BTreeMap<String, String>,
         base_files: &[(&str, &str)],
     ) -> (Self, String) {
-        let entries: Vec<(String, String, String)> = base_files
+        let files: Vec<SeedFile<'_>> = base_files
             .iter()
-            .map(|(path, text)| {
-                (
-                    (*path).to_owned(),
-                    "100644".to_owned(),
-                    blob_sha(text.as_bytes()),
-                )
-            })
+            .map(|(path, text)| (*path, "100644", text.as_bytes()))
             .collect();
-        let (root_tree, graph) = build_tree_graph(&entries);
         let mut objects = RemoteObjects::default();
-        for tree in graph {
-            objects.trees.insert(tree.sha, tree.entries);
-        }
+        let root_tree = objects.store_files(&files);
         for sha in refs.values() {
             objects.commits.insert(sha.clone(), root_tree.clone());
         }
@@ -456,6 +577,10 @@ impl PushRemote {
         let refs = Arc::new(Mutex::new(refs));
         let patch_status = Arc::new(Mutex::new(None));
         let objects = Arc::new(Mutex::new(objects));
+        let default_branch = Arc::new(Mutex::new("main".to_owned()));
+        let race = Race::default();
+        let compare_down = Arc::new(Mutex::new(false));
+        let download_down = Arc::new(Mutex::new(false));
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
@@ -463,6 +588,11 @@ impl PushRemote {
             refs: Arc::clone(&refs),
             patch_status: Arc::clone(&patch_status),
             objects: Arc::clone(&objects),
+            pull_open: Arc::new(Mutex::new(false)),
+            default_branch: Arc::clone(&default_branch),
+            race: Arc::clone(&race),
+            compare_down: Arc::clone(&compare_down),
+            download_down: Arc::clone(&download_down),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -479,9 +609,96 @@ impl PushRemote {
                 refs,
                 patch_status,
                 objects,
+                default_branch,
+                race,
+                compare_down,
+                download_down,
             },
             format!("http://{address}"),
         )
+    }
+
+    /// Add a commit of regular files to the repository's history and return its canonical SHA.
+    pub fn seed_commit(&self, message: &str, files: &[(&str, &str)], parents: &[&str]) -> String {
+        let files: Vec<SeedFile<'_>> = files
+            .iter()
+            .map(|(path, text)| (*path, "100644", text.as_bytes()))
+            .collect();
+        self.seed_entries(message, &files, parents)
+    }
+
+    /// [`Self::seed_commit`] for entries of any mode.
+    pub fn seed_entries(&self, message: &str, files: &[SeedFile<'_>], parents: &[&str]) -> String {
+        let mut objects = self.objects.lock().expect("objects");
+        let root = objects.store_files(files);
+        let parents: Vec<String> = parents.iter().map(|sha| (*sha).to_owned()).collect();
+        let (sha, _) = commit_sha_at(
+            message,
+            &root,
+            &parents,
+            "Upstream Author",
+            "upstream@example.com",
+            1_700_000_000,
+        );
+        objects.commits.insert(sha.clone(), root);
+        objects.parents.insert(sha.clone(), parents);
+        objects.messages.insert(sha.clone(), message.to_owned());
+        sha
+    }
+
+    /// Point a remote branch at a commit.
+    pub fn set_ref(&self, branch: &str, sha: &str) {
+        self.refs
+            .lock()
+            .expect("refs")
+            .insert(branch.to_owned(), sha.to_owned());
+    }
+
+    /// Delete a remote branch.
+    pub fn delete_ref(&self, branch: &str) {
+        self.refs.lock().expect("refs").remove(branch);
+    }
+
+    /// Make `branch` the repository's default branch.
+    pub fn set_default_branch(&self, branch: &str) {
+        branch.clone_into(&mut self.default_branch.lock().expect("default"));
+    }
+
+    /// Let someone else move `branch` to `sha` just before the next ref update arrives.
+    pub fn race(&self, branch: &str, sha: &str) {
+        *self.race.lock().expect("race") = Some((branch.to_owned(), sha.to_owned()));
+    }
+
+    /// Let GitHub fail every compare request, or answer again.
+    pub fn set_compare_down(&self, down: bool) {
+        *self.compare_down.lock().expect("compare") = down;
+    }
+
+    /// Let GitHub fail every download of a commit's files, or answer again.
+    pub fn set_download_down(&self, down: bool) {
+        *self.download_down.lock().expect("download") = down;
+    }
+
+    /// The commit a remote branch points at.
+    #[must_use]
+    pub fn head(&self, branch: &str) -> Option<String> {
+        self.refs.lock().expect("refs").get(branch).cloned()
+    }
+
+    /// The history of a commit, itself included.
+    #[must_use]
+    pub fn history(&self, sha: &str) -> Vec<String> {
+        self.objects.lock().expect("objects").reachable(sha)
+    }
+
+    /// Whether any request asked GitHub to force a ref.
+    #[must_use]
+    pub fn forced(&self) -> bool {
+        self.bodies
+            .lock()
+            .expect("bodies")
+            .iter()
+            .any(|body| body["force"] == true)
     }
 
     /// Snapshot of a stored tree's relative `path -> (mode, type, sha)` entries.
@@ -530,7 +747,103 @@ async fn push_remote_api(
     }
     let repo_prefix = format!("/repos/{}", state.repo);
     if method == Method::GET && path == repo_prefix {
-        return Json(json!({"private": false, "default_branch": "main"})).into_response();
+        let default_branch = state.default_branch.lock().expect("default").clone();
+        return Json(json!({"private": false, "default_branch": default_branch})).into_response();
+    }
+    if method == Method::GET
+        && let Some(sha) = path
+            .strip_prefix(&format!("{repo_prefix}/commits/"))
+            .and_then(|rest| rest.strip_suffix("/branches-where-head"))
+    {
+        let refs = state.refs.lock().expect("refs");
+        let at: Vec<Value> = refs
+            .iter()
+            .filter(|(_, head)| *head == sha)
+            .map(|(name, head)| json!({"name": name, "commit": {"sha": head}}))
+            .collect();
+        return Json(json!(at)).into_response();
+    }
+    if method == Method::GET
+        && let Some(reference) = path.strip_prefix(&format!("{repo_prefix}/commits/"))
+    {
+        let sha = state.refs.lock().expect("refs").get(reference).cloned();
+        let sha = sha.unwrap_or_else(|| reference.to_owned());
+        let objects = state.objects.lock().expect("objects");
+        let Some(tree) = objects.commits.get(&sha) else {
+            return refusal(StatusCode::NOT_FOUND, "No commit found for SHA");
+        };
+        let parents: Vec<Value> = objects
+            .parents
+            .get(&sha)
+            .into_iter()
+            .flatten()
+            .map(|parent| json!({"sha": parent}))
+            .collect();
+        let person = json!({
+            "name": "Upstream Author",
+            "email": "upstream@example.com",
+            "date": "2023-11-14T22:13:20Z",
+        });
+        return Json(json!({
+            "sha": sha,
+            "parents": parents,
+            "commit": {
+                "message": objects.messages.get(&sha),
+                "author": person,
+                "committer": person,
+                "tree": {"sha": tree},
+            },
+        }))
+        .into_response();
+    }
+    if method == Method::GET
+        && let Some(sha) = path.strip_prefix(&format!("{repo_prefix}/tarball/"))
+    {
+        if *state.download_down.lock().expect("download") {
+            return refusal(StatusCode::BAD_GATEWAY, "Server Error");
+        }
+        let objects = state.objects.lock().expect("objects");
+        let Some(entries) = objects
+            .commits
+            .get(sha)
+            .and_then(|tree| objects.trees.get(tree))
+        else {
+            return refusal(StatusCode::NOT_FOUND, "Not Found");
+        };
+        return (
+            StatusCode::OK,
+            [("content-type", "application/gzip")],
+            tarball(sha, entries, &objects.blobs),
+        )
+            .into_response();
+    }
+    if method == Method::GET
+        && let Some((left, right)) = path
+            .strip_prefix(&format!("{repo_prefix}/compare/"))
+            .and_then(|range| range.split_once("..."))
+    {
+        if *state.compare_down.lock().expect("compare") {
+            return refusal(StatusCode::BAD_GATEWAY, "Server Error");
+        }
+        let resolve = |name: &str| {
+            let head = state.refs.lock().expect("refs").get(name).cloned();
+            head.unwrap_or_else(|| name.to_owned())
+        };
+        let (left, right) = (resolve(left), resolve(right));
+        let (left, right) = (left.as_str(), right.as_str());
+        let objects = state.objects.lock().expect("objects");
+        if !objects.commits.contains_key(left) || !objects.commits.contains_key(right) {
+            return refusal(StatusCode::NOT_FOUND, "Not Found");
+        }
+        let below_right = objects.reachable(right);
+        let base = objects
+            .reachable(left)
+            .into_iter()
+            .find(|sha| below_right.contains(sha));
+        return match base {
+            Some(sha) => Json(json!({"merge_base_commit": {"sha": sha}})).into_response(),
+            None => refusal(StatusCode::NOT_FOUND, "No common ancestor"),
+        };
     }
     if method == Method::GET
         && let Some(branch) = path.strip_prefix(&format!("{repo_prefix}/git/ref/heads/"))
@@ -547,15 +860,26 @@ async fn push_remote_api(
         let sha = rest.split('?').next().unwrap_or(rest);
         let objects = state.objects.lock().expect("objects");
         return match objects.commits.get(sha) {
-            Some(tree) => Json(json!({"sha": sha, "tree": {"sha": tree}})).into_response(),
+            Some(tree) => {
+                let parents: Vec<Value> = objects
+                    .parents
+                    .get(sha)
+                    .into_iter()
+                    .flatten()
+                    .map(|parent| json!({"sha": parent}))
+                    .collect();
+                Json(json!({"sha": sha, "tree": {"sha": tree}, "parents": parents})).into_response()
+            }
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
     if method == Method::GET
         && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/trees/"))
     {
-        let tree_sha = rest.split('?').next().unwrap_or(rest);
+        let named = rest.split('?').next().unwrap_or(rest);
         let objects = state.objects.lock().expect("objects");
+        // GitHub also takes a commit here.
+        let tree_sha = objects.commits.get(named).map_or(named, String::as_str);
         return match objects.trees.get(tree_sha) {
             Some(entries) => {
                 let tree: Vec<Value> = entries
@@ -566,6 +890,7 @@ async fn push_remote_api(
                             "mode": mode,
                             "type": kind,
                             "sha": sha,
+                            "size": objects.blobs.get(sha).map(Vec::len),
                         })
                     })
                     .collect();
@@ -574,6 +899,18 @@ async fn push_remote_api(
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
+    if path == format!("{repo_prefix}/pulls") {
+        let pull = json!({"number": 7, "html_url": "https://example.test/pull/7", "draft": false});
+        if method == Method::POST {
+            *state.pull_open.lock().expect("pull") = true;
+            return (StatusCode::CREATED, Json(pull)).into_response();
+        }
+        let open = *state.pull_open.lock().expect("pull");
+        return Json(if open { json!([pull]) } else { json!([]) }).into_response();
+    }
+    if method == Method::PATCH && path == format!("{repo_prefix}/pulls/7") {
+        return Json(json!({"number": 7})).into_response();
+    }
     if method == Method::POST && path == format!("{repo_prefix}/git/blobs") {
         let content = body_value
             .as_ref()
@@ -581,7 +918,14 @@ async fn push_remote_api(
             .unwrap_or_default();
         let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
         let data = coding::workspace::base64_decode(&cleaned).unwrap_or_default();
-        return Json(json!({"sha": blob_sha(&data)})).into_response();
+        let sha = blob_sha(&data);
+        state
+            .objects
+            .lock()
+            .expect("objects")
+            .blobs
+            .insert(sha.clone(), data);
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/trees") {
         let body = body_value.as_ref();
@@ -614,9 +958,14 @@ async fn push_remote_api(
             };
             if item["sha"].is_null() {
                 // GitHub deletion entry: the path (or directory prefix) leaves the tree.
-                merged.remove(entry_path);
+                let before = merged.len();
                 let prefix = format!("{entry_path}/");
-                merged.retain(|existing, _| !existing.starts_with(prefix.as_str()));
+                merged.retain(|existing, _| {
+                    existing != entry_path && !existing.starts_with(prefix.as_str())
+                });
+                if merged.len() == before {
+                    return refusal(StatusCode::UNPROCESSABLE_ENTITY, "GitRPC::BadObjectState");
+                }
                 continue;
             }
             let Some(entry_sha) = item["sha"].as_str() else {
@@ -645,6 +994,12 @@ async fn push_remote_api(
                     merged.insert(format!("{entry_path}/{sub_path}"), entry);
                 }
             } else {
+                if kind == "blob" && !objects.blobs.contains_key(entry_sha) {
+                    return refusal(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("tree.sha {entry_sha} is not a valid blob"),
+                    );
+                }
                 merged.insert(entry_path.to_owned(), (mode, kind, entry_sha.to_owned()));
             }
         }
@@ -696,19 +1051,43 @@ async fn push_remote_api(
             committer_email,
             committer_date,
         );
-        state
-            .objects
-            .lock()
-            .expect("objects")
-            .commits
-            .insert(sha.clone(), tree.to_owned());
+        let mut objects = state.objects.lock().expect("objects");
+        if !objects.trees.contains_key(tree) {
+            return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Tree SHA does not exist");
+        }
+        if parents.iter().any(|sha| !objects.commits.contains_key(sha)) {
+            return refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Parent SHA does not exist or is not a commit object",
+            );
+        }
+        objects.commits.insert(sha.clone(), tree.to_owned());
+        objects.parents.insert(sha.clone(), parents);
+        objects.messages.insert(sha.clone(), message.to_owned());
         return Json(json!({"sha": sha})).into_response();
+    }
+    if path.starts_with(&format!("{repo_prefix}/git/refs"))
+        && let Some((branch, sha)) = state.race.lock().expect("race").take()
+    {
+        state.refs.lock().expect("refs").insert(branch, sha);
     }
     if method == Method::POST && path == format!("{repo_prefix}/git/refs") {
         if let Some(body) = body_value.as_ref()
             && let (Some(reference), Some(sha)) = (body["ref"].as_str(), body["sha"].as_str())
             && let Some(branch) = reference.strip_prefix("refs/heads/")
         {
+            let known = state
+                .objects
+                .lock()
+                .expect("objects")
+                .commits
+                .contains_key(sha);
+            if !known {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Object does not exist");
+            }
+            if state.refs.lock().expect("refs").contains_key(branch) {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Reference already exists");
+            }
             state
                 .refs
                 .lock()
@@ -732,6 +1111,20 @@ async fn push_remote_api(
         if let Some(body) = body_value.as_ref()
             && let Some(sha) = body["sha"].as_str()
         {
+            let Some(head) = state.refs.lock().expect("refs").get(branch).cloned() else {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Reference does not exist");
+            };
+            let objects = state.objects.lock().expect("objects");
+            if !objects.commits.contains_key(sha) {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "Object does not exist");
+            }
+            if body["force"] != true && !objects.reachable(sha).contains(&head) {
+                return refusal(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Update is not a fast forward",
+                );
+            }
+            drop(objects);
             state
                 .refs
                 .lock()

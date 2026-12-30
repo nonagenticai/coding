@@ -736,6 +736,7 @@ async fn run_migration(
         Mode::Bounded {
             stdout_cap: MIGRATION_CAPTURE_BYTES,
             stderr_cap: MIGRATION_CAPTURE_BYTES,
+            stream: false,
         },
         &program,
         &arg_refs,

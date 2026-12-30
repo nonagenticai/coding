@@ -1420,6 +1420,25 @@ pub fn step_argv_with_race<'a>(
     argv
 }
 
+/// Append `no_fail_fast`, `partition` and `test_threads` to the Rust test steps. Validation
+/// refuses them on every other profile, so a step that takes none of them is left alone. Each
+/// is one `--flag=value` element, which `cargo llvm-cov` forwards to nextest unchanged.
+pub fn apply_test_run_options(step: &Planned, options: &JobOptions, argv: &mut Vec<String>) {
+    let nextest = step.name == RUST_NEXTEST.name || step.name == RUST_COVERAGE_STEP.name;
+    if options.no_fail_fast && (nextest || step.name == RUST_DOCTEST.name) {
+        argv.push("--no-fail-fast".to_owned());
+    }
+    if !nextest {
+        return;
+    }
+    if let Some(partition) = &options.partition {
+        argv.push(format!("--partition={partition}"));
+    }
+    if let Some(threads) = options.test_threads {
+        argv.push(format!("--test-threads={threads}"));
+    }
+}
+
 /// Append the job's allowlisted `input.options.build_args` to a planned step's argv in the
 /// position its tool expects: Go flags right after the subcommand (before package patterns) and
 /// Maven, Gradle and `dotnet` arguments at the end. Entries meant for another tool are skipped.
@@ -1567,7 +1586,13 @@ pub fn plan_with_toolchains(
     }
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
     // full doctest compile is the cost a targeted run exists to avoid.
-    let skip_doctests = options.skip_doc_tests || options.test_filter.is_some();
+    // Doctests cannot be partitioned: shard 1 runs them, so N shards equal one whole run.
+    let later_shard = options
+        .partition
+        .as_deref()
+        .and_then(crate::domain::parse_test_partition)
+        .is_some_and(|(shard, _)| shard > 1);
+    let skip_doctests = options.skip_doc_tests || options.test_filter.is_some() || later_shard;
     Some(match (profile, kind) {
         (Profile::Rust, JobKind::Test) if skip_doctests => RUST_TEST_LITE,
         (Profile::Rust, JobKind::Check) if skip_doctests => RUST_CHECK_LITE,
@@ -1805,6 +1830,66 @@ mod runner_plan_tests {
         expected.extend_from_slice(plan(Profile::Rust, JobKind::Lint).expect("runnable kind"));
         expected.extend_from_slice(plan(Profile::Rust, JobKind::Test).expect("runnable kind"));
         assert_eq!(check, expected.as_slice());
+    }
+
+    fn argv_with(step: &Planned, options: &JobOptions) -> Vec<String> {
+        let mut argv = step_argv(step, options.test_filter.as_deref());
+        apply_test_run_options(step, options, &mut argv);
+        argv
+    }
+
+    #[test]
+    fn default_options_leave_every_rust_test_argv_unchanged() {
+        for step in [&RUST_DOCTEST, &RUST_NEXTEST, &RUST_COVERAGE_STEP] {
+            let argv = argv_with(step, &JobOptions::default());
+            assert_eq!(argv, step.args, "{}", step.name);
+        }
+    }
+
+    #[test]
+    fn test_run_options_reach_nextest_and_only_the_steps_that_honour_them() {
+        let options = JobOptions {
+            no_fail_fast: true,
+            partition: Some("count:2/4".to_owned()),
+            test_threads: Some(2),
+            ..JobOptions::default()
+        };
+        for step in [&RUST_NEXTEST, &RUST_COVERAGE_STEP] {
+            let argv = argv_with(step, &options);
+            assert_eq!(
+                argv[argv.len() - 3..],
+                [
+                    "--no-fail-fast",
+                    "--partition=count:2/4",
+                    "--test-threads=2"
+                ],
+                "{}",
+                step.name
+            );
+        }
+        let doctest = argv_with(&RUST_DOCTEST, &options);
+        assert_eq!(doctest, ["test", "--doc", "--locked", "--no-fail-fast"]);
+        for step in RUST_LINT {
+            assert_eq!(argv_with(step, &options), step.args, "{}", step.name);
+        }
+    }
+
+    #[test]
+    fn doctests_run_in_the_first_shard_only() {
+        let names = |partition: &str| -> Vec<&str> {
+            let options = JobOptions {
+                partition: Some(partition.to_owned()),
+                ..JobOptions::default()
+            };
+            plan_with(Profile::Rust, JobKind::Test, &options)
+                .expect("plan")
+                .iter()
+                .map(|step| step.name)
+                .collect()
+        };
+        assert_eq!(names("count:1/3"), [RUST_DOCTEST.name, RUST_NEXTEST.name]);
+        assert_eq!(names("count:2/3"), [RUST_NEXTEST.name]);
+        assert_eq!(names("hash:3/3"), [RUST_NEXTEST.name]);
     }
 
     #[test]

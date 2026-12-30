@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use coding::domain::JobKind;
 use coding::sandbox::{
-    API_URL_ENV, CREATED_AT_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER, NAMESPACE_ENV,
-    PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
+    API_URL_ENV, CREATED_AT_ANNOTATION, IMAGE_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER,
+    NAMESPACE_ENV, PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
     SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV, spec_fingerprint,
 };
 use coding::store::{JobClaim, LeaseOwner};
@@ -529,7 +529,8 @@ async fn conflict_reattaches_only_to_our_own_pod() {
                 "labels": { "coding.io/job": "job-1" },
                 "annotations": {
                     (SPEC_FINGERPRINT_ANNOTATION):
-                        spec_fingerprint(IMAGE, JobKind::Test, &json!({})),
+                        spec_fingerprint(JobKind::Test, &json!({})),
+                    (IMAGE_ANNOTATION): IMAGE,
                 },
             }
         })),
@@ -561,14 +562,14 @@ async fn conflict_reattaches_only_to_our_own_pod() {
 }
 
 #[tokio::test]
-async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
+async fn adoptable_pod_probe_accepts_only_a_finished_matching_pod_of_this_job() {
     let spec = json!({ "kind": "test" });
-    let fingerprint = spec_fingerprint(IMAGE, JobKind::Test, &spec);
+    let fingerprint = spec_fingerprint(JobKind::Test, &spec);
     let pod = |job: &str, phase: Option<&str>, fp: &str, terminating: bool| {
         let mut metadata = json!({
             "name": "coding-run-job-1",
             "labels": { "coding.io/job": job },
-            "annotations": { (SPEC_FINGERPRINT_ANNOTATION): fp },
+            "annotations": { (SPEC_FINGERPRINT_ANNOTATION): fp, (IMAGE_ANNOTATION): IMAGE },
         });
         if terminating {
             metadata["deletionTimestamp"] = json!("2026-12-29T00:00:00Z");
@@ -580,9 +581,9 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
         pod
     };
 
-    // A Running or Succeeded Pod of this job with the same fingerprint is adoptable: the retry
-    // needs no re-published archive.
-    for phase in ["Running", "Succeeded", "Failed"] {
+    // A finished Pod of this job with the same fingerprint is adoptable: the retry needs no
+    // re-published archive.
+    for phase in ["Succeeded", "Failed"] {
         let started = stub(StubInner {
             pod: Some(pod("job-1", Some(phase), &fingerprint, false)),
             ..Default::default()
@@ -598,9 +599,9 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
         );
     }
 
-    // A Pending Pod (or one with no status yet) has not fetched its archive: not reported, so
-    // the caller publishes the archive for it as before.
-    for phase in [Some("Pending"), None] {
+    // A Running Pod may still have to fetch its archive, and a Pending one (or one with no status
+    // yet) surely has: not reported, so the caller publishes the archive for it.
+    for phase in [Some("Running"), Some("Pending"), None] {
         let not_started = stub(StubInner {
             pod: Some(pod("job-1", phase, &fingerprint, false)),
             ..Default::default()
@@ -621,15 +622,15 @@ async fn adoptable_pod_probe_accepts_only_a_started_matching_pod_of_this_job() {
     for (case, fixture) in [
         (
             "mismatch",
-            pod("job-1", Some("Running"), "0000000000000000", false),
+            pod("job-1", Some("Succeeded"), "0000000000000000", false),
         ),
         (
             "terminating",
-            pod("job-1", Some("Running"), &fingerprint, true),
+            pod("job-1", Some("Succeeded"), &fingerprint, true),
         ),
         (
             "foreign",
-            pod("someone-else", Some("Running"), &fingerprint, false),
+            pod("someone-else", Some("Succeeded"), &fingerprint, false),
         ),
     ] {
         let probe_stub = stub(StubInner {
@@ -685,6 +686,80 @@ async fn conflict_replaces_a_pod_with_a_different_spec_fingerprint() {
         "the mismatched pod must be deleted before recreating"
     );
     assert_eq!(inner.created.len(), 1, "the pod is recreated once");
+}
+
+/// The decision table for a Pod an earlier worker left, through both paths that read it: the probe
+/// before the archive is published, and the `409` of a create.
+#[tokio::test]
+async fn an_existing_pod_is_kept_or_replaced_by_what_it_carries() {
+    const OLD_IMAGE: &str = "registry.example.com:5000/coding-runner@sha256:old";
+    let spec = json!({ "kind": "test" });
+    let same = spec_fingerprint(JobKind::Test, &spec);
+    let differs = "0000000000000000";
+    let cases = [
+        // (phase, spec fingerprint, image, kept)
+        ("Running", None, None, true),
+        ("Succeeded", None, None, true),
+        ("Failed", None, None, true),
+        ("Running", Some(same.as_str()), Some(IMAGE), true),
+        ("Running", Some(same.as_str()), Some(OLD_IMAGE), true),
+        ("Succeeded", Some(same.as_str()), Some(OLD_IMAGE), true),
+        ("Running", Some(differs), Some(IMAGE), false),
+        ("Running", Some(differs), Some(OLD_IMAGE), false),
+        ("Running", Some(differs), None, false),
+        ("Pending", Some(same.as_str()), Some(IMAGE), true),
+        ("Pending", Some(same.as_str()), Some(OLD_IMAGE), false),
+        ("Pending", Some(differs), Some(IMAGE), false),
+        ("Pending", None, None, false),
+    ];
+    for (phase, fingerprint, image, kept) in cases {
+        let case = format!("{phase} fingerprint={fingerprint:?} image={image:?}");
+        let mut annotations = json!({});
+        if let Some(fingerprint) = fingerprint {
+            annotations[SPEC_FINGERPRINT_ANNOTATION] = json!(fingerprint);
+        }
+        if let Some(image) = image {
+            annotations[IMAGE_ANNOTATION] = json!(image);
+        }
+        let stub = stub(StubInner {
+            pod: Some(json!({
+                "metadata": {
+                    "name": "coding-run-job-1",
+                    "labels": { "coding.io/job": "job-1" },
+                    "annotations": annotations,
+                },
+                "status": { "phase": phase },
+            })),
+            pod_on_create: Some(json!({ "status": { "phase": "Pending" } })),
+            gone_after_reads: Some(1),
+            ..Default::default()
+        });
+        let sandbox = sandbox_for(&stub).await;
+
+        let probed = sandbox
+            .adoptable_pod("job-1", JobKind::Test, &spec)
+            .await
+            .expect("probe");
+        assert_eq!(
+            probed.is_some(),
+            kept && matches!(phase, "Succeeded" | "Failed"),
+            "{case}: only a kept Pod that has finished needs no new archive"
+        );
+
+        let name = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+            .await
+            .expect("adopted or recreated");
+        assert_eq!(name, "coding-run-job-1", "{case}");
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.deletes.is_empty(), kept, "{case}");
+        assert_eq!(inner.created.len(), usize::from(!kept), "{case}");
+        if let Some(created) = inner.created.first() {
+            let stamped = &created["metadata"]["annotations"];
+            assert_eq!(stamped[SPEC_FINGERPRINT_ANNOTATION], json!(same), "{case}");
+            assert_eq!(stamped[IMAGE_ANNOTATION], json!(IMAGE), "{case}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -977,7 +1052,8 @@ async fn failed_reports_the_reason_and_the_log_tail() {
     assert_eq!(error.message, "Error (exit 101)");
     let details = error.details.expect("failed pod details");
     assert_eq!(details["log_tail"], "boom\n");
-    assert_eq!(details["log_truncated"].as_bool(), Some(false));
+    // The log does not show the runner's start line, so nobody can say it is complete.
+    assert_eq!(details["log_truncated"], Value::Null);
     let status = &details["pod_status"];
     assert_eq!(status["reason"], "Error (exit 101)");
     assert_eq!(status["exit_code"], 101);
@@ -1101,12 +1177,13 @@ async fn a_dead_agent_status_without_an_exit_code_is_retryable_infrastructure() 
     assert!(error.retryable);
 }
 
-/// The full-log read has no `tailLines` limit and still honours an explicit byte cap.
+/// The full-log read has no `tailLines` limit and still honours an explicit byte cap. The line the
+/// cut goes through is dropped as a whole, so that redaction never sees half a secret.
 #[tokio::test]
 async fn the_full_log_read_keeps_the_tail_and_marks_truncation() {
     let cap = LOG_TRUNCATION_MARKER.len() + 32;
     let stub = stub(StubInner {
-        log: format!("{}tail\n", "x".repeat(cap * 2)),
+        log: format!("{}\ntail\n", "x".repeat(cap * 2)),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;
@@ -1115,8 +1192,7 @@ async fn the_full_log_read_keeps_the_tail_and_marks_truncation() {
         .await
         .expect("full log");
     assert!(log.len() <= cap, "cap enforced: {}", log.len());
-    assert!(log.starts_with(LOG_TRUNCATION_MARKER));
-    assert!(log.ends_with("tail\n"));
+    assert_eq!(log, format!("{LOG_TRUNCATION_MARKER}tail\n"));
 }
 
 /// Every upload source of a multi-source job is prepared with its own fetch URL, capability
@@ -1273,6 +1349,41 @@ async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
         stub.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod may be created before the refusal"
     );
+}
+
+/// `no_fail_fast`, `partition` and `test_threads` are refused before any Pod unless the image
+/// understands them: an older runner denies the unknown field.
+#[tokio::test]
+async fn test_run_options_are_refused_before_any_pod_when_the_image_lacks_them() {
+    for options in [
+        json!({"no_fail_fast": true}),
+        json!({"partition": "count:1/2"}),
+        json!({"test_threads": 2}),
+    ] {
+        let spec = json!({
+            "input": {"source": {"kind": "git", "url": "https://x/y"}, "options": options}
+        });
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| config.test_run_options = false).await;
+        let error = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+            .await
+            .expect_err("options the image does not understand must be refused");
+        assert!(
+            matches!(error, SandboxError::TestRunOptionsNotEnabled),
+            "unexpected refusal {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(coding::sandbox::TEST_RUN_OPTIONS_ENV),
+            "the refusal must name the flag: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "no Pod may be created before the refusal"
+        );
+    }
 }
 
 /// `dependency_upgrade` with `apply: true` is refused before any Pod without the mutate flag.

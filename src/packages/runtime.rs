@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::domain::{
-    CommandSpec, InputError, Job, JobInput, JobKind, Profile, Source, UpgradeSpec,
+    CommandSpec, InputError, Job, JobInput, JobKind, Profile, Source, UpgradeEcosystem, UpgradeSpec,
 };
 use crate::error::AppError;
 use crate::routes::packages::{
@@ -138,16 +138,14 @@ fn validate_upgrade_package_names(packages: &[String]) -> Result<(), AppError> {
         ));
     }
     for name in packages {
-        let valid = !name.is_empty()
-            && name.len() <= 128
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-        if !valid {
+        if !crate::domain::valid_upgrade_package_name(name) {
             return Err(AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "invalid_package_name",
-                format!("package name {name:?} must be 1..=128 characters of [A-Za-z0-9_.-]"),
+                format!(
+                    "package name {name:?} must be 1..=128 characters of a package name, npm \
+                     @scope/name or Go module path"
+                ),
             ));
         }
     }
@@ -168,6 +166,7 @@ fn validate_edit_constraint(constraint: &str) -> Result<(), AppError> {
 
 fn validate_target_version(version: &str) -> Result<(), AppError> {
     let valid = !version.is_empty()
+        && !version.starts_with('-')
         && version.len() <= 64
         && version
             .bytes()
@@ -199,6 +198,13 @@ pub async fn submit_job(
     input.validate(kind).map_err(input_error)?;
     let legacy = crate::tenant_github::legacy_defaults_for_state(state);
     crate::tenant_github::precheck_job_input(&state.pool, tenant, kind, input, &legacy).await?;
+    for id in input.workspace_source_ids() {
+        match workspace_store::state(&state.pool, tenant, id).await? {
+            Some(state) if state == "ready" => {}
+            Some(state) => return Err(workspace_store::workspace_not_ready(id, &state)),
+            None => return Err(workspace_store::workspace_not_found(id)),
+        }
+    }
     let input_value = serde_json::to_value(input).map_err(|error| {
         AppError::BadRequest(format!("job input could not be serialized: {error}"))
     })?;
@@ -274,19 +280,27 @@ fn manifest_dir_for(
     }
 }
 
-fn has_lockfile(scan: &WorkspaceScan, dir: Option<&str>, name: &str) -> bool {
+/// The JavaScript lockfiles the runner image has a package manager for.
+const JS_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
+
+fn has_lockfile(tree: &Tree, dir: Option<&str>, name: &str) -> bool {
     let path = match dir {
         Some(dir) => format!("{dir}/{name}"),
         None => name.to_owned(),
     };
-    scan.files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path == path)
+    tree.contains_key(&path) && !manifest::path_skipped(&path)
 }
 
 fn install_plan(
     manager: PackageManager,
     scan: &WorkspaceScan,
+    tree: &Tree,
 ) -> Result<(Vec<String>, bool, Option<String>), String> {
     let argv = match manager {
         PackageManager::Cargo => {
@@ -332,7 +346,7 @@ fn install_plan(
         }
         PackageManager::Npm => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "package-lock.json") {
+            let argv = if has_lockfile(tree, dir.as_deref(), "package-lock.json") {
                 vec!["npm".to_owned(), "ci".to_owned()]
             } else {
                 vec!["npm".to_owned(), "install".to_owned()]
@@ -342,7 +356,7 @@ fn install_plan(
         }
         PackageManager::Pnpm => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "pnpm-lock.yaml") {
+            let argv = if has_lockfile(tree, dir.as_deref(), "pnpm-lock.yaml") {
                 vec![
                     "pnpm".to_owned(),
                     "install".to_owned(),
@@ -356,8 +370,8 @@ fn install_plan(
         }
         PackageManager::Bun => {
             let dir = manifest_dir_for(scan, manager)?;
-            let argv = if has_lockfile(scan, dir.as_deref(), "bun.lock")
-                || has_lockfile(scan, dir.as_deref(), "bun.lockb")
+            let argv = if has_lockfile(tree, dir.as_deref(), "bun.lock")
+                || has_lockfile(tree, dir.as_deref(), "bun.lockb")
             {
                 vec![
                     "bun".to_owned(),
@@ -500,7 +514,10 @@ pub async fn install(
     let timeout = validate_job_timeout(req.timeout_seconds)?;
     let (revision, tree) = load_workspace(state, tenant, &req.workspace_id, req.revision).await?;
     let scan = manifest::scan_workspace(&tree);
-    let detected = detected_managers(&scan);
+    let mut detected = detected_managers(&scan);
+    if detected.is_empty() && manifest::has_yarn_lock(&tree) {
+        detected.insert(PackageManager::Yarn);
+    }
     let manager = if let Some(requested) = req.manager {
         if !detected.contains(&requested) {
             return Ok(PackageInstallResponse {
@@ -560,7 +577,7 @@ pub async fn install(
             }
         }
     };
-    let (argv, mutates, cwd) = match install_plan(manager, &scan) {
+    let (argv, mutates, cwd) = match install_plan(manager, &scan, &tree) {
         Ok(plan) => plan,
         Err(reason) => {
             return Ok(PackageInstallResponse {
@@ -616,6 +633,7 @@ pub async fn install(
 ///
 /// `workspace_not_found` (404), `revision_conflict` (409), invalid names/timeout (400), job
 /// refusal (400) and database errors.
+#[allow(clippy::too_many_lines)] // reason: ecosystem resolution + request validation + job submit in one route flow.
 pub async fn upgrade_in_range(
     state: &AppState,
     tenant: &str,
@@ -630,15 +648,12 @@ pub async fn upgrade_in_range(
         Some(req.expected_revision),
     )
     .await?;
-    let scan = manifest::scan_workspace(&tree);
-    let has_rust = scan
-        .files
+    let has_rust = manifest::has_lockfile(&tree, "Cargo.lock");
+    let has_python = manifest::has_lockfile(&tree, "uv.lock");
+    let has_js = JS_LOCKFILES
         .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("Cargo.lock"));
-    let has_python = scan
-        .files
-        .iter()
-        .any(|file| file.file_kind == "lockfile" && file.path.ends_with("uv.lock"));
+        .any(|name| manifest::has_lockfile(&tree, name));
+    let has_yarn = manifest::has_yarn_lock(&tree);
     let ecosystem = match req.ecosystem {
         Some(Ecosystem::Rust) if has_rust => Ecosystem::Rust,
         Some(Ecosystem::Rust) => {
@@ -658,39 +673,54 @@ pub async fn upgrade_in_range(
                     .to_owned(),
             ));
         }
+        Some(Ecosystem::JavaScript) if has_js => Ecosystem::JavaScript,
         Some(Ecosystem::JavaScript) => {
-            return Ok(unavailable_in_range(
-                req,
-                revision,
-                "the dependency_upgrade runner supports only Rust (Cargo.lock) and Python (uv.lock); JavaScript lockfile upgrades are unavailable"
-                    .to_owned(),
-            ));
+            let reason = if has_yarn {
+                "only yarn.lock was found: yarn is not installed in the runner image (only npm, pnpm and bun lockfiles are supported)"
+            } else {
+                "no package-lock.json, pnpm-lock.yaml or bun.lock was found in this workspace; the in-range lockfile upgrade is unavailable (this is not an up-to-date verdict)"
+            };
+            return Ok(unavailable_in_range(req, revision, reason.to_owned()));
         }
-        None => match (has_rust, has_python) {
-            (true, false) => Ecosystem::Rust,
-            (false, true) => Ecosystem::Python,
-            (false, false) => {
-                return Ok(unavailable_in_range(
-                    req,
-                    revision,
-                    "the dependency_upgrade runner supports only Rust (Cargo.lock) and Python (uv.lock); no resolved lockfile was found, so the in-range upgrade is unavailable (this is not an up-to-date verdict)"
-                        .to_owned(),
-                ));
-            }
-            (true, true) => {
+        // Rust or Python is the default even beside a JavaScript lockfile (a `web/` directory, for
+        // example); JavaScript is the default only when it is the one supported ecosystem.
+        None => match (has_rust, has_python, has_js) {
+            (true, false, _) => Ecosystem::Rust,
+            (false, true, _) => Ecosystem::Python,
+            (false, false, true) => Ecosystem::JavaScript,
+            (true, true, _) => {
                 return Ok(unavailable_in_range(
                     req,
                     revision,
                     "both Cargo.lock and uv.lock exist; name the target ecosystem".to_owned(),
                 ));
             }
+            (false, false, false) => {
+                let reason = if has_yarn {
+                    "only yarn.lock was found: yarn is not installed in the runner image (only npm, pnpm and bun lockfiles are supported)"
+                } else {
+                    "the dependency_upgrade runner supports Cargo.lock, uv.lock and JavaScript lockfiles (package-lock.json/pnpm-lock.yaml/bun.lock); no resolved lockfile was found, so the in-range upgrade is unavailable (this is not an up-to-date verdict)"
+                };
+                return Ok(unavailable_in_range(req, revision, reason.to_owned()));
+            }
         },
     };
-    let profile = match ecosystem {
-        Ecosystem::Rust => Profile::Rust,
-        Ecosystem::Python => Profile::Python,
-        Ecosystem::JavaScript => Profile::Js,
+    let (profile, target, lockfiles): (_, _, &[&str]) = match ecosystem {
+        Ecosystem::Rust => (Profile::Rust, UpgradeEcosystem::Rust, &["Cargo.lock"][..]),
+        Ecosystem::Python => (Profile::Python, UpgradeEcosystem::Python, &["uv.lock"][..]),
+        Ecosystem::JavaScript => (Profile::Js, UpgradeEcosystem::JavaScript, JS_LOCKFILES),
     };
+    // The job upgrades the workspace root, so a lockfile further down cannot be served.
+    if !lockfiles.iter().any(|name| has_lockfile(&tree, None, name)) {
+        return Ok(unavailable_in_range(
+            req,
+            revision,
+            format!(
+                "the {} lockfile is only in a subdirectory and the in-range upgrade works on the workspace root; no upgrade was run (this is not an up-to-date verdict)",
+                ecosystem.as_str()
+            ),
+        ));
+    }
     let input = JobInput {
         profile,
         source: Some(Source::Workspace {
@@ -700,6 +730,10 @@ pub async fn upgrade_in_range(
         upgrade: Some(UpgradeSpec {
             apply: req.apply,
             packages: req.packages.clone(),
+            // A runner from before `input.upgrade.ecosystem` refuses a spec that carries it.
+            ecosystem: (req.ecosystem.is_some() || !is_sole_ecosystem(&tree, ecosystem))
+                .then_some(target),
+            ..UpgradeSpec::default()
         }),
         ..JobInput::default()
     };
@@ -713,9 +747,43 @@ pub async fn upgrade_in_range(
         packages: req.packages.clone(),
         apply: req.apply,
         job: Some(job),
-        note: "Lockfile upgrade submitted as a dependency_upgrade job; submission is not proof the lockfile changed, and the runner supports Cargo.lock and uv.lock only."
+        note: "Lockfile upgrade submitted as a dependency_upgrade job; submission is not proof the lockfile changed, and the runner supports Cargo.lock, uv.lock and JavaScript manager lockfiles (package-lock.json/pnpm-lock.yaml/bun.lock)."
             .to_owned(),
     })
+}
+
+/// Whether `ecosystem` is the only one this tree declares, so that the runner's own detection at
+/// the workspace root reaches the same answer without being told.
+fn is_sole_ecosystem(tree: &Tree, ecosystem: Ecosystem) -> bool {
+    // Per ecosystem: the root files the runner detects it by, and its lockfiles at any depth.
+    let declares = |candidate: Ecosystem| {
+        let (markers, lockfiles): (&[&str], &[&str]) = match candidate {
+            Ecosystem::Rust => (&["Cargo.toml"], &["Cargo.lock"]),
+            Ecosystem::Python => (
+                &[
+                    "pyproject.toml",
+                    "uv.lock",
+                    "poetry.lock",
+                    "Pipfile",
+                    "Pipfile.lock",
+                    "environment.yml",
+                    "environment.yaml",
+                ],
+                &["uv.lock"],
+            ),
+            Ecosystem::JavaScript => (&["package.json", "tsconfig.json"], JS_LOCKFILES),
+        };
+        let at_root = markers.iter().any(|name| has_lockfile(tree, None, name));
+        let anywhere = lockfiles
+            .iter()
+            .any(|name| manifest::has_lockfile(tree, name));
+        (at_root, anywhere)
+    };
+    let others_absent = [Ecosystem::Rust, Ecosystem::Python, Ecosystem::JavaScript]
+        .into_iter()
+        .filter(|candidate| *candidate != ecosystem)
+        .all(|candidate| declares(candidate) == (false, false));
+    declares(ecosystem).0 && others_absent && !has_lockfile(tree, None, "go.mod")
 }
 
 fn unavailable_in_range(
@@ -994,14 +1062,12 @@ async fn apply_constraint_upgrade(
             .iter()
             .map(|name| (name.clone(), constraint.clone()))
             .collect();
-        let (new_content, found, missing) =
+        // A package may live in another matching manifest; one found nowhere is refused below.
+        let (new_content, found, _missing) =
             manifest::update_manifest_constraints(file.ecosystem, &file.path, content, &updates)
                 .map_err(|error| map_edit_error(&error, &file.path))?;
         for name in found {
             matched.insert(normalized_name(&name));
-        }
-        if !missing.is_empty() {
-            continue;
         }
         if let Some(new_content) = new_content
             && new_content != content
@@ -1259,6 +1325,9 @@ pub async fn replace(
     let removed =
         manifest::remove_manifest_dependency(file.ecosystem, &file.path, content, &req.old_name)
             .map_err(|error| map_edit_error(&error, &file.path))?;
+    // Checked on the original: removing its only hashed requirement would hide the pinning.
+    manifest::refuse_unhashed_requirement(file.ecosystem, &file.path, content, &req.name)
+        .map_err(|error| map_edit_error(&error, &file.path))?;
     let new_content = manifest::add_manifest_dependency(
         file.ecosystem,
         &file.path,

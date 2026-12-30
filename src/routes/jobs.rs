@@ -106,9 +106,12 @@ pub async fn create_job(
     // The same rule for a workspace source: a foreign or missing workspace is a 404 before a row
     // exists, never a 202 that the worker refuses at claim time.
     for id in req.input.workspace_source_ids() {
-        match workspace_store::exists(&state.pool, tenant.as_str(), id).await {
-            Ok(true) => {}
-            Ok(false) => {
+        match workspace_store::state(&state.pool, tenant.as_str(), id).await {
+            Ok(Some(state)) if state == "ready" => {}
+            Ok(Some(state)) => {
+                return workspace_store::workspace_not_ready(id, &state).into_response();
+            }
+            Ok(None) => {
                 return AppError::coded(
                     StatusCode::NOT_FOUND,
                     "workspace_not_found",
@@ -350,14 +353,14 @@ const DEFAULT_LIST_LIMIT: u32 = 50;
 /// Largest jobs list page.
 const MAX_LIST_LIMIT: u32 = 200;
 
-/// List the tenant's jobs in id order, optionally filtered by kind, status or context.
+/// List the tenant's jobs, newest first, optionally filtered by kind, status, context or workspace.
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListJobsRequest {
     /// Maximum jobs to return; default 50, at most 200.
     #[serde(default)]
     pub limit: Option<u32>,
-    /// Return jobs with an id greater than this cursor (the previous page's `next`).
+    /// Return the jobs queued before this one (the previous page's `next`).
     #[serde(default)]
     pub after: Option<String>,
     /// Only jobs of this kind.
@@ -372,6 +375,9 @@ pub struct ListJobsRequest {
     /// Only jobs whose `context.action_id` matches this value.
     #[serde(default)]
     pub action_id: Option<String>,
+    /// Only jobs that ran on this workspace.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 /// One page of job summaries. Rows omit the full `result` payload; read it with
@@ -384,7 +390,7 @@ pub struct JobListPage {
     pub next: Option<String>,
 }
 
-/// List jobs for the tenant with a keyset cursor and optional kind/status filters. Each row is
+/// List jobs for the tenant, newest first, with a keyset cursor and optional filters. Each row is
 /// a summary without the full `result`; read the full result by id.
 ///
 /// # Errors
@@ -423,6 +429,7 @@ pub async fn list_jobs(
     for (field, value) in [
         ("project_id", req.project_id.as_deref()),
         ("action_id", req.action_id.as_deref()),
+        ("workspace_id", req.workspace_id.as_deref()),
     ] {
         if let Some(value) = value
             && let Err(error) = JobContext::validate_field(field, value)
@@ -440,6 +447,7 @@ pub async fn list_jobs(
         req.status,
         req.project_id.as_deref(),
         req.action_id.as_deref(),
+        req.workspace_id.as_deref(),
     )
     .await
     {

@@ -52,12 +52,20 @@ pub struct RunnerCapabilities {
     pub analyze_exhaustive: bool,
     pub crate_map: bool,
     pub dependency_upgrade: bool,
+    /// Profiles whose trees `dependency_upgrade` supports (outdated lookup, in-range apply and
+    /// `mode: latest`). C/C++, Java and C# answer `unsupported`.
+    pub dependency_upgrade_profiles: &'static [&'static str],
+    /// `dependency_upgrade` modes this build understands (`in_range` default, `latest`).
+    pub dependency_upgrade_modes: &'static [&'static str],
     pub sbom: bool,
     pub sbom_vulns: bool,
     pub image_scan: bool,
     pub mutate: bool,
     pub command: bool,
     pub test_filter: bool,
+    /// Whether the runner understands `no_fail_fast`, `partition` and `test_threads`.
+    /// Deployment gate: worker env `CODING_RUNNER_TEST_RUN_OPTIONS`.
+    pub test_run_options: bool,
     pub options: bool,
     pub roots: bool,
     pub js: bool,
@@ -446,12 +454,15 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     analyze_exhaustive: true,
     crate_map: true,
     dependency_upgrade: true,
+    dependency_upgrade_profiles: &["rust", "python", "js", "go"],
+    dependency_upgrade_modes: &["in_range", "latest"],
     sbom: true,
     sbom_vulns: true,
     image_scan: true,
     mutate: true,
     command: true,
     test_filter: true,
+    test_run_options: true,
     options: true,
     roots: true,
     js: true,
@@ -1228,6 +1239,15 @@ mod tests {
         assert!(doc.runner_capabilities.repo_file_refs);
         assert!(doc.runner_capabilities.java);
         assert!(doc.runner_capabilities.csharp);
+        assert!(doc.runner_capabilities.dependency_upgrade);
+        assert_eq!(
+            doc.runner_capabilities.dependency_upgrade_profiles,
+            &["rust", "python", "js", "go"]
+        );
+        assert_eq!(
+            doc.runner_capabilities.dependency_upgrade_modes,
+            &["in_range", "latest"]
+        );
         assert!(rust.test_types.contains(&"unit"));
         assert!(rust.test_types.contains(&"integration"));
         assert!(rust.test_types.contains(&"doc"));

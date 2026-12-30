@@ -379,22 +379,19 @@ async fn serve() -> Result<(), StartupError> {
     } else {
         None
     };
-    serve_listeners(
-        listener,
-        sandbox_listener,
-        AppState {
-            pool,
-            default_tenant: cfg.default_tenant.clone(),
-            source_repos: coding::allowlist::configured_source_repos(),
-            output_repos: coding::deliver::configured_output_repos(),
-            github_app,
-            create_orgs: coding::repo_create::configured_create_orgs(),
-            github_admin_repos: coding::allowlist::configured_github_admin_repos(),
-            mcp_http,
-            github_key_root: cfg.github_key_root.clone(),
-        },
-    )
-    .await?;
+    let state = AppState {
+        pool,
+        default_tenant: cfg.default_tenant.clone(),
+        source_repos: coding::allowlist::configured_source_repos(),
+        output_repos: coding::deliver::configured_output_repos(),
+        github_app,
+        create_orgs: coding::repo_create::configured_create_orgs(),
+        github_admin_repos: coding::allowlist::configured_github_admin_repos(),
+        mcp_http,
+        github_key_root: cfg.github_key_root.clone(),
+    };
+    coding::routes::workspaces::spawn_ingest_worker(state.clone());
+    serve_listeners(listener, sandbox_listener, state).await?;
     Ok(())
 }
 

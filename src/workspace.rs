@@ -49,8 +49,13 @@ pub const MAX_READ_BATCH_BYTES: usize = 1024 * 1024;
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 /// The longest line text a search hit carries; longer lines are truncated at a char boundary.
 pub const MAX_HIT_LINE_BYTES: usize = 500;
+/// The bytes a blob read returns when the caller names no length.
+pub const DEFAULT_BLOB_BYTES: usize = 64 * 1024;
 /// The most context lines a search may ask for before and after a hit.
-pub const MAX_CONTEXT_LINES: usize = 5;
+pub const MAX_CONTEXT_LINES: usize = 20;
+/// The most lines, hits and context together, the requested limits of a search may add up to.
+/// It keeps a wide context from multiplying the largest response.
+pub const MAX_SEARCH_OUTPUT_LINES: usize = 5_500;
 /// Directories a search skips unless the caller's include patterns name them explicitly; the
 /// user's `exclude` patterns are added to these, never substituted for them.
 pub const DEFAULT_EXCLUDES: &[&str] = &[
@@ -410,7 +415,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, WorkspaceError> {
 
 /// Decode a `gzip+base64` payload (the encoding a job's `result.files[]` uses) with a bounded
 /// decompressed size, so a compressed bomb cannot exceed [`MAX_WORKSPACE_FILE_BYTES`].
-fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, WorkspaceError> {
+pub(crate) fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, WorkspaceError> {
     use std::io::Read as _;
     let compressed = base64_decode(encoded)?;
     let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
@@ -569,8 +574,28 @@ fn path_under(prefix: &str, path: &str) -> bool {
 ///
 /// `WorkspaceError` for an invalid path, an empty or oversized batch, a missing/ambiguous edit
 /// anchor, a malformed or non-matching patch, or a cap violation.
-#[allow(clippy::too_many_lines)] // reason: one sequential op loop; splitting scatters the atomic batch.
 pub fn apply_ops(
+    initial: &Tree,
+    base_files: i64,
+    base_bytes: i64,
+    ops: &[EditOp],
+) -> Result<ApplyOutcome, WorkspaceError> {
+    if ops.len() > MAX_APPLY_OPS {
+        return Err(WorkspaceError::Invalid(format!(
+            "ops carries {} operations, over the {MAX_APPLY_OPS}-operation cap",
+            ops.len()
+        )));
+    }
+    apply_bounded_ops(initial, base_files, base_bytes, ops)
+}
+
+/// [`apply_ops`] for a batch whose size the caller has already bounded (a job's change set).
+///
+/// # Errors
+///
+/// The same refusals as [`apply_ops`], except the operation cap.
+#[allow(clippy::too_many_lines)] // reason: one sequential op loop; splitting scatters the atomic batch.
+pub(crate) fn apply_bounded_ops(
     initial: &Tree,
     base_files: i64,
     base_bytes: i64,
@@ -580,12 +605,6 @@ pub fn apply_ops(
         return Err(WorkspaceError::Invalid(
             "ops must carry at least one operation".to_owned(),
         ));
-    }
-    if ops.len() > MAX_APPLY_OPS {
-        return Err(WorkspaceError::Invalid(format!(
-            "ops carries {} operations, over the {MAX_APPLY_OPS}-operation cap",
-            ops.len()
-        )));
     }
     for op in ops {
         for path in op_paths(op) {
@@ -1406,11 +1425,8 @@ pub fn merge_diff(into: &mut DiffSummary, mut piece: DiffSummary) {
     into.added.append(&mut piece.added);
     into.modified.append(&mut piece.modified);
     into.removed.append(&mut piece.removed);
-    if !piece.truncated && !into.truncated {
-        append_capped(&mut into.diff, &piece.diff, &mut into.truncated);
-    } else {
-        into.truncated = true;
-    }
+    append_capped(&mut into.diff, &piece.diff, &mut into.truncated);
+    into.truncated |= piece.truncated;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1536,6 +1552,12 @@ impl CompiledSearch {
                 "max_results must be 1..={MAX_SEARCH_RESULTS}"
             )));
         }
+        let widest = MAX_SEARCH_OUTPUT_LINES / (2 * context_lines + 1);
+        if max_results > widest {
+            return Err(WorkspaceError::Invalid(format!(
+                "with context_lines {context_lines}, max_results must be at most {widest}"
+            )));
+        }
         let paths = PathFilter::new(query.path_prefix.as_deref(), &query.include, &query.exclude)?;
         Ok(Self {
             matcher,
@@ -1654,6 +1676,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_wide_context_is_allowed_but_cannot_multiply_the_response() {
+        let query = |context_lines: usize, max_results: Option<usize>| SearchQuery {
+            pattern: "x".to_owned(),
+            regex: false,
+            case_sensitive: None,
+            path_prefix: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            context_lines: Some(context_lines),
+            max_results,
+        };
+        for (context, results) in [(5, Some(500)), (20, None), (20, Some(134))] {
+            assert!(CompiledSearch::compile(&query(context, results)).is_ok());
+        }
+        for (context, results) in [(21, None), (20, Some(135)), (6, Some(500))] {
+            assert!(CompiledSearch::compile(&query(context, results)).is_err());
+        }
     }
 
     #[test]

@@ -236,6 +236,20 @@ async fn stdio_jsonrpc_and_tools_list() {
     for op in [
         "commits_get",
         "commits_files",
+        "actions_job_logs",
+        "actions_artifact_file_get",
+        "actions_artifact_extract",
+        "actions_runs_rerun_failed",
+        "issues_sub_issues_list",
+        "issues_sub_issues_add",
+        "issues_sub_issues_remove",
+        "issues_search",
+        "pulls_search",
+        "projects_items_list",
+        "projects_item_field_set",
+        "issues_comment_edit",
+        "issues_comment_delete",
+        "issues_comments_list",
         "commits_compare",
         "pulls_get",
         "pulls_files",
@@ -953,7 +967,10 @@ async fn run_helpers_cover_gates_and_reports() {
                 "test_filter": "name",
                 "coverage": true,
                 "list_tests": true,
-                "race": true
+                "race": true,
+                "no_fail_fast": true,
+                "partition": "count:1/4",
+                "test_threads": 2
             }),
         )
         .await;
@@ -1019,6 +1036,12 @@ async fn run_helpers_cover_gates_and_reports() {
         json!(true)
     );
     assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
+    assert_eq!(submits[1].body["input"]["options"]["no_fail_fast"], true);
+    assert_eq!(
+        submits[1].body["input"]["options"]["partition"],
+        "count:1/4"
+    );
+    assert_eq!(submits[1].body["input"]["options"]["test_threads"], 2);
     assert_eq!(submits[1].body["input"]["options"]["coverage"], json!(true));
     assert_eq!(
         submits[1].body["input"]["options"]["list_tests"],
@@ -1037,6 +1060,67 @@ async fn run_helpers_cover_gates_and_reports() {
     );
     assert_eq!(submits[10].body["input"]["source"]["id"], WS);
     assert_eq!(mock.requests("/api/workspaces/status").len(), 0);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn run_upgrade_exposes_latest_mode_and_refuses_unknown_mode() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push(
+        "/api/jobs",
+        202,
+        job("upgrade-job", "dependency_upgrade", "queued", None),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "upgrade-job",
+            "dependency_upgrade",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let journal = temp_journal("upgrade-mode");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client
+        .ok(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "mode": "latest"}),
+        )
+        .await;
+    client
+        .ok(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "mode": "all", "ecosystem": "javascript"}),
+        )
+        .await;
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 2);
+    assert_eq!(submits[0].body["kind"], "dependency_upgrade");
+    assert_eq!(submits[0].body["input"]["upgrade"]["mode"], "latest");
+    assert_eq!(submits[1].body["input"]["upgrade"]["mode"], "all");
+    // The ecosystem is sent only when named: without it the runner detects one.
+    assert!(
+        submits[0].body["input"]["upgrade"]
+            .get("ecosystem")
+            .is_none()
+    );
+    assert_eq!(
+        submits[1].body["input"]["upgrade"]["ecosystem"],
+        "javascript"
+    );
+
+    for refused in [
+        json!({"workspace": "w", "apply": true, "mode": "publish"}),
+        json!({"workspace": "w", "apply": true, "ecosystem": "java"}),
+    ] {
+        let error = client.err("run_upgrade", refused).await;
+        assert_eq!(error["class"], "invalid_argument", "{error}");
+    }
+    assert_eq!(mock.requests("/api/jobs").len(), 2);
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -1194,11 +1278,15 @@ async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
         "race",
         "test_filter",
         "skip_doc_tests",
+        "no_fail_fast",
+        "partition",
+        "test_threads",
     ] {
-        let value = if key == "test_filter" {
-            json!("name")
-        } else {
-            json!(true)
+        let value = match key {
+            "test_filter" => json!("name"),
+            "partition" => json!("count:1/2"),
+            "test_threads" => json!(2),
+            _ => json!(true),
         };
         let mut report_args = serde_json::Map::new();
         report_args.insert("workspace".to_owned(), json!("w"));
@@ -1368,6 +1456,61 @@ async fn job_apply_files_is_atomic_and_pinned() {
 }
 
 #[tokio::test]
+async fn job_apply_files_sends_a_stored_set_by_job_id() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 5));
+    mock.push("/api/jobs", 202, job("job-gen", "command", "queued", None));
+    let ignored = json!({"count": 2, "paths": [{"path": "dist", "count": 2}]});
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-gen",
+            "command",
+            "succeeded",
+            Some(json!({
+                "status": "succeeded",
+                "files_artifact": {"count": 300, "total_bytes": 900, "sha256": "ab"},
+                "deleted_files": ["old.txt"],
+                "ignored_changes": ignored,
+                "workspaces": [{"id": WS, "revision": 5}]
+            })),
+        ),
+    );
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 6, "results": [{"op": "write", "path": "a"}]}),
+    );
+    let journal = temp_journal("apply-stored");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "command", "input": {
+                "source": {"kind": "workspace", "id": "w"},
+                "command": {"argv": ["bash", "gen.sh"], "mutates": true}
+            }}),
+        )
+        .await;
+    let applied = client
+        .ok("job_apply_files", json!({"job": "job-gen"}))
+        .await;
+    assert_eq!(applied["revision"], 6, "{applied}");
+    assert_eq!(applied["applied"], 300);
+    assert_eq!(applied["deleted"], 1);
+    assert_eq!(applied["ignored_changes"], ignored);
+    let requests = mock.requests("/api/workspaces/apply");
+    assert_eq!(requests.len(), 1, "one request, so one transaction");
+    assert_eq!(
+        requests[0].body,
+        json!({"id": WS, "expected_revision": 5, "job": "job-gen"})
+    );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: deliver, create_repo and every stable error class.
 async fn deliver_create_repo_and_error_classes() {
     let (mock, url) = spawn_mock().await;
@@ -1420,7 +1563,9 @@ async fn deliver_create_repo_and_error_classes() {
                 "include": ["src/**"],
                 "root": "src",
                 "prune": true,
-                "mark_ready": true
+                "mark_ready": true,
+                "allow_moved_base": true,
+                "expected_head": "0123456789abcdef0123456789abcdef01234567"
             }),
         )
         .await;
@@ -1445,6 +1590,11 @@ async fn deliver_create_repo_and_error_classes() {
     );
     assert_eq!(submits[0].body["input"]["output"]["root"], "src");
     assert_eq!(submits[0].body["input"]["output"]["prune"], true);
+    assert_eq!(submits[0].body["input"]["output"]["allow_moved_base"], true);
+    assert_eq!(
+        submits[0].body["input"]["output"]["expected_head"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
 
     // A root that escapes the workspace is refused before any job is submitted.
     let job_count = mock.requests("/api/jobs").len();
@@ -1665,7 +1815,7 @@ async fn new_tools_and_complete_surface() {
     client
         .ok(
             "jobs_list",
-            json!({"limit": 5, "kind": "check", "status": "failed", "after": "job-1"}),
+            json!({"limit": 5, "kind": "check", "status": "failed", "after": "job-1", "workspace": WS}),
         )
         .await;
     let list = mock.requests("/api/jobs/list").remove(0);
@@ -1673,6 +1823,7 @@ async fn new_tools_and_complete_surface() {
     assert_eq!(list.body["kind"], "check");
     assert_eq!(list.body["status"], "failed");
     assert_eq!(list.body["after"], "job-1");
+    assert_eq!(list.body["workspace_id"], WS);
 
     mock.push("/api/jobs/files", 200, json!({"files": [], "total": 0}));
     client

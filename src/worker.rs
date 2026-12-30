@@ -22,13 +22,14 @@ use tokio::sync::Semaphore;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::log_text;
 use crate::routes::sessions::engine::kube::SessionKube;
 use crate::runner::result::SOURCE_UNAVAILABLE;
 use crate::sandbox::{
     LOG_BYTE_CAP, PodFailure, PodState, Sandbox, SandboxError, log_was_truncated,
 };
 use crate::source_archive::{self, PackFile};
-use crate::store::{self, JobClaim, LeaseOwner};
+use crate::store::{self, JobClaim, LeaseOwner, Slot};
 use crate::workspace::{self, Tree};
 use crate::workspace_store;
 use crate::workspace_transfer::{PackedArchive, Published, Transfer};
@@ -55,8 +56,11 @@ pub struct WorkerSettings {
     /// `coding.io/reap-at` annotation (an older build). A Pod created by this version is reaped
     /// by its own job deadline instead, so a long job is never killed by this fallback.
     pub pod_deadline_seconds: u64,
-    /// How many jobs this process runs at once. Each slot has its own fencing token.
+    /// How many jobs of any kind this process runs at once. Each slot has its own fencing token.
     pub concurrency: usize,
+    /// Extra slots that claim only [`LIGHT_KINDS`], so a short job does not wait behind a long
+    /// one. They never run a heavy job; zero turns them off.
+    pub light_concurrency: usize,
 }
 
 impl Default for WorkerSettings {
@@ -68,6 +72,7 @@ impl Default for WorkerSettings {
             reap_interval: Duration::from_secs(30),
             pod_deadline_seconds: 900,
             concurrency: DEFAULT_CONCURRENCY,
+            light_concurrency: DEFAULT_LIGHT_CONCURRENCY,
         }
     }
 }
@@ -81,45 +86,93 @@ const MAX_CONCURRENCY: usize = 8;
 /// `CODING_WORKER_CONCURRENCY`: how many jobs this worker process runs at once.
 const CONCURRENCY_ENV: &str = "CODING_WORKER_CONCURRENCY";
 
-/// Parse `CODING_WORKER_CONCURRENCY`. Unset/empty keeps the default; zero, a non-integer or an
+/// The default number of light slots: one, so a short job no longer waits behind a long one.
+const DEFAULT_LIGHT_CONCURRENCY: usize = 1;
+/// Upper bound on `CODING_WORKER_LIGHT_CONCURRENCY`; each light Pod is limited to 2 GiB.
+const MAX_LIGHT_CONCURRENCY: usize = 4;
+/// `CODING_WORKER_LIGHT_CONCURRENCY`: extra slots that claim only [`LIGHT_KINDS`]. Zero turns
+/// them off.
+const LIGHT_CONCURRENCY_ENV: &str = "CODING_WORKER_LIGHT_CONCURRENCY";
+
+/// The kinds a light slot may claim: Pods of the small resource tier, and GitHub calls the worker
+/// makes itself. Everything else waits for a general slot, because it is either a heavy Pod
+/// (`evaluate` runs a check plan, parity builds two services), a wait with no work of its own
+/// (`ci_wait`), or a whole-repository analysis inside this process.
+pub const LIGHT_KINDS: &[JobKind] = &[
+    JobKind::Format,
+    JobKind::Lock,
+    JobKind::Scan,
+    JobKind::Sbom,
+    JobKind::SbomVulns,
+    JobKind::ImageScan,
+    JobKind::DependencyUpgrade,
+    JobKind::CrateMap,
+    JobKind::Contract,
+    JobKind::GithubOp,
+    JobKind::Github,
+    JobKind::RepoCreate,
+    JobKind::RepoTree,
+    JobKind::RepoFile,
+];
+
+/// Parse `CODING_WORKER_CONCURRENCY`.
+fn concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        CONCURRENCY_ENV,
+        raw,
+        DEFAULT_CONCURRENCY,
+        1,
+        MAX_CONCURRENCY,
+    )
+}
+
+/// Parse `CODING_WORKER_LIGHT_CONCURRENCY`.
+fn light_concurrency_from(raw: Option<&str>) -> usize {
+    slots_from(
+        LIGHT_CONCURRENCY_ENV,
+        raw,
+        DEFAULT_LIGHT_CONCURRENCY,
+        0,
+        MAX_LIGHT_CONCURRENCY,
+    )
+}
+
+/// Parse a slot count. Unset/empty keeps the default; a value below `min`, a non-integer or an
 /// oversized value is a warning and a fallback, never a refusal to start — a mistyped env var
 /// must not take the worker down.
-fn concurrency_from(raw: Option<&str>) -> usize {
+fn slots_from(env: &str, raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return DEFAULT_CONCURRENCY;
+        return default;
     };
     match raw.parse::<usize>() {
-        Ok(0) => {
+        Ok(value) if value < min => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                "must be positive; using the default"
+                min,
+                "below the minimum; using the default"
             );
-            DEFAULT_CONCURRENCY
+            default
         }
-        Ok(value) if value > MAX_CONCURRENCY => {
+        Ok(value) if value > max => {
             tracing::warn!(
-                env = CONCURRENCY_ENV,
+                env,
                 value = raw,
-                max = MAX_CONCURRENCY,
+                max,
                 "above the supported maximum; clamped"
             );
-            MAX_CONCURRENCY
+            max
         }
         Ok(value) => value,
         Err(_) => {
-            tracing::warn!(
-                env = CONCURRENCY_ENV,
-                value = raw,
-                "not an integer; using the default"
-            );
-            DEFAULT_CONCURRENCY
+            tracing::warn!(env, value = raw, "not an integer; using the default");
+            default
         }
     }
 }
 
-/// How often the executor polls a running Pod. Nothing streams: the log is read once, after
-/// the Pod reaches a terminal state. Every poll is one Get per running Pod (at most
+/// How often the executor polls a running Pod. Nothing streams: the whole log is read once, when
+/// the job ends, and a running job's tail every [`PROGRESS_INTERVAL`]. Every poll is one Get per running Pod (at most
 /// `concurrency`, four), so this is cheap; the interval is the delay between a Pod finishing and
 /// its verdict being recorded, which a developer waits through.
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -135,7 +188,17 @@ const RUNNER_DEADLINE_MARGIN_SECONDS: i64 = 15;
 /// How many trailing log lines the executor asks the API for. The byte cap is enforced by
 /// [`Sandbox::logs`] regardless.
 const LOG_TAIL_LINES: u32 = 2000;
-/// The most a failed job's log is retained as a `runner_log` artifact (raw bytes before JSON
+/// How long after a Pod starts its first progress event is written, and the time between later
+/// ones. An event is written only when the phase or the tail changed.
+const PROGRESS_FIRST: Duration = Duration::from_secs(2);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+/// The most log tail one progress event carries.
+const PROGRESS_TAIL_BYTES: usize = 2 * 1024;
+/// The longest a progress step may hold up the Pod poll. Progress is dropped, never waited for.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
+/// The longest a cancelled job's Pod is kept to save its log.
+const CANCEL_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most a job's log is retained as a `runner_log` artifact (raw bytes before JSON
 /// escaping and gzip). Bounded so the JSON payload stays inside the artifact transport caps.
 const MAX_RETAINED_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// Artifact kind and format of the retained Pod log (`POST /api/jobs/artifacts`).
@@ -167,6 +230,12 @@ const SOURCE_RETENTION_SECONDS: i64 = 2 * 60 * 60;
 /// blobs) is reaped. Seven days keeps a multi-day agent session alive without unbounded growth.
 const WORKSPACE_RETENTION_ENV: &str = "CODING_WORKSPACE_RETENTION_SECONDS";
 const DEFAULT_WORKSPACE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// `CODING_RUNNER_LOG_RETENTION_SECONDS`: age after which the content of a job's `runner_log`
+/// artifact is dropped. Nothing else of the job is.
+const RUNNER_LOG_RETENTION_ENV: &str = "CODING_RUNNER_LOG_RETENTION_SECONDS";
+const DEFAULT_RUNNER_LOG_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// Logs dropped per reaper tick.
+const RUNNER_LOG_EXPIRY_BATCH: i64 = 200;
 /// Terminal jobs keep their idempotency key this long, then the reaper clears it.
 const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
@@ -471,6 +540,47 @@ pub(crate) fn check_revision_pin(
     }
 }
 
+/// The revision an earlier attempt of this job ran on, if there was one. Every attempt uses that
+/// revision: a Pod of the earlier attempt may be adopted, and its verdict must not be reported for
+/// content it never saw.
+async fn first_attempt_revision(
+    pool: &PgPool,
+    claim: &JobClaim,
+    workspace_id: &str,
+) -> Result<Option<i64>, JobError> {
+    store::job_workspace_revision(pool, &claim.id, workspace_id)
+        .await
+        .map_err(app_to_job)
+}
+
+/// Record the revision this job runs on, before a Pod can exist for it. The probe for an existing
+/// Pod records nothing.
+async fn keep_revision(
+    pool: &PgPool,
+    claim: &JobClaim,
+    workspace_id: &str,
+    revision: i64,
+    mode: PrepareMode,
+) -> Result<(), JobError> {
+    if mode == PrepareMode::FingerprintOnly {
+        return Ok(());
+    }
+    let kept = store::keep_job_workspace_revision(pool, &claim.id, workspace_id, revision)
+        .await
+        .map_err(app_to_job)?;
+    match kept {
+        Some(kept) if kept != revision => Err(JobError {
+            code: "workspace_unavailable".to_owned(),
+            message: format!(
+                "another attempt of this job runs on revision {kept} of workspace {workspace_id}"
+            ),
+            details: None,
+            retryable: true,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Read the optional `revision` pin from a workspace source JSON value.
 fn parse_revision_pin(source: &Value) -> Result<Option<i64>, JobError> {
     match source.get("revision") {
@@ -549,12 +659,14 @@ async fn prepare_evaluate(
                     .to_owned(),
             ));
         };
+        let first = first_attempt_revision(pool, claim, &id).await?;
         let (current, original) = transfer
-            .load_tree(pool, &claim.tenant_id, &id)
+            .load_tree(pool, &claim.tenant_id, &id, first)
             .await
             .map_err(app_to_job)?;
         check_revision_pin(&id, current, revision)?;
         check_revision_pin(&id, current, spec.expected_revision)?;
+        keep_revision(pool, claim, &id, current, mode).await?;
         check_evaluate_writable(pool, &claim.tenant_id, &id, &spec.changes).await?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
@@ -651,12 +763,14 @@ async fn prepare_evaluate(
     let mut usages: Vec<Value> = Vec::new();
     let mut evaluation: Option<Value> = None;
     for id in &ids {
+        let first = first_attempt_revision(pool, claim, id).await?;
         let (current, original) = transfer
-            .load_tree(pool, &claim.tenant_id, id)
+            .load_tree(pool, &claim.tenant_id, id, first)
             .await
             .map_err(app_to_job)?;
         let pinned = pins.get(id).copied().flatten();
         check_revision_pin(id, current, pinned)?;
+        keep_revision(pool, claim, id, current, mode).await?;
         let tree = if *id == target_id {
             check_revision_pin(id, current, spec.expected_revision)?;
             check_evaluate_writable(pool, &claim.tenant_id, id, &spec.changes).await?;
@@ -1159,8 +1273,9 @@ async fn prepare_workspace_source_streaming(
     revision_pin: Option<i64>,
     mode: PrepareMode,
 ) -> Result<(Value, i64), JobError> {
+    let first = first_attempt_revision(pool, claim, workspace_id).await?;
     let mut snapshot = transfer
-        .open(pool, &claim.tenant_id, workspace_id)
+        .open(pool, &claim.tenant_id, workspace_id, first)
         .await
         .map_err(app_to_job)?;
     let current_revision = snapshot.revision;
@@ -1287,6 +1402,7 @@ async fn prepare_workspace_source_streaming(
             ))
         })?;
     let (sha256, _) = outcome;
+    keep_revision(pool, claim, workspace_id, current_revision, mode).await?;
     let archive = tokio::fs::read(&path).await.map_err(|error| {
         invalid_spec(format!(
             "workspace {workspace_id} cannot be packed: cannot read the archive spool file: \
@@ -1401,7 +1517,7 @@ pub(crate) fn invalid_spec(message: String) -> JobError {
 ///
 /// Outcomes (the Pod is deleted on every path, including timeout):
 /// - `Succeeded` -> the runner's last `{"coding_result": ...}` NDJSON line, with the log-read
-///   metadata and, for a failed verdict, the retained full log as a `runner_log` artifact.
+///   metadata and the retained full log as a `runner_log` artifact.
 /// - `Failed` -> the Pod's last status and log tail are logged and persisted in `details`;
 ///   exit 255/137/143 (or a kata dead-agent status) is `runner_infrastructure`, retryable,
 ///   and everything else is the terminal `runner_failed`.
@@ -1476,23 +1592,30 @@ pub async fn execute_sandbox(
     result
 }
 
-/// [`execute_sandbox`] with the tenant's resolved App and source allowlist supplied by the worker
-/// loop. No installation token is ever placed in the Pod.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
-async fn execute_sandbox_with_context(
+/// The runner Pod of a claimed job, created or adopted.
+struct StartedPod {
+    prepared: Prepared,
+    /// The kind the Pod runs; it differs from the job's for `evaluate`.
+    kind: JobKind,
+    namespace: String,
+    pod: String,
+}
+
+/// Prepare a job's input, then adopt the Pod an earlier attempt left or create a new one.
+#[allow(clippy::too_many_lines)] // reason: one linear probe, prepare, spec and create flow.
+async fn start_pod(
     sandbox: &Sandbox,
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
     transfer: &Transfer,
-    claim: JobClaim,
-) -> Result<Value, JobError> {
-    // Relayed archives stay in memory until this job is done with its Pod.
-    let _held = transfer.hold(&claim.id);
+    claim: &JobClaim,
+) -> Result<StartedPod, JobError> {
     // A retry first checks whether an earlier attempt left a runner Pod it can adopt, before
-    // `prepare_input` publishes: an adopted Pod already has its archive, so the retry must not
-    // pack and publish it again.
+    // `prepare_input` publishes: a finished Pod needs no archive, so the retry must not pack and
+    // publish it again. A Pod that still runs may not have fetched its archive yet: the archive is
+    // published again and `create_run` adopts that Pod.
     let (prepared, adopted_pod) = if claim.attempts > 1 {
         match probe_adoptable_pod(
             sandbox,
@@ -1501,7 +1624,7 @@ async fn execute_sandbox_with_context(
             github_app,
             source_repos,
             transfer,
-            &claim,
+            claim,
         )
         .await
         {
@@ -1521,7 +1644,7 @@ async fn execute_sandbox_with_context(
                     github_app,
                     source_repos,
                     transfer,
-                    &claim,
+                    claim,
                     PrepareMode::Publish,
                 )
                 .await?,
@@ -1536,7 +1659,7 @@ async fn execute_sandbox_with_context(
                 github_app,
                 source_repos,
                 transfer,
-                &claim,
+                claim,
                 PrepareMode::Publish,
             )
             .await?,
@@ -1554,7 +1677,7 @@ async fn execute_sandbox_with_context(
             sandbox,
             pool,
             api_url,
-            &claim,
+            claim,
             spec_kind,
             prepared.input.clone(),
             true,
@@ -1564,7 +1687,7 @@ async fn execute_sandbox_with_context(
         if let Some(cache) = crate::dependency_cache::configured() {
             let workspace_ref = crate::dependency_cache::workspace_ref(
                 pool,
-                &claim,
+                claim,
                 &prepared.workspaces,
             )
             .await
@@ -1573,7 +1696,7 @@ async fn execute_sandbox_with_context(
                 None
             });
             if let Some(offer) =
-                cache.offer(&claim, workspace_ref.as_deref(), spec.to_string().len())
+                cache.offer(claim, workspace_ref.as_deref(), spec.to_string().len())
             {
                 spec["dependency_cache"] = offer;
             }
@@ -1585,6 +1708,59 @@ async fn execute_sandbox_with_context(
             .map_err(|error| sandbox_job_error(&error))?;
         let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
         (pod, pod_namespace)
+    };
+    Ok(StartedPod {
+        prepared,
+        kind: spec_kind,
+        namespace: pod_namespace,
+        pod,
+    })
+}
+
+/// [`execute_sandbox`] with the tenant's resolved App and source allowlist supplied by the worker
+/// loop. No installation token is ever placed in the Pod.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: the resolved tenant context rides alongside the sandbox handles; one linear spec assembly, poll and cleanup flow.
+async fn execute_sandbox_with_context(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    api_url: Option<&str>,
+    github_app: Option<&GitHubApp>,
+    source_repos: &[String],
+    transfer: &Transfer,
+    claim: JobClaim,
+) -> Result<Value, JobError> {
+    // Relayed archives stay in memory until this job is done with its Pod.
+    let _held = transfer.hold(&claim.id);
+    let started = start_pod(
+        sandbox,
+        pool,
+        api_url,
+        github_app,
+        source_repos,
+        transfer,
+        &claim,
+    )
+    .await;
+    let StartedPod {
+        prepared,
+        kind: spec_kind,
+        namespace: pod_namespace,
+        pod,
+    } = match started {
+        Ok(started) => started,
+        Err(error) => {
+            // The Pod of an earlier attempt, or of a create whose answer was lost, may run. This
+            // job is about to give up its place under the heavy cap, so its Pod goes first.
+            let may_have_pod = claim.attempts > 1 || error.code == "sandbox_error";
+            if may_have_pod && error.code != "sandbox_conflict" {
+                let pod = Sandbox::pod_name(&claim.id);
+                let namespace = sandbox.namespace_for(claim.kind);
+                if !sandbox.delete_until_gone(namespace, &pod).await {
+                    tracing::warn!(job_id = %claim.id, pod = %pod, "sandbox: could not delete the runner pod of a job that did not start");
+                }
+            }
+            return Err(error);
+        }
     };
 
     let mut outcome = poll_pod(sandbox, pool, &claim, &pod_namespace, &pod).await;
@@ -1761,8 +1937,8 @@ async fn mint_upload_token(
 ///
 /// Runs the sources through a [`PrepareMode::FingerprintOnly`] preparation (validating pins,
 /// workspaces and allowlists without packing or publishing) and fingerprints the spec the retry
-/// would create. Returns the Pod name and that prepared context when the sandbox reports a live,
-/// started, fingerprint-matching Pod of this job; otherwise `None` and the caller prepares and
+/// would create. Returns the Pod name and that prepared context when the sandbox reports a
+/// finished, fingerprint-matching Pod of this job; otherwise `None` and the caller prepares and
 /// publishes as usual. An error anywhere in the probe is logged and treated as `None`, so the
 /// optimisation never turns a working create path into a failure.
 #[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the transfer handle.
@@ -1898,6 +2074,8 @@ fn needs_report_artifact(kind: JobKind, input: &Value) -> bool {
 /// capability in its Pod spec.
 fn needs_files_transport(kind: JobKind, input: &Value) -> bool {
     matches!(kind, JobKind::Format | JobKind::Lock)
+        || (kind == JobKind::Command
+            && input.pointer("/command/mutates").and_then(Value::as_bool) == Some(true))
         || (kind == JobKind::DependencyUpgrade
             && input
                 .get("upgrade")
@@ -1946,6 +2124,7 @@ async fn poll_pod(
     // Set on the first Pending poll and consumed on the first Running one: the interval the Pod
     // spent starting is added to the job's deadline, up to STARTUP_GRACE.
     let mut pending_since: Option<tokio::time::Instant> = None;
+    let mut progress = Progress::new();
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
@@ -1963,6 +2142,11 @@ async fn poll_pod(
                     pod = %pod,
                     "sandbox: cancel requested; deleting the runner pod"
                 );
+                let _ = tokio::time::timeout(
+                    CANCEL_LOG_TIMEOUT,
+                    save_unfinished_log(sandbox, pool, claim, namespace, pod),
+                )
+                .await;
                 return Err(JobError {
                     code: "cancelled".to_owned(),
                     message: "the job was cancelled while it ran".to_owned(),
@@ -2013,7 +2197,7 @@ async fn poll_pod(
                             details: if log.is_empty() {
                                 None
                             } else {
-                                Some(Value::String(log))
+                                Some(Value::String(log_text::redact(&log)))
                             },
                             retryable: false,
                         });
@@ -2032,7 +2216,9 @@ async fn poll_pod(
                             .as_str()
                             .unwrap_or("the runner could not fetch its source")
                             .to_owned(),
-                        details: Some(json!({ "log_tail": tail_excerpt(&log, LOG_BYTE_CAP) })),
+                        details: Some(json!({
+                            "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+                        })),
                         retryable: true,
                     });
                 }
@@ -2058,11 +2244,11 @@ async fn poll_pod(
                         String::new()
                     }
                 };
-                let log_truncated = log_was_truncated(&log);
+                let log_truncated = log_truncated(&log, claim);
                 let infrastructure = is_infrastructure_pod_failure(&failure, &log);
                 let log_artifact = retain_log_artifact(pool, claim, &log, log_truncated).await;
                 let mut details = json!({
-                    "log_tail": tail_excerpt(&log, LOG_BYTE_CAP),
+                    "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
                     "log_truncated": log_truncated,
                     "pod_status": &failure,
                 });
@@ -2080,7 +2266,7 @@ async fn poll_pod(
                     node_name = ?failure.node_name,
                     pod_uid = ?failure.pod_uid,
                     conditions = ?failure.conditions,
-                    log_truncated,
+                    log_truncated = ?log_truncated,
                     infrastructure,
                     "sandbox: runner pod failed"
                 );
@@ -2119,6 +2305,7 @@ async fn poll_pod(
                         "sandbox: extended the job deadline for pod startup"
                     );
                 }
+                progress.report(sandbox, pool, claim, namespace, pod).await;
             }
             Ok(PodState::Stuck { reason }) => {
                 return Err(JobError {
@@ -2137,15 +2324,114 @@ async fn poll_pod(
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            let details = save_unfinished_log(sandbox, pool, claim, namespace, pod).await;
             return Err(JobError {
                 code: "timeout".to_owned(),
                 message: format!("the runner pod did not finish within {timeout_seconds}s"),
-                details: None,
+                details,
                 retryable: true,
             });
         }
         tokio::time::sleep(STATE_POLL_INTERVAL.min(deadline - now)).await;
     }
+}
+
+/// What a running job last reported, so an unchanged tail is not written again.
+struct Progress {
+    started: tokio::time::Instant,
+    next: tokio::time::Instant,
+    phase: Option<String>,
+    tail: String,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let started = tokio::time::Instant::now();
+        Self {
+            started,
+            next: started + PROGRESS_FIRST,
+            phase: None,
+            tail: String::new(),
+        }
+    }
+
+    /// Write a progress event when one is due and there is something new. Best effort: a failure
+    /// is logged and never reaches the job.
+    async fn report(
+        &mut self,
+        sandbox: &Sandbox,
+        pool: &PgPool,
+        claim: &JobClaim,
+        namespace: &str,
+        pod: &str,
+    ) {
+        if tokio::time::Instant::now() < self.next {
+            return;
+        }
+        let written = tokio::time::timeout(PROGRESS_TIMEOUT, async {
+            let log = read_log(sandbox, namespace, pod).await?;
+            let Some(payload) = self.next_payload(&log) else {
+                return Ok(());
+            };
+            store::record_progress(pool, &claim.lease_owner, &claim.id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(job_id = %claim.id, %error, "could not record job progress");
+            }
+            Err(_) => tracing::debug!(job_id = %claim.id, "recording job progress timed out"),
+        }
+        self.next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+    }
+
+    /// The event for this log, or `None` when neither the phase nor the tail changed.
+    fn next_payload(&mut self, log: &str) -> Option<Value> {
+        let log = log_text::redact(log);
+        // A step that prints a lot pushes its own marker out of the tail; it is still running.
+        let phase = log_text::current_step(&log)
+            .map(str::to_owned)
+            .or_else(|| self.phase.clone());
+        let tail = tail_excerpt(&log, PROGRESS_TAIL_BYTES);
+        if phase == self.phase && tail == self.tail {
+            return None;
+        }
+        self.phase.clone_from(&phase);
+        self.tail.clone_from(&tail);
+        Some(json!({
+            "phase": phase,
+            "elapsed_seconds": self.started.elapsed().as_secs(),
+            "log_tail": tail,
+        }))
+    }
+}
+
+/// Keep the log of a Pod that is about to be deleted without a verdict, and return the error
+/// details that point at it.
+async fn save_unfinished_log(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    claim: &JobClaim,
+    namespace: &str,
+    pod: &str,
+) -> Option<Value> {
+    let log = read_log_full(sandbox, namespace, pod).await.ok()?;
+    if log.trim().is_empty() {
+        return None;
+    }
+    let truncated = log_truncated(&log, claim);
+    let mut details = json!({
+        "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+        "log_truncated": truncated,
+    });
+    if let Some(manifest) = retain_log_artifact(pool, claim, &log, truncated).await {
+        details["log_artifact"] = manifest;
+    }
+    Some(details)
 }
 
 /// How much of a Pod's Pending interval extends the job deadline. The cap keeps a Pod stuck in
@@ -2173,6 +2459,17 @@ async fn read_log_full(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<
         .logs_all_capped_in(namespace, pod, MAX_RETAINED_LOG_BYTES)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Whether a log read lost its beginning: `true` when it was cut at the byte cap, `false` when it
+/// begins with the runner's start line, and `None` when neither can be shown. The kubelet rotates
+/// a large log and returns only the newest file.
+fn log_truncated(log: &str, claim: &JobClaim) -> Option<bool> {
+    if log_was_truncated(log) {
+        Some(true)
+    } else {
+        log_text::has_start(log, &claim.id).then_some(false)
+    }
 }
 
 /// The last `max` bytes of `text` on a UTF-8 character boundary.
@@ -2218,8 +2515,8 @@ fn is_infrastructure_pod_failure(failure: &PodFailure, log: &str) -> bool {
         .any(|marker| lower_log.contains(marker))
 }
 
-/// Record the log-read metadata on a runner result and, when the job failed, persist the whole
-/// retained log as a `runner_log` artifact so the first error and the tail are both fetchable.
+/// Record the log-read metadata on a runner result and persist the whole retained log as a
+/// `runner_log` artifact, whatever the verdict: what a passing suite ran is evidence too.
 async fn attach_log_evidence(
     sandbox: &Sandbox,
     pool: &PgPool,
@@ -2229,37 +2526,32 @@ async fn attach_log_evidence(
     tail_log: &str,
     mut result: Value,
 ) -> Value {
-    let tail_truncated = log_was_truncated(tail_log);
-    let failed = result.get("status").and_then(Value::as_str) == Some("failed");
-    let (log_truncated, artifact) = if failed {
-        match read_log_full(sandbox, namespace, pod).await {
-            Ok(full) => {
-                let truncated = log_was_truncated(&full);
-                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
-                (truncated, artifact)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    job_id = %claim.id,
-                    pod = %pod,
-                    error = %error,
-                    "sandbox: could not read the full pod log; retaining the tail"
-                );
-                let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
-                (tail_truncated, artifact)
-            }
+    let (truncated, artifact) = match read_log_full(sandbox, namespace, pod).await {
+        Ok(full) => {
+            let truncated = log_truncated(&full, claim);
+            let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+            (truncated, artifact)
         }
-    } else {
-        (tail_truncated, None)
+        Err(error) => {
+            tracing::warn!(
+                job_id = %claim.id,
+                pod = %pod,
+                error = %error,
+                "sandbox: could not read the full pod log; retaining the tail"
+            );
+            let truncated = log_truncated(tail_log, claim);
+            let artifact = retain_log_artifact(pool, claim, tail_log, truncated).await;
+            (truncated, artifact)
+        }
     };
     if let Value::Object(object) = &mut result {
         let has_log = object.get("log").is_some_and(Value::is_object);
-        if has_log || log_truncated || artifact.is_some() {
+        if has_log || truncated == Some(true) || artifact.is_some() {
             let log = object
                 .entry("log".to_owned())
                 .or_insert_with(|| json!({ "truncated": false }));
             if let Value::Object(entry) = log {
-                entry.insert("truncated".to_owned(), Value::Bool(log_truncated));
+                entry.insert("truncated".to_owned(), json!(truncated));
                 if let Some(manifest) = artifact {
                     entry.insert("artifact".to_owned(), manifest);
                 }
@@ -2269,13 +2561,13 @@ async fn attach_log_evidence(
     result
 }
 
-/// Persist `log` as the job's `runner_log` artifact and return its manifest. Best effort: a
-/// storage failure is logged, never turned into a job failure.
+/// Persist the redacted `log` as the job's `runner_log` artifact and return its manifest. Best
+/// effort: a storage failure is logged, never turned into a job failure.
 async fn retain_log_artifact(
     pool: &PgPool,
     claim: &JobClaim,
     log: &str,
-    truncated: bool,
+    truncated: Option<bool>,
 ) -> Option<Value> {
     if log.trim().is_empty() {
         return None;
@@ -2283,7 +2575,7 @@ async fn retain_log_artifact(
     let payload = json!({
         "format": RUNNER_LOG_FORMAT,
         "truncated": truncated,
-        "log": log,
+        "log": log_text::redact(log),
     });
     let bytes = serde_json::to_vec(&payload).ok()?;
     if bytes.len() > crate::domain::MAX_JOB_ARTIFACT_UNCOMPRESSED_BYTES {
@@ -2432,6 +2724,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::MutateNotEnabled
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
+        | SandboxError::TestRunOptionsNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
@@ -2458,7 +2751,8 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
 }
 
 /// Run until `shutdown` resolves. Every in-flight job is allowed to finish; no new one is
-/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4).
+/// claimed. `CODING_WORKER_CONCURRENCY` sets how many run at once (default 4), and
+/// `CODING_WORKER_LIGHT_CONCURRENCY` how many short jobs run beside them (default 1).
 ///
 /// The sandbox is built before the loop starts: an unset namespace or a non-digest-pinned
 /// image is a startup failure, never a stream of failing jobs.
@@ -2511,6 +2805,9 @@ pub async fn run(
     let transfer = Transfer::from_env(api_url.as_deref()).await;
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
+        light_concurrency: light_concurrency_from(
+            std::env::var(LIGHT_CONCURRENCY_ENV).ok().as_deref(),
+        ),
         ..WorkerSettings::default()
     };
     run_with_sandbox(
@@ -2572,10 +2869,15 @@ async fn run_inner(
         worker_id = %worker_id,
         lease_seconds = settings.lease_seconds,
         concurrency = settings.concurrency,
+        light_concurrency = settings.light_concurrency,
         "worker started"
     );
 
-    let reaper = tokio::spawn(reap_loop(pool.clone(), settings.reap_interval));
+    let reaper = tokio::spawn(reap_loop(
+        pool.clone(),
+        sandbox.clone(),
+        settings.reap_interval,
+    ));
     // Interactive sessions and dev containers are not job Pods (the sandbox reaper selects
     // `coding.io/job`), so expired session and dev-container Pods, abandoned `opening`/
     // `starting` rows and unverified teardowns need their own sweeps on the worker.
@@ -2616,6 +2918,23 @@ async fn run_inner(
     let executor: Arc<JobExecutor> = Arc::from(executor);
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
+    // The light slots come first, so a light job leaves the general slot to whatever else waits.
+    // A general slot takes the oldest job of any kind; the claim itself caps the heavy ones over
+    // all workers, because the Pods of a worker that died still run. A task holds its permit until it
+    // ends, however it ends, so a panicked slot is freed too.
+    let slots = [
+        (
+            Arc::new(Semaphore::new(settings.light_concurrency)),
+            Slot::Light(LIGHT_KINDS),
+        ),
+        (
+            Arc::new(Semaphore::new(settings.concurrency)),
+            Slot::General {
+                light: LIGHT_KINDS,
+                heavy_cap: settings.concurrency,
+            },
+        ),
+    ];
 
     loop {
         // Poll shutdown once, without consuming it: the select below polls it again only while
@@ -2636,19 +2955,35 @@ async fn run_inner(
             continue;
         }
 
-        if in_flight.len() < settings.concurrency {
+        // Both kinds of slot get a turn in every pass, so a steady stream of light jobs cannot keep
+        // the general slots from claiming.
+        let mut claimed = false;
+        for (permits, slot) in &slots {
+            let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+                continue;
+            };
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
             // mid-flight can leave its pooled connection unusable.
-            if let Some(claim) = claim_or_backoff(&pool, &worker_id, settings.lease_seconds).await {
+            if let Some(claim) =
+                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *slot).await
+            {
+                claimed = true;
                 let pool = pool.clone();
                 let worker_id = worker_id.clone();
                 let settings = settings.clone();
                 let executor = Arc::clone(&executor);
                 in_flight.spawn(async move {
+                    let _permit = permit;
                     execute_claim(&pool, &worker_id, claim, &settings, executor.as_ref()).await
                 });
-                continue;
             }
+            if shutdown_requested(&mut shutdown).await {
+                stopping = true;
+                break;
+            }
+        }
+        if claimed || stopping {
+            continue;
         }
 
         tokio::select! {
@@ -2710,8 +3045,13 @@ where
 
 /// Claim one job, or log and back off. A database blip must not terminate the worker: the
 /// in-flight lease lapses and the reaper retries it.
-async fn claim_or_backoff(pool: &PgPool, worker_id: &str, lease_seconds: i64) -> Option<JobClaim> {
-    match store::claim_job(pool, worker_id, lease_seconds).await {
+async fn claim_or_backoff(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    slot: Slot<'_>,
+) -> Option<JobClaim> {
+    match store::claim_job_of(pool, worker_id, lease_seconds, slot).await {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error = %error, "claim failed; backing off");
@@ -2992,28 +3332,71 @@ async fn heartbeat_loop(
     }
 }
 
-/// Sweep abandoned leases every `period`. `reap_cancelled` goes first: it turns a
+/// One sweep over the abandoned leases. `reap_cancelled` goes first: it turns a
 /// cancel-requested job whose lease lapsed into a terminal row, which the requeue must never
 /// pick up (`claim_job` skips `cancel_requested` and would strand it queued forever).
-async fn reap_loop(pool: PgPool, period: Duration) {
+///
+/// A job that ends here has nobody left to adopt its Pod, so with a sandbox the Pod is deleted
+/// first; a job whose Pod could not be deleted stays `running` until a later sweep.
+pub async fn reap_leases(pool: &PgPool, sandbox: Option<&Sandbox>) {
+    let pod_gone = match sandbox {
+        None => None,
+        Some(sandbox) => match delete_abandoned_pods(pool, sandbox).await {
+            Ok(ids) => Some(ids),
+            Err(error) => {
+                tracing::warn!(error = %error, "reaper: abandoned pod sweep failed");
+                Some(Vec::new())
+            }
+        },
+    };
+    match store::reap_cancelled(pool, pod_gone.as_deref()).await {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "reaper: expired cancelled jobs marked terminal");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "reaper: cancelled sweep failed"),
+    }
+    match store::reap_expired(pool, pod_gone.as_deref()).await {
+        Ok((requeued, failed)) if requeued + failed > 0 => {
+            tracing::info!(requeued, failed, "reaper: reclaimed abandoned leases");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "reaper: lease sweep failed"),
+    }
+}
+
+/// Delete the Pods of the lapsed jobs that are about to end. Returns the ids of the jobs that have
+/// no Pod any more; a Pod that is still terminating is looked at again in the next sweep.
+async fn delete_abandoned_pods(pool: &PgPool, sandbox: &Sandbox) -> Result<Vec<String>, AppError> {
+    let mut gone = Vec::new();
+    for (id, kind) in store::lapsed_to_end(pool).await? {
+        let kind = JobKind::parse(&kind);
+        let pod = Sandbox::pod_name(&id);
+        // An unknown kind never got a Pod from this build; its lookup in the job namespace is a 404.
+        let namespace = sandbox.namespace_for(kind.unwrap_or(JobKind::Test));
+        if kind.is_some_and(is_worker_side) {
+            gone.push(id);
+            continue;
+        }
+        if let Err(error) = sandbox.delete_in(namespace, &pod).await {
+            tracing::warn!(job_id = %id, pod = %pod, error = %error, "reaper: could not delete an abandoned pod");
+        }
+        if matches!(sandbox.state_in(namespace, &pod).await, Ok(PodState::Gone)) {
+            gone.push(id);
+        } else {
+            tracing::info!(job_id = %id, pod = %pod, "reaper: an abandoned pod is not gone yet; its job stays open");
+        }
+    }
+    Ok(gone)
+}
+
+/// Sweep abandoned leases, and what else has expired, every `period`.
+async fn reap_loop(pool: PgPool, sandbox: Option<Sandbox>, period: Duration) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        match store::reap_cancelled(&pool).await {
-            Ok(count) if count > 0 => {
-                tracing::info!(count, "reaper: expired cancelled jobs marked terminal");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "reaper: cancelled sweep failed"),
-        }
-        match store::reap_expired(&pool).await {
-            Ok((requeued, failed)) if requeued + failed > 0 => {
-                tracing::info!(requeued, failed, "reaper: reclaimed abandoned leases");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "reaper: lease sweep failed"),
-        }
+        reap_leases(&pool, sandbox.as_ref()).await;
         // Uploads are large rows: sweep them on the same tick, behind the lease sweeps so a
         // recovered job never loses the archive its retry still needs.
         match store::reap_sources(&pool, SOURCE_RETENTION_SECONDS).await {
@@ -3030,7 +3413,8 @@ async fn reap_loop(pool: PgPool, period: Duration) {
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: idempotency sweep failed"),
         }
-        let retention = workspace_retention_seconds();
+        let retention =
+            retention_seconds(WORKSPACE_RETENTION_ENV, DEFAULT_WORKSPACE_RETENTION_SECONDS);
         match workspace_store::reap_expired(&pool, retention).await {
             Ok(count) if count > 0 => {
                 tracing::info!(count, "reaper: deleted expired workspaces");
@@ -3038,30 +3422,42 @@ async fn reap_loop(pool: PgPool, period: Duration) {
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: workspace sweep failed"),
         }
+        let retention = retention_seconds(
+            RUNNER_LOG_RETENTION_ENV,
+            DEFAULT_RUNNER_LOG_RETENTION_SECONDS,
+        );
+        match store::expire_runner_logs(&pool, retention, RUNNER_LOG_EXPIRY_BATCH).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: dropped expired runner logs");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: runner log sweep failed"),
+        }
     }
 }
 
-/// `CODING_WORKSPACE_RETENTION_SECONDS`, parsed with the same forgiving rule as the other worker
-/// knobs: unset or invalid falls back to the default and logs a warning rather than failing.
-fn workspace_retention_seconds_from(raw: Option<&str>) -> i64 {
+/// The retention in the environment variable `env`, parsed with the same forgiving rule as the
+/// other worker knobs: unset or invalid falls back to `default` and logs a warning rather than
+/// failing.
+fn retention_seconds_from(env: &str, default: i64, raw: Option<&str>) -> i64 {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return DEFAULT_WORKSPACE_RETENTION_SECONDS;
+        return default;
     };
     match raw.parse::<i64>() {
         Ok(value) if value > 0 => value,
         _ => {
             tracing::warn!(
-                env = WORKSPACE_RETENTION_ENV,
+                env,
                 value = raw,
                 "must be a positive integer; using the default"
             );
-            DEFAULT_WORKSPACE_RETENTION_SECONDS
+            default
         }
     }
 }
 
-fn workspace_retention_seconds() -> i64 {
-    workspace_retention_seconds_from(std::env::var(WORKSPACE_RETENTION_ENV).ok().as_deref())
+fn retention_seconds(env: &str, default: i64) -> i64 {
+    retention_seconds_from(env, default, std::env::var(env).ok().as_deref())
 }
 
 /// Delete runner Pods that outlived the deadline. The executor deletes its own Pod on every
@@ -3145,6 +3541,18 @@ mod tests {
     }
 
     #[test]
+    fn a_retention_comes_from_the_env_with_a_safe_fallback() {
+        let days = 24 * 60 * 60;
+        assert_eq!(DEFAULT_RUNNER_LOG_RETENTION_SECONDS, 30 * days);
+        let from = |raw| retention_seconds_from("X", 30 * days, raw);
+        assert_eq!(from(None), 30 * days);
+        assert_eq!(from(Some("3600")), 3600);
+        for invalid in ["", "0", "-5", "soon"] {
+            assert_eq!(from(Some(invalid)), 30 * days, "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn concurrency_comes_from_the_env_with_a_safe_fallback() {
         assert_eq!(concurrency_from(None), 4);
         assert_eq!(concurrency_from(Some("")), 4);
@@ -3156,6 +3564,44 @@ mod tests {
         assert_eq!(concurrency_from(Some("-2")), 4);
         assert_eq!(concurrency_from(Some("many")), 4);
         assert_eq!(concurrency_from(Some("99")), 8);
+    }
+
+    #[test]
+    fn light_slots_default_to_one_and_can_be_turned_off() {
+        assert_eq!(light_concurrency_from(None), 1);
+        assert_eq!(light_concurrency_from(Some("0")), 0);
+        assert_eq!(light_concurrency_from(Some("2")), 2);
+        assert_eq!(light_concurrency_from(Some("99")), 4);
+        assert_eq!(light_concurrency_from(Some("-1")), 1);
+        assert_eq!(light_concurrency_from(Some("many")), 1);
+    }
+
+    /// A light slot runs beside the heavy one, so a kind whose Pod is not small must not be in it.
+    #[test]
+    fn light_kinds_are_the_small_resource_tier() {
+        let small = crate::sandbox::resources_for(JobKind::Format);
+        for kind in LIGHT_KINDS {
+            assert_eq!(
+                crate::sandbox::resources_for(*kind),
+                small,
+                "{}",
+                kind.as_str()
+            );
+        }
+        for kind in [
+            JobKind::Test,
+            JobKind::Check,
+            JobKind::Build,
+            JobKind::Lint,
+            JobKind::Analyze,
+            JobKind::Command,
+            JobKind::DevEnvBuild,
+            JobKind::Evaluate,
+            JobKind::CiWait,
+            JobKind::ParityBehaviour,
+        ] {
+            assert!(!LIGHT_KINDS.contains(&kind), "{}", kind.as_str());
+        }
     }
 
     fn failed_pod(exit_code: Option<i32>, reason: &str, message: Option<&str>) -> PodFailure {

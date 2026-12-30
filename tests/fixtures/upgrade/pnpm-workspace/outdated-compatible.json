@@ -1,0 +1,15 @@
+{
+  "semver": {
+    "current": "7.0.0",
+    "latest": "7.8.6",
+    "wanted": "7.0.0",
+    "isDeprecated": false,
+    "dependencyType": "dependencies",
+    "dependentPackages": [
+      {
+        "name": "a",
+        "location": "/work/src/packages/a"
+      }
+    ]
+  }
+}

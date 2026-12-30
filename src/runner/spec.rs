@@ -782,4 +782,18 @@ mod tests {
             Err(SpecError::Invalid(_))
         ));
     }
+
+    /// An API or worker older than the test-run options sends a spec without them.
+    #[test]
+    fn a_spec_without_the_test_run_options_keeps_the_defaults() {
+        let spec = RunnerSpec::from_json(
+            r#"{"job_id":"j","tenant_id":"t","kind":"test","input":{"source":{"kind":"git","url":"https://github.com/o/r.git"},"options":{"coverage":true}}}"#,
+        )
+        .expect("an older sender's spec");
+        let options = &spec.input.options;
+        assert!(options.coverage);
+        assert!(!options.no_fail_fast);
+        assert_eq!(options.partition, None);
+        assert_eq!(options.test_threads, None);
+    }
 }
