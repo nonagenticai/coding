@@ -2218,6 +2218,86 @@ async fn a_sub_issue_link_stays_inside_the_repository() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn a_transferred_issue_is_not_followed() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    // GitHub answers for a transferred issue with its new home, by repository id.
+    let moved = "/repositories/99/issues/5";
+    for method in ["GET", "POST", "PATCH", "DELETE"] {
+        mock.route(method, moved, Reply::json(200, issue(5, "other/secret")));
+        for tail in ["", "/comments", "/labels", "/sub_issues", "/sub_issue"] {
+            mock.route(
+                method,
+                &format!("/repos/acme/app/issues/4{tail}"),
+                Reply::json(307, json!({"url": moved})).header("location", moved),
+            );
+        }
+    }
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/2",
+        Reply::json(200, issue(2, REPO)),
+    );
+    for body in [
+        json!({"op": "issues_get", "issue_number": 4}),
+        json!({"op": "issues_update", "issue_number": 4, "title": "x"}),
+        json!({"op": "issues_comment", "issue_number": 4, "body": "x"}),
+        json!({"op": "issues_close", "issue_number": 4}),
+        json!({"op": "issues_labels_add", "issue_number": 4, "labels": ["x"]}),
+        json!({"op": "issues_sub_issues_list", "issue_number": 4}),
+        json!({"op": "issues_sub_issues_add", "issue_number": 4, "sub_issue_number": 2}),
+        json!({"op": "issues_sub_issues_remove", "issue_number": 4, "sub_issue_number": 2}),
+        json!({"op": "issues_sub_issues_add", "issue_number": 2, "sub_issue_number": 4}),
+    ] {
+        let mut request = body.clone();
+        request["repo"] = json!(REPO);
+        mock.take_requests();
+        let error = invoke(&mock, &base, request)
+            .await
+            .expect_err("a transferred issue is refused");
+        assert!(!format!("{error:?}").contains("repositories/99"), "{body}");
+        assert_coded(error, StatusCode::NOT_FOUND, "github_not_found", false);
+        assert!(
+            mock.take_requests()
+                .iter()
+                .all(|request| request.path != moved),
+            "{body} reached the new repository"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_issue_document_names_no_other_repository() {
+    let mock = Mock::new();
+    let base = serve(mock.clone()).await;
+    for (parent, kept) in [(REPO, true), ("other/secret", false)] {
+        let mut document = issue(2, REPO);
+        document["parent_issue_url"] =
+            json!(format!("https://api.github.com/repos/{parent}/issues/1"));
+        document["sub_issues_summary"] = json!({"total": 3, "completed": 1});
+        mock.route(
+            "GET",
+            "/repos/acme/app/issues/2",
+            Reply::json(200, document.clone()),
+        );
+        mock.route(
+            "GET",
+            "/repos/acme/app/issues",
+            Reply::json(200, json!([document])),
+        );
+        let get = json!({"op": "issues_get", "repo": REPO, "issue_number": 2});
+        let (one, _) = run_ok(&mock, &base, get).await;
+        let (list, _) = run_ok(&mock, &base, json!({"op": "issues_list", "repo": REPO})).await;
+        for answer in [&one, &list[0]] {
+            assert_eq!(answer["number"], 2);
+            assert_eq!(answer.get("parent_issue_url").is_some(), kept, "{answer}");
+            assert!(answer.get("sub_issues_summary").is_none(), "{answer}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn code_search_reveals_nothing_about_another_repository() {
     let mock = Mock::new();
     let base = serve(mock.clone()).await;
@@ -2474,7 +2554,7 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
     let base = serve(mock.clone()).await;
     mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
     // One reply serves the lookup and the mutation: each reads only its own part.
-    let answer = |typename: &str, project: &str, stored: &str| {
+    let answer = |home: &str, typename: &str, project: &str, stored: &str| {
         Reply::json(
             200,
             json!({"data": {
@@ -2486,6 +2566,7 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
                 }},
                 "repository": {"issueOrPullRequest": {
                     "__typename": typename,
+                    "repository": {"nameWithOwner": home},
                     "projectItems": {"nodes": [{
                         "id": "I", "project": {"id": project},
                         "fieldValueByName": {"name": "Ready"}
@@ -2516,7 +2597,11 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
             .collect::<Vec<_>>()
     };
 
-    mock.route("POST", "/graphql", answer("Issue", "P", "In Progress"));
+    mock.route(
+        "POST",
+        "/graphql",
+        answer(REPO, "Issue", "P", "In Progress"),
+    );
     let (value, requests) = run_ok(&mock, &base, set("In Progress")).await;
     assert_eq!(value["previous"], "Ready");
     assert_eq!(value["value"], "In Progress");
@@ -2538,8 +2623,9 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
     assert!(error.to_string().contains("Ready, In Progress"), "{error}");
 
     for reply in [
-        answer("Issue", "another project", "In Progress"),
-        answer("PullRequest", "P", "In Progress"),
+        answer(REPO, "Issue", "another project", "In Progress"),
+        answer("other/secret", "Issue", "P", "In Progress"),
+        answer(REPO, "PullRequest", "P", "In Progress"),
     ] {
         mock.route("POST", "/graphql", reply);
         let error = invoke(&mock, &base, set("In Progress"))
@@ -2553,7 +2639,7 @@ async fn a_project_field_is_set_only_to_a_known_option_of_an_item_on_the_project
     );
 
     // A write GitHub accepts but does not apply is an error.
-    mock.route("POST", "/graphql", answer("Issue", "P", "Ready"));
+    mock.route("POST", "/graphql", answer(REPO, "Issue", "P", "Ready"));
     let error = invoke(&mock, &base, set("In Progress"))
         .await
         .expect_err("an unapplied change is an error");

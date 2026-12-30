@@ -399,8 +399,8 @@ To read a CI failure without `gh`:
 
 Job logs are redacted before the pattern is applied: private-key blocks, `Authorization` values,
 passwords in URLs, and tokens of known shapes (GitHub, npm, AWS, Slack, `sk-` keys, JWTs). A secret
-of an unknown shape that GitHub did not mask is not recognised. `actions_runs_logs` returns
-GitHub's archive unchanged. The file operations accept archives up to 32 MiB and files up to
+of an unknown shape that GitHub did not mask is not recognised. **`actions_runs_logs` returns
+GitHub's archive as it is, without this redaction: read logs with `actions_job_logs`.** The file operations accept archives up to 32 MiB and files up to
 16 MiB, and refuse symbolic links, encrypted entries, duplicate names and paths that escape.
 
 To manage issues, pull requests and projects:
@@ -413,6 +413,10 @@ To manage issues, pull requests and projects:
 | `projects_items_list` | items of the Projects v2 project `project_number` (owned by the owner of `repo`) that are in `repo`, with their field values; optionally only those where `project_field` has `project_value` |
 | `projects_item_field_set` | sets a single-select field, such as Status, of an `issue_number` or `pull_number` that is already on the project |
 | `issues_comment_edit`, `issues_comment_delete` | changes a conversation comment that this GitHub App wrote; any other author's comment is refused |
+
+Issue operations stay in `repo`: an issue that was transferred to another repository answers
+`github_not_found`, and an issue document leaves out a parent in another repository and GitHub's
+sub-issue totals, which count children in every repository.
 
 The project operations need the GitHub App's organization permission "Projects": read to list, read
 and write to set a field. Without it they answer `github_not_found` or `github_permission_denied`

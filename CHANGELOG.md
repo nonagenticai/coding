@@ -63,6 +63,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- GitHub gateway issue operations no longer reach another repository through a link. A transferred
+  issue was followed to its new repository, for reads and writes; it is now `github_not_found`.
+  Issue documents leave out a parent in another repository and GitHub's sub-issue totals.
 - GitHub gateway `code_search` accepted a caller's own `repo:`, `org:` and `user:` qualifiers and
   returned GitHub's unfiltered `total_count`, which could count matches in repositories outside the
   allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page

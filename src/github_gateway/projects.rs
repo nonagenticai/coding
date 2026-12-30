@@ -66,12 +66,12 @@ query($owner: String!, $name: String!, $number: Int!, $field: String!, $item: In
   } } }
   repository(owner: $owner, name: $name) { issueOrPullRequest(number: $item) {
     __typename
-    ... on Issue { projectItems(first: 100, includeArchived: false) { nodes {
+    ... on Issue { repository { nameWithOwner } projectItems(first: 100, includeArchived: false) { nodes {
       id
       project { id }
       fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
     } } }
-    ... on PullRequest { projectItems(first: 100, includeArchived: false) { nodes {
+    ... on PullRequest { repository { nameWithOwner } projectItems(first: 100, includeArchived: false) { nodes {
       id
       project { id }
       fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
@@ -212,7 +212,10 @@ pub(super) async fn set_field(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
     } else {
         "Issue"
     };
-    if content["__typename"] != expected {
+    // A transferred issue can answer from its new repository.
+    let home = content["repository"]["nameWithOwner"].as_str();
+    if content["__typename"] != expected || home.is_none_or(|home| !home.eq_ignore_ascii_case(repo))
+    {
         return Err(not_found(format!("{repo} has no {expected} #{item}")));
     }
     let Some(entry) = array_field(&content["projectItems"], "nodes")

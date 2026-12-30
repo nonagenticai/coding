@@ -86,6 +86,28 @@ pub(super) async fn change(api: &Api<'_>, req: &GithubRequest) -> Result<Value, 
     }))
 }
 
+/// Remove what an issue document says about related issues of other repositories: a parent outside
+/// `repo`, and the sub-issue totals, which count children wherever they are.
+pub(super) fn without_foreign_links(mut answer: Value, repo: &str) -> Value {
+    let issues = match &mut answer {
+        Value::Array(issues) => issues.as_mut_slice(),
+        issue => std::slice::from_mut(issue),
+    };
+    for issue in issues.iter_mut().filter_map(Value::as_object_mut) {
+        issue.remove("sub_issues_summary");
+        let own_parent = issue
+            .get("parent_issue_url")
+            .and_then(Value::as_str)
+            .and_then(|url| url.split_once("/repos/"))
+            .and_then(|(_, rest)| rest.split_once("/issues/"))
+            .is_some_and(|(home, _)| home.eq_ignore_ascii_case(repo));
+        if !own_parent {
+            issue.remove("parent_issue_url");
+        }
+    }
+    answer
+}
+
 /// `owner/name` from an issue's `repository_url`.
 fn repository(issue: &Value) -> Option<&str> {
     let (_, repo) = issue["repository_url"].as_str()?.split_once("/repos/")?;

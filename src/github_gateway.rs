@@ -1607,7 +1607,7 @@ pub async fn execute(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(same_repository_redirects())
         .build()
         .map_err(|err| {
             AppError::coded_retryable(
@@ -1656,7 +1656,9 @@ pub async fn execute(
         | GithubOp::IssuesAssigneesRemove
         | GithubOp::IssuesMilestonesList
         | GithubOp::IssuesMilestonesCreate
-        | GithubOp::IssuesReopen => issues_group(&api, req).await,
+        | GithubOp::IssuesReopen => issues_group(&api, req)
+            .await
+            .map(|answer| sub_issues::without_foreign_links(answer, &req.repo)),
         GithubOp::BranchesList
         | GithubOp::BranchesGet
         | GithubOp::BranchesCreate
@@ -2093,6 +2095,30 @@ impl Api<'_> {
     }
 }
 
+/// Follow redirects, except from an issue: GitHub redirects a transferred issue to its new
+/// repository, which the caller's allowlist may not hold.
+fn same_repository_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from_issue = attempt
+            .previous()
+            .first()
+            .is_some_and(|url| is_issue_path(url.path()));
+        if from_issue {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::limited(5).redirect(attempt)
+        }
+    })
+}
+
+/// Whether an API path is below `/repos/{owner}/{name}/issues/`.
+fn is_issue_path(path: &str) -> bool {
+    path.split_once("/repos/").is_some_and(|(_, rest)| {
+        let mut parts = rest.split('/').skip(2);
+        parts.next() == Some("issues") && parts.next().is_some()
+    })
+}
+
 /// A transport failure while requesting or reading `what`.
 fn download_failed(what: &str, err: &reqwest::Error) -> AppError {
     AppError::coded_retryable(
@@ -2163,6 +2189,15 @@ fn map_failure(response: &ApiResponse, path: &str) -> AppError {
             StatusCode::NOT_FOUND,
             "github_not_found",
             format!("GitHub answered 404 for {path}: {snippet}"),
+        ),
+        // The answer names the new location, so it is not repeated.
+        status if status.is_redirection() => AppError::coded(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            format!(
+                "GitHub redirected {path}: the issue was transferred to another repository, or \
+                 the repository was renamed"
+            ),
         ),
         StatusCode::TOO_MANY_REQUESTS => AppError::coded_retryable(
             StatusCode::TOO_MANY_REQUESTS,
