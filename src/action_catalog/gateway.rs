@@ -931,7 +931,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             workspace_path(),
             expected_revision(),
         ],
-        GithubOp::IssuesSubIssuesList => vec![
+        GithubOp::IssuesSubIssuesList | GithubOp::IssuesCommentsList => vec![
             repo().required(),
             issue_number().required(),
             page(),
@@ -970,12 +970,6 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             body().required(),
         ],
         GithubOp::IssuesCommentDelete => vec![repo().required(), own_comment_id().required()],
-        GithubOp::IssuesCommentsList => vec![
-            repo().required(),
-            issue_number().required(),
-            page(),
-            per_page(),
-        ],
     }
 }
 
