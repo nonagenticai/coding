@@ -2097,9 +2097,26 @@ impl SnapshotStream {
                              WHERE f.workspace_id = w.id), 0)::bigint AS files,
                    COALESCE((SELECT sum(f.size) FROM workspace_files f
                              WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+                   w.state,
+                   w.error_code,
+                   w.error_message,
+                   i.kind AS ingest_kind,
+                   i.state AS ingest_state,
+                   i.files_done AS ingest_files_done,
+                   i.bytes_done AS ingest_bytes_done,
+                   i.error_code AS ingest_error_code,
+                   i.error_message AS ingest_error_message,
                    to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                    to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
             FROM workspaces w
+            LEFT JOIN LATERAL (
+                SELECT x.kind, x.state, x.files_done, x.bytes_done,
+                       x.error_code, x.error_message
+                FROM workspace_ingests x
+                WHERE x.workspace_id = w.id AND x.tenant_id = w.tenant_id
+                ORDER BY x.created_at DESC, x.id DESC
+                LIMIT 1
+            ) i ON true
             WHERE w.id = $2::uuid AND w.tenant_id = $1
         "#,
         )
