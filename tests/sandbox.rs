@@ -1177,12 +1177,13 @@ async fn a_dead_agent_status_without_an_exit_code_is_retryable_infrastructure() 
     assert!(error.retryable);
 }
 
-/// The full-log read has no `tailLines` limit and still honours an explicit byte cap.
+/// The full-log read has no `tailLines` limit and still honours an explicit byte cap. The line the
+/// cut goes through is dropped as a whole, so that redaction never sees half a secret.
 #[tokio::test]
 async fn the_full_log_read_keeps_the_tail_and_marks_truncation() {
     let cap = LOG_TRUNCATION_MARKER.len() + 32;
     let stub = stub(StubInner {
-        log: format!("{}tail\n", "x".repeat(cap * 2)),
+        log: format!("{}\ntail\n", "x".repeat(cap * 2)),
         ..Default::default()
     });
     let sandbox = sandbox_for(&stub).await;
@@ -1191,8 +1192,7 @@ async fn the_full_log_read_keeps_the_tail_and_marks_truncation() {
         .await
         .expect("full log");
     assert!(log.len() <= cap, "cap enforced: {}", log.len());
-    assert!(log.starts_with(LOG_TRUNCATION_MARKER));
-    assert!(log.ends_with("tail\n"));
+    assert_eq!(log, format!("{LOG_TRUNCATION_MARKER}tail\n"));
 }
 
 /// Every upload source of a multi-source job is prepared with its own fetch URL, capability
