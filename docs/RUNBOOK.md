@@ -39,8 +39,10 @@ job is running.
 nothing orders their rollout.** The runner image must be live first: a runner built before the field
 refuses the whole spec, the job ends with `result.status: "invalid_spec"` and an
 ``unknown field `ecosystem` `` message, and no file changes. `POST /api/packages/upgrade/in-range`
-always sends the field, so every such call fails that way until `CODING_RUNNER_IMAGE` moves; jobs that
-omit it are unaffected. A new runner with an old API is safe. The worker passes the field through
+sends the field only when the caller names an `ecosystem` or the workspace declares more than one, so
+an ordinary call for a single-ecosystem workspace works during the window, with the old runner's
+behaviour; the other calls fail that way until `CODING_RUNNER_IMAGE` moves. Jobs that omit the field
+are unaffected. A new runner with an old API is safe. The worker passes the field through
 unread, so its version does not matter, but it is the worker's `CODING_RUNNER_IMAGE` that counts.
 
 **Rollback**: `git revert` of a digest is undone by the ImagePolicy (it always resolves

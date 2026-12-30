@@ -755,10 +755,11 @@ pub enum UpgradeEcosystem {
 
 /// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, `PyPI`
 /// or npm package name (including an `@scope/name`) or a Go module path. Path-traversal segments,
-/// whitespace, URLs and shell characters are rejected.
+/// whitespace, URLs and shell characters are rejected, and so is a leading `-`, which a package
+/// manager would read as a flag.
 #[must_use]
 pub fn valid_upgrade_package_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 128 || name.starts_with('/') || name.ends_with('/') {
+    if name.is_empty() || name.len() > 128 || name.starts_with(['/', '-']) || name.ends_with('/') {
         return false;
     }
     for (index, segment) in name.split('/').enumerate() {
@@ -5980,6 +5981,9 @@ mod tests {
             "@scope/pkg@1",
             "a;rm",
             "@",
+            "--latest",
+            "-g",
+            "-t",
         ] {
             assert!(
                 !valid_upgrade_package_name(invalid),

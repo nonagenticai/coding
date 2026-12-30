@@ -1342,7 +1342,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			id: 'job.dependency_upgrade',
 			group: 'execution',
 			title: 'Upgrade dependencies',
-			description: 'Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.',
+			description:
+				'Outdated lookup, a lockfile rewrite within manifest constraints (in_range), or an upgrade of every outdated direct dependency to its newest stable release (latest) when apply is set; supported for Rust, Python (uv), JavaScript/TypeScript (npm/pnpm/bun) and Go, with C/C++, Java and C# answering unsupported. Changed files are returned with the outdated list as findings.',
 			target: 'job',
 			binding: {
 				surface: 'job',
@@ -1395,7 +1396,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'apply',
 					title: 'Apply',
-					description: 'Rewrite the lockfile and return changed files.',
+					description: 'Rewrite manifests/lockfile as needed and return changed files.',
 					kind: 'boolean',
 					required: false,
 				},
@@ -1406,6 +1407,25 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description:
+						'in_range (default) refreshes the lockfile within manifest constraints; latest bumps every outdated direct dependency to its newest stable release, rewriting the manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go).',
+					kind: 'enum',
+					required: false,
+					enum_values: ['in_range', 'latest', 'all', 'major'],
+					default: 'in_range',
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description:
+						'Look up or upgrade only this ecosystem; unsupported when its files are not at the project root. Omitted: one ecosystem is detected from the root.',
+					kind: 'enum',
+					required: false,
+					enum_values: ['rust', 'python', 'javascript', 'go'],
 				},
 			],
 		},

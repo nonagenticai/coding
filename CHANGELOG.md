@@ -114,6 +114,16 @@ All notable changes to this project are documented here. The format follows
 - A named Rust upgrade works when the crate is locked at several versions: it is passed to
   `cargo update` as `name@version` for the version the direct dependency uses.
 - MCP `run_upgrade` and the `job.dependency_upgrade` action accept `ecosystem`.
+- npm and pnpm `dependency_upgrade` lookups and `mode: "latest"` work: the locked tree is installed
+  first, so `current`, dev dependencies and workspace members are reported. An npm workspace package
+  used by several members is no longer skipped, pnpm and bun cover members, and a bun project that
+  is up to date no longer fails.
+- `dependency_upgrade` refuses a named package that is not a direct dependency, and fails when a
+  named or `latest` bump did not move the locked version, instead of reporting success.
+- A package name or version starting with `-`, and a constraint carrying an option, is refused: it
+  reached the package manager as a flag, so `--latest` rewrote versions.
+- `POST /api/packages/upgrade/in-range` sends `ecosystem` to the runner only when the caller names
+  one or the workspace has several.
 - `POST /api/packages/add` and `/replace` refuse a hash-pinned requirements file instead of writing
   a requirement without a hash.
 - `POST /api/packages/remove` removes a requirement together with its `--hash` and other continued

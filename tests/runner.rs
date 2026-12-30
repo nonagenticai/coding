@@ -3234,29 +3234,86 @@ async fn dependency_upgrade_apply_rewrites_the_lockfile_and_returns_it() {
     assert_eq!(result.checks[0].name, "outdated", "{result:?}");
 }
 
-#[tokio::test]
-async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
-    let work = WorkDir::new("upgrade-apply-python");
-    let body = "if [ \"$1\" = \"lock\" ] && [ \"$2\" = \"--upgrade-package\" ] && [ \"$3\" = \"fastapi\" ]; then printf 'version = 1\\n' > uv.lock; exit 0; fi; echo bad-args >&2; exit 9";
-    let tools = report_tools(work.source(), body, "exit 1");
-    let source = inline_source(&[
-        (
-            "pyproject.toml",
-            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
-        ),
-        ("uv.lock", "version = 0\n"),
-    ]);
+/// The absolute path of a captured fixture, for a fake tool to copy or print.
+fn upgrade_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/upgrade")
+        .join(name)
+}
+
+/// Run an in-range apply for one named package.
+async fn run_named_upgrade(
+    tools: &coding::runner::security::Tools,
+    source: Source,
+    work: &WorkDir,
+    package: &str,
+) -> coding::runner::result::RunnerResult {
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
-        packages: vec!["fastapi".to_owned()],
+        packages: vec![package.to_owned()],
         ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
-    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
-    assert_eq!(result.status, Status::Succeeded, "{result:?}");
-    assert_eq!(result.files.len(), 1, "{result:?}");
-    assert_eq!(result.files[0].path, "uv.lock");
+    exec::run_in_with(tools, &request, &mut cancel, work.source()).await
+}
+
+/// A named bump either returns exactly `files`, or fails with `refusal` and returns nothing.
+fn assert_named_upgrade(
+    result: &coding::runner::result::RunnerResult,
+    package: &str,
+    refusal: Option<&str>,
+    files: &[&str],
+) {
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    if let Some(refusal) = refusal {
+        assert_eq!(result.status, Status::Failed, "{package}: {result:?}");
+        let reason = result.checks[0].reason.as_deref().unwrap_or("");
+        assert!(reason.contains(refusal), "{package}: {reason}");
+        assert!(paths.is_empty(), "{package}: {paths:?}");
+    } else {
+        assert_eq!(result.status, Status::Succeeded, "{package}: {result:?}");
+        assert_eq!(paths, files, "{package}");
+    }
+}
+
+#[tokio::test]
+async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
+    // The manifest, both lockfiles and the exit codes are uv 0.13.7's: `idna` is pinned, so uv
+    // exits 0 and leaves the lockfile alone, as it does for a package nothing declares.
+    let updated = upgrade_fixture("python/lock-updated.toml");
+    for (package, calls, refusal) in [
+        ("requests", 1, None),
+        ("idna", 1, Some("did not move `idna` (3.4)")),
+        ("left-pad", 0, Some("`left-pad` is not a direct")),
+        // Locked, but only because `requests` needs it.
+        ("urllib3", 0, Some("`urllib3` is not a direct")),
+    ] {
+        let work = WorkDir::new(&format!("upgrade-apply-python-{package}"));
+        let log = work.source().join("uv-lines");
+        let body = format!(
+            r#"printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "lock --upgrade-package requests") cp '{updated}' uv.lock ;;
+  "lock --upgrade-package "*) ;;
+  *) exit 9 ;;
+esac"#,
+            log = log.display(),
+            updated = updated.display(),
+        );
+        let tools = report_tools(work.source(), &body, "exit 1");
+        let source = inline_source(&[
+            (
+                "pyproject.toml",
+                include_str!("fixtures/upgrade/python/manifest.toml"),
+            ),
+            ("uv.lock", include_str!("fixtures/upgrade/python/lock.toml")),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.lines().count(), calls, "{package}: {result:?}");
+        assert_named_upgrade(&result, package, refusal, &["uv.lock"]);
+    }
 
     // A failing update is a failed check with no files.
     let work = WorkDir::new("upgrade-apply-fail");
@@ -3543,7 +3600,7 @@ async fn dependency_upgrade_names_the_direct_version_of_a_crate_locked_twice() {
             "twice-both",
             in_range,
             vec!["serde", "tokio"],
-            Some("update -p tokio -p serde@1.0.200"),
+            Some("update -p serde@1.0.200 -p tokio"),
         ),
         (
             "once-range",
@@ -3707,6 +3764,8 @@ const PYTHON_LATEST_TREE: &str = "sample v0.1.0\n\
     ├── httpx v0.27.0 (latest: v0.28.1)\n\
     └── pytest v8.0.0 (group: dev) (latest: v8.3.0)";
 
+const PYTHON_LATEST_LOCK: &str = "version = 1\n\n[[package]]\nname = \"fastapi\"\nversion = \"0.110.0\"\n\n[[package]]\nname = \"httpx\"\nversion = \"0.27.0\"\n\n[[package]]\nname = \"pytest\"\nversion = \"8.0.0\"\n";
+
 fn python_latest_uv_tool(work: &Path, log: &Path, tree: &str) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
@@ -3717,7 +3776,8 @@ EOF
   exit 0
 fi
 if [ "$1" = "lock" ]; then
-  printf 'version = 1\nrevision = 3\n' > uv.lock
+  sed -e 's/0\.110\.0/0.115.0/' -e 's/0\.27\.0/0.28.1/' -e 's/8\.0\.0/8.3.0/' uv.lock > uv.lock.new
+  mv uv.lock.new uv.lock
   exit 0
 fi
 echo "unexpected uv args: $*" >&2
@@ -3737,7 +3797,7 @@ async fn dependency_upgrade_latest_python_rewrites_pyproject_and_requirements_re
     let source = inline_source(&[
         ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
         ("requirements.txt", "httpx==0.27.0  # http client\n"),
-        ("uv.lock", "version = 1\n"),
+        ("uv.lock", PYTHON_LATEST_LOCK),
         (".python-version", "3.12\n"),
         ("Dockerfile", "FROM python:3.12-slim\n"),
     ]);
@@ -3819,7 +3879,7 @@ async fn dependency_upgrade_latest_python_refuses_hash_pinned_requirements() {
         let source = inline_source(&[
             ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
             ("requirements.txt", PINNED),
-            ("uv.lock", "version = 1\n"),
+            ("uv.lock", PYTHON_LATEST_LOCK),
         ]);
         let mut request = spec(JobKind::DependencyUpgrade, Some(source));
         request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -3862,7 +3922,7 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
     let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
     let source = inline_source(&[
         ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
-        ("uv.lock", "version = 1\n"),
+        ("uv.lock", PYTHON_LATEST_LOCK),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -3903,7 +3963,7 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
     let tools = python_latest_uv_tool(work.source(), &log, PYTHON_LATEST_TREE);
     let source = inline_source(&[
         ("pyproject.toml", PYTHON_LATEST_PYPROJECT),
-        ("uv.lock", "version = 1\n"),
+        ("uv.lock", PYTHON_LATEST_LOCK),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -3925,30 +3985,29 @@ async fn dependency_upgrade_latest_python_honours_selection_and_refuses_unknown(
     assert!(result.files.is_empty(), "{result:?}");
 }
 
-const JS_PACKAGE_JSON: &str = "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"3.22.0\"\n  },\n  \"devDependencies\": {\n    \"vitest\": \"^1.0.0\"\n  }\n}\n";
-const JS_OUTDATED_JSON: &str = r#"{"react":{"current":"18.2.0","wanted":"18.3.1","latest":"19.0.0"},"zod":{"current":"3.22.0","wanted":"3.23.0","latest":"3.24.2"},"transitive":{"current":"1.0.0","wanted":"1.0.0","latest":"2.0.0"}}"#;
+// `tests/fixtures/upgrade` is captured from npm 11.21, pnpm 9.15.3, bun 1.1.38, go 1.23.4 and uv
+// 0.13.7; only absolute paths are replaced.
+const JS_PACKAGE_JSON: &str = include_str!("fixtures/upgrade/npm/manifest.json");
+const JS_PACKAGE_LOCK: &str = include_str!("fixtures/upgrade/npm/lock.json");
+const NPM_CI: &str = "ci --ignore-scripts --no-audit --no-fund";
 
+/// npm as captured: `outdated` has no `current` and omits the dev dependency until `ci` ran, and
+/// `update` exits 0 without a change when the constraint allows nothing newer.
 fn npm_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
-if [ "$1" = "outdated" ]; then
-  cat <<'EOF'
-{outdated}
-EOF
-  exit 1
-fi
-if [ "$1" = "install" ]; then
-  printf '{{"lockfileVersion":3,"updated":true}}\n' > package-lock.json
-  exit 0
-fi
-if [ "$1" = "update" ]; then
-  printf '{{"lockfileVersion":3,"updated":true}}\n' > package-lock.json
-  exit 0
-fi
-echo "unexpected npm args: $*" >&2
-exit 9"#,
+case "$*" in
+  "{NPM_CI}") mkdir node_modules ;;
+  "outdated --json")
+    if [ -d node_modules ]; then cat '{fixtures}/outdated.json'; else cat '{fixtures}/outdated-not-installed.json'; fi
+    exit 1 ;;
+  "install") cp '{fixtures}/lock-latest.json' package-lock.json ;;
+  "update" | "update -- semver") cp '{fixtures}/lock-updated.json' package-lock.json ;;
+  "update -- "*) ;;
+  *) echo "unexpected npm args: $*" >&2; exit 9 ;;
+esac"#,
         log = log.display(),
-        outdated = JS_OUTDATED_JSON,
+        fixtures = upgrade_fixture("npm").display(),
     );
     let mut tools = report_tools(work, "exit 1", "exit 1");
     tools.npm = fake_tool(&work.join(".tools"), "npm", &body);
@@ -3963,7 +4022,7 @@ async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfi
     let tools = npm_latest_tool(work.source(), &log);
     let source = inline_source(&[
         ("package.json", JS_PACKAGE_JSON),
-        ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+        ("package-lock.json", JS_PACKAGE_LOCK),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -3976,27 +4035,31 @@ async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfi
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let findings = result.checks[0].findings.as_ref().expect("findings");
-    assert_eq!(findings.count, 2, "{findings:?}");
-    let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, vec!["react", "zod"]);
-    let react = findings
+    let titles: Vec<(&str, &str)> = findings
         .items
         .iter()
-        .find(|finding| finding.id == "react")
-        .expect("react outdated");
-    assert_eq!(react.title, "18.2.0 -> 19.0.0");
+        .map(|item| (item.id.as_str(), item.title.as_str()))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            ("is-odd", "2.0.0 -> 3.0.1"),
+            ("ms", "2.0.0 -> 2.1.3"),
+            ("semver", "7.0.0 -> 7.8.6"),
+        ]
+    );
     let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
     assert!(paths.contains(&"package.json"), "{paths:?}");
     assert!(paths.contains(&"package-lock.json"), "{paths:?}");
     let package = std::fs::read_to_string(work.source().join("src/package.json"))
         .expect("rewritten package.json");
-    assert!(package.contains("\"react\": \"^19.0.0\""), "{package}");
-    assert!(package.contains("\"zod\": \"^3.24.2\""), "{package}");
-    assert!(package.contains("\"vitest\": \"^1.0.0\""), "{package}");
+    assert!(package.contains("\"is-odd\": \"^3.0.1\""), "{package}");
+    assert!(package.contains("\"semver\": \"^7.8.6\""), "{package}");
+    assert!(package.contains("\"ms\": \"^2.1.3\""), "{package}");
     let invocations = std::fs::read_to_string(&log).expect("npm invocations");
     assert_eq!(
         invocations.lines().collect::<Vec<_>>(),
-        vec!["outdated --json", "install"]
+        vec![NPM_CI, "outdated --json", "install"]
     );
 }
 
@@ -4004,14 +4067,13 @@ async fn dependency_upgrade_latest_js_rewrites_package_json_and_refreshes_lockfi
 async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
     use coding::domain::{UpgradeEcosystem, UpgradeMode, UpgradeSpec};
     let cargo_toml = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n";
-    let npm_lock = "{\"lockfileVersion\":3}\n";
     for (name, js_dir, apply, mode, npm_calls) in [
         (
             "req-js-lookup",
             "",
             false,
             UpgradeMode::InRange,
-            vec!["outdated --json"],
+            vec![NPM_CI, "outdated --json"],
         ),
         (
             "req-js-in-range",
@@ -4025,7 +4087,7 @@ async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
             "",
             true,
             UpgradeMode::Latest,
-            vec!["outdated --json", "install"],
+            vec![NPM_CI, "outdated --json", "install"],
         ),
         (
             "req-js-nested-lookup",
@@ -4059,7 +4121,7 @@ async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
             ("Cargo.toml", cargo_toml),
             ("Cargo.lock", "version = 4\n"),
             (package.as_str(), JS_PACKAGE_JSON),
-            (lock.as_str(), npm_lock),
+            (lock.as_str(), JS_PACKAGE_LOCK),
         ]);
         let mut request = spec(JobKind::DependencyUpgrade, Some(source));
         request.input.upgrade = Some(UpgradeSpec {
@@ -4094,56 +4156,155 @@ async fn dependency_upgrade_runs_only_the_requested_ecosystem() {
 
 #[tokio::test]
 async fn dependency_upgrade_apply_in_range_js_runs_manager_update() {
-    let work = WorkDir::new("upgrade-apply-js");
-    let log = work.source().join("npm-lines");
-    let tools = npm_latest_tool(work.source(), &log);
+    for (package, calls, refusal) in [
+        ("semver", "update -- semver", None),
+        // npm exits 0 for both of these and changes nothing.
+        ("ms", "update -- ms", Some("did not move `ms` (2.0.0)")),
+        ("left-pad", "", Some("`left-pad` is not a direct")),
+    ] {
+        let work = WorkDir::new(&format!("upgrade-apply-js-{package}"));
+        let log = work.source().join("npm-lines");
+        let tools = npm_latest_tool(work.source(), &log);
+        let source = inline_source(&[
+            ("package.json", JS_PACKAGE_JSON),
+            ("package-lock.json", JS_PACKAGE_LOCK),
+        ]);
+        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.trim_end(), calls, "{package}: {result:?}");
+        assert_named_upgrade(&result, package, refusal, &["package-lock.json"]);
+    }
+}
+
+fn js_workspace_tool(work: &Path, manager: &str, body: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 1", "exit 1");
+    let program = fake_tool(&work.join(".tools"), manager, body);
+    match manager {
+        "npm" => tools.npm = program,
+        "pnpm" => tools.pnpm = program,
+        _ => tools.bun = program,
+    }
+    tools
+}
+
+/// bun 1.1.38 ignores a text `bun.lock`: `update` exits 0 after it wrote a second lockfile.
+#[tokio::test]
+async fn dependency_upgrade_with_a_text_bun_lockfile_is_not_a_success() {
+    let work = WorkDir::new("upgrade-bun-text-lock");
+    let tools = js_workspace_tool(work.source(), "bun", "printf new > bun.lockb");
     let source = inline_source(&[
         ("package.json", JS_PACKAGE_JSON),
-        ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+        (
+            "bun.lock",
+            include_str!("fixtures/upgrade/bun-workspace/lock-text.txt"),
+        ),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
         apply: true,
-        packages: vec!["react".to_owned()],
         ..coding::domain::UpgradeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
-    assert_eq!(result.status, Status::Succeeded, "{result:?}");
-    assert_eq!(result.files.len(), 1, "{result:?}");
-    assert_eq!(result.files[0].path, "package-lock.json");
-    let invocations = std::fs::read_to_string(&log).expect("npm invocations");
-    assert_eq!(
-        invocations.lines().collect::<Vec<_>>(),
-        vec!["update react"]
-    );
+    assert_named_upgrade(&result, "bun.lock", Some("does not read the text"), &[]);
 }
 
-const GO_MOD_FIXTURE: &str = "module example.com/sample\n\ngo 1.23\n\nrequire (\n\tgithub.com/pkg/errors v0.9.1\n\tgolang.org/x/sync v0.1.0\n)\n";
+/// A dependency that only a workspace member declares, with each manager's own workspace argv.
+#[tokio::test]
+async fn dependency_upgrade_covers_js_workspace_members() {
+    let cases = [
+        (
+            "npm",
+            "package-lock.json",
+            include_str!("fixtures/upgrade/npm-workspace/lock.json"),
+            r#"case "$*" in
+  "ci --ignore-scripts --no-audit --no-fund") ;;
+  "outdated --json") cat "$FIXTURES/outdated.json"; exit 1 ;;
+  "update -- semver") cp "$FIXTURES/lock-updated.json" package-lock.json ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+        (
+            "pnpm",
+            "pnpm-lock.yaml",
+            include_str!("fixtures/upgrade/pnpm-workspace/lock.yaml"),
+            r#"case "$*" in
+  "install --frozen-lockfile --ignore-scripts") ;;
+  "outdated --json --recursive") cat "$FIXTURES/outdated.json"; exit 1 ;;
+  "update --recursive -- semver") cp "$FIXTURES/lock-updated.yaml" pnpm-lock.yaml ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+        // The stand-in for the binary lockfile is only copied; `bun bun.lockb` prints the text.
+        (
+            "bun",
+            "bun.lockb",
+            "before",
+            r#"case "$*" in
+  "outdated --filter=*") cat "$FIXTURES/outdated.txt" ;;
+  "bun.lockb") if [ "$(cat bun.lockb)" = before ]; then cat "$FIXTURES/lockb.txt"; else cat "$FIXTURES/lockb-updated.txt"; fi ;;
+  "update --cwd packages/a -- semver") printf after > bun.lockb ;;
+  *) exit 9 ;;
+esac"#,
+        ),
+    ];
+    for (manager, lockfile, lock, body) in cases {
+        let fixtures = upgrade_fixture(&format!("{manager}-workspace"));
+        let read = |name: &str| std::fs::read_to_string(fixtures.join(name)).expect("fixture");
+        let (root, a, b) = (read("root.json"), read("a.json"), read("b.json"));
+        let body = format!("FIXTURES='{}'\n{body}", fixtures.display());
+        let mut files = vec![
+            ("package.json", root.as_str()),
+            ("packages/a/package.json", a.as_str()),
+            ("packages/b/package.json", b.as_str()),
+            (lockfile, lock),
+        ];
+        if manager == "pnpm" {
+            files.push(("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n"));
+        }
+
+        let work = WorkDir::new(&format!("upgrade-ws-lookup-{manager}"));
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &js_workspace_tool(work.source(), manager, &body),
+            &spec(JobKind::DependencyUpgrade, Some(inline_source(&files))),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Succeeded, "{manager}: {result:?}");
+        let findings = result.checks[0].findings.as_ref().expect("findings");
+        let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["is-number", "is-odd", "ms", "semver"], "{manager}");
+
+        let work = WorkDir::new(&format!("upgrade-ws-apply-{manager}"));
+        let tools = js_workspace_tool(work.source(), manager, &body);
+        let result = run_named_upgrade(&tools, inline_source(&files), &work, "semver").await;
+        assert_named_upgrade(&result, manager, None, &[lockfile]);
+    }
+}
+
+const GO_MOD_FIXTURE: &str = include_str!("fixtures/upgrade/go/mod.txt");
 
 fn go_latest_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "list" ]; then
-  cat <<'EOF'
-{{"Path":"example.com/sample","Main":true}}
-{{"Path":"github.com/pkg/errors","Version":"v0.9.1","Indirect":false,"Update":{{"Path":"github.com/pkg/errors","Version":"v0.9.2"}}}}
-{{"Path":"golang.org/x/sync","Version":"v0.1.0","Indirect":false,"Update":{{"Path":"golang.org/x/sync","Version":"v0.7.0"}}}}
-{{"Path":"github.com/indirect/dep","Version":"v1.0.0","Indirect":true,"Update":{{"Path":"github.com/indirect/dep","Version":"v1.1.0"}}}}
-EOF
+  cat '{fixtures}/list.json'
   exit 0
 fi
 if [ "$1" = "get" ]; then
-  printf 'module example.com/sample\n\ngo 1.23\n\nrequire (\n\tgithub.com/pkg/errors v0.9.2\n\tgolang.org/x/sync v0.7.0\n)\n' > go.mod
+  cp '{fixtures}/mod-latest.txt' go.mod
   exit 0
 fi
 if [ "$1" = "mod" ] && [ "$2" = "tidy" ]; then
-  printf 'github.com/pkg/errors v0.9.2 h1:x\n' > go.sum
+  printf 'github.com/pkg/errors v0.9.1 h1:x\n' > go.sum
   exit 0
 fi
 echo "unexpected go args: $*" >&2
 exit 9"#,
         log = log.display(),
+        fixtures = upgrade_fixture("go").display(),
     );
     let mut tools = report_tools(work, "exit 1", "exit 1");
     tools.go = fake_tool(&work.join(".tools"), "go-fixture", &body);
@@ -4157,7 +4318,7 @@ async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
     let tools = go_latest_tool(work.source(), &log);
     let source = inline_source(&[
         ("go.mod", GO_MOD_FIXTURE),
-        ("go.sum", "github.com/pkg/errors v0.9.1 h1:old\n"),
+        ("go.sum", "github.com/pkg/errors v0.8.0 h1:old\n"),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -4172,7 +4333,7 @@ async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
     let findings = result.checks[0].findings.as_ref().expect("findings");
     assert_eq!(findings.count, 2, "{findings:?}");
     let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, vec!["github.com/pkg/errors", "golang.org/x/sync"]);
+    assert_eq!(ids, vec!["github.com/pkg/errors", "github.com/spf13/cobra"]);
     let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
     assert!(paths.contains(&"go.mod"), "{paths:?}");
     assert!(paths.contains(&"go.sum"), "{paths:?}");
@@ -4181,8 +4342,8 @@ async fn dependency_upgrade_latest_go_bumps_direct_modules_and_tidies() {
         invocations.lines().collect::<Vec<_>>(),
         vec![
             "list -m -u -json all",
-            "get github.com/pkg/errors@latest",
-            "get golang.org/x/sync@latest",
+            "get -- github.com/pkg/errors@latest",
+            "get -- github.com/spf13/cobra@latest",
             "mod tidy"
         ]
     );
@@ -4197,7 +4358,7 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
     let tools = go_latest_tool(work.source(), &log);
     let source = inline_source(&[
         ("go.mod", GO_MOD_FIXTURE),
-        ("go.sum", "github.com/pkg/errors v0.9.1 h1:old\n"),
+        ("go.sum", "github.com/pkg/errors v0.8.0 h1:old\n"),
     ]);
     let mut request = spec(JobKind::DependencyUpgrade, Some(source));
     request.input.upgrade = Some(coding::domain::UpgradeSpec {
@@ -4216,6 +4377,28 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
         invocations.lines().collect::<Vec<_>>(),
         vec!["get -u ./...", "mod tidy"]
     );
+
+    // Named in range: an undeclared module is refused before Go could add it, and a flag is not a
+    // module.
+    for (package, calls, refusal) in [
+        (
+            "github.com/pkg/errors",
+            "get -u -- github.com/pkg/errors\nmod tidy",
+            None,
+        ),
+        ("github.com/google/uuid", "", Some("is not a direct")),
+        ("github.com/spf13/pflag", "", Some("is not a direct")),
+        ("-t", "", Some("is not a direct")),
+    ] {
+        let work = WorkDir::new("upgrade-range-go-named");
+        let log = work.source().join("go-lines");
+        let tools = go_latest_tool(work.source(), &log);
+        let source = inline_source(&[("go.mod", GO_MOD_FIXTURE)]);
+        let result = run_named_upgrade(&tools, source, &work, package).await;
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(invocations.trim_end(), calls, "{package}: {result:?}");
+        assert_named_upgrade(&result, package, refusal, &["go.mod", "go.sum"]);
+    }
 
     // Selection: only the named direct module is bumped; an unknown module fails.
     let work = WorkDir::new("upgrade-latest-go-selected");
@@ -4240,7 +4423,7 @@ async fn dependency_upgrade_go_in_range_selection_and_toolchain_failure() {
         invocations.lines().collect::<Vec<_>>(),
         vec![
             "list -m -u -json all",
-            "get github.com/pkg/errors@latest",
+            "get -- github.com/pkg/errors@latest",
             "mod tidy"
         ]
     );
@@ -4309,7 +4492,7 @@ async fn dependency_upgrade_reports_js_and_go_outdated_lookups() {
     let tools = npm_latest_tool(work.source(), &log);
     let source = inline_source(&[
         ("package.json", JS_PACKAGE_JSON),
-        ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+        ("package-lock.json", JS_PACKAGE_LOCK),
     ]);
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(
@@ -4323,7 +4506,7 @@ async fn dependency_upgrade_reports_js_and_go_outdated_lookups() {
     let check = &result.checks[0];
     assert_eq!(check.name, "outdated");
     let findings = check.findings.as_ref().expect("findings");
-    assert_eq!(findings.count, 2, "{findings:?}");
+    assert_eq!(findings.count, 3, "{findings:?}");
     assert!(result.files.is_empty(), "{result:?}");
 
     // Go: go list -m -u -json all reports direct modules with an Update only.
@@ -4349,7 +4532,7 @@ async fn dependency_upgrade_reports_js_and_go_outdated_lookups() {
         .iter()
         .find(|finding| finding.id == "github.com/pkg/errors")
         .expect("errors outdated");
-    assert_eq!(errors.title, "v0.9.1 -> v0.9.2");
+    assert_eq!(errors.title, "v0.8.0 -> v0.9.1");
 }
 
 /// The repository's pinned toolchain channel; synthetic fixtures use it so a real `cargo` check

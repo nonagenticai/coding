@@ -182,7 +182,7 @@ pub struct WorkspaceScan {
 /// Normalize a Python/package name for comparison (`_` and case insensitive in Python).
 #[must_use]
 pub fn normalized_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('_', "-")
+    name.trim().to_ascii_lowercase().replace(['_', '.'], "-")
 }
 
 struct RequirementParts {
@@ -829,12 +829,17 @@ pub fn valid_package_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Whether a constraint/version string is safe to place in a manifest edit.
+/// Whether a constraint/version string is safe to place in a manifest edit. A word that starts
+/// with `-` is refused: in a requirements file it is an option such as `--index-url`. A lone `-`
+/// is an npm range.
 #[must_use]
 pub fn valid_constraint(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed.len() <= 128
+        && !trimmed
+            .split_whitespace()
+            .any(|word| word.len() > 1 && word.starts_with('-'))
         && !trimmed
             .chars()
             .any(|ch| ch.is_control() || matches!(ch, '`' | '$' | '\\' | '"' | '\'' | '\n' | '\r'))
@@ -2138,6 +2143,20 @@ mod tests {
             .expect("pyproject");
         assert_eq!(pyp.entries.len(), 2);
         assert_eq!(pyp.lockfile.as_deref(), Some("uv.lock"));
+    }
+
+    #[test]
+    fn an_option_is_neither_a_package_name_nor_a_constraint() {
+        for name in ["--latest", "-g", "-"] {
+            assert!(!valid_package_name(name), "{name}");
+        }
+        for constraint in ["--latest", "-r", "==1.0 --index-url https://example.com"] {
+            assert!(!valid_constraint(constraint), "{constraint}");
+        }
+        for constraint in ["1.0 - 2.0", ">=1.0, <2.0", "^1.0.0-rc.1", "*"] {
+            assert!(valid_constraint(constraint), "{constraint}");
+        }
+        assert_eq!(normalized_name("Zope.Interface_x"), "zope-interface-x");
     }
 
     #[test]

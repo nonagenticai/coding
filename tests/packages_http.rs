@@ -455,6 +455,86 @@ async fn submitted_upgrade_ecosystem(pool: &PgPool, body: &Value) -> Value {
     input["upgrade"]["ecosystem"].clone()
 }
 
+/// A runner from before `input.upgrade.ecosystem` refuses the field, so an ordinary call for a
+/// workspace with one ecosystem does not carry it.
+#[tokio::test]
+async fn in_range_upgrade_sends_the_ecosystem_only_when_it_is_needed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let rust = [("Cargo.toml", CARGO_TOML), ("Cargo.lock", CARGO_LOCK)];
+    let python = [("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)];
+    let javascript = [
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ];
+    let go = [("go.mod", "module example.com/x\n\ngo 1.23\n")];
+    for (files, requested, served, sent) in [
+        (rust.to_vec(), None, "rust", false),
+        (python.to_vec(), None, "python", false),
+        (javascript.to_vec(), None, "javascript", false),
+        (rust.to_vec(), Some("rust"), "rust", true),
+        ([rust, javascript].concat(), None, "rust", true),
+        ([&rust[..], &go[..]].concat(), None, "rust", true),
+    ] {
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, &files).await;
+        let mut request = json!({"workspace_id": workspace_id, "expected_revision": revision});
+        if let Some(requested) = requested {
+            request["ecosystem"] = json!(requested);
+        }
+        let response = post_json(&state, TENANT, "/api/packages/upgrade/in-range", request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["ecosystem"], served, "{body}");
+        let expected = if sent { json!(served) } else { Value::Null };
+        assert_eq!(
+            submitted_upgrade_ecosystem(&db.pool, &body).await,
+            expected,
+            "{files:?} {requested:?}"
+        );
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn package_routes_refuse_a_name_that_reads_as_an_option() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("package.json", PACKAGE_JSON),
+            ("package-lock.json", PACKAGE_LOCK),
+        ],
+    )
+    .await;
+    for (path, extra) in [
+        (
+            "/api/packages/upgrade/in-range",
+            json!({"packages": ["--latest"]}),
+        ),
+        (
+            "/api/packages/add",
+            json!({"name": "--latest", "constraint": "1.0.0"}),
+        ),
+        ("/api/packages/remove", json!({"name": "--latest"})),
+        (
+            "/api/packages/replace",
+            json!({"old_name": "ms", "name": "--latest", "constraint": "1.0.0"}),
+        ),
+    ] {
+        let mut request = extra;
+        request["workspace_id"] = json!(workspace_id);
+        request["expected_revision"] = json!(revision);
+        let response = post_json(&state, TENANT, path, request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+    }
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn in_range_upgrade_serves_only_the_named_ecosystem() {
     let db = TestDb::new().await;
