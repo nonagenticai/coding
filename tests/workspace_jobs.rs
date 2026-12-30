@@ -1059,6 +1059,15 @@ async fn progress_is_bounded_and_only_the_owner_of_a_running_job_writes_it() {
     db.finish().await;
 }
 
+/// Poll `count` until it reaches two; panics with `missing` after 30 seconds.
+async fn wait_for_two<F: Future<Output = i64>>(count: impl Fn() -> F, missing: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while count().await < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "{missing}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// What a rollout does to a long job: the worker is replaced twice while the Pod runs, first by one
 /// whose Pods carried no fingerprint, then by one with another runner image. The Pod keeps running
 /// and the job ends once.
@@ -1107,14 +1116,11 @@ async fn a_running_pod_survives_worker_rollouts_and_is_reported_once() {
     requeue_after_worker_death(&db.pool).await;
 
     let (second, _stop) = spawn_worker(&db.pool, executor().await);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while started_events().await < 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the second worker never claimed the job"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_two(started_events, "the second worker never claimed the job").await;
+    // The Pod still runs, so its archive is stored again before the Pod is adopted. That takes as
+    // long as the machine needs to pack and store it.
+    let sources = || source_count(&db.pool);
+    wait_for_two(sources, "the second worker never published the archive").await;
     // Several polls of the Pod: long enough for a worker that replaces it to have deleted it.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
