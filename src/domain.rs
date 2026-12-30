@@ -699,6 +699,21 @@ pub enum UpgradeMode {
     Latest,
 }
 
+/// The ecosystem a `dependency_upgrade` is asked to work on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeEcosystem {
+    /// Rust (`Cargo.toml` and `Cargo.lock`).
+    Rust,
+    /// Python (`uv.lock`).
+    Python,
+    /// JavaScript/TypeScript (an npm, pnpm or bun lockfile).
+    #[serde(rename = "javascript")]
+    JavaScript,
+    /// Go (`go.mod`).
+    Go,
+}
+
 /// Whether one `input.upgrade.packages` entry is a safe direct-dependency name: a crate, `PyPI`
 /// or npm package name (including an `@scope/name`) or a Go module path. Path-traversal segments,
 /// whitespace, URLs and shell characters are rejected.
@@ -763,6 +778,11 @@ pub struct UpgradeSpec {
     /// the wire then, so a runner image built before the field existed still parses the spec.
     #[serde(default, skip_serializing_if = "UpgradeMode::is_in_range")]
     pub mode: UpgradeMode,
+    /// The ecosystem to look up or upgrade. The job is `unsupported` when the project root does
+    /// not carry that ecosystem's files; no other ecosystem is ever upgraded instead. Omitted: the
+    /// runner detects one ecosystem from the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<UpgradeEcosystem>,
 }
 
 /// One bounded, allowlisted command for the `command` kind. Closed and `deny_unknown_fields`:
@@ -5649,6 +5669,7 @@ mod tests {
             apply: true,
             packages: Vec::new(),
             mode: UpgradeMode::InRange,
+            ecosystem: None,
         };
         let json = serde_json::to_value(&spec).unwrap();
         assert!(json.get("mode").is_none(), "{json}");
@@ -5678,6 +5699,7 @@ mod tests {
                 apply: true,
                 packages: (0..65).map(|index| format!("crate-{index}")).collect(),
                 mode: UpgradeMode::Latest,
+                ecosystem: None,
             }),
             ..JobInput::default()
         };

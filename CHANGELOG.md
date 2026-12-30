@@ -66,6 +66,13 @@ All notable changes to this project are documented here. The format follows
 - `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
   recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
   no branch is created. An optional `message` replaces `lane: start`.
+- `dependency_upgrade` with `mode: "latest"` handles renamed Cargo dependencies, no longer calls a
+  direct dependency current because a transitive one is locked at a newer version, and fails when a
+  constraint is written in a form it cannot rewrite instead of reporting it as upgraded.
+- `POST /api/packages/remove` removes a requirement together with its `--hash` and other continued
+  lines, and package status no longer shows those as part of the constraint.
+- `POST /api/packages/upgrade/major` and `/cve` edit packages that live in different manifests; that
+  request used to answer `no_change`.
 - A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
   down or refusing access. 404 now means GitHub said the repository or ref does not exist; a rate
   limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable

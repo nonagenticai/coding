@@ -759,41 +759,21 @@ fn js_has_supported_lockfile(dir: &Path) -> bool {
     .any(|name| dir.join(name).is_file())
 }
 
-/// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
-/// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
-/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest`, every outdated
-/// direct dependency is moved to its newest stable release: manifest version constraints are
-/// rewritten, the lockfile is refreshed, and the outdated list is reported as check findings
-/// beside the changed files. Supported ecosystems: Rust (`Cargo.lock`), Python (`uv.lock`),
-/// JavaScript/TypeScript (`npm`/`pnpm`/`bun` lockfiles) and Go (`go.mod`); C/C++, Java and C#
-/// answer `unsupported`.
-// reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-#[must_use]
-pub async fn run_upgrade(
-    tools: &Tools,
-    dir: &Path,
-    source: Option<&str>,
-    packages: &[String],
-    mode: UpgradeMode,
-    root: Option<&str>,
-    options: &JobOptions,
-    target_dir: &Path,
-    deadline: Instant,
-    cancel: &mut Cancellation,
-) -> Outcome {
+/// The ecosystem a `dependency_upgrade` apply without an explicit one works on, or why this tree
+/// has none.
+fn detect_upgrade_ecosystem(dir: &Path) -> Result<UpgradeEcosystem, String> {
     let Some(ecosystem) = detect_ecosystem(dir) else {
-        return Outcome::Unsupported(format!(
+        return Err(format!(
             "dependency_upgrade has no command for this tree: detected {}",
             describe_tree(dir)
         ));
     };
-    let upgrade_ecosystem = match ecosystem {
+    Ok(match ecosystem {
         MutateEcosystem::Rust => UpgradeEcosystem::Rust,
         MutateEcosystem::Python => {
             let manager = crate::runner::security::python_manager(dir);
             if manager != "uv" {
-                return Outcome::Unsupported(format!(
+                return Err(format!(
                     "dependency_upgrade apply has no command for {manager} projects: Python \
                      dependency_upgrade supports uv.lock projects only"
                 ));
@@ -803,13 +783,13 @@ pub async fn run_upgrade(
         MutateEcosystem::Js(manager) => {
             if !js_has_supported_lockfile(dir) {
                 if dir.join("yarn.lock").is_file() {
-                    return Outcome::Unsupported(
+                    return Err(
                         "dependency_upgrade has no command for Yarn projects: yarn is not \
                          installed in the runner image (only npm, pnpm and bun are available)"
                             .to_owned(),
                     );
                 }
-                return Outcome::Unsupported(
+                return Err(
                     "dependency_upgrade needs a resolved package-lock.json, pnpm-lock.yaml or \
                      bun.lock for JavaScript/TypeScript trees"
                         .to_owned(),
@@ -819,26 +799,61 @@ pub async fn run_upgrade(
         }
         MutateEcosystem::Go => UpgradeEcosystem::Go,
         MutateEcosystem::C(_) => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for C/C++ trees: the runner image has no \
                  package manager or lockfile for C/C++"
                     .to_owned(),
             );
         }
         MutateEcosystem::Java => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for Java trees: the runner image has Maven \
                  3.9.9 and Gradle 8.10.2 but no allowlisted outdated/update task"
                     .to_owned(),
             );
         }
         MutateEcosystem::CSharp => {
-            return Outcome::Unsupported(
+            return Err(
                 "dependency_upgrade is not supported for C# trees: the runner image has .NET SDK \
                  8.0.404 and no allowlisted outdated/package-update command"
                     .to_owned(),
             );
         }
+    })
+}
+
+/// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
+/// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
+/// through the same gzip+base64 channel as `format`/`lock`. With `mode: latest`, every outdated
+/// direct dependency is moved to its newest stable release: manifest version constraints are
+/// rewritten, the lockfile is refreshed, and the outdated list is reported as check findings
+/// beside the changed files. Supported ecosystems: Rust (`Cargo.lock`), Python (`uv.lock`),
+/// JavaScript/TypeScript (`npm`/`pnpm`/`bun` lockfiles) and Go (`go.mod`); C/C++, Java and C#
+/// answer `unsupported`. With `requested`, only that ecosystem is upgraded or the unit is
+/// `unsupported`.
+// reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[must_use]
+pub async fn run_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    mode: UpgradeMode,
+    requested: Option<crate::domain::UpgradeEcosystem>,
+    root: Option<&str>,
+    options: &JobOptions,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let resolved = match requested {
+        Some(target) => UpgradeEcosystem::requested(dir, target),
+        None => detect_upgrade_ecosystem(dir),
+    };
+    let upgrade_ecosystem = match resolved {
+        Ok(ecosystem) => ecosystem,
+        Err(reason) => return Outcome::Unsupported(reason),
     };
     if mode == UpgradeMode::Latest {
         return match upgrade_ecosystem {
