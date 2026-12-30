@@ -3837,7 +3837,7 @@ async fn a_job_change_set_is_applied_whole_or_not_at_all() {
 
     // Refusals by what the job is.
     let foreign = job_with_files(&db.pool, &other, 2, &good, &[]).await;
-    let stale = job_with_files(&db.pool, &id, 1, &good, &[]).await;
+    let outdated = job_with_files(&db.pool, &id, 1, &good, &[]).await;
     let failed = job_with_files(&db.pool, &id, 2, &good, &[]).await;
     sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid")
         .bind(&failed)
@@ -3866,7 +3866,7 @@ async fn a_job_change_set_is_applied_whole_or_not_at_all() {
     let under_file = job_with_files(&db.pool, &id, 2, &one("keep.txt/x"), &[]).await;
     let mut refused = vec![
         ("another workspace", foreign),
-        ("another revision", stale),
+        ("another revision", outdated),
         ("a failed job", failed),
         ("a missing deletion", missing),
         ("an escaping path", escape),
