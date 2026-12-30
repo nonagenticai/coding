@@ -1210,6 +1210,41 @@ fn requirement_text(raw: &str) -> String {
     text
 }
 
+/// Whether a logical line pins its requirement with `--hash`.
+fn requirement_is_hash_pinned(raw: &str) -> bool {
+    let options = &raw[requirement_head(raw).len()..];
+    options
+        .split('#')
+        .next()
+        .is_some_and(|options| options.contains("--hash"))
+}
+
+/// Refuse to put `name` into a requirements file that pins hashes. One hash makes pip require a
+/// hash for every requirement, and none can be generated here.
+///
+/// # Errors
+///
+/// `content` is a requirements file with `--require-hashes` or a `--hash` pin.
+pub fn refuse_unhashed_requirement(
+    ecosystem: Ecosystem,
+    path: &str,
+    content: &str,
+    name: &str,
+) -> Result<(), String> {
+    let hashed = ecosystem == Ecosystem::Python
+        && !path.ends_with("pyproject.toml")
+        && requirement_logical_lines(content).iter().any(|line| {
+            line.trim_start().starts_with("--require-hashes") || requirement_is_hash_pinned(line)
+        });
+    if hashed {
+        return Err(format!(
+            "{path} pins requirements with --hash: `{name}` would need a hash too and none can be \
+             generated here, so no manifest was rewritten; regenerate {path} with its own tool"
+        ));
+    }
+    Ok(())
+}
+
 enum RequirementRewrite {
     /// Not a registry requirement for a target package.
     Keep,
@@ -1232,12 +1267,11 @@ fn rewrite_requirement(raw: &str, targets: &BTreeMap<String, String>) -> Require
     let Some(constraint) = targets.get(&name) else {
         return RequirementRewrite::Keep;
     };
-    // Whitespace, continuations, options and the comment after the requirement stay as written.
-    let rest = &raw[head.len()..];
-    let options = rest.split('#').next().unwrap_or(rest);
-    if options.contains("--hash") {
+    if requirement_is_hash_pinned(raw) {
         return RequirementRewrite::HashPinned(name);
     }
+    // Whitespace, continuations, options and the comment after the requirement stay as written.
+    let rest = &raw[head.len()..];
     let leading = &raw[..raw.len() - raw.trim_start().len()];
     let line = format!("{leading}{}{rest}", rebuild_requirement(&parts, constraint));
     RequirementRewrite::Updated { name, line }
@@ -1581,6 +1615,7 @@ pub fn add_manifest_dependency(
             if path.ends_with("pyproject.toml") {
                 pyproject_add_dependency(path, content, name, constraint, dev)
             } else {
+                refuse_unhashed_requirement(ecosystem, path, content, name)?;
                 let mut out = content.to_owned();
                 if !out.ends_with('\n') && !out.is_empty() {
                     out.push('\n');
@@ -2334,6 +2369,40 @@ mod tests {
             remove_manifest_dependency(Ecosystem::Python, "requirements.txt", content, "absent")
                 .expect_err("absent");
         assert!(error.contains("does not contain"), "{error}");
+    }
+
+    #[test]
+    fn adding_an_unhashed_requirement_to_a_hash_pinned_file_is_refused() {
+        for content in [
+            "foo==1.0 \\\n    --hash=sha256:aaaa\n",
+            "foo==1.0 --hash=sha256:aaaa\nbar==1.0\n",
+            "--require-hashes\n",
+        ] {
+            let error = add_manifest_dependency(
+                Ecosystem::Python,
+                "requirements.txt",
+                content,
+                "new",
+                Some("==1.0"),
+                false,
+            )
+            .expect_err(content);
+            assert!(
+                error.contains("--hash") && error.contains("`new`"),
+                "{error}"
+            );
+        }
+        // A comment that mentions --hash pins nothing.
+        let added = add_manifest_dependency(
+            Ecosystem::Python,
+            "requirements.txt",
+            "# pip --hash is not used here\nfoo==1.0  # no --hash\n",
+            "new",
+            Some("==1.0"),
+            false,
+        )
+        .expect("not hash-pinned");
+        assert!(added.ends_with("new==1.0\n"), "{added}");
     }
 
     #[test]

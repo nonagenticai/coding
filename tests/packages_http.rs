@@ -576,6 +576,36 @@ async fn removing_a_hash_pinned_requirement_leaves_no_orphaned_hashes() {
 }
 
 #[tokio::test]
+async fn adding_or_replacing_in_a_hash_pinned_requirements_file_is_refused() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    // Its one requirement is the hashed one: a replace must not drop the pinning silently.
+    let requirements = "foo==1.0 \\\n    --hash=sha256:aaaa\n";
+    let (workspace_id, revision) =
+        create_workspace(&db.pool, TENANT, &[("requirements.txt", requirements)]).await;
+    for (path, extra) in [
+        ("/api/packages/add", json!({"name": "new"})),
+        (
+            "/api/packages/replace",
+            json!({"old_name": "foo", "name": "new"}),
+        ),
+    ] {
+        let mut request = extra;
+        request["workspace_id"] = json!(workspace_id);
+        request["expected_revision"] = json!(revision);
+        request["constraint"] = json!("==2.0");
+        let response = post_json(&state, TENANT, path, request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "manifest_edit_failed", "{body}");
+        let after = read_workspace_file(&db.pool, TENANT, &workspace_id, "requirements.txt").await;
+        assert_eq!(after, requirements, "{path}");
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn major_upgrade_edits_packages_that_live_in_different_manifests() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);

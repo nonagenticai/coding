@@ -3477,7 +3477,7 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
         invocations.lines().collect::<Vec<_>>(),
         vec![
             "metadata --locked --no-deps --format-version 1",
-            "update -p serde"
+            "update -p serde@1.0.200"
         ]
     );
 
@@ -3511,6 +3511,83 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
     assert!(result.files.is_empty(), "{result:?}");
 }
 
+/// A crate locked at several versions is named with the version the direct dependency uses, in one
+/// `cargo update`: by bare name real cargo refuses it as ambiguous.
+#[tokio::test]
+async fn dependency_upgrade_names_the_direct_version_of_a_crate_locked_twice() {
+    const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    let lock = ["1.0.200", "2.0.0"].iter().fold(
+        LATEST_CARGO_LOCK.replace("name = \"serde\"", "name = \"other\""),
+        |lock, version| {
+            format!(
+                "{lock}\n[[package]]\nname = \"serde\"\nversion = \"{version}\"\nsource = \"{REGISTRY}\"\n\n[[package]]\nname = \"syn\"\nversion = \"{version}\"\nsource = \"{REGISTRY}\"\n"
+            )
+        },
+    );
+    let latest = coding::domain::UpgradeMode::Latest;
+    let in_range = coding::domain::UpgradeMode::InRange;
+    for (name, mode, packages, update) in [
+        (
+            "twice-latest",
+            latest,
+            vec!["serde"],
+            Some("update -p serde@1.0.200"),
+        ),
+        (
+            "twice-range",
+            in_range,
+            vec!["serde"],
+            Some("update -p serde@1.0.200"),
+        ),
+        (
+            "twice-both",
+            in_range,
+            vec!["serde", "tokio"],
+            Some("update -p tokio -p serde@1.0.200"),
+        ),
+        (
+            "once-range",
+            in_range,
+            vec!["tokio"],
+            Some("update -p tokio"),
+        ),
+        // Locked twice but not a direct dependency: nothing says which one is meant.
+        ("twice-indirect", in_range, vec!["syn"], None),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("cargo-lines");
+        let mut tools = latest_cargo_tool(work.source(), &log);
+        tools.crates_index = serve_crates_index(&[("se/rd/serde", SERDE_INDEX)]).await;
+        let source = inline_source(&[("Cargo.toml", LATEST_CARGO_TOML), ("Cargo.lock", &lock)]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages: packages.into_iter().map(str::to_owned).collect(),
+            mode,
+            ecosystem: None,
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+        let updates: Vec<&str> = invocations
+            .lines()
+            .filter(|line| line.starts_with("update"))
+            .collect();
+        assert_eq!(
+            updates,
+            update.into_iter().collect::<Vec<_>>(),
+            "{name}: {result:?}"
+        );
+        if update.is_some() {
+            assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        } else {
+            assert_eq!(result.status, Status::Failed, "{name}: {result:?}");
+            let reason = result.checks[0].reason.as_deref().unwrap_or("");
+            assert!(reason.contains("`syn` is not a direct"), "{reason}");
+        }
+    }
+}
+
 /// A virtual workspace whose member inherits a renamed dependency and declares a target-specific
 /// one, with metadata in the shape real cargo emits (`name` published, `rename` the manifest key).
 #[tokio::test]
@@ -3523,7 +3600,7 @@ async fn dependency_upgrade_latest_covers_workspace_renamed_and_target_dependenc
         (
             "upgrade-latest-ws-alias",
             vec!["wire".to_owned()],
-            "update -p serde",
+            "update -p serde@1.0.200",
             "1.2",
         ),
     ] {

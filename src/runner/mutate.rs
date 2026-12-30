@@ -33,8 +33,8 @@ use crate::runner::result::{
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
 use crate::runner::upgrade::{
-    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, OutdatedCrate, OutdatedPackage,
-    PythonOutdated, RustOutdated,
+    Ecosystem as UpgradeEcosystem, GoOutdated, JsOutdated, LookupStop, OutdatedCrate,
+    OutdatedPackage, PythonOutdated, RustOutdated, rust_update_specs,
 };
 use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
@@ -537,10 +537,10 @@ fn upgrade_plan<'a>(
             steps: if packages.is_empty() {
                 vec![vec!["update"]]
             } else {
-                packages
-                    .iter()
-                    .map(|package| vec!["update", "-p", package.as_str()])
-                    .collect()
+                // One command: a first `cargo update` can drop the version a second one names.
+                let mut step = vec!["update"];
+                step.extend(packages.iter().flat_map(|spec| ["-p", spec.as_str()]));
+                vec![step]
             },
             env: Vec::new(),
         },
@@ -888,14 +888,26 @@ pub async fn run_upgrade(
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
     };
+    let started = Instant::now();
+    let specs = if upgrade_ecosystem == UpgradeEcosystem::Rust {
+        match rust_update_specs(tools, dir, target_dir, deadline, cancel, packages).await {
+            Ok(specs) => specs,
+            Err(LookupStop::TimedOut(summary)) => return Outcome::TimedOut(summary),
+            Err(LookupStop::Cancelled(summary)) => return Outcome::Cancelled(summary),
+            Err(LookupStop::Failed { reason, tail }) => {
+                return lookup_failure_outcome(source, started, reason, &tail);
+            }
+        }
+    } else {
+        packages.to_vec()
+    };
     let UpgradePlan {
         program,
         steps: commands,
         env,
-    } = upgrade_plan(tools, upgrade_ecosystem, packages);
+    } = upgrade_plan(tools, upgrade_ecosystem, &specs);
 
     let before = snapshot(dir);
-    let started = Instant::now();
     if let Err(failure) =
         run_command_steps(program, &commands, &env, dir, target_dir, deadline, cancel).await
     {
@@ -906,8 +918,8 @@ pub async fn run_upgrade(
 
 /// Apply `dependency_upgrade` in `latest` mode for a Rust workspace: look up every outdated
 /// direct crates.io dependency, rewrite each manifest constraint to its newest stable release,
-/// run `cargo update` (or `cargo update -p <crate>` for a named subset), and return the outdated
-/// list as findings plus the changed files (manifests and lockfile).
+/// run `cargo update` (or `cargo update -p <crate>@<version>` for a named subset), and return the
+/// outdated list as findings plus the changed files (manifests and lockfile).
 // reason: lookup → manifest rewrite → lockfile refresh → snapshot diff is one linear flow.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
@@ -944,16 +956,17 @@ async fn run_latest_rust_upgrade(
         if let Err(reason) = crate::runner::upgrade::rewrite_manifests_for_latest(dir, &entries) {
             return failed_outcome(source, "upgrade", reason, started);
         }
-        let steps: Vec<Vec<&str>> = if packages.is_empty() {
-            vec![vec!["update"]]
-        } else {
-            entries
-                .iter()
-                .map(|entry| vec!["update", "-p", entry.name.as_str()])
-                .collect()
-        };
+        let mut step = vec!["update".to_owned()];
+        if !packages.is_empty() {
+            // The version keeps the spec unambiguous when the crate is locked more than once.
+            step.extend(
+                entries.iter().flat_map(|entry| {
+                    ["-p".to_owned(), format!("{}@{}", entry.name, entry.current)]
+                }),
+            );
+        }
         if let Err(failure) =
-            run_command_steps(tools.cargo, &steps, &[], dir, target_dir, deadline, cancel).await
+            run_command_steps(tools.cargo, &[step], &[], dir, target_dir, deadline, cancel).await
         {
             return step_failure_outcome(source, started, failure);
         }

@@ -316,8 +316,40 @@ impl OutdatedCrate {
 #[derive(Debug, Clone)]
 struct DirectCrate {
     name: String,
+    /// The oldest of `resolved`: the version the outdated lookup compares.
     current: String,
+    /// The locked versions the manifests' declarations resolve to, oldest first.
+    resolved: Vec<String>,
     keys: Vec<String>,
+}
+
+/// Why a Rust dependency lookup stopped before it had an answer.
+pub enum LookupStop {
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+    /// The lookup could not complete; `reason` names the cause and `tail` carries tool output.
+    Failed { reason: String, tail: String },
+}
+
+impl LookupStop {
+    fn failed(reason: String) -> Self {
+        Self::Failed {
+            reason,
+            tail: String::new(),
+        }
+    }
+}
+
+impl From<LookupStop> for RustOutdated {
+    fn from(stop: LookupStop) -> Self {
+        match stop {
+            LookupStop::TimedOut(summary) => Self::TimedOut(summary),
+            LookupStop::Cancelled(summary) => Self::Cancelled(summary),
+            LookupStop::Failed { reason, tail } => Self::Failed { reason, tail },
+        }
+    }
 }
 
 /// What the Rust outdated lookup produced for one tree.
@@ -833,8 +865,6 @@ async fn rust(
 ///
 /// Every failure is returned as [`RustOutdated::Failed`] with the tool's own words; a timeout,
 /// cancellation or unreachable index is never reported as "everything is current".
-// reason: metadata → lock parse → selection → one index GET per direct dependency is one flow.
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub async fn rust_outdated(
     tools: &Tools,
@@ -844,77 +874,9 @@ pub async fn rust_outdated(
     cancel: &mut Cancellation,
     packages: &[String],
 ) -> RustOutdated {
-    let lock = dir.join("Cargo.lock");
-    let before = sha256_of(&lock);
-    let outcome = run_child(
-        Mode::Capture,
-        tools.cargo,
-        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-        &ChildCtx {
-            dir,
-            target_dir,
-            env: &[],
-            no_cache: false,
-        },
-        deadline,
-        cancel,
-    )
-    .await;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            return RustOutdated::Failed {
-                reason: format!("`cargo metadata` could not start: {err}"),
-                tail: String::new(),
-            };
-        }
-    };
-    match outcome.stop {
-        Stop::TimedOut => {
-            return RustOutdated::TimedOut(
-                "the job deadline was reached during the dependency lookup".to_owned(),
-            );
-        }
-        Stop::Cancelled => {
-            return RustOutdated::Cancelled(
-                "the job was cancelled during the dependency lookup".to_owned(),
-            );
-        }
-        Stop::Exited { .. } => {}
-    }
-    if sha256_of(&lock) != before {
-        return RustOutdated::Failed {
-            reason: "the lookup mutated the lockfile".to_owned(),
-            tail: String::new(),
-        };
-    }
-    if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
-        return RustOutdated::Failed {
-            reason: format!(
-                "`cargo metadata` exited {}: {}",
-                exit_text(outcome.stop),
-                first_line(&outcome.stderr)
-            ),
-            tail: outcome.stderr,
-        };
-    }
-    let lock_text = match std::fs::read_to_string(&lock) {
-        Ok(text) => text,
-        Err(err) => {
-            return RustOutdated::Failed {
-                reason: format!("Cargo.lock could not be read: {err}"),
-                tail: String::new(),
-            };
-        }
-    };
-    let direct = match direct_dependencies_with_keys(&outcome.stdout, &lock_text) {
+    let direct = match rust_direct(tools, dir, target_dir, deadline, cancel).await {
         Ok(direct) => direct,
-        Err(reason) => {
-            return RustOutdated::Failed {
-                reason,
-                tail: String::new(),
-            };
-        }
+        Err(stop) => return stop.into(),
     };
     let selected = match select_direct(direct, packages) {
         Ok(selected) => selected,
@@ -980,6 +942,102 @@ pub async fn rust_outdated(
         }
     }
     RustOutdated::Completed(entries)
+}
+
+/// The workspace's direct crates.io dependencies, from `cargo metadata` and `Cargo.lock`.
+async fn rust_direct(
+    tools: &Tools,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Vec<DirectCrate>, LookupStop> {
+    let lock = dir.join("Cargo.lock");
+    let before = sha256_of(&lock);
+    let outcome = run_child(
+        Mode::Capture,
+        tools.cargo,
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+        &ChildCtx {
+            dir,
+            target_dir,
+            env: &[],
+            no_cache: false,
+        },
+        deadline,
+        cancel,
+    )
+    .await
+    .map_err(|err| LookupStop::failed(format!("`cargo metadata` could not start: {err}")))?;
+    match outcome.stop {
+        Stop::TimedOut => {
+            return Err(LookupStop::TimedOut(
+                "the job deadline was reached during the dependency lookup".to_owned(),
+            ));
+        }
+        Stop::Cancelled => {
+            return Err(LookupStop::Cancelled(
+                "the job was cancelled during the dependency lookup".to_owned(),
+            ));
+        }
+        Stop::Exited { .. } => {}
+    }
+    if sha256_of(&lock) != before {
+        return Err(LookupStop::failed(
+            "the lookup mutated the lockfile".to_owned(),
+        ));
+    }
+    if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+        return Err(LookupStop::Failed {
+            reason: format!(
+                "`cargo metadata` exited {}: {}",
+                exit_text(outcome.stop),
+                first_line(&outcome.stderr)
+            ),
+            tail: outcome.stderr,
+        });
+    }
+    let lock_text = std::fs::read_to_string(&lock)
+        .map_err(|err| LookupStop::failed(format!("Cargo.lock could not be read: {err}")))?;
+    direct_dependencies_with_keys(&outcome.stdout, &lock_text).map_err(LookupStop::failed)
+}
+
+/// The `cargo update -p` package specs for a named in-range subset. A crate locked at several
+/// versions is ambiguous by name, so it is named `name@version` for every version a direct
+/// dependency resolves to; every other name is passed as given.
+///
+/// # Errors
+///
+/// The lookup stopped, or a crate locked at several versions is not a direct dependency.
+pub async fn rust_update_specs(
+    tools: &Tools,
+    dir: &Path,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+    packages: &[String],
+) -> Result<Vec<String>, LookupStop> {
+    // An unreadable lockfile is cargo's to report.
+    let locked = std::fs::read_to_string(dir.join("Cargo.lock"))
+        .ok()
+        .and_then(|text| locked_versions(&text).ok())
+        .unwrap_or_default();
+    let (ambiguous, mut specs): (Vec<String>, Vec<String>) =
+        packages.iter().cloned().partition(|package| {
+            locked
+                .get(package)
+                .is_some_and(|versions| versions.len() > 1)
+        });
+    if ambiguous.is_empty() {
+        return Ok(specs);
+    }
+    let direct = rust_direct(tools, dir, target_dir, deadline, cancel).await?;
+    for dependency in select_direct(direct, &ambiguous).map_err(LookupStop::failed)? {
+        for version in &dependency.resolved {
+            specs.push(format!("{}@{version}", dependency.name));
+        }
+    }
+    Ok(specs)
 }
 
 /// Restrict direct dependencies to the named packages, refusing an unknown name.
@@ -1212,12 +1270,14 @@ fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<Direc
             return Err(format!("Cargo.lock has no resolved version for `{name}`"));
         };
         // Only path or git packages of that name are locked: not an upgrade candidate.
-        let Some(current) = declared.current(versions) else {
+        let resolved = declared.resolved(versions);
+        let Some(current) = resolved.first().cloned() else {
             continue;
         };
         direct.push(DirectCrate {
             name,
-            current: current.to_string(),
+            current,
+            resolved,
             keys: declared.keys.into_iter().collect(),
         });
     }
@@ -1234,16 +1294,20 @@ struct DeclaredCrate {
 }
 
 impl DeclaredCrate {
-    /// The oldest locked crates.io version a declaration resolves to. The same crate may also be
-    /// locked at a newer version that only a transitive dependency uses; reporting that one would
-    /// call an outdated direct dependency current. Falls back to the newest locked version when no
-    /// requirement matches.
-    fn current<'a>(&self, locked: &'a [Version]) -> Option<&'a Version> {
-        locked
+    /// The locked crates.io versions the declarations resolve to, oldest first. The same crate may
+    /// also be locked at a newer version that only a transitive dependency uses; reporting that one
+    /// would call an outdated direct dependency current. Falls back to the newest locked version
+    /// when no requirement matches.
+    fn resolved(&self, locked: &[Version]) -> Vec<String> {
+        let mut matching: Vec<&Version> = locked
             .iter()
             .filter(|version| self.requirements.iter().any(|req| req.matches(version)))
-            .min()
-            .or_else(|| locked.iter().max())
+            .collect();
+        if matching.is_empty() {
+            matching.extend(locked.iter().max());
+        }
+        matching.sort();
+        matching.into_iter().map(Version::to_string).collect()
     }
 }
 

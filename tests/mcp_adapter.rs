@@ -1084,7 +1084,7 @@ async fn run_upgrade_exposes_latest_mode_and_refuses_unknown_mode() {
     client
         .ok(
             "run_upgrade",
-            json!({"workspace": "w", "apply": true, "mode": "all"}),
+            json!({"workspace": "w", "apply": true, "mode": "all", "ecosystem": "javascript"}),
         )
         .await;
     let submits = mock.requests("/api/jobs");
@@ -1092,14 +1092,24 @@ async fn run_upgrade_exposes_latest_mode_and_refuses_unknown_mode() {
     assert_eq!(submits[0].body["kind"], "dependency_upgrade");
     assert_eq!(submits[0].body["input"]["upgrade"]["mode"], "latest");
     assert_eq!(submits[1].body["input"]["upgrade"]["mode"], "all");
+    // The ecosystem is sent only when named: without it the runner detects one.
+    assert!(
+        submits[0].body["input"]["upgrade"]
+            .get("ecosystem")
+            .is_none()
+    );
+    assert_eq!(
+        submits[1].body["input"]["upgrade"]["ecosystem"],
+        "javascript"
+    );
 
-    let error = client
-        .err(
-            "run_upgrade",
-            json!({"workspace": "w", "apply": true, "mode": "publish"}),
-        )
-        .await;
-    assert_eq!(error["class"], "invalid_argument", "{error}");
+    for refused in [
+        json!({"workspace": "w", "apply": true, "mode": "publish"}),
+        json!({"workspace": "w", "apply": true, "ecosystem": "java"}),
+    ] {
+        let error = client.err("run_upgrade", refused).await;
+        assert_eq!(error["class"], "invalid_argument", "{error}");
+    }
     assert_eq!(mock.requests("/api/jobs").len(), 2);
     let _ = std::fs::remove_file(&journal);
 }

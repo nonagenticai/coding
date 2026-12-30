@@ -2788,6 +2788,29 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     assert_eq!(built["body"]["kind"], "dependency_upgrade");
     assert_eq!(built["body"]["input"]["upgrade"]["apply"], true);
     assert_eq!(built["body"]["input"]["upgrade"]["mode"], "latest");
+    assert!(built["body"]["input"]["upgrade"].get("ecosystem").is_none());
+    for (ecosystem, status) in [
+        ("javascript", StatusCode::OK),
+        ("java", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app(state())
+            .oneshot(build(
+                "job.dependency_upgrade",
+                serde_json::json!({
+                    "source": {"kind": "workspace", "id": "ws-1"},
+                    "ecosystem": ecosystem
+                }),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), status, "{ecosystem}");
+        let built = body_json(response).await;
+        if status == StatusCode::OK {
+            assert_eq!(built["body"]["input"]["upgrade"]["ecosystem"], ecosystem);
+        } else {
+            assert_eq!(built["error"]["code"], "invalid_action_fields");
+        }
+    }
     let response = app(state())
         .oneshot(build(
             "job.dependency_upgrade",
