@@ -605,9 +605,8 @@ fn js_install_args(manager: JsManager) -> Option<&'static [&'static str]> {
 /// an installed tree by itself.
 fn js_outdated_args(manager: JsManager, dir: &Path) -> Result<&'static [&'static str], String> {
     Ok(match manager {
-        JsManager::Npm => &["outdated", "--json"],
         JsManager::Pnpm if is_pnpm_workspace(dir) => &["outdated", "--json", "--recursive"],
-        JsManager::Pnpm => &["outdated", "--json"],
+        JsManager::Npm | JsManager::Pnpm => &["outdated", "--json"],
         JsManager::Bun if package_json_workspaces(dir)?.is_some() => &["outdated", "--filter=*"],
         JsManager::Bun => &["outdated"],
     })
@@ -1277,8 +1276,7 @@ async fn js_locked_direct(
         let mut locked = LockedVersions::select(names, |name| {
             constraints
                 .get(name)
-                .map(|known| yarn_versions(&outcome.stdout, name, known))
-                .unwrap_or_default()
+                .map_or_default(|known| yarn_versions(&outcome.stdout, name, known))
         });
         locked.constraints = constraints;
         return Ok(locked);
