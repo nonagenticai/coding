@@ -9696,7 +9696,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Download workflow run logs',
 			description:
-				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). The archive is not redacted; use actions_job_logs to read a log. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
 			target: 'github',
 			binding: {
 				surface: 'gateway',

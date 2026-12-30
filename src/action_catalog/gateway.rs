@@ -1156,7 +1156,7 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::ActionsRunsGet => "Reads an Actions workflow run together with its jobs.",
         GithubOp::ActionsRunsLogs => {
-            "Downloads an Actions workflow run's log archive as base64 (at most 8 MiB)."
+            "Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). The archive is not redacted; use actions_job_logs to read a log."
         }
         GithubOp::ActionsRunsRerun => {
             "Re-runs an Actions workflow run, optionally enabling debug logging."
