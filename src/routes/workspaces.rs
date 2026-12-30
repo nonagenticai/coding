@@ -60,6 +60,8 @@ fn parse_body<T: serde::de::DeserializeOwned>(
 
 /// The longest `Idempotency-Key` a mutating workspace route accepts.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 200;
+/// How long a client should wait before it repeats a request that is still running.
+const IN_FLIGHT_RETRY_SECONDS: u64 = 10;
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
     let Some(raw) = headers.get("idempotency-key") else {
@@ -165,11 +167,14 @@ async fn run_claimed(
             "idempotency_conflict",
             "this Idempotency-Key already names a different request".to_owned(),
         )),
-        workspace_store::IdempotencyState::InFlight => Err(AppError::coded(
+        // The one conflict that passes by itself: the repeat gets the answer of the first request.
+        workspace_store::IdempotencyState::InFlight => Err(AppError::coded_retryable(
             StatusCode::CONFLICT,
             "idempotency_in_flight",
-            "a request with this Idempotency-Key is still running".to_owned(),
-        )),
+            "the first request with this Idempotency-Key is still running: wait, then send the \
+             same request with the same key again to get its answer",
+        )
+        .with_retry_after(IN_FLIGHT_RETRY_SECONDS)),
         workspace_store::IdempotencyState::Fresh => {
             // Keep the claim fresh while a long mutation is still running, so a live request is
             // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
@@ -347,26 +352,24 @@ type StoreStream = (
     tokio::task::JoinHandle<()>,
 );
 
-/// Resolve an allowlisted GitHub tree for `tenant` as a stream, using the tenant's App
-/// installation and allowlists when the deployment is tenant-scoped (and the legacy environment
-/// otherwise). The access outcome is audited; tenant-scoped refusals are typed 403s before any
-/// GitHub call.
-async fn stream_git_tarball_for_tenant(
+/// Open an allowlisted GitHub read session for `tenant`, using the tenant's App installation and
+/// allowlists when the deployment is tenant-scoped (and the legacy environment otherwise). A
+/// refusal is audited; tenant-scoped refusals are typed 403s before any GitHub call.
+async fn open_upstream_for_tenant(
     state: &AppState,
-    tenant: &TenantId,
+    tenant: &str,
     op: &str,
     repo: &str,
     git_ref: &str,
-) -> Result<workspace_git::TarballStream, AppError> {
+) -> Result<workspace_git::UpstreamRepo, AppError> {
     let legacy = crate::tenant_github::legacy_defaults_for_state(state);
-    let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
+    let resolved = crate::tenant_github::resolve(&state.pool, tenant, &legacy).await?;
     if let Err(error) = resolved.require_source_repo(repo) {
         let (outcome, code) = crate::tenant_github::classify_error(&error);
-        crate::tenant_github::record_audit(&state.pool, tenant.as_str(), op, repo, outcome, code)
-            .await;
+        crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code).await;
         return Err(error);
     }
-    match workspace_git::stream_tarball(
+    match workspace_git::UpstreamRepo::open(
         resolved.app(),
         &resolved.allowlists.source_repos,
         repo,
@@ -374,171 +377,55 @@ async fn stream_git_tarball_for_tenant(
     )
     .await
     {
-        Ok(stream) => {
+        Ok(upstream) => Ok(upstream),
+        Err(error) => {
+            let (outcome, code) = crate::tenant_github::classify_error(&error);
+            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code).await;
+            Err(error)
+        }
+    }
+}
+
+/// Record the access outcome of one GitHub operation for the tenant audit log.
+async fn audit_git_outcome<T>(
+    state: &AppState,
+    tenant: &str,
+    op: &str,
+    repo: &str,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    match result {
+        Ok(value) => {
             crate::tenant_github::record_audit(
                 &state.pool,
-                tenant.as_str(),
+                tenant,
                 op,
                 repo,
                 crate::tenant_github::AuditOutcome::Allowed,
                 None,
             )
             .await;
-            Ok(stream)
+            Ok(value)
         }
         Err(error) => {
             let (outcome, code) = crate::tenant_github::classify_error(&error);
-            crate::tenant_github::record_audit(
-                &state.pool,
-                tenant.as_str(),
-                op,
-                repo,
-                outcome,
-                code,
-            )
-            .await;
+            crate::tenant_github::record_audit(&state.pool, tenant, op, repo, outcome, code).await;
             Err(error)
         }
     }
 }
 
-/// Forward a streamed repository tarball to the workspace store unchanged: a create imports the
-/// whole tree at the root, so there is no path filter or destination prefix to apply.
-fn pass_tarball_stream(
-    mut receiver: tokio::sync::mpsc::Receiver<Result<workspace_git::TarballItem, AppError>>,
-    tarball_task: tokio::task::JoinHandle<()>,
-) -> StoreStream {
-    let (sender, store_stream) = tokio::sync::mpsc::channel(IMPORT_STREAM_DEPTH);
-    let task = tokio::spawn(async move {
-        loop {
-            let Some(item) = receiver.recv().await else {
-                break;
-            };
-            let finished = matches!(&item, Ok(workspace_git::TarballItem::Finished { .. }));
-            let mapped = item.map(|item| match item {
-                workspace_git::TarballItem::File {
-                    path,
-                    data,
-                    executable,
-                    symlink,
-                } => workspace_store::StreamItem::File {
-                    path,
-                    data,
-                    executable,
-                    symlink,
-                },
-                workspace_git::TarballItem::Finished { skipped } => {
-                    workspace_store::StreamItem::Finished {
-                        skipped,
-                        entries: Vec::new(),
-                    }
-                }
-            });
-            if sender.send(mapped).await.is_err() || finished {
-                break;
-            }
-        }
-        drop(receiver);
-        let _ = tarball_task.await;
-    });
-    (store_stream, task)
-}
-
-/// Transform a streamed repository tarball into the store's stream items: apply the import's
-/// path filter and destination prefix, validate each final path, and report the skipped
-/// entries in their prefixed form. The terminal item carries the repo-relative source paths
-/// the import carried (the base record's deletion candidates).
-fn map_tarball_stream(
-    mut receiver: tokio::sync::mpsc::Receiver<Result<workspace_git::TarballItem, AppError>>,
-    tarball_task: tokio::task::JoinHandle<()>,
-    filter: PathFilter,
-    prefix: Option<String>,
-) -> StoreStream {
-    let (sender, store_stream) = tokio::sync::mpsc::channel(IMPORT_STREAM_DEPTH);
-    let task = tokio::spawn(async move {
-        let mut base_entries: Vec<String> = Vec::new();
-        let mut terminal: Option<Vec<SkippedEntry>> = None;
-        loop {
-            let Some(item) = receiver.recv().await else {
-                break;
-            };
-            match item {
-                Ok(workspace_git::TarballItem::File {
-                    path,
-                    data,
-                    executable,
-                    symlink,
-                }) => {
-                    if !filter.matches(&path) {
-                        continue;
-                    }
-                    let target = match &prefix {
-                        Some(prefix) => format!("{prefix}/{path}"),
-                        None => path.clone(),
-                    };
-                    if let Err(error) = validate_path(&target) {
-                        let _ = sender.send(Err(ws_error(&error))).await;
-                        break;
-                    }
-                    base_entries.push(path);
-                    let landed = workspace_store::StreamItem::File {
-                        path: target,
-                        data,
-                        executable,
-                        symlink,
-                    };
-                    if sender.send(Ok(landed)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(workspace_git::TarballItem::Finished { skipped }) => {
-                    let mut skipped_entries = Vec::new();
-                    let mut bad = None;
-                    for entry in skipped {
-                        if !filter.matches(&entry.path) {
-                            continue;
-                        }
-                        let path = entry.path.as_str();
-                        let target = match &prefix {
-                            Some(prefix) => format!("{prefix}/{path}"),
-                            None => path.to_owned(),
-                        };
-                        if let Err(error) = validate_path(&target) {
-                            bad = Some(ws_error(&error));
-                            break;
-                        }
-                        skipped_entries.push(SkippedEntry {
-                            path: target,
-                            reason: entry.reason,
-                            size: entry.size,
-                        });
-                    }
-                    if let Some(error) = bad {
-                        let _ = sender.send(Err(error)).await;
-                        break;
-                    }
-                    skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
-                    terminal = Some(skipped_entries);
-                    break;
-                }
-                Err(error) => {
-                    let _ = sender.send(Err(error)).await;
-                    break;
-                }
-            }
-        }
-        drop(receiver);
-        if let Some(skipped) = terminal {
-            let _ = sender
-                .send(Ok(workspace_store::StreamItem::Finished {
-                    skipped,
-                    entries: base_entries,
-                }))
-                .await;
-        }
-        let _ = tarball_task.await;
-    });
-    (store_stream, task)
+/// Resolve an allowlisted GitHub ref to its immutable commit sha.
+async fn resolve_git_commit_for_tenant(
+    state: &AppState,
+    tenant: &str,
+    op: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Result<workspace_git::UpstreamCommit, AppError> {
+    let upstream = open_upstream_for_tenant(state, tenant, op, repo, git_ref).await?;
+    let resolved = upstream.resolve(git_ref).await;
+    audit_git_outcome(state, tenant, op, repo, resolved).await
 }
 
 /// Transform an uploaded archive tree into the store's stream items: apply the import's path
@@ -682,49 +569,400 @@ async fn create_workspace_inner(
             })
         }
         WorkspaceFrom::Git { repo, git_ref } => {
-            let tarball =
-                stream_git_tarball_for_tenant(state, tenant, "workspace_create", &repo, &git_ref)
-                    .await?;
-            let workspace_git::TarballStream {
-                upstream,
-                commit,
-                receiver,
-                task,
-            } = tarball;
-            let heads = remote_heads::branches_of(&upstream, &git_ref, &commit).await?;
-            let (stream, forward) = pass_tarball_stream(receiver, task);
-            let result = workspace_store::create_from_stream(
+            let commit = resolve_git_commit_for_tenant(
+                state,
+                tenant.as_str(),
+                "workspace_create",
+                &repo,
+                &git_ref,
+            )
+            .await?;
+            let source = workspace_store::IngestSource {
+                repo,
+                git_ref,
+                commit: commit.sha,
+                read_only: req.read_only,
+                prefix: String::new(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+                replace: false,
+                expected_revision: None,
+            };
+            let accepted = workspace_store::accept_git_create(
                 &state.pool,
                 tenant.as_str(),
                 req.name.as_deref(),
-                workspace_store::NewWorkspaceBase {
-                    kind: "git",
-                    repo: Some(repo.as_str()),
-                    git_ref: Some(git_ref.as_str()),
-                    commit: Some(commit.as_str()),
-                },
-                req.read_only,
-                stream,
+                &source,
             )
-            .await;
-            let _ = forward.await;
-            let (meta, skipped) = result?;
-            let (pool, tenant_id) = (&state.pool, tenant.as_str());
-            // A new workspace has no earlier head to compare with, so GitHub is not asked here.
-            for branch in &heads {
-                let repo = upstream.name();
-                remote_heads::saw(pool, tenant_id, &meta.id, repo, branch, &commit, &[]).await?;
-            }
-            let import_check =
-                import_check::after_import(&state.pool, tenant.as_str(), &meta.id, &upstream)
-                    .await?;
+            .await?;
+            let meta =
+                workspace_store::get(&state.pool, tenant.as_str(), &accepted.workspace_id).await?;
+            spawn_ingest(
+                state.clone(),
+                tenant.as_str().to_owned(),
+                accepted.ingest_id,
+            );
             Ok(WorkspaceCreated {
                 meta,
-                skipped,
-                import_check,
+                skipped: Vec::new(),
+                import_check: None,
             })
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Async ingest worker
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Spawn one background ingest task and log any error it returns.
+fn spawn_ingest(state: AppState, tenant: String, ingest_id: String) {
+    tokio::spawn(async move {
+        if let Err(error) = run_ingest(&state, &tenant, &ingest_id).await {
+            tracing::warn!(error = %error, ingest = %ingest_id, "workspace ingest ended with an error");
+        }
+    });
+}
+
+/// Claim and run one ingest: stream the pinned commit into staging, finalize, and record a
+/// failure on any error.
+///
+/// # Errors
+///
+/// `AppError::Database` when a query fails before the ingest can record its own failure.
+pub async fn run_ingest(state: &AppState, tenant: &str, ingest_id: &str) -> Result<(), AppError> {
+    let Some(ingest) = workspace_store::claim_ingest(&state.pool, tenant, ingest_id).await? else {
+        return Ok(());
+    };
+    if ingest.attempts > workspace_store::MAX_INGEST_ATTEMPTS {
+        let error = AppError::coded(
+            StatusCode::BAD_GATEWAY,
+            "workspace_ingest_failed",
+            "the workspace ingest failed too many times and was abandoned",
+        );
+        workspace_store::fail_ingest(
+            &state.pool,
+            tenant,
+            ingest_id,
+            ingest.attempts,
+            &ingest.kind,
+            &ingest.workspace_id,
+            &error,
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Err(error) = run_ingest_inner(state, tenant, &ingest).await {
+        if error.code() == "workspace_ingest_stale" {
+            tracing::warn!(error = %error, ingest = %ingest_id, "workspace ingest was superseded");
+            return Ok(());
+        }
+        tracing::warn!(
+            error = %error,
+            ingest = %ingest_id,
+            workspace = %ingest.workspace_id,
+            "workspace ingest failed"
+        );
+        if let Err(fail_error) = workspace_store::fail_ingest(
+            &state.pool,
+            tenant,
+            ingest_id,
+            ingest.attempts,
+            &ingest.kind,
+            &ingest.workspace_id,
+            &error,
+        )
+        .await
+        {
+            tracing::warn!(error = %fail_error, ingest = %ingest_id, "could not record the ingest failure");
+        }
+    }
+    Ok(())
+}
+
+/// Stream one claimed ingest from its pinned commit into staging and finalize it.
+#[allow(clippy::too_many_lines)] // reason: one streaming loop with bounded batches and finalize.
+async fn run_ingest_inner(
+    state: &AppState,
+    tenant: &str,
+    ingest: &workspace_store::IngestRow,
+) -> Result<(), AppError> {
+    let source: workspace_store::IngestSource =
+        serde_json::from_str(&ingest.source).map_err(|error| {
+            AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_invalid",
+                format!("the ingest source is invalid: {error}"),
+            )
+        })?;
+    let op = if ingest.kind == "create" {
+        "workspace_create"
+    } else {
+        "workspace_import"
+    };
+    if !workspace_store::renew_ingest_lease(&state.pool, tenant, &ingest.id, ingest.attempts)
+        .await?
+    {
+        return Ok(());
+    }
+    let upstream =
+        open_upstream_for_tenant(state, tenant, op, &source.repo, &source.git_ref).await?;
+    let streamed = upstream.tree_stream(&source.commit).await;
+    let tarball = audit_git_outcome(state, tenant, op, &source.repo, streamed).await?;
+    let workspace_git::TarballStream {
+        mut receiver,
+        task: tarball_task,
+        ..
+    } = tarball;
+    let filter = if ingest.kind == "import" {
+        Some(
+            PathFilter::for_explicit(&source.include, &source.exclude)
+                .map_err(|error| ws_error(&error))?,
+        )
+    } else {
+        None
+    };
+    let prefix = if ingest.kind == "import" && !source.prefix.is_empty() {
+        Some(source.prefix.as_str())
+    } else {
+        None
+    };
+    let mut batch: Vec<workspace_store::IngestFile> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    let mut total_files: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut skipped: Vec<SkippedEntry> = Vec::new();
+    let mut finished = false;
+    let mut aborted = false;
+    loop {
+        let Some(item) = receiver.recv().await else {
+            break;
+        };
+        match item? {
+            workspace_git::TarballItem::File {
+                path,
+                data,
+                executable,
+                symlink,
+            } => {
+                if let Some(filter) = &filter
+                    && !filter.matches(&path)
+                {
+                    continue;
+                }
+                let target = match prefix {
+                    Some(prefix) => format!("{prefix}/{path}"),
+                    None => path,
+                };
+                validate_path(&target).map_err(|error| ws_error(&error))?;
+                let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
+                    let error = WorkspaceError::TooLarge(format!(
+                        "{target}: {size} bytes is over the {}-byte file cap",
+                        crate::workspace::MAX_WORKSPACE_FILE_BYTES
+                    ));
+                    return Err(ws_error(&error));
+                }
+                total_files = total_files.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(size);
+                if ingest.kind == "create" && total_files > crate::workspace::MAX_WORKSPACE_FILES {
+                    let error = WorkspaceError::TooLarge(format!(
+                        "the source carries {total_files} files, over the {}-file cap",
+                        crate::workspace::MAX_WORKSPACE_FILES
+                    ));
+                    return Err(ws_error(&error));
+                }
+                if ingest.kind == "create" && total_bytes > crate::workspace::MAX_WORKSPACE_BYTES {
+                    let error = WorkspaceError::TooLarge(format!(
+                        "the source carries {total_bytes} bytes, over the {}-byte cap",
+                        crate::workspace::MAX_WORKSPACE_BYTES
+                    ));
+                    return Err(ws_error(&error));
+                }
+                batch_bytes = batch_bytes.saturating_add(data.len());
+                batch.push(workspace_store::IngestFile {
+                    path: target,
+                    data,
+                    executable,
+                    symlink,
+                });
+                if batch_bytes >= workspace_store::INGEST_BATCH_BYTES
+                    || batch.len() >= workspace_store::INGEST_BATCH_FILES
+                {
+                    let active = workspace_store::stage_files(
+                        &state.pool,
+                        tenant,
+                        &ingest.id,
+                        ingest.attempts,
+                        std::mem::take(&mut batch),
+                    )
+                    .await?;
+                    batch_bytes = 0;
+                    if !active {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            workspace_git::TarballItem::Finished { skipped: streamed } => {
+                if let Some(filter) = &filter {
+                    let mut mapped = Vec::with_capacity(streamed.len());
+                    for entry in streamed {
+                        if !filter.matches(&entry.path) {
+                            continue;
+                        }
+                        let target = match prefix {
+                            Some(prefix) => format!("{prefix}/{}", entry.path),
+                            None => entry.path.clone(),
+                        };
+                        validate_path(&target).map_err(|error| ws_error(&error))?;
+                        mapped.push(SkippedEntry {
+                            path: target,
+                            reason: entry.reason,
+                            size: entry.size,
+                        });
+                    }
+                    mapped.sort_by(|left, right| left.path.cmp(&right.path));
+                    skipped = mapped;
+                } else {
+                    skipped = streamed;
+                }
+                finished = true;
+                break;
+            }
+        }
+    }
+    drop(receiver);
+    let _ = tarball_task.await;
+    if aborted {
+        return Ok(());
+    }
+    if !finished {
+        return Err(AppError::coded(
+            StatusCode::BAD_GATEWAY,
+            "workspace_git_unavailable",
+            "the source stream ended before the archive was complete",
+        ));
+    }
+    if !batch.is_empty() {
+        let active =
+            workspace_store::stage_files(&state.pool, tenant, &ingest.id, ingest.attempts, batch)
+                .await?;
+        if !active {
+            return Ok(());
+        }
+    }
+    workspace_store::record_ingest_skipped(
+        &state.pool,
+        tenant,
+        &ingest.id,
+        ingest.attempts,
+        &skipped,
+    )
+    .await?;
+    if ingest.kind == "create" {
+        workspace_store::finalize_create(
+            &state.pool,
+            tenant,
+            &ingest.id,
+            &ingest.workspace_id,
+            ingest.attempts,
+            &source,
+        )
+        .await?;
+        // Best effort: record the remote heads seen and the import check. A ready workspace is
+        // never failed because GitHub did not answer these follow-ups.
+        match remote_heads::branches_of(&upstream, &source.git_ref, &source.commit).await {
+            Ok(heads) => {
+                for branch in &heads {
+                    if let Err(error) = remote_heads::saw(
+                        &state.pool,
+                        tenant,
+                        &ingest.workspace_id,
+                        upstream.name(),
+                        branch,
+                        &source.commit,
+                        &[],
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %error, workspace = %ingest.workspace_id, "recording the remote head failed");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, workspace = %ingest.workspace_id, "reading the remote heads failed");
+            }
+        }
+        if let Err(error) =
+            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream).await
+        {
+            tracing::warn!(error = %error, workspace = %ingest.workspace_id, "the import check failed");
+        }
+    } else {
+        // Record the remote head before finalize, as the synchronous import did; a GitHub
+        // failure here fails the ingest and leaves the old tree ready.
+        match remote_heads::branches_of(&upstream, &source.git_ref, &source.commit).await {
+            Ok(heads) => {
+                remote_heads::saw_import(
+                    &state.pool,
+                    tenant,
+                    &ingest.workspace_id,
+                    &upstream,
+                    &heads,
+                    &source.commit,
+                )
+                .await?;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, workspace = %ingest.workspace_id, "reading the remote heads failed");
+            }
+        }
+        workspace_store::finalize_import(
+            &state.pool,
+            tenant,
+            &ingest.id,
+            &ingest.workspace_id,
+            ingest.attempts,
+            &source,
+        )
+        .await?;
+        if let Err(error) =
+            import_check::after_import(&state.pool, tenant, &ingest.workspace_id, &upstream).await
+        {
+            tracing::warn!(error = %error, workspace = %ingest.workspace_id, "the import check failed");
+        }
+    }
+    Ok(())
+}
+
+/// Run one recovery pass: re-drive due ingests and fail creating workspaces whose ingest row is
+/// gone.
+async fn recovery_pass(state: &AppState) {
+    match workspace_store::fail_orphaned_creating_workspaces(&state.pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(count, "failed orphaned creating workspaces"),
+        Err(error) => tracing::warn!(error = %error, "the ingest recovery sweep failed"),
+    }
+    match workspace_store::due_ingests(&state.pool).await {
+        Ok(due) => {
+            for ingest in due {
+                spawn_ingest(state.clone(), ingest.tenant_id, ingest.id);
+            }
+        }
+        Err(error) => tracing::warn!(error = %error, "the ingest recovery sweep failed"),
+    }
+}
+
+/// Spawn the ingest recovery loop; the server's serve path calls this once at startup.
+pub fn spawn_ingest_worker(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            recovery_pass(&state).await;
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -835,6 +1073,7 @@ pub async fn workspace_tree(
             "limit must be 1..={MAX_TREE_LIMIT}"
         )));
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let filter = PathFilter::new(req.prefix.as_deref(), &req.include, &req.exclude)
         .map_err(|error| ws_error(&error))?;
@@ -997,6 +1236,7 @@ pub async fn workspace_read(
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
     validate_requested_revision(req.revision)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let all_meta =
         workspace_view::files_at(&state.pool, tenant.as_str(), &req.id, req.revision, &wanted)
@@ -1183,6 +1423,7 @@ pub async fn workspace_blob(
         ));
     }
     validate_requested_revision(req.revision)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let metas = workspace_view::files_at(
         &state.pool,
@@ -1358,6 +1599,7 @@ pub async fn workspace_search(
     payload: Result<Json<SearchRequest>, JsonRejection>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let page = workspace_search::search(
         &state.pool,
         tenant.as_str(),
@@ -1423,6 +1665,7 @@ pub async fn workspace_apply(
     payload: Result<Json<ApplyRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let value = request_value(&req)?;
     let run_state = state.clone();
     let run_tenant = tenant.clone();
@@ -1533,6 +1776,9 @@ pub struct ImportResponse {
     pub import_check: Option<ImportCheck>,
     pub files: i64,
     pub bytes: i64,
+    /// `creating` for an accepted async git import; absent for a synchronous import.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// Import a source tree (upload or allowlisted GitHub repo) into an existing workspace, under an
@@ -1590,105 +1836,97 @@ pub async fn workspace_import(
                 _ => None,
             };
             let base_root = prefix.clone().unwrap_or_default();
-            let (stream, forward, git_base, upstream) = match &req.from {
+            let tenant_id = run_tenant.as_str();
+            match &req.from {
                 ImportSource::Upload { id } => {
                     let (tree, skipped) = upload_tree(&run_state, &run_tenant, id).await?;
-                    let (rx, handle) = upload_stream(tree, skipped, &filter, prefix.as_deref())?;
-                    (rx, handle, None::<(String, String, String)>, None)
+                    workspace_store::ensure_ready(&run_state.pool, tenant_id, &req.id).await?;
+                    let (stream, forward) =
+                        upload_stream(tree, skipped, &filter, prefix.as_deref())?;
+                    let root_meta = workspace_store::ImportRoot {
+                        root: &base_root,
+                        origin_kind: "upload",
+                        repo: None,
+                        git_ref: None,
+                        commit: None,
+                        read_only: req.read_only,
+                    };
+                    let result = workspace_store::import_from_stream(
+                        &run_state.pool,
+                        tenant_id,
+                        &req.id,
+                        req.expected_revision,
+                        req.replace,
+                        None,
+                        Some(&root_meta),
+                        stream,
+                    )
+                    .await;
+                    let _ = forward.await;
+                    let (outcome, skipped_entries) = result?;
+                    serde_json::to_value(ImportResponse {
+                        id: req.id.clone(),
+                        revision: outcome.revision,
+                        imported: outcome.imported,
+                        replaced: outcome.replaced,
+                        existing_skipped: outcome.existing_skipped,
+                        skipped: skipped_entries,
+                        import_check: None,
+                        files: outcome.files,
+                        bytes: outcome.bytes,
+                        state: None,
+                    })
+                    .map_err(|_| {
+                        AppError::Unavailable("import response could not be serialised".to_owned())
+                    })
                 }
                 ImportSource::Git { repo, git_ref } => {
-                    let tarball = stream_git_tarball_for_tenant(
+                    workspace_store::ensure_ready(&run_state.pool, tenant_id, &req.id).await?;
+                    let commit = resolve_git_commit_for_tenant(
                         &run_state,
-                        &run_tenant,
+                        tenant_id,
                         "workspace_import",
                         repo,
                         git_ref,
                     )
                     .await?;
-                    let workspace_git::TarballStream {
-                        upstream,
-                        commit,
-                        receiver,
-                        task,
-                    } = tarball;
-                    let (rx, handle) = map_tarball_stream(receiver, task, filter, prefix);
-                    (
-                        rx,
-                        handle,
-                        Some((repo.clone(), git_ref.clone(), commit)),
-                        Some(upstream),
-                    )
-                }
-            };
-            let base =
-                git_base
-                    .as_ref()
-                    .map(|(repo, git_ref, commit)| workspace_store::StreamBase {
-                        repo: repo.as_str(),
-                        git_ref: Some(git_ref.as_str()),
-                        commit: commit.as_str(),
-                        root: &base_root,
-                    });
-            let root_meta = workspace_store::ImportRoot {
-                root: &base_root,
-                origin_kind: match &req.from {
-                    ImportSource::Upload { .. } => "upload",
-                    ImportSource::Git { .. } => "git",
-                },
-                repo: git_base.as_ref().map(|(repo, _, _)| repo.as_str()),
-                git_ref: git_base.as_ref().map(|(_, git_ref, _)| git_ref.as_str()),
-                commit: git_base.as_ref().map(|(_, _, commit)| commit.as_str()),
-                read_only: req.read_only,
-            };
-            // Before the import is stored: GitHub not answering then fails an import that changed
-            // nothing. If the import fails later, the record stays, with the fact that the
-            // earlier head is below it.
-            if let (Some(upstream), Some((_, git_ref, commit))) = (&upstream, &git_base) {
-                let (pool, tenant_id) = (&run_state.pool, run_tenant.as_str());
-                workspace_store::get(pool, tenant_id, &req.id).await?;
-                let heads = remote_heads::branches_of(upstream, git_ref, commit).await?;
-                remote_heads::saw_import(pool, tenant_id, &req.id, upstream, &heads, commit)
-                    .await?;
-            }
-            let result = workspace_store::import_from_stream(
-                &run_state.pool,
-                run_tenant.as_str(),
-                &req.id,
-                req.expected_revision,
-                req.replace,
-                base,
-                Some(&root_meta),
-                stream,
-            )
-            .await;
-            let _ = forward.await;
-            let (outcome, skipped_entries) = result?;
-            let import_check = match &upstream {
-                Some(upstream) => {
-                    import_check::after_import(
+                    let source = workspace_store::IngestSource {
+                        repo: repo.clone(),
+                        git_ref: git_ref.clone(),
+                        commit: commit.sha,
+                        read_only: req.read_only,
+                        prefix: base_root,
+                        include: req.include.clone(),
+                        exclude: req.exclude.clone(),
+                        replace: req.replace,
+                        expected_revision: req.expected_revision,
+                    };
+                    let (ingest_id, revision, files, bytes) = workspace_store::accept_git_import(
                         &run_state.pool,
-                        run_tenant.as_str(),
+                        tenant_id,
                         &req.id,
-                        upstream,
+                        &source,
                     )
-                    .await?
+                    .await?;
+                    let response = serde_json::to_value(ImportResponse {
+                        id: req.id.clone(),
+                        revision,
+                        imported: 0,
+                        replaced: 0,
+                        existing_skipped: 0,
+                        skipped: Vec::new(),
+                        import_check: None,
+                        files,
+                        bytes,
+                        state: Some("creating".to_owned()),
+                    })
+                    .map_err(|_| {
+                        AppError::Unavailable("import response could not be serialised".to_owned())
+                    })?;
+                    spawn_ingest(run_state.clone(), tenant_id.to_owned(), ingest_id);
+                    Ok(response)
                 }
-                None => None,
-            };
-            serde_json::to_value(ImportResponse {
-                id: req.id.clone(),
-                revision: outcome.revision,
-                imported: outcome.imported,
-                replaced: outcome.replaced,
-                existing_skipped: outcome.existing_skipped,
-                skipped: skipped_entries,
-                import_check,
-                files: outcome.files,
-                bytes: outcome.bytes,
-            })
-            .map_err(|_| {
-                AppError::Unavailable("import response could not be serialised".to_owned())
-            })
+            }
         },
     )
     .await
@@ -1901,6 +2139,8 @@ pub async fn workspace_restore(
             &value,
             StatusCode::OK,
             async move {
+                workspace_store::ensure_ready(&run_state.pool, run_tenant.as_str(), &req.id)
+                    .await?;
                 let paths = if req.paths.is_empty() {
                     None
                 } else {
@@ -2011,6 +2251,7 @@ pub async fn workspace_revisions(
             "after must be >= 0".to_owned(),
         ));
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let mut revisions = workspace_store::list_revisions(
         &state.pool,
         tenant.as_str(),
@@ -2093,6 +2334,8 @@ pub async fn workspace_checkpoint(
                         "checkpoint requires a label (or name)".to_owned(),
                     )
                 })?;
+                workspace_store::ensure_ready(&run_state.pool, run_tenant.as_str(), &req.id)
+                    .await?;
                 let entry = workspace_store::checkpoint(
                     &run_state.pool,
                     run_tenant.as_str(),
@@ -2165,6 +2408,7 @@ pub async fn workspace_diff(
     } else {
         Some(req.paths.iter().cloned().collect())
     };
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let current = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let base = workspace_store::list_base_files(&state.pool, tenant.as_str(), &req.id).await?;
@@ -2295,6 +2539,7 @@ pub async fn workspace_symbols(
     for path in &req.paths {
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
     let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let by_path: BTreeMap<&str, &FileMeta> = metas
@@ -2554,6 +2799,7 @@ pub async fn workspace_graph(
         };
         kinds.push(kind);
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document =
         crate::intelligence::graph_document(&tree, &scope, &kinds).map_err(AppError::BadRequest)?;
@@ -2589,6 +2835,7 @@ pub async fn workspace_architecture(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let bundle =
         crate::intelligence::architecture_document(&tree, &scope).map_err(AppError::BadRequest)?;
@@ -2653,6 +2900,7 @@ pub async fn workspace_diagrams(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let document = crate::intelligence::diagram_document(&tree, &scope, &requests)
         .map_err(AppError::BadRequest)?;
@@ -2688,6 +2936,7 @@ pub async fn workspace_traceability(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report = crate::intelligence::traceability_document(&tree, &scope, &req.anchors)
         .map_err(AppError::BadRequest)?;
@@ -2726,6 +2975,7 @@ pub async fn workspace_impact(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let mut changed: BTreeSet<String> = req.paths.iter().cloned().collect();
     if req.include_workspace_diff {
@@ -2784,6 +3034,7 @@ pub async fn workspace_redundancy(
         &req.exclude,
         &req.languages,
     );
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.id).await?;
     let tree = load_scope(&state, &tenant, &req.id, &scope).await?;
     let report =
         crate::intelligence::redundancy_document(&tree, &scope).map_err(AppError::BadRequest)?;

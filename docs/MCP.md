@@ -335,6 +335,15 @@ mid-document. Resources read no local filesystem.
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
 a protected root fails with class `path_protected` (see error classes below).
 
+Git-sourced `workspace_open` and `workspace_import` answer immediately with `state: "creating"`
+(the initial response's `skipped` is `[]`); `workspace_status` reports `state`, `error_code`,
+`error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and the tarball
+stream's `skipped` entries once streaming finished; `skipped` is always an array, `[]` when
+nothing was skipped or before streaming finishes). While a workspace is `creating` or `failed`,
+workspace operations except status, list and delete answer `409 workspace_not_ready`, class
+`conflict_content`, retryable with `details.retry_after_seconds: 5`. A recovery sweeper re-drives
+interrupted ingests (60-minute lease) and fails orphaned creating workspaces.
+
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
 
@@ -459,7 +468,7 @@ The workspace git routes are catalog actions (`git.status` … `git.push`), also
 tools. To keep a branch in sync with GitHub:
 
 1. `git.fetch` `{repo, ref: "main", branch: "origin-main"}` stores the real commit in a branch of
-   its own. The branch being worked on does not change.
+   its own. The branch being worked on does not change, and `status.dirty` describes its files.
 2. `git.merge` `{from: "origin-main"}` brings it in. The merge commit has the upstream commit as a
    parent. `git.rebase` `{onto: "origin-main"}` replays the branch's commits instead; use it only
    for commits that were never pushed.
@@ -877,9 +886,13 @@ Every adapter failure carries one stable class in `structuredContent.error.class
 | `infra_transient` | network/5xx/timeouts, runner failure, timeout or cancellation (`retryable` where transient) |
 | `stale_snapshot` | `job_apply_files` has no recorded revision or the job result names a different snapshot |
 
-The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs
-no blind retries of write calls. Tool-execution errors are returned as MCP tool results with
-`isError: true`; JSON-RPC protocol errors use standard codes with `error.data.class`.
+The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs no
+blind retries of write calls. A conflict is not `retryable`, with two exceptions: the server
+code `idempotency_in_flight` means that the first, identical call is still running, and
+`workspace_not_ready` means the workspace is still being created or failed. Wait
+`details.retry_after_seconds` and make the same call again to get its answer. Tool-execution errors
+are returned as MCP tool results with `isError: true`; JSON-RPC protocol errors use standard codes
+with `error.data.class`.
 
 ## Install in Claude Code (owner-applied)
 

@@ -13,6 +13,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 
+#[path = "support/blob_offers.rs"]
+mod blob_offers;
 #[path = "support/git_bench.rs"]
 mod git_bench;
 
@@ -436,5 +438,108 @@ async fn a_diff_loads_only_changed_files() {
     assert_eq!(one["summary"]["deletions"], 1);
     let diff = one["summary"]["diff"].as_str().expect("diff text");
     assert!(diff.contains("-a\n+a2\n"), "{diff}");
+    bench.finish().await;
+}
+
+/// @verify=BD-3
+#[tokio::test]
+async fn a_fetch_sends_only_the_changed_contents() {
+    let bench = Bench::new().await;
+    let (remote, pool) = (&bench.remote, &bench.state.pool);
+    let base = remote.seed_commit("base", &[("a.txt", "a\n"), ("b.txt", "b\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let tip = remote.seed_commit("two", &[("a.txt", "a2\n"), ("b.txt", "b\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    blob_offers::watch(pool).await;
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(fetched["relation"], "fast_forward", "{fetched}");
+    assert_eq!(blob_offers::take(pool).await, ["a2\n"]);
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a2\n")
+    );
+    bench.finish().await;
+}
+
+/// The files belong to the checked-out branch, so a fetch into another one leaves them clean.
+///
+/// @verify=BD-7
+#[tokio::test]
+async fn a_fetch_into_another_branch_reports_the_checked_out_files() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n"), ("b.txt", "b\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let tip = remote.seed_commit("two", &[("a.txt", "a2\n"), ("b.txt", "b2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let fetched = bench.fetch(&workspace, "main", Some("origin-main")).await;
+    let status = &fetched["status"];
+    assert_eq!(status["current_branch"], "main", "{fetched}");
+    assert_eq!(status["branch"]["name"], "origin-main");
+    assert_eq!(head(status), tip);
+    assert_eq!(status["dirty"], false);
+    assert_eq!(status["branch"]["dirty"], false);
+    assert_eq!(status["working_tree"]["files_changed"], 0);
+
+    // A real edit shows, but as a change of the checked-out branch.
+    bench.write(&workspace, "a.txt", "mine\n").await;
+    let asked = bench
+        .ok(
+            "/api/git/status",
+            json!({"workspace_id": workspace, "branch": "origin-main"}),
+        )
+        .await;
+    assert_eq!(asked["dirty"], true);
+    assert_eq!(asked["branch"]["dirty"], false);
+    assert_eq!(asked["working_tree"]["files_changed"], 1);
+    let list = bench
+        .ok(
+            "/api/git/branch",
+            json!({"workspace_id": workspace, "operation": "list"}),
+        )
+        .await;
+    for branch in list["branches"].as_array().expect("branches") {
+        assert_eq!(branch["dirty"], branch["name"] == "main", "{list}");
+    }
+    bench.finish().await;
+}
+
+/// @verify=BD-6
+#[tokio::test]
+async fn only_reading_a_commit_returns_its_whole_message() {
+    let bench = Bench::new().await;
+    let remote = &bench.remote;
+    let base = remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    let long = format!("two\n\n{}", "the reason, at length\n".repeat(200));
+    let tip = remote.seed_commit(&long, &[("a.txt", "a2\n")], &[&base]);
+    remote.set_ref("main", &tip);
+
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    for commit in [&fetched["status"]["head"], &fetched["status"]["commits"][0]] {
+        assert_eq!(commit["commit_id"], tip.as_str());
+        assert_eq!(commit["message_truncated"], true);
+        assert!(long.starts_with(commit["message"].as_str().expect("message")));
+    }
+    let status = bench.status(&workspace).await;
+    // A fetched upstream message is stored trimmed (src/git/fetch.rs clean()).
+    assert_eq!(status["head"]["message"], long.trim_end());
+    assert!(status["head"]["message_truncated"].is_null());
+    assert_eq!(status["commits"][0]["message_truncated"], true);
+
+    bench.write(&workspace, "a.txt", "a3\n").await;
+    let committed = bench
+        .ok(
+            "/api/git/commit",
+            json!({"workspace_id": workspace, "message": long}),
+        )
+        .await;
+    assert_eq!(committed["commit"]["message_truncated"], true);
+    assert!(committed.to_string().len() < 8 * 1024, "{committed}");
     bench.finish().await;
 }

@@ -571,13 +571,19 @@ async fn an_import_is_not_applied_without_its_branch_record() {
         "replace": true,
     });
     bench.remote.set_compare_down(true);
-    let (status, failed) = bench.post("/api/workspaces/import", import.clone()).await;
-    assert!(!status.is_success(), "{failed}");
+    let (status, accepted) = bench.post("/api/workspaces/import", import.clone()).await;
+    assert!(status.is_success(), "{accepted}");
+    assert_eq!(accepted["state"], "creating", "{accepted}");
+    let settled = bench.wait_ready(&workspace).await;
+    assert_eq!(settled["state"], "ready", "{settled}");
+    assert_eq!(settled["ingest"]["state"], "failed", "{settled}");
     assert_eq!(revision(&bench, &workspace).await, before);
     assert_eq!(bench.read(&workspace, "theirs.txt").await, None);
 
     bench.remote.set_compare_down(false);
     bench.ok("/api/workspaces/import", import).await;
+    let ready = bench.wait_ready(&workspace).await;
+    assert_eq!(ready["ingest"]["state"], "done", "{ready}");
     assert_eq!(
         bench.read(&workspace, "theirs.txt").await.as_deref(),
         Some("new\n")
@@ -741,6 +747,7 @@ async fn an_import_does_not_let_removed_commits_back() {
         "replace": true,
     });
     bench.ok("/api/workspaces/import", import).await;
+    bench.wait_ready(&workspace).await;
     bench.commit(&workspace, "imported").await;
     assert_push_refused_after_reset(&bench, &workspace, &ours).await;
     bench.finish().await;
@@ -1054,18 +1061,31 @@ async fn an_inexact_import_is_reported_and_not_published() {
             )
             .await;
         let workspace = created["id"].as_str().expect("workspace id").to_owned();
-        assert_eq!(created["import_check"]["state"], "incomplete", "{created}");
-        assert_eq!(created["import_check"]["paths"], json!([path]), "{created}");
-        let skipped = created["skipped"].as_array().expect("skipped");
+        assert_eq!(created["state"], "creating", "{created}");
+        let mut status = bench.wait_ready(&workspace).await;
+        for _ in 0..400 {
+            if status["import_check"]["state"] == "incomplete" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            status = bench
+                .ok("/api/workspaces/status", json!({"id": workspace}))
+                .await;
+        }
+        assert_eq!(status["import_check"]["state"], "incomplete", "{status}");
+        assert_eq!(status["import_check"]["paths"], json!([path]), "{status}");
+        assert_eq!(created["skipped"], json!([]), "{created}");
+        let skipped = status["ingest"]["skipped"]
+            .as_array()
+            .expect("ingest skipped");
         assert_eq!(
             skipped.iter().any(|entry| entry["path"] == path),
             listed_as_skipped,
-            "{created}"
+            "{status}"
         );
-        let status = bench
-            .ok("/api/workspaces/status", json!({"id": workspace}))
-            .await;
-        assert_eq!(status["import_check"], created["import_check"]);
+        if listed_as_skipped {
+            assert_eq!(bench.read(&workspace, path).await, None, "{path}");
+        }
 
         // Work inside the workspace goes on.
         bench.write(&workspace, "a.txt", "ours\n").await;
@@ -1102,9 +1122,22 @@ async fn an_exact_import_has_nothing_to_report() {
             json!({"from": {"kind": "git", "repo": REPO, "ref": "main"}}),
         )
         .await;
+    assert_eq!(created["state"], "creating", "{created}");
     assert_eq!(created["skipped"], json!([]), "{created}");
-    assert_eq!(created["import_check"], Value::Null, "{created}");
     let workspace = created["id"].as_str().expect("workspace id").to_owned();
+    let mut ready = bench.wait_ready(&workspace).await;
+    assert_eq!(ready["state"], "ready", "{ready}");
+    for _ in 0..400 {
+        if ready["import_check"].is_null() && ready["ingest"]["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        ready = bench
+            .ok("/api/workspaces/status", json!({"id": workspace}))
+            .await;
+    }
+    assert_eq!(ready["import_check"], Value::Null, "{ready}");
+    assert_eq!(ready["ingest"]["state"], "done", "{ready}");
     bench.write(&workspace, "a.txt", "ours\n").await;
     bench.commit(&workspace, "ours").await;
     push_ok(&bench, &workspace).await;

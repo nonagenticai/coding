@@ -107,14 +107,14 @@ async fn require_workspace_exists(
     tenant: &str,
     workspace_id: &str,
 ) -> Result<(), AppError> {
-    if workspace_store::exists(pool, tenant, workspace_id).await? {
-        Ok(())
-    } else {
-        Err(AppError::coded(
+    match workspace_store::state(pool, tenant, workspace_id).await? {
+        Some(state) if state == "ready" => Ok(()),
+        Some(state) => Err(workspace_store::workspace_not_ready(workspace_id, &state)),
+        None => Err(AppError::coded(
             StatusCode::NOT_FOUND,
             "workspace_not_found",
             format!("workspace {workspace_id}"),
-        ))
+        )),
     }
 }
 

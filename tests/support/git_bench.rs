@@ -143,7 +143,24 @@ impl Bench {
         self.post(request.path, request.body).await
     }
 
-    /// Open a workspace on a branch of the repository.
+    /// Poll a workspace's status until it is ready or failed (bounded).
+    pub async fn wait_ready(&self, workspace: &str) -> Value {
+        for _ in 0..400 {
+            let status = self
+                .ok("/api/workspaces/status", json!({"id": workspace}))
+                .await;
+            match status["state"].as_str() {
+                Some("ready" | "failed") => return status,
+                Some("creating") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                other => panic!("workspace {workspace} is {other:?}: {status}"),
+            }
+        }
+        panic!("workspace {workspace} did not settle in time");
+    }
+
+    /// Open a workspace on a branch of the repository and wait until its ingest finishes.
     pub async fn open(&self, git_ref: &str) -> String {
         let meta = self
             .ok(
@@ -151,7 +168,36 @@ impl Bench {
                 json!({"name": "sync", "from": {"kind": "git", "repo": REPO, "ref": git_ref}}),
             )
             .await;
-        meta["id"].as_str().expect("workspace id").to_owned()
+        let id = meta["id"].as_str().expect("workspace id").to_owned();
+        self.wait_ready(&id).await;
+        id
+    }
+
+    /// POST with extra headers (e.g. an `Idempotency-Key`).
+    pub async fn post_headers(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::post(path)
+            .header("content-type", "application/json")
+            .header("x-tenant-id", TENANT);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app(self.state.clone())
+            .oneshot(request.body(Body::from(body.to_string())).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("json body"))
     }
 
     pub async fn status(&self, workspace: &str) -> Value {

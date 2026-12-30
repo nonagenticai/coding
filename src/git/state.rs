@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 
 use crate::dev_container::git_checkout::{self, GitTreeFile};
 use crate::error::AppError;
+use crate::github_gateway::shorten_message;
 use crate::workspace::{
     DiffSummary, Tree, TreeFile, WorkspaceError, diff_trees, merge_diff, sha256_hex, validate_path,
 };
@@ -1383,6 +1384,13 @@ pub(crate) fn commit_json(row: &CommitRow) -> Value {
     })
 }
 
+/// [`commit_json`] with a shortened message, for answers that are not about reading that commit.
+fn commit_summary_json(row: &CommitRow) -> Value {
+    let mut commit = commit_json(row);
+    shorten_message(&mut commit);
+    commit
+}
+
 async fn working_meta(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -2041,6 +2049,9 @@ async fn dirty_for_branch(
 
 /// `POST /api/git/status`: branch, head, working-tree dirtiness, remote base and push state.
 ///
+/// `dirty` and `working_tree` compare the files with the checked-out branch, also when another
+/// branch is asked for.
+///
 /// # Errors
 ///
 /// `workspace_not_found` (404), `branch_not_found` (404), `git_invalid` (400) or a database error.
@@ -2050,6 +2061,7 @@ pub async fn status(
     tenant: &str,
     req: &GitStatusRequest,
 ) -> Result<Value, AppError> {
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     let branch_name = match req.branch.as_deref() {
@@ -2064,7 +2076,17 @@ pub async fn status(
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let head = branch_head(pool, tenant, &meta.id, &branch).await?;
     let working = working_meta(pool, tenant, &meta.id).await?;
-    let reference = match &head {
+    // The files belong to the checked-out branch, whichever branch was asked for.
+    let is_current = branch_name == current_branch;
+    let checked_out = if is_current {
+        head.clone()
+    } else {
+        let current = get_branch(pool, tenant, &meta.id, &current_branch)
+            .await?
+            .ok_or_else(|| branch_not_found(&current_branch))?;
+        branch_head(pool, tenant, &meta.id, &current).await?
+    };
+    let reference = match &checked_out {
         Some(commit) => revision_meta(pool, tenant, &meta.id, commit.revision).await?,
         None => revision_meta(pool, tenant, &meta.id, 0)
             .await
@@ -2088,7 +2110,7 @@ pub async fn status(
         "files_changed": delta.total,
         "truncated": delta.truncated,
     });
-    let branch_info = branch_json(&branch, head.as_ref(), dirty);
+    let branch_info = branch_json(&branch, head.as_ref(), dirty && is_current);
     let pushed = branch_info
         .get("pushed")
         .cloned()
@@ -2108,7 +2130,7 @@ pub async fn status(
         "working_tree": working_tree,
         "pushed": pushed,
         "operation": operation,
-        "commits": commits.iter().map(commit_json).collect::<Vec<_>>(),
+        "commits": commits.iter().map(commit_summary_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -2190,6 +2212,7 @@ pub async fn diff(
     } else {
         Some(req.paths.iter().cloned().collect())
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     let branch_name = match req.branch.as_deref() {
@@ -2277,6 +2300,7 @@ pub async fn commit(
     {
         return Err(git_invalid("revision must be >= 0"));
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -2408,24 +2432,16 @@ pub async fn commit(
     .await?;
     tx.commit().await?;
 
-    let status_value = status(
-        pool,
-        tenant,
-        &GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
+    let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
         .await?
-        .map(|row| commit_json(&row));
+        .map(|row| commit_summary_json(&row));
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
         "commit": commit_value,
         "revision": revision,
-        "status": status_value,
+        "status": status_out,
         "pushed": false,
     }))
 }
@@ -2470,6 +2486,7 @@ pub async fn restore(
     if req.revision < 0 {
         return Err(git_invalid("revision must be >= 0"));
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let outcome = workspace_store::restore(
@@ -2489,15 +2506,7 @@ pub async fn restore(
     {
         return Err(branch_not_found(&branch_name));
     }
-    let status_value = status(
-        pool,
-        tenant,
-        &GitStatusRequest {
-            workspace_id: meta.id.clone(),
-            branch: Some(branch_name.clone()),
-        },
-    )
-    .await?;
+    let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let outcome_value = serde_json::to_value(&outcome)
         .map_err(|_| AppError::Unavailable("restore result could not be serialised".to_owned()))?;
     Ok(json!({
@@ -2505,7 +2514,7 @@ pub async fn restore(
         "branch": branch_name,
         "target_revision": req.revision,
         "result": outcome_value,
-        "status": status_value,
+        "status": status_out,
     }))
 }
 
@@ -2521,6 +2530,7 @@ pub async fn branch(
     tenant: &str,
     req: &GitBranchRequest,
 ) -> Result<Value, AppError> {
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     match req.operation.as_str() {
@@ -2530,7 +2540,8 @@ pub async fn branch(
             let mut branches = Vec::with_capacity(rows.len());
             for row in &rows {
                 let head = branch_head(pool, tenant, &meta.id, row).await?;
-                let dirty = dirty_for_branch(pool, tenant, &meta.id, row, &working).await?;
+                let dirty = row.name == current_branch
+                    && dirty_for_branch(pool, tenant, &meta.id, row, &working).await?;
                 branches.push(branch_json(row, head.as_ref(), dirty));
             }
             Ok(json!({
@@ -2675,7 +2686,7 @@ pub async fn branch(
                 "workspace_id": meta.id,
                 "operation": "create",
                 "current_branch": current_branch,
-                "branch": branch_json(&created, head.as_ref(), head.is_none()),
+                "branch": branch_json(&created, head.as_ref(), false),
             }))
         }
         "switch" => {
@@ -2805,13 +2816,14 @@ pub(crate) fn workspace_git_dirty(workspace_id: &str, action: &str) -> AppError 
     )
 }
 
-async fn status_value(
+/// The status part of another answer: [`status`] with the head's message shortened too.
+pub(super) async fn status_value(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
     branch: &str,
 ) -> Result<Value, AppError> {
-    status(
+    let mut value = status(
         pool,
         tenant,
         &GitStatusRequest {
@@ -2819,7 +2831,9 @@ async fn status_value(
             branch: Some(branch.to_owned()),
         },
     )
-    .await
+    .await?;
+    shorten_message(&mut value["head"]);
+    Ok(value)
 }
 
 /// `POST /api/git/merge`: merge a fetched base branch/commit into a workspace branch.
@@ -2854,6 +2868,7 @@ pub async fn merge(
             "merge requires from (a source branch name or local commit id)",
         ));
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -2965,7 +2980,7 @@ pub async fn merge(
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &source_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         return Ok(json!({
             "workspace_id": meta.id,
             "branch": branch_name,
@@ -3150,7 +3165,7 @@ pub async fn merge(
     let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
     let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
         .await?
-        .map(|row| commit_json(&row));
+        .map(|row| commit_summary_json(&row));
     Ok(json!({
         "workspace_id": meta.id,
         "branch": branch_name,
@@ -3367,6 +3382,7 @@ pub async fn rebase(
             "rebase requires onto (a base branch name or local commit id)",
         ));
     };
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
@@ -3391,7 +3407,7 @@ pub async fn rebase(
     if head_commit_id == onto_commit_id {
         let head = get_commit(pool, tenant, &meta.id, &head_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         return Ok(json!({
             "workspace_id": meta.id,
@@ -3465,7 +3481,7 @@ pub async fn rebase(
         let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
         let head = get_commit(pool, tenant, &meta.id, &onto_commit_id)
             .await?
-            .map(|row| commit_json(&row));
+            .map(|row| commit_summary_json(&row));
         return Ok(json!({
             "workspace_id": meta.id,
             "branch": branch_name,
@@ -3587,7 +3603,7 @@ pub async fn rebase(
             let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                 .await?
-                .map(|row| commit_json(&row));
+                .map(|row| commit_summary_json(&row));
             let new_parents = commit_value
                 .as_ref()
                 .and_then(|value| value.get("parents").cloned())
@@ -3677,6 +3693,7 @@ pub async fn continue_operation(
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let Some(state) = load_operation(pool, tenant, &meta.id).await? else {
@@ -3809,7 +3826,7 @@ pub async fn continue_operation(
             let status_out = status_value(pool, tenant, &meta.id, &merge_state.branch).await?;
             let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                 .await?
-                .map(|row| commit_json(&row));
+                .map(|row| commit_summary_json(&row));
             let previous = branch.head_commit;
             Ok(json!({
                 "workspace_id": meta.id,
@@ -3883,7 +3900,7 @@ pub async fn continue_operation(
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &rebase_state.current_head)
                     .await?
-                    .map(|row| commit_json(&row));
+                    .map(|row| commit_summary_json(&row));
                 return Ok(json!({
                     "workspace_id": meta.id,
                     "branch": rebase_state.branch,
@@ -3988,7 +4005,7 @@ pub async fn continue_operation(
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                 let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                     .await?
-                    .map(|row| commit_json(&row));
+                    .map(|row| commit_summary_json(&row));
                 return Ok(json!({
                     "workspace_id": meta.id,
                     "branch": rebase_state.branch,
@@ -4051,7 +4068,7 @@ pub async fn continue_operation(
                         status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
                     let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                         .await?
-                        .map(|row| commit_json(&row));
+                        .map(|row| commit_summary_json(&row));
                     Ok(json!({
                         "workspace_id": meta.id,
                         "branch": rebase_state.branch,
@@ -4087,6 +4104,7 @@ pub async fn abort_operation(
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
+    workspace_store::ensure_ready(pool, tenant, &req.workspace_id).await?;
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let Some(state) = load_operation(pool, tenant, &meta.id).await? else {
@@ -4292,6 +4310,10 @@ mod tests {
             revision: 3,
             files: 0,
             bytes: 0,
+            state: "ready".to_owned(),
+            error_code: None,
+            error_message: None,
+            ingest: None,
             created_at: String::new(),
             updated_at: String::new(),
             roots: Vec::new(),

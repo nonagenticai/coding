@@ -198,6 +198,13 @@ pub async fn submit_job(
     input.validate(kind).map_err(input_error)?;
     let legacy = crate::tenant_github::legacy_defaults_for_state(state);
     crate::tenant_github::precheck_job_input(&state.pool, tenant, kind, input, &legacy).await?;
+    for id in input.workspace_source_ids() {
+        match workspace_store::state(&state.pool, tenant, id).await? {
+            Some(state) if state == "ready" => {}
+            Some(state) => return Err(workspace_store::workspace_not_ready(id, &state)),
+            None => return Err(workspace_store::workspace_not_found(id)),
+        }
+    }
     let input_value = serde_json::to_value(input).map_err(|error| {
         AppError::BadRequest(format!("job input could not be serialized: {error}"))
     })?;

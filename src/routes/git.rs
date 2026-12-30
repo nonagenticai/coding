@@ -530,6 +530,7 @@ pub async fn pr_validation(
     {
         return Err(git_state::git_invalid("head_revision must be >= 0"));
     }
+    workspace_store::ensure_ready(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     let meta = workspace_store::get(&state.pool, tenant.as_str(), &req.workspace_id).await?;
     let base = git_state::load_tree(
         &state.pool,

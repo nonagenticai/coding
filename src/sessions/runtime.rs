@@ -392,6 +392,7 @@ pub async fn open(
     let (ttl_seconds, ttl_clamped) = clamp_ttl(req.ttl_seconds)?;
     let created_by = validate_created_by(req.created_by.as_deref())?;
 
+    workspace_store::ensure_ready(&state.pool, tenant, &req.workspace_id).await?;
     let (meta, tree) =
         workspace_store::load_snapshot(&state.pool, tenant, &req.workspace_id).await?;
     if let Some(pinned) = req.revision

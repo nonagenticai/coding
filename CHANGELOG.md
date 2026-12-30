@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Async workspace create and import for git sources (migration
+  `0042_workspace_async_ingest.sql`): `POST /api/workspaces` and `POST /api/workspaces/import`
+  from a git repository resolve the ref and answer immediately with 201/200 and
+  `state: "creating"`, then stream the pinned commit's blobs into staging and finalize in the
+  background (`workspace_ingests`, `workspace_ingest_files`, `workspace_ingest_blobs`; a
+  60-minute lease renewed per batch; a recovery sweeper re-drives queued or lease-expired
+  ingests and fails orphaned creating workspaces). `/api/workspaces/status` reports `state`,
+  `error_code`, `error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and
+  the tarball stream's `skipped` entries once streaming finished (always an array, `[]` when
+  nothing was skipped; the initial 201 still returns `skipped: []`). Every workspace operation except status, list and delete answers
+  `409 workspace_not_ready` (retryable, `retry_after_seconds: 5`) until the workspace is ready,
+  enforced at the store primitives (`SnapshotStream::open`, `apply_batch`, job source
+  validation).
 - The content of a `runner_log` artifact is deleted after 30 days
   (`CODING_RUNNER_LOG_RETENTION_SECONDS`); reading it then answers `410 artifact_expired`. Results
   and every other artifact are kept.
@@ -97,6 +110,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Opening, importing, editing, fetching or merging a workspace sends Postgres only the file contents it
+  does not have yet. Every content was sent before and then dropped, so opening a large repository took
+  minutes although nearly all of it was stored already. (#323)
+- `409 idempotency_in_flight` is `retryable: true` with `Retry-After`, also as an MCP tool error: wait
+  and send the same request with the same key again. Every other conflict stays not retryable. (#323)
+- GitHub list answers no longer exceed what an agent's client accepts. `actions_runs_list`,
+  `pulls_checks` and `commits_checks` return the fields of a run or check without the nested
+  repository, app, commit and pull request objects; the link of a check is `url`. `pulls_list` names
+  the head and base repository instead of repeating them. `actions_runs_get` and `pulls_get` still
+  return everything. (#323)
+- Commit messages are cut to 256 bytes, with `message_truncated: true`, in commit lists and in the
+  answers of commit, fetch, merge and rebase. `git.status` returns the whole message of the head, and
+  `commits_get` that of any commit on GitHub. (#323)
+- `git.fetch` into another branch, `git.status` of another branch and the branch list no longer call
+  the files modified because that branch differs: `dirty` and `working_tree` describe the checked-out
+  branch. (#323)
 - Cancelling a dev-container command, and reading the state of a background one, treat a process group
   as gone when every thread of its processes is dead, zombies included. Where PID 1 does not reap
   orphans, a cancel waited five seconds and answered `process_group_gone: false`.

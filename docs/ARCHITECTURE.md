@@ -965,6 +965,39 @@ and apply/import/restore record the resulting revision with cause `apply`/`impor
 No-op restores write no manifest and do not move the revision. Blob garbage collection retains
 blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
+A write first asks Postgres which of its content hashes are missing and sends only those contents
+(`workspace_store::store_blobs_tx`, in batches of at most 512 files or about 8 MiB for a whole tree).
+The transaction holds the shared blob lock from before the question until it commits, so the garbage
+collection cannot delete a content that was found. A tree whose contents are mostly new still has to
+send them once.
+
+### Async create and import
+
+Git-sourced `POST /api/workspaces` and `POST /api/workspaces/import` are accept-then-ingest
+(migration `0042_workspace_async_ingest.sql`): the handler validates static input, resolves the ref
+to an immutable commit, inserts a workspace row in state `creating` plus one `workspace_ingests`
+row (`kind` `create` or `import`, `source` jsonb, `state` `queued`) in one transaction, spawns the
+in-process ingest task and returns immediately (201/200 with `state: "creating"` and `skipped: []`;
+upload/empty creates stay synchronous and `ready`). The ingest claims the row with a 60-minute
+lease (renewed per batch and before opening the tarball stream), streams the pinned commit into
+`workspace_ingest_files` + `workspace_ingest_blobs` in bounded batches (one short transaction per
+batch under the shared blob lock, storing only missing blobs), records the stream's skipped
+entries, and finalizes in one transaction that first asserts the ingest is still `running` and the
+workspace is still `creating`. Create copies the staged tree into `workspace_files` and
+`workspace_base_files` with revision 0/1; import applies the staged rows with the existing
+filter/replace semantics and bumps the revision. Failure marks the ingest `failed` (only when it
+was still `running`), marks a create workspace `failed`, restores an import workspace to `ready`
+with its old tree intact, and clears staging. A sweeper spawned in the serve path runs every 30 s:
+it re-drives queued or lease-expired ingests, fails ingests past 5 attempts, and fails creating
+workspaces with no active ingest row. `workspace_status` exposes `state`, error fields and
+`ingest` progress (`kind`, `state`, `files_done`, `bytes_done`, `skipped`, the last always an
+array, `[]` when nothing was skipped). While `state != "ready"`
+every operation except status, list and delete refuses `409 workspace_not_ready` (retryable,
+`retry_after_seconds: 5`), enforced in the store primitives: `SnapshotStream::open` (every snapshot
+reader), `apply_batch`, the job route's workspace-source validation, and the dev-container and
+session open paths. Blob GC retains blobs referenced by `workspace_ingest_blobs` of an active
+ingest.
+
 - `POST /api/workspaces/read` and `POST /api/workspaces/blob` accept an optional `revision` to
   read the files as recorded in the immutable revision manifest (`workspace_store::list_revision_files`);
   omitted reads the current tree, an unknown revision is `404 revision_not_found`, a negative
@@ -1039,6 +1072,8 @@ blobs referenced by revision manifests as well as by the current tree and base s
 - `create`, `apply`, `import`, `delete`, `restore` and `checkpoint` accept an `Idempotency-Key`
   header: a replay with the same key and request returns the stored response without running
   again; the same key with a different request is `409 idempotency_conflict`.
+  While the first request runs, a repeat is `409 idempotency_in_flight` with `retryable: true` and
+  `Retry-After`: wait and send the same request again to get its answer.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
   exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the
@@ -1182,8 +1217,11 @@ or commit without bash: `commits_files` (changed files + patches for one commit,
 `pulls_commits_list` (paged commit list with `next` and bounded messages), and `commits_compare`
 (bounded commit list plus file/patch caps). Patches are capped at `MAX_PATCH_BYTES` (4 KiB) per
 file and `MAX_TOTAL_PATCH_BYTES` (128 KiB) per response, lists at `MAX_DIFF_FILES` /
-`MAX_COMMITS_LIST` (100), and commit summaries at `MAX_COMMIT_SUMMARY_BYTES` (4 KiB); clipped
-fields carry `patch_truncated` and the response carries `truncated`. Reads require
+`MAX_COMMITS_LIST` (100); a clipped patch carries `patch_truncated` and the response `truncated`.
+A commit message in a list is cut at `MAX_COMMIT_SUMMARY_BYTES` (256) and marked
+`message_truncated`; `commits_get` returns all of it. `actions_runs_list`, `pulls_checks`,
+`commits_checks` and `pulls_list` leave out the objects GitHub nests in every row
+(`actions_runs_get` and `pulls_get` return them for one run or pull request). Reads require
 `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, and merge/workflow control
 `CODING_GITHUB_ADMIN_REPOS`. The token is minted per repository owner and never handed to a Pod;
 unknown ops and fields are refused.
