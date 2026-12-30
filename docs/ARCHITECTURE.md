@@ -93,8 +93,11 @@ never exposed to browser code.
    conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
    is the retryable `runner_infrastructure` (requeued within `max_attempts`, after a delay that
    grows with each attempt: 5 s, 20 s, at most 60 s, kept in `jobs.not_before`), anything else is
-   the terminal `runner_failed`. A failed job's retained log (up to 4 MiB) is stored as the
-   `runner_log` artifact (`coding.log/1`) so it stays fetchable through `POST /api/jobs/artifacts`;
+   the terminal `runner_failed`. Every Pod job's log is stored as the `runner_log` artifact
+   (`coding.log/1`, the last 4 MiB), whatever the verdict, also for a timeout or a cancel, and is
+   fetched through `POST /api/jobs/artifacts`. Before any of a log is stored, private keys, provider
+   tokens, URL passwords, bearer and capability tokens and secrets in an environment dump are
+   replaced with `[redacted]` (`log_text.rs`); a secret with no recognisable shape or name is not;
    a failed check's `output_tail` carries the first error lines and the tail with an explicit
    truncation marker when the step wrote more than 32 KiB. A compilation-cache (sccache or cargo
    cache) failure re-runs the step once without the cache and otherwise ends the job as an
@@ -102,7 +105,12 @@ never exposed to browser code.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
 and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,
-`finished`, `failed` and `cancelled` with an `at` timestamp, and the job view reports
+`finished`, `failed` and `cancelled` with an `at` timestamp. A running Pod job also records
+`progress` events: `phase` (the runner step that started last, `null` until one has), `log_tail`
+(at most 2 KiB, redacted) and `elapsed_seconds` since this worker began to watch the Pod. The first
+comes about 2 s after the Pod starts, later ones at most every 15 s and only when something changed;
+a job keeps its newest 20. A `command` job prints its output only at the end, so it shows no tail
+while it runs. The job view reports
 `cancel_requested`. `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job, and a
 worker-side kind (no Pod, including `github` and the five intelligence kinds) converges its
 cancellation within one 200 ms cancel poll.

@@ -971,6 +971,63 @@ pub async fn append_event(
     append_event_on(&mut conn, job_id, kind, payload).await
 }
 
+/// The kind of the events [`record_progress`] writes.
+pub const PROGRESS_EVENT: &str = "progress";
+/// How many progress events one job keeps; older ones are deleted.
+const PROGRESS_EVENTS_KEPT: i64 = 20;
+
+/// Append a progress event for a job this claim still runs, and drop its oldest ones.
+///
+/// Returns `false`, writing nothing, when the claim lost the job or the job has ended, so progress
+/// never follows a terminal event. A new event always has the highest `seq`, so a reader's cursor
+/// stays valid when older ones are deleted.
+///
+/// # Errors
+///
+/// `AppError::Database` when a statement fails.
+pub async fn record_progress(
+    pool: &PgPool,
+    owner: &LeaseOwner,
+    job_id: &str,
+    payload: &Value,
+) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    // The row lock keeps a concurrent cancel or completion from allocating the same `seq`.
+    let owned: Option<i32> = sqlx::query_scalar(
+        r"
+        SELECT 1 FROM jobs
+        WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
+        FOR UPDATE
+        ",
+    )
+    .bind(job_id)
+    .bind(owner.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owned.is_none() {
+        return Ok(false);
+    }
+    append_event_on(&mut tx, job_id, PROGRESS_EVENT, payload).await?;
+    sqlx::query(
+        r"
+        DELETE FROM job_events
+        WHERE job_id = $1::uuid AND kind = $2 AND seq NOT IN (
+            SELECT seq FROM job_events
+            WHERE job_id = $1::uuid AND kind = $2
+            ORDER BY seq DESC
+            LIMIT $3
+        )
+        ",
+    )
+    .bind(job_id)
+    .bind(PROGRESS_EVENT)
+    .bind(PROGRESS_EVENTS_KEPT)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Events after `after_seq`, oldest first, tenant-scoped through the job.
 ///
 /// Each row is `(seq, kind, at, payload)` where `at` is the UTC timestamp the event was recorded.

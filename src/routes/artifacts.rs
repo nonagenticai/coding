@@ -26,7 +26,7 @@ use crate::tenant::{TenantHeader, TenantId};
 
 /// Artifact kinds accepted by this transport.
 ///
-/// `runner_log` is the retained Pod log of a failed job (`coding.log/1`): `{"format":
+/// `runner_log` is the retained Pod log of a job that ran in a Pod (`coding.log/1`): `{"format":
 /// "coding.log/1","truncated":bool,"log":"..."}`. It is written by the worker through the store
 /// before the Pod is deleted and fetched through the same tenant-scoped route.
 const KNOWN_ARTIFACT_KINDS: &[&str] = &[

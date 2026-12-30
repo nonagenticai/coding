@@ -22,6 +22,7 @@ use tokio::sync::Semaphore;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::log_text;
 use crate::routes::sessions::engine::kube::SessionKube;
 use crate::runner::result::SOURCE_UNAVAILABLE;
 use crate::sandbox::{
@@ -170,8 +171,8 @@ fn slots_from(env: &str, raw: Option<&str>, default: usize, min: usize, max: usi
     }
 }
 
-/// How often the executor polls a running Pod. Nothing streams: the log is read once, after
-/// the Pod reaches a terminal state. Every poll is one Get per running Pod (at most
+/// How often the executor polls a running Pod. Nothing streams: the whole log is read once, when
+/// the job ends, and a running job's tail every [`PROGRESS_INTERVAL`]. Every poll is one Get per running Pod (at most
 /// `concurrency`, four), so this is cheap; the interval is the delay between a Pod finishing and
 /// its verdict being recorded, which a developer waits through.
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -187,7 +188,17 @@ const RUNNER_DEADLINE_MARGIN_SECONDS: i64 = 15;
 /// How many trailing log lines the executor asks the API for. The byte cap is enforced by
 /// [`Sandbox::logs`] regardless.
 const LOG_TAIL_LINES: u32 = 2000;
-/// The most a failed job's log is retained as a `runner_log` artifact (raw bytes before JSON
+/// How long after a Pod starts its first progress event is written, and the time between later
+/// ones. An event is written only when the phase or the tail changed.
+const PROGRESS_FIRST: Duration = Duration::from_secs(2);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+/// The most log tail one progress event carries.
+const PROGRESS_TAIL_BYTES: usize = 2 * 1024;
+/// The longest a progress step may hold up the Pod poll. Progress is dropped, never waited for.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
+/// The longest a cancelled job's Pod is kept to save its log.
+const CANCEL_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most a job's log is retained as a `runner_log` artifact (raw bytes before JSON
 /// escaping and gzip). Bounded so the JSON payload stays inside the artifact transport caps.
 const MAX_RETAINED_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// Artifact kind and format of the retained Pod log (`POST /api/jobs/artifacts`).
@@ -1453,7 +1464,7 @@ pub(crate) fn invalid_spec(message: String) -> JobError {
 ///
 /// Outcomes (the Pod is deleted on every path, including timeout):
 /// - `Succeeded` -> the runner's last `{"coding_result": ...}` NDJSON line, with the log-read
-///   metadata and, for a failed verdict, the retained full log as a `runner_log` artifact.
+///   metadata and the retained full log as a `runner_log` artifact.
 /// - `Failed` -> the Pod's last status and log tail are logged and persisted in `details`;
 ///   exit 255/137/143 (or a kata dead-agent status) is `runner_infrastructure`, retryable,
 ///   and everything else is the terminal `runner_failed`.
@@ -1998,6 +2009,7 @@ async fn poll_pod(
     // Set on the first Pending poll and consumed on the first Running one: the interval the Pod
     // spent starting is added to the job's deadline, up to STARTUP_GRACE.
     let mut pending_since: Option<tokio::time::Instant> = None;
+    let mut progress = Progress::new();
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
@@ -2015,6 +2027,11 @@ async fn poll_pod(
                     pod = %pod,
                     "sandbox: cancel requested; deleting the runner pod"
                 );
+                let _ = tokio::time::timeout(
+                    CANCEL_LOG_TIMEOUT,
+                    save_unfinished_log(sandbox, pool, claim, namespace, pod),
+                )
+                .await;
                 return Err(JobError {
                     code: "cancelled".to_owned(),
                     message: "the job was cancelled while it ran".to_owned(),
@@ -2065,7 +2082,7 @@ async fn poll_pod(
                             details: if log.is_empty() {
                                 None
                             } else {
-                                Some(Value::String(log))
+                                Some(Value::String(log_text::redact(&log)))
                             },
                             retryable: false,
                         });
@@ -2084,7 +2101,9 @@ async fn poll_pod(
                             .as_str()
                             .unwrap_or("the runner could not fetch its source")
                             .to_owned(),
-                        details: Some(json!({ "log_tail": tail_excerpt(&log, LOG_BYTE_CAP) })),
+                        details: Some(json!({
+                            "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+                        })),
                         retryable: true,
                     });
                 }
@@ -2114,7 +2133,7 @@ async fn poll_pod(
                 let infrastructure = is_infrastructure_pod_failure(&failure, &log);
                 let log_artifact = retain_log_artifact(pool, claim, &log, log_truncated).await;
                 let mut details = json!({
-                    "log_tail": tail_excerpt(&log, LOG_BYTE_CAP),
+                    "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
                     "log_truncated": log_truncated,
                     "pod_status": &failure,
                 });
@@ -2171,6 +2190,7 @@ async fn poll_pod(
                         "sandbox: extended the job deadline for pod startup"
                     );
                 }
+                progress.report(sandbox, pool, claim, namespace, pod).await;
             }
             Ok(PodState::Stuck { reason }) => {
                 return Err(JobError {
@@ -2189,15 +2209,114 @@ async fn poll_pod(
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            let details = save_unfinished_log(sandbox, pool, claim, namespace, pod).await;
             return Err(JobError {
                 code: "timeout".to_owned(),
                 message: format!("the runner pod did not finish within {timeout_seconds}s"),
-                details: None,
+                details,
                 retryable: true,
             });
         }
         tokio::time::sleep(STATE_POLL_INTERVAL.min(deadline - now)).await;
     }
+}
+
+/// What a running job last reported, so an unchanged tail is not written again.
+struct Progress {
+    started: tokio::time::Instant,
+    next: tokio::time::Instant,
+    phase: Option<String>,
+    tail: String,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let started = tokio::time::Instant::now();
+        Self {
+            started,
+            next: started + PROGRESS_FIRST,
+            phase: None,
+            tail: String::new(),
+        }
+    }
+
+    /// Write a progress event when one is due and there is something new. Best effort: a failure
+    /// is logged and never reaches the job.
+    async fn report(
+        &mut self,
+        sandbox: &Sandbox,
+        pool: &PgPool,
+        claim: &JobClaim,
+        namespace: &str,
+        pod: &str,
+    ) {
+        if tokio::time::Instant::now() < self.next {
+            return;
+        }
+        let written = tokio::time::timeout(PROGRESS_TIMEOUT, async {
+            let log = read_log(sandbox, namespace, pod).await?;
+            let Some(payload) = self.next_payload(&log) else {
+                return Ok(());
+            };
+            store::record_progress(pool, &claim.lease_owner, &claim.id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(job_id = %claim.id, %error, "could not record job progress");
+            }
+            Err(_) => tracing::debug!(job_id = %claim.id, "recording job progress timed out"),
+        }
+        self.next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+    }
+
+    /// The event for this log, or `None` when neither the phase nor the tail changed.
+    fn next_payload(&mut self, log: &str) -> Option<Value> {
+        let log = log_text::redact(log);
+        // A step that prints a lot pushes its own marker out of the tail; it is still running.
+        let phase = log_text::current_step(&log)
+            .map(str::to_owned)
+            .or_else(|| self.phase.clone());
+        let tail = tail_excerpt(&log, PROGRESS_TAIL_BYTES);
+        if phase == self.phase && tail == self.tail {
+            return None;
+        }
+        self.phase.clone_from(&phase);
+        self.tail.clone_from(&tail);
+        Some(json!({
+            "phase": phase,
+            "elapsed_seconds": self.started.elapsed().as_secs(),
+            "log_tail": tail,
+        }))
+    }
+}
+
+/// Keep the log of a Pod that is about to be deleted without a verdict, and return the error
+/// details that point at it.
+async fn save_unfinished_log(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    claim: &JobClaim,
+    namespace: &str,
+    pod: &str,
+) -> Option<Value> {
+    let log = read_log_full(sandbox, namespace, pod).await.ok()?;
+    if log.trim().is_empty() {
+        return None;
+    }
+    let truncated = log_was_truncated(&log);
+    let mut details = json!({
+        "log_tail": tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP),
+        "log_truncated": truncated,
+    });
+    if let Some(manifest) = retain_log_artifact(pool, claim, &log, truncated).await {
+        details["log_artifact"] = manifest;
+    }
+    Some(details)
 }
 
 /// How much of a Pod's Pending interval extends the job deadline. The cap keeps a Pod stuck in
@@ -2270,8 +2389,8 @@ fn is_infrastructure_pod_failure(failure: &PodFailure, log: &str) -> bool {
         .any(|marker| lower_log.contains(marker))
 }
 
-/// Record the log-read metadata on a runner result and, when the job failed, persist the whole
-/// retained log as a `runner_log` artifact so the first error and the tail are both fetchable.
+/// Record the log-read metadata on a runner result and persist the whole retained log as a
+/// `runner_log` artifact, whatever the verdict: what a passing suite ran is evidence too.
 async fn attach_log_evidence(
     sandbox: &Sandbox,
     pool: &PgPool,
@@ -2282,27 +2401,22 @@ async fn attach_log_evidence(
     mut result: Value,
 ) -> Value {
     let tail_truncated = log_was_truncated(tail_log);
-    let failed = result.get("status").and_then(Value::as_str) == Some("failed");
-    let (log_truncated, artifact) = if failed {
-        match read_log_full(sandbox, namespace, pod).await {
-            Ok(full) => {
-                let truncated = log_was_truncated(&full);
-                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
-                (truncated, artifact)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    job_id = %claim.id,
-                    pod = %pod,
-                    error = %error,
-                    "sandbox: could not read the full pod log; retaining the tail"
-                );
-                let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
-                (tail_truncated, artifact)
-            }
+    let (log_truncated, artifact) = match read_log_full(sandbox, namespace, pod).await {
+        Ok(full) => {
+            let truncated = log_was_truncated(&full);
+            let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+            (truncated, artifact)
         }
-    } else {
-        (tail_truncated, None)
+        Err(error) => {
+            tracing::warn!(
+                job_id = %claim.id,
+                pod = %pod,
+                error = %error,
+                "sandbox: could not read the full pod log; retaining the tail"
+            );
+            let artifact = retain_log_artifact(pool, claim, tail_log, tail_truncated).await;
+            (tail_truncated, artifact)
+        }
     };
     if let Value::Object(object) = &mut result {
         let has_log = object.get("log").is_some_and(Value::is_object);
@@ -2321,8 +2435,8 @@ async fn attach_log_evidence(
     result
 }
 
-/// Persist `log` as the job's `runner_log` artifact and return its manifest. Best effort: a
-/// storage failure is logged, never turned into a job failure.
+/// Persist the redacted `log` as the job's `runner_log` artifact and return its manifest. Best
+/// effort: a storage failure is logged, never turned into a job failure.
 async fn retain_log_artifact(
     pool: &PgPool,
     claim: &JobClaim,
@@ -2335,7 +2449,7 @@ async fn retain_log_artifact(
     let payload = json!({
         "format": RUNNER_LOG_FORMAT,
         "truncated": truncated,
-        "log": log,
+        "log": log_text::redact(log),
     });
     let bytes = serde_json::to_vec(&payload).ok()?;
     if bytes.len() > crate::domain::MAX_JOB_ARTIFACT_UNCOMPRESSED_BYTES {

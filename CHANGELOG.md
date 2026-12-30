@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The full log of every Pod job is kept as its `runner_log` artifact, not only that of a failed one,
+  and credentials are redacted before a log is stored.
+- A running Pod job writes `progress` events with its current phase and the last part of its output,
+  readable with `job_events`.
 - Short jobs (`format`, `lock`, scans, SBOMs, GitHub calls) have their own worker slot and no
   longer wait behind a long test. `CODING_WORKER_LIGHT_CONCURRENCY` sets how many (default 1, `0`
   turns it off); the number of heavy jobs that run at once is unchanged.

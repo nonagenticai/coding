@@ -29,6 +29,7 @@ pub mod hunt;
 pub mod intelligence;
 pub mod intelligence_jobs;
 pub mod limits;
+pub mod log_text;
 pub mod mcp;
 pub mod parity;
 pub mod parity_behaviour;

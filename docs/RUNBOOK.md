@@ -22,6 +22,10 @@ the flag against an old digest is refused at job create (`sandbox_not_configured
 This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
 built for.
 
+The base image reaches job Pods only through the two `ARG RUNNER_BASE_IMAGE` pins. Until they are
+bumped, a test that needs a tool the old base lacks fails by itself (conveyor's film and browser
+tests name the missing tool); nothing in the worker or the runner depends on the new tools.
+
 **Running jobs during a rollout**: the worker Deployment is replaced, its lease lapses, and the next
 worker claims the job again as a new attempt. A started job Pod is adopted when its
 `coding.io/spec-fingerprint` matches or is missing, also when `coding.io/runner-image` is an older
@@ -165,7 +169,7 @@ external `$ref`, a malformed node), not infrastructure.
 | `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
 | check `output_tail` starts with `...[output truncated:` | the step wrote more than 32 KiB; the first error lines and the tail are kept, the middle is cut |
-| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of a failed job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
+| `log.artifact` (`kind: runner_log`, `format: coding.log/1`) | the retained full log of any Pod job, fetched with `POST /api/jobs/artifacts`; `log.truncated` says whether the retained log itself hit the 4 MiB cap |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |

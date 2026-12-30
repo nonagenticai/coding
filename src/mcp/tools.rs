@@ -693,7 +693,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         json!({
             "name": "job_events",
-            "description": "Read a page of a job's event log after a cursor.",
+            "description": "Read a page of a job's event log after a cursor. A running job reports `progress` events: its current phase and the last part of its output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

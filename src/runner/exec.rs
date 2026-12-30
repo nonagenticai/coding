@@ -1589,6 +1589,8 @@ pub async fn run_in_with(
                     }
                     env
                 };
+                // The worker reads the job's current phase from this line.
+                println!("{}{label}", crate::log_text::STEP_MARKER);
                 let started = TokioInstant::now();
                 let mut argv: Vec<String> = crate::runner::step_argv_with_race(
                     step,

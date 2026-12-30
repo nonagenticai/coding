@@ -799,6 +799,181 @@ async fn a_retry_adopts_a_started_pod_without_republishing_the_archive() {
     db.finish().await;
 }
 
+/// The stored `runner_log` of a job, decoded.
+async fn stored_log(pool: &PgPool, id: &str) -> Option<Value> {
+    use std::io::Read as _;
+    let compressed: Vec<u8> = sqlx::query_scalar(
+        "SELECT decode(data, 'base64') FROM job_artifacts
+         WHERE job_id = $1::uuid AND kind = 'runner_log'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .expect("read artifact")?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut text)
+        .expect("gunzip");
+    Some(serde_json::from_str(&text).expect("artifact json"))
+}
+
+/// The payloads of a job's progress events, oldest first.
+async fn progress_events(pool: &PgPool, id: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM job_events
+         WHERE job_id = $1::uuid AND kind = 'progress' ORDER BY seq",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .expect("read progress events")
+}
+
+const CHATTY_LOG: &str = "== step: cargo fmt\n== step: cargo nextest\n\
+    TEST_DATABASE_URL=postgres://app:hunter2pass@127.0.0.1:5433/db\nPASS a::b\n";
+
+/// A sandbox worker over `stub` with one running job.
+async fn running_job(db: &TestDb, stub: &support::Stub) -> (String, WorkerHandle, StopSender) {
+    let input =
+        json!({"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}});
+    let id = enqueue(&db.pool, JobKind::Check, input).await;
+    let executor = worker::sandbox_executor(sandbox_for(stub).await, db.pool.clone(), None, None);
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    wait_for_pod(stub).await;
+    (id, handle, stop)
+}
+
+type StopSender = oneshot::Sender<()>;
+
+#[tokio::test]
+async fn a_running_job_reports_its_phase_and_a_passing_job_keeps_its_log() {
+    let db = TestDb::new().await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(json!({ "status": { "phase": "Running" } })),
+        log: CHATTY_LOG.to_owned(),
+        ..Default::default()
+    });
+    let (id, handle, stop) = running_job(&db, &stub).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let progress = loop {
+        let events = progress_events(&db.pool, &id).await;
+        if let Some(event) = events.first() {
+            break event.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a running job reported nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(progress["phase"], "cargo nextest");
+    let tail = progress["log_tail"].as_str().expect("tail");
+    assert!(tail.contains("PASS a::b"), "{tail}");
+    assert!(!tail.contains("hunter2pass"), "{tail}");
+
+    {
+        let mut inner = stub.inner.lock().expect("stub lock");
+        inner.log = format!(
+            "{CHATTY_LOG}{{\"coding_result\": {{\"status\": \"succeeded\", \"summary\": \"ok\"}}}}\n"
+        );
+        inner.pod.as_mut().expect("pod")["status"] = json!({ "phase": "Succeeded" });
+    }
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    assert_eq!(
+        result.expect("result")["log"]["artifact"]["kind"],
+        "runner_log"
+    );
+    let log = stored_log(&db.pool, &id)
+        .await
+        .expect("a passing job keeps its log");
+    let text = log["log"].as_str().expect("log text");
+    assert!(text.contains("PASS a::b"), "{text}");
+    assert!(!text.contains("hunter2pass"), "{text}");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_job_keeps_the_log_it_had() {
+    let db = TestDb::new().await;
+    let stub = stub(StubInner {
+        pod_on_create: Some(json!({ "status": { "phase": "Running" } })),
+        log: CHATTY_LOG.to_owned(),
+        ..Default::default()
+    });
+    let (id, handle, stop) = running_job(&db, &stub).await;
+    sqlx::query("UPDATE jobs SET cancel_requested = true WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .expect("request the cancel");
+    let (status, _) = wait_terminal(&db.pool, &id, Duration::from_secs(30)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "cancelled");
+    let log = stored_log(&db.pool, &id).await.expect("the log was saved");
+    assert!(log["log"].as_str().expect("text").contains("PASS a::b"));
+    assert!(
+        !stub.inner.lock().expect("stub lock").deletes.is_empty(),
+        "the Pod is deleted all the same"
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn progress_is_bounded_and_only_the_owner_of_a_running_job_writes_it() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, JobKind::Check, json!({})).await;
+    let claim = store::claim_job(&db.pool, "w-progress", 60)
+        .await
+        .expect("claim")
+        .expect("a job");
+    for step in 0..25 {
+        assert!(
+            store::record_progress(&db.pool, &claim.lease_owner, &id, &json!({"step": step}))
+                .await
+                .expect("progress")
+        );
+    }
+    let events = progress_events(&db.pool, &id).await;
+    assert_eq!(events.len(), 20, "old progress is dropped");
+    assert_eq!(events[0]["step"], 5);
+    assert_eq!(events[19]["step"], 24);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_events WHERE job_id = $1::uuid AND kind = 'queued'",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count queued events");
+    assert_eq!(queued, 1, "only progress events are dropped");
+
+    let stranger = store::LeaseOwner::new("someone-else");
+    assert!(
+        !store::record_progress(&db.pool, &stranger, &id, &json!({}))
+            .await
+            .expect("progress")
+    );
+    store::complete_job(
+        &db.pool,
+        &claim.lease_owner,
+        &id,
+        &json!({"status": "succeeded"}),
+    )
+    .await
+    .expect("complete");
+    assert!(
+        !store::record_progress(&db.pool, &claim.lease_owner, &id, &json!({}))
+            .await
+            .expect("progress"),
+        "nothing follows the terminal event"
+    );
+    assert_eq!(progress_events(&db.pool, &id).await.len(), 20);
+    db.finish().await;
+}
+
 /// What a rollout does to a long job: the worker is replaced twice while the Pod runs, first by one
 /// whose Pods carried no fingerprint, then by one with another runner image. The Pod keeps running,
 /// nothing is published again, and the job ends once.
