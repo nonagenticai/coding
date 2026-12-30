@@ -22,6 +22,14 @@ the flag against an old digest is refused at job create (`sandbox_not_configured
 This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
 built for.
 
+**`input.upgrade.ecosystem` has no flag, and the two images are published by separate workflows, so
+nothing orders their rollout.** The runner image must be live first: a runner built before the field
+refuses the whole spec, the job ends with `result.status: "invalid_spec"` and an
+``unknown field `ecosystem` `` message, and no file changes. `POST /api/packages/upgrade/in-range`
+always sends the field, so every such call fails that way until `CODING_RUNNER_IMAGE` moves; jobs that
+omit it are unaffected. A new runner with an old API is safe. The worker passes the field through
+unread, so its version does not matter, but it is the worker's `CODING_RUNNER_IMAGE` that counts.
+
 **Rollback**: `git revert` of a digest is undone by the ImagePolicy (it always resolves
 `latest`). Roll the runner back with `gitops-production/scripts/rollback-image.sh --policy
 coding-runner` (suspends the ImageUpdateAutomation, pins the previous thin digest without the

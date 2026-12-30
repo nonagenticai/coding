@@ -1281,6 +1281,9 @@ pub async fn replace(
     let removed =
         manifest::remove_manifest_dependency(file.ecosystem, &file.path, content, &req.old_name)
             .map_err(|error| map_edit_error(&error, &file.path))?;
+    // Checked on the original: removing its only hashed requirement would hide the pinning.
+    manifest::refuse_unhashed_requirement(file.ecosystem, &file.path, content, &req.name)
+        .map_err(|error| map_edit_error(&error, &file.path))?;
     let new_content = manifest::add_manifest_dependency(
         file.ecosystem,
         &file.path,

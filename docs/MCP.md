@@ -453,7 +453,9 @@ Run helpers submit a job against the current/named workspace and wait bounded to
 `run_scan`, `run_analyze`, `run_upgrade`, `run_report`, `run_parity`.
 
 `run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
-`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?, mode?}`: `mode`
+`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?, mode?, ecosystem?}`: `ecosystem`
+(`rust`, `python`, `javascript`, `go`) limits the job to that ecosystem and is `unsupported` when
+its files are not at the project root; without it one ecosystem is detected from the root. `mode`
 defaults to `in_range`, which refreshes the lockfile within the manifests' constraints;
 `mode: "latest"` (aliases `all` and `major`) bumps every outdated direct dependency to its newest
 stable release, rewriting the manifest version constraints to that release and refreshing the
@@ -495,7 +497,7 @@ Details and limits per language:
 
 - **Rust** — `mode: "latest"` rewrites `Cargo.toml` version constraints (renames, workspace
   dependencies, target-specific sections and dev/build dependencies included) to the newest
-  stable index release, then `cargo update` (or `cargo update -p <crate>` for a named subset).
+  stable index release, then `cargo update` (or `cargo update -p <crate>@<version>` for a named subset).
   A constraint written in a form the edit cannot rewrite fails the job before any manifest is
   written. Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
   (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`), not the workspace's `rust-toolchain.toml`.
@@ -550,7 +552,7 @@ A Rust toolchain and dependency bump, end to end:
    `input.upgrade {apply: true, mode: "latest"}` on the Rust workspace, optionally restricted by
    `packages`). The job looks up every outdated direct crates.io dependency via `cargo metadata`
    and the crates.io sparse index, rewrites `Cargo.toml` version constraints to the latest
-   stable release, runs `cargo update` (or `cargo update -p <crate>` for a named
+   stable release, runs `cargo update` (or `cargo update -p <crate>@<version>` for a named
    subset), and returns the outdated list as check findings plus the changed `Cargo.toml` and
    `Cargo.lock` files. Apply the result with `job_apply_files` (`POST /api/workspaces/apply`
    with `expected_revision`). A failed lookup or update is a `failed` check, never an empty

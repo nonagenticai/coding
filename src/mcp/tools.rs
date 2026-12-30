@@ -824,6 +824,11 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                         "enum": ["in_range", "latest", "all", "major"],
                         "description": "in_range (default) refreshes the lockfile within manifest constraints; latest (aliases all/major) bumps every outdated direct dependency to its newest stable release, rewriting manifest constraints and the lockfile (Rust, Python uv, JavaScript npm/pnpm/bun and Go; C/C++, Java and C# answer unsupported)."
                     },
+                    "ecosystem": {
+                        "type": "string",
+                        "enum": ["rust", "python", "javascript", "go"],
+                        "description": "Look up or upgrade only this ecosystem; the job is unsupported when its files are not at the project root. Omit to detect one ecosystem from the root."
+                    },
                     "profile": {"type": "string"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
@@ -3344,8 +3349,8 @@ const RUN_KEYS: &[&str] = &[
     "input",
 ];
 
-/// `run_upgrade` accepts `RUN_KEYS` plus the dependency-upgrade `mode`; keeping it separate means
-/// gate and report helpers still refuse `mode` as an unknown argument.
+/// `run_upgrade` accepts `RUN_KEYS` plus the dependency-upgrade `mode` and `ecosystem`; keeping it separate means
+/// gate and report helpers still refuse both as unknown arguments.
 const RUN_UPGRADE_KEYS: &[&str] = &[
     "workspace",
     "source",
@@ -3366,6 +3371,7 @@ const RUN_UPGRADE_KEYS: &[&str] = &[
     "apply",
     "packages",
     "mode",
+    "ecosystem",
     "upgrade",
     "image",
     "read",
@@ -3582,6 +3588,14 @@ async fn prepare_run_upgrade(
             )));
         }
         upgrade.insert("mode".to_owned(), json!(mode));
+    }
+    if let Some(ecosystem) = opt_str(map, "ecosystem")? {
+        if !matches!(ecosystem, "rust" | "python" | "javascript" | "go") {
+            return Err(AdapterError::invalid_argument(format!(
+                "ecosystem must be rust, python, javascript or go, got {ecosystem:?}"
+            )));
+        }
+        upgrade.insert("ecosystem".to_owned(), json!(ecosystem));
     }
     if !upgrade.is_empty() {
         input.insert("upgrade".to_owned(), Value::Object(upgrade));

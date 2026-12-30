@@ -48,6 +48,11 @@ All notable changes to this project are documented here. The format follows
 - `dependency_upgrade` with `mode: "latest"` handles renamed Cargo dependencies, no longer calls a
   direct dependency current because a transitive one is locked at a newer version, and fails when a
   constraint is written in a form it cannot rewrite instead of reporting it as upgraded.
+- A named Rust upgrade works when the crate is locked at several versions: it is passed to
+  `cargo update` as `name@version` for the version the direct dependency uses.
+- MCP `run_upgrade` and the `job.dependency_upgrade` action accept `ecosystem`.
+- `POST /api/packages/add` and `/replace` refuse a hash-pinned requirements file instead of writing
+  a requirement without a hash.
 - `POST /api/packages/remove` removes a requirement together with its `--hash` and other continued
   lines, and package status no longer shows those as part of the constraint.
 - `POST /api/packages/upgrade/major` and `/cve` edit packages that live in different manifests; that

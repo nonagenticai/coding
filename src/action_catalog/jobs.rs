@@ -12,7 +12,7 @@ use crate::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, CommandServices, CommandSpec, EvaluateSpec,
     GithubOperation, GithubSpec, IntelligenceDiagram, IntelligenceSpec, JobKind, NamedSource,
     OutputSpec, ParityAuthMode, ParityBehaviourSpec, ParitySchemaSpec, ParitySpec, Profile,
-    ReadSpec, RepoCreateSpec, UpgradeMode, UpgradeSpec,
+    ReadSpec, RepoCreateSpec, UpgradeEcosystem, UpgradeMode, UpgradeSpec,
 };
 
 const JOB_ENDPOINT: Endpoint = Endpoint {
@@ -22,6 +22,7 @@ const JOB_ENDPOINT: Endpoint = Endpoint {
 const PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
 const EVALUATE_KINDS: &[&str] = &["check", "test", "lint", "build"];
 const UPGRADE_MODES: &[&str] = &["in_range", "latest", "all", "major"];
+const UPGRADE_ECOSYSTEMS: &[&str] = &["rust", "python", "javascript", "go"];
 const ANALYZE_FAMILIES: &[&str] = &[
     "structure",
     "complexity",
@@ -333,11 +334,18 @@ fn build_upgrade(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
                 ));
             }
         };
+        let ecosystem = build::string(values, "ecosystem")
+            .map(|raw| {
+                serde_json::from_value::<UpgradeEcosystem>(Value::String(raw)).map_err(|error| {
+                    ActionError::field("ecosystem", format!("invalid value: {error}"))
+                })
+            })
+            .transpose()?;
         input.upgrade = Some(UpgradeSpec {
             apply: build::boolean(values, "apply").unwrap_or(false),
             packages: build::string_list(values, "packages"),
             mode,
-            ecosystem: None,
+            ecosystem,
         });
         Ok(())
     })
@@ -798,6 +806,12 @@ pub fn entries() -> Vec<ActionEntry> {
                     UPGRADE_MODES,
                 )
                 .default_value(json!("in_range")),
+                FieldDescriptor::choice(
+                    "ecosystem",
+                    "Ecosystem",
+                    "Look up or upgrade only this ecosystem; unsupported when its files are not at the project root. Omitted: one ecosystem is detected from the root.",
+                    UPGRADE_ECOSYSTEMS,
+                ),
             ],
             build_upgrade,
         )
