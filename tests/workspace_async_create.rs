@@ -3,6 +3,8 @@
 //! `TEST_DATABASE_URL` is REQUIRED: these tests fail closed, never skip. Each test gets its own
 //! schema in the shared Postgres 19.
 
+#![allow(clippy::too_many_lines)] // reason: end-to-end HTTP journeys over create and import.
+
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -75,7 +77,7 @@ async fn git_create_accepts_then_ingests_in_the_background() {
 }
 
 /// Status reports monotonic ingest progress while creating; every operation except status,
-/// list and delete refuses with 409 workspace_not_ready until finalize.
+/// list and delete refuses with 409 `workspace_not_ready` until finalize.
 ///
 /// @verify=BD-9
 #[tokio::test]
