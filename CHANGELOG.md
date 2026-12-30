@@ -103,6 +103,8 @@ All notable changes to this project are documented here. The format follows
   longer reported for a revision the Pod did not see.
 - `bash +c "<shell>"` is refused as a `command` job, like `bash -c`.
 - Output of a background process can no longer break the result line of a finished job.
+- A GitHub installation token of the form `ghs_<app id>_<JWT>` is removed from runner logs. Runner and
+  Actions logs now share one list of token shapes.
 - A log that is cut loses its first partial line and the rest of an open private key block, which
   the redaction could not recognise. `truncated` is `null` when a log does not show its beginning.
 - A mutating `command` job that changed more than 64 files or 96 KiB failed, because the worker gave

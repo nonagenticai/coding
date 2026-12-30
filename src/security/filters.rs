@@ -527,8 +527,7 @@ static DOTTED_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ENUM_LABEL_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z._:\-]+$").expect("enum label value regex compiles"));
-/// Token shapes a provider issues; also used to redact job logs.
-pub(crate) static PROVIDER_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+static PROVIDER_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:[A-Z0-9]{1,20} ){0,3}PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}|\b[sr]k_live_[0-9A-Za-z]{16,}|\bAIza[0-9A-Za-z_\-]{35}|\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*",
     )

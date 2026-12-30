@@ -2932,6 +2932,26 @@ mod tests {
         assert_eq!(bounded, format!("{LOG_TRUNCATION_MARKER}next line\n"));
     }
 
+    /// The bytes are cut before the redaction, so a cut anywhere in a token must not leave a part
+    /// of it behind.
+    #[test]
+    fn no_cut_leaves_a_part_of_an_installation_token() {
+        let parts = ["hEad-1".repeat(6), "pAy_2".repeat(20), "sIg-3".repeat(12)];
+        let token = format!("ghs_12345_eyJ{}.{}.{}", parts[0], parts[1], parts[2]);
+        let text = format!("before\nuse {token} now\nafter\n");
+        for cap in LOG_TRUNCATION_MARKER.len()..=text.len() {
+            // The body as it is collected from response chunks of any size.
+            let mut body = Vec::new();
+            for chunk in text.as_bytes().chunks(cap % 7 + 1) {
+                body.extend_from_slice(chunk);
+            }
+            let log = crate::log_text::redact(&bounded_log_cap(&body, false, cap));
+            for part in ["ghs_", "hEad", "pAy", "sIg"] {
+                assert!(!log.contains(part), "cap {cap}: {log}");
+            }
+        }
+    }
+
     #[test]
     fn the_truncation_marker_stays_within_the_cap() {
         let bounded = bounded_log_cap(&vec![b'x'; LOG_BYTE_CAP * 2], true, LOG_BYTE_CAP);

@@ -4,10 +4,27 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::routes::security::engine::filters::PROVIDER_SHAPE;
-
 /// What a removed value is replaced with.
 const REDACTED: &str = "[redacted]";
+
+/// Tokens a provider issues, as an alternation without capture groups. Both log redactions use it:
+/// this module for runner logs and `github_gateway::job_log` for Actions logs. It is wider than the
+/// secret scanner's own shapes, because a log loses little by one redaction too many while the
+/// scanner would report a finding.
+pub(crate) const PROVIDER_TOKENS: &str = concat!(
+    // An installation token can be `ghs_<app id>_<JWT>`, with dots and dashes.
+    r"\bgh[pousr]_[A-Za-z0-9_.-]{15,}[A-Za-z0-9_-]",
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"|\bnpm_[A-Za-z0-9]{30,}",
+    r"|\bsk-[A-Za-z0-9_-]{20,}",
+    r"|\b[sr]k_live_[A-Za-z0-9]{16,}",
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    r"|\bAIza[A-Za-z0-9_-]{35}",
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+);
+static PROVIDER_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(PROVIDER_TOKENS).expect("provider token regex compiles"));
 
 /// The runner prints this before each step; the text after it is the step's name.
 pub const STEP_MARKER: &str = "== step: ";
@@ -47,8 +64,8 @@ static NAMED_VALUE: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     .map(|pattern| Regex::new(pattern).expect("named value regex compiles"))
 });
 
-/// Remove credentials from log text: private keys, provider tokens (the shapes the secret scanner
-/// knows), URL passwords, bearer tokens, job capability tokens and secrets in an environment dump.
+/// Remove credentials from log text: private keys, provider tokens
+/// ([`PROVIDER_TOKENS`]), URL passwords, bearer tokens, job capability tokens and secrets in an environment dump.
 ///
 /// It recognises shapes, so a secret with no recognisable shape or name stays in the text. The
 /// text may be the tail of a longer log: a private key block whose beginning was cut off is
@@ -65,7 +82,7 @@ pub fn redact(text: &str) -> String {
         None => text.to_owned(),
     };
     let mut text = PRIVATE_KEY.replace_all(&text, REDACTED).into_owned();
-    text = PROVIDER_SHAPE.replace_all(&text, REDACTED).into_owned();
+    text = PROVIDER_TOKEN.replace_all(&text, REDACTED).into_owned();
     text = URL_PASSWORD
         .replace_all(&text, format!("${{1}}{REDACTED}@"))
         .into_owned();
@@ -142,6 +159,19 @@ mod tests {
         assert_eq!(
             redact("postgres://app:pw@db/x"),
             "postgres://app:[redacted]@db/x"
+        );
+    }
+
+    #[test]
+    fn a_dotted_installation_token_is_removed_whole() {
+        // `ghs_<app id>_<header>.<payload>.<signature>`, built here so it is no credential.
+        let parts = ["hEad-1".repeat(6), "pAy_2".repeat(20), "sIg-3".repeat(12)];
+        let token = format!("ghs_12345_eyJ{}.{}.{}", parts[0], parts[1], parts[2]);
+        assert_eq!(redact(&format!("use {token} now")), "use [redacted] now");
+        assert_eq!(redact(&format!("use {token}.")), "use [redacted].");
+        assert_eq!(
+            redact(&format!("https://x-access-token:{token}@github.com/o/r")),
+            "https://x-access-token:[redacted]@github.com/o/r"
         );
     }
 
