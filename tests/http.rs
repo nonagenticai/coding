@@ -1940,6 +1940,44 @@ async fn jobs_list_is_tenant_scoped_and_filtered() {
     pool.close().await;
 }
 
+/// The runner refuses unknown fields and may be older than the API, so a job that does not use the
+/// test-run options must be stored, and later sent, without them.
+#[tokio::test]
+async fn unused_test_run_options_are_not_stored() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-wire");
+    let resp = post_job(
+        state,
+        &tenant,
+        serde_json::json!({
+            "kind": "test",
+            "input": {
+                "source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]},
+                "options": {"no_fail_fast": false, "skip_doc_tests": true}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let input: serde_json::Value =
+        sqlx::query_scalar("SELECT input FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("stored job");
+    let options = input["options"].as_object().expect("options");
+    assert_eq!(options["skip_doc_tests"], true, "{input}");
+    for field in ["no_fail_fast", "partition", "test_threads"] {
+        assert!(!options.contains_key(field), "{field} was stored: {input}");
+    }
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn jobs_list_is_newest_first_and_filters_by_workspace() {
     let (state, pool) = state_with_db().await;
@@ -2866,6 +2904,29 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     assert_eq!(built["body"]["kind"], "dependency_upgrade");
     assert_eq!(built["body"]["input"]["upgrade"]["apply"], true);
     assert_eq!(built["body"]["input"]["upgrade"]["mode"], "latest");
+    assert!(built["body"]["input"]["upgrade"].get("ecosystem").is_none());
+    for (ecosystem, status) in [
+        ("javascript", StatusCode::OK),
+        ("java", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app(state())
+            .oneshot(build(
+                "job.dependency_upgrade",
+                serde_json::json!({
+                    "source": {"kind": "workspace", "id": "ws-1"},
+                    "ecosystem": ecosystem
+                }),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), status, "{ecosystem}");
+        let built = body_json(response).await;
+        if status == StatusCode::OK {
+            assert_eq!(built["body"]["input"]["upgrade"]["ecosystem"], ecosystem);
+        } else {
+            assert_eq!(built["error"]["code"], "invalid_action_fields");
+        }
+    }
     let response = app(state())
         .oneshot(build(
             "job.dependency_upgrade",
