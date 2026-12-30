@@ -18697,7 +18697,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'packages',
 			title: 'Upgrade dependencies in range',
 			description:
-				'Submit the existing dependency_upgrade job to rewrite Cargo.lock or uv.lock within manifest constraints.',
+				'Submit the existing dependency_upgrade job to rewrite Cargo.lock, uv.lock or a JavaScript lockfile (package-lock.json/pnpm-lock.yaml/bun.lock) within manifest constraints.',
 			target: 'job',
 			binding: {
 				surface: 'route',
