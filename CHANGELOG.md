@@ -8,6 +8,74 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Async workspace create and import for git sources (migration
+  `0042_workspace_async_ingest.sql`): `POST /api/workspaces` and `POST /api/workspaces/import`
+  from a git repository resolve the ref and answer immediately with 201/200 and
+  `state: "creating"`, then stream the pinned commit's blobs into staging and finalize in the
+  background (`workspace_ingests`, `workspace_ingest_files`, `workspace_ingest_blobs`; a
+  60-minute lease renewed per batch; a recovery sweeper re-drives queued or lease-expired
+  ingests and fails orphaned creating workspaces). `/api/workspaces/status` reports `state`,
+  `error_code`, `error_message` and `ingest` (`kind`, `state`, `files_done`, `bytes_done`, and
+  the tarball stream's `skipped` entries once streaming finished (always an array, `[]` when
+  nothing was skipped; the initial 201 still returns `skipped: []`). Every workspace operation except status, list and delete answers
+  `409 workspace_not_ready` (retryable, `retry_after_seconds: 5`) until the workspace is ready,
+  enforced at the store primitives (`SnapshotStream::open`, `apply_batch`, job source
+  validation).
+- The content of a `runner_log` artifact is deleted after 30 days
+  (`CODING_RUNNER_LOG_RETENTION_SECONDS`); reading it then answers `410 artifact_expired`. Results
+  and every other artifact are kept.
+- The result of a partitioned test job names its shard in `result.partition` and in its summary.
+- `job_apply_files`, and `POST /api/workspaces/apply` with `job`, apply a change set that is stored as
+  an artifact: verified against the job's result, all or none, up to 2,000 files and 64 MiB.
+- A mutating `command` job may delete files. They are reported in `result.deleted_files` and applied
+  in the same step as the changed files.
+- `result.ignored_changes` counts and names the changes a mutating job made under skipped
+  directories (`dist`, `build`, `bin`, `obj`, `target`, …), which are not returned or applied.
+- GitHub gateway `issues_comments_list`: the conversation comments of an issue or pull request, by
+  page.
+- Actions `git.merge`, `git.rebase`, `git.continue` and `git.abort`, so an agent with only MCP tools
+  can merge a fetched `main`, resolve conflicts and push.
+- `git.commit` action: `committer` and `trailers` (for example a `Signed-off-by:` line).
+- `deliver` and `job.github_op`: `allow_moved_base` (default false) and `expected_head`.
+- `POST /api/jobs/list` and `jobs_list` return the newest jobs first, not in random id order, and
+  can filter by workspace. A cursor that is not one of the tenant's jobs is a 400.
+- The whole output of a `command` job goes to the Pod log and so to its `runner_log` artifact; the
+  result still carries the first 32 KiB of stdout and 16 KiB of stderr.
+- A `command` job can run a script of its source tree: `bash <relative path> [literal args]`.
+  `bash -c`, absolute paths, `..` and links that leave the tree are refused.
+- The full log of every Pod job is kept as its `runner_log` artifact, not only that of a failed one,
+  and credentials are redacted before a log is stored.
+- A running Pod job writes `progress` events with its current phase and the last part of its output,
+  readable with `job_events`.
+- Short jobs (`format`, `lock`, scans, SBOMs, GitHub calls) have their own worker slot and no
+  longer wait behind a long test. `CODING_WORKER_LIGHT_CONCURRENCY` sets how many (default 1, `0`
+  turns it off); the number of heavy jobs that run at once is unchanged.
+- The runner base image carries `chromium`, `ffmpeg`, `ffprobe` and the DejaVu fonts, with
+  `CHROME_BIN` set, so browser and film tests run in a job Pod (#320).
+- Rust test jobs take `options.no_fail_fast`, `options.partition` (`count:M/N` or `hash:M/N`) and
+  `options.test_threads` (1..=8), on `run_test`, `job_submit` and the generated test actions. The
+  defaults are unchanged. Off until the worker sets `CODING_RUNNER_TEST_RUN_OPTIONS=1`.
+- GitHub gateway `issues_search` and `pulls_search`: text search that cannot leave the allowlisted
+  repository.
+- GitHub gateway `projects_items_list` and `projects_item_field_set` for Projects v2. They need the
+  App's organization permission "Projects" (read, or read and write) and say so when it is missing.
+- GitHub gateway `issues_comment_edit` and `issues_comment_delete`, for comments the App itself
+  wrote.
+- GitHub gateway sub-issue operations: `issues_sub_issues_list`, `issues_sub_issues_add` and
+  `issues_sub_issues_remove`, by issue number and within one repository.
+- GitHub gateway `actions_runs_rerun_failed` re-runs only a run's failed jobs and their dependents.
+- Workflow artifacts can be read in full over the GitHub gateway. `actions_artifact_download` takes
+  an `offset` and returns `next_offset` and `total_bytes`, so an archive over 1 MiB can be paged;
+  `actions_artifact_file_get` lists an artifact's files or returns one of them; and
+  `actions_artifact_extract` writes one file into a workspace. Archives over 32 MiB, files over
+  16 MiB, symbolic links, encrypted entries and paths that escape are refused.
+- GitHub gateway `actions_job_logs`: one Actions job's log as plain text. Returns the newest lines
+  (`tail_lines`), or the lines matching a literal or regular-expression `pattern` with context,
+  searched over the whole log. Known credential shapes are redacted before the pattern is applied,
+  and omitted, shortened or unread text is reported.
+- `CODING_SANDBOX_BIND_ADDR`: a separate listener for job Pods with only the four routes they call
+  (source archive, changed files, report artifact, builder archive), each checked with its per-job
+  token. The deployment points the worker's `CODING_API_URL` at it.
 - Optional dependency cache for Rust `build`, `test`, `check` and `lint` jobs: the runner restores
   a workspace's built registry crates and saves them when they changed. One archive per tenant,
   workspace, git ref and kind, reached through URLs the worker signs; size limits and an hourly
@@ -42,6 +110,135 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Opening, importing, editing, fetching or merging a workspace sends Postgres only the file contents it
+  does not have yet. Every content was sent before and then dropped, so opening a large repository took
+  minutes although nearly all of it was stored already. (#323)
+- `409 idempotency_in_flight` is `retryable: true` with `Retry-After`, also as an MCP tool error: wait
+  and send the same request with the same key again. Every other conflict stays not retryable. (#323)
+- GitHub list answers no longer exceed what an agent's client accepts. `actions_runs_list`,
+  `pulls_checks` and `commits_checks` return the fields of a run or check without the nested
+  repository, app, commit and pull request objects; the link of a check is `url`. `pulls_list` names
+  the head and base repository instead of repeating them. `actions_runs_get` and `pulls_get` still
+  return everything. (#323)
+- Commit messages are cut to 256 bytes, with `message_truncated: true`, in commit lists and in the
+  answers of commit, fetch, merge and rebase. `git.status` returns the whole message of the head, and
+  `commits_get` that of any commit on GitHub. (#323)
+- `git.fetch` into another branch, `git.status` of another branch and the branch list no longer call
+  the files modified because that branch differs: `dirty` and `working_tree` describe the checked-out
+  branch. (#323)
+- Cancelling a dev-container command, and reading the state of a background one, treat a process group
+  as gone when every thread of its processes is dead, zombies included. Where PID 1 does not reap
+  orphans, a cancel waited five seconds and answered `process_group_gone: false`.
+- The throwaway Postgres of a job starts whatever the length of its scratch path: it no longer opens a
+  Unix socket, whose path is limited to 107 bytes.
+- An npm workspace upgrade no longer takes a transitive copy in a member's own `node_modules` for the
+  member's direct version. A member whose copy the lockfile lacks is shown as `unknown`.
+- `coding-runner --work-dir <dir>` runs a job outside `/tmp`; it refuses `/`, a relative path and a
+  symbolic link. The service's own tests use it: they
+  emptied `/tmp/src`, which in a coding job is the checkout under test.
+- `POST /api/git/merge` and `/rebase` no longer report a conflict for a text file that both sides
+  changed on different lines. It was listed with empty `hunks`, although its content was already merged,
+  and `continue` asked for another change to it. A file that both sides added with different modes
+  becomes executable; git reports a conflict there.
+- `CODING_WORKER_CONCURRENCY` caps heavy jobs over all workers. A new worker no longer starts a second
+  compile while the Pod of a dead worker's job still runs: it takes that job over first. A lapsed
+  job that is cancelled or out of attempts ends only after its Pod is deleted.
+- GitHub gateway answers no longer describe a fork outside the allowlist. The repository objects of
+  pull requests, workflow runs and check runs (`head.repo`, `base.repo`, `head_repository`) are null
+  unless the repository is on `CODING_SOURCE_REPOS` or is the requested one.
+- A retry that adopts a Pod which is still running publishes the source archive again. The Pod could
+  not fetch its source from the dead worker, and the job ended in `source_unavailable`.
+- Every attempt of a job runs on the workspace revision of its first attempt, so a verdict is no
+  longer reported for a revision the Pod did not see.
+- `bash +c "<shell>"` is refused as a `command` job, like `bash -c`.
+- Output of a background process can no longer break the result line of a finished job.
+- A GitHub installation token of the form `ghs_<app id>_<JWT>` is removed from runner logs. Runner and
+  Actions logs now share one list of token shapes.
+- A log that is cut loses its first partial line and the rest of an open private key block, which
+  the redaction could not recognise. `truncated` is `null` when a log does not show its beginning.
+- A mutating `command` job that changed more than 64 files or 96 KiB failed, because the worker gave
+  it no artifact upload.
+- GitHub gateway issue operations no longer reach another repository through a link. A transferred
+  issue was followed to its new repository, for reads and writes; it is now `github_not_found`.
+  Issue documents leave out a parent in another repository and GitHub's sub-issue totals.
+- GitHub gateway `code_search` accepted a caller's own `repo:`, `org:` and `user:` qualifiers and
+  returned GitHub's unfiltered `total_count`, which could count matches in repositories outside the
+  allowlist. It now accepts only narrowing qualifiers, and `total_count` is null unless the page
+  shows that it counts the requested repository. Unquoted text with a colon or parentheses is
+  refused; quote it.
+- A push or delivery no longer undoes commits the workspace did not take in. `git.branch` `switch`
+  now checks the branch's files out instead of moving a pointer, a restore no longer counts as
+  having the merged work, and a commit on older files is refused (`commit_undoes_upstream`).
+- Commit, push and delivery are refused during an unfinished merge or rebase
+  (`operation_in_progress`), and a merge or rebase on a branch that is not checked out is refused
+  (`branch_not_checked_out`).
+- A restore is refused during a merge or rebase, `git.continue` refuses files that do not continue
+  the conflicted ones (`conflict_files_replaced`), and files of an unfinished merge or rebase are not
+  committed or delivered after an abort (`unresolved_conflict`).
+- Commits that were removed from a remote branch are not brought back by the next push or delivery
+  (`remote_branch_rewound`, `output_branch_rewound`), also when the workspace only opened or fetched
+  them, when the branch was deleted, and when the last head seen there is a commit the workspace does
+  not store (after a failed fetch, an import or a delivery).
+- Ref names must be valid for git everywhere. `./main` passed the protected-branch check and reached
+  the default branch, because a URL turns it into `main`.
+- A merge, rebase, switch or fetch that overlaps with another change of the workspace is refused
+  instead of dropping it (`branch_moved`, `revision_conflict`).
+- An import is compared with its commit's tree. When files are missing or rewritten (submodules,
+  `export-ignore`, `export-subst`, skipped entries), push and delivery are refused with the paths.
+  `POST /api/workspaces` returns `skipped`, and it and the workspace status return `import_check`.
+- `github_op` never delivers to a protected or default branch (`output_branch_protected`). An upload
+  or inline delivery over an existing branch needs `expected_head`, unless the branch head is this
+  service's own last delivery. A base that was merged into the workspace is no longer
+  `workspace_base_stale`.
+- A line of only `=======` in a resolved file no longer counts as an unresolved conflict.
+- `POST /api/git/fetch` keeps the fetched commit's real SHA and parents, so a merge or rebase onto
+  it can be pushed as a fast-forward. It used to record a synthetic commit, and a push was refused
+  for good once the remote branch had moved, for example after a branch claim. A fetch no longer
+  replaces the files of a branch that diverged or has uncommitted changes: it reports
+  `relation: diverged` with `merge_required`, or refuses with `workspace_git_dirty`.
+- A fetch into a branch that is not checked out no longer advances the base a delivery compares
+  with, which let a delivery revert the upstream change.
+- A `github_op` delivery onto an existing branch adds a commit on top of its head. It used to
+  replace the branch with one commit on the base, dropping the claim marker and earlier commits.
+  A file changed on both sides is refused (`output_branch_conflict`), a branch that moved meanwhile
+  too (`output_branch_moved`), and a repeated delivery creates no new commit.
+- `allow_moved_base` no longer refuses a delivery because upstream changed a file the workspace
+  carries but did not change.
+- `POST /api/git/diff` compares content hashes and loads only the changed files that `paths`
+  selects, in bounded batches, instead of both whole trees.
+- Workspace merge, rebase, continue and abort load only the files changed on both sides instead of
+  three whole trees.
+- A worker rollout no longer restarts a running job. A started runner Pod is adopted when it carries
+  no spec fingerprint or only the runner image changed; it is still replaced when its spec differs.
+  The image is recorded in its own annotation, `coding.io/runner-image`.
+- `branches_claim` signs off its marker commit. The `Signed-off-by` trailer names the author GitHub
+  recorded for the commit, so a lane claimed over MCP passes a DCO check; without a usable author
+  no branch is created. An optional `message` replaces `lane: start`.
+- `dependency_upgrade` with `mode: "latest"` handles renamed Cargo dependencies, no longer calls a
+  direct dependency current because a transitive one is locked at a newer version, and fails when a
+  constraint is written in a form it cannot rewrite instead of reporting it as upgraded.
+- A named Rust upgrade works when the crate is locked at several versions: it is passed to
+  `cargo update` as `name@version` for the version the direct dependency uses.
+- MCP `run_upgrade` and the `job.dependency_upgrade` action accept `ecosystem`.
+- npm and pnpm `dependency_upgrade` lookups and `mode: "latest"` work: the locked tree is installed
+  first, so `current`, dev dependencies and workspace members are reported. An npm workspace package
+  used by several members is no longer skipped, pnpm and bun cover members, and a bun project that
+  is up to date no longer fails.
+- `dependency_upgrade` with `packages` reports each package in its own check: `bumped`, `no_change`
+  with the current version and the reason, or failed. A package that is not a direct dependency, is
+  replaced in `go.mod`, or did not move without a confirmed reason fails the job, and no files are
+  returned.
+- The Python `dependency_upgrade` lookup covers dependencies that apply only to other platforms.
+- A package name or version starting with `-`, and a constraint carrying an option, is refused: it
+  reached the package manager as a flag, so `--latest` rewrote versions.
+- `POST /api/packages/upgrade/in-range` sends `ecosystem` to the runner only when the caller names
+  one or the workspace has several.
+- `POST /api/packages/add` and `/replace` refuse a hash-pinned requirements file instead of writing
+  a requirement without a hash.
+- `POST /api/packages/remove` removes a requirement together with its `--hash` and other continued
+  lines, and package status no longer shows those as part of the constraint.
+- `POST /api/packages/upgrade/major` and `/cve` edit packages that live in different manifests; that
+  request used to answer `no_change`.
 - A workspace import no longer reports `404 workspace_git_not_found` when GitHub is rate limiting,
   down or refusing access. 404 now means GitHub said the repository or ref does not exist; a rate
   limit (429 or 503), a GitHub 5xx or a transport failure (502) is a retryable
@@ -95,6 +292,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
+  512 KiB); `truncated` and `next_offset` say how to continue.
+- Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must
+  keep hits and context within 5,500 lines.
 - A job on a workspace no longer moves the whole tree every time. The worker keeps workspace blobs
   in a size-bounded, hash-verified disk cache per tenant and reads only missing ones from Postgres,
   reads the tree without holding the blob-GC advisory lock or blocking edits, and serves the packed

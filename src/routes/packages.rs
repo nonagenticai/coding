@@ -146,7 +146,10 @@ pub struct PackageUpgradeInRangeRequest {
     /// Apply the lockfile rewrite (default true).
     #[serde(default = "default_true")]
     pub apply: bool,
-    /// Ecosystem to target when both Rust and Python lockfiles exist.
+    /// Ecosystem to target. Omitted: Rust or Python, whichever has a lockfile, also beside a
+    /// JavaScript lockfile; JavaScript when it is the only one. Required when both `Cargo.lock`
+    /// and `uv.lock` exist. Only this ecosystem is upgraded; the response is `unavailable` when
+    /// its lockfile is not at the workspace root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecosystem: Option<Ecosystem>,
     /// Job timeout in seconds (default 900, 10..=1800).

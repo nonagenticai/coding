@@ -2782,12 +2782,77 @@ where
     }
 }
 
+/// State and group of one `/proc` stat file: `None` when it is gone, an empty state when it exists
+/// but cannot be read or parsed.
+fn u11_stat(path: &std::path::Path) -> Option<(String, i32)> {
+    let unknown = (String::new(), 0);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return path.exists().then_some(unknown);
+    };
+    // After the name in brackets: state, parent, group.
+    let mut fields = text
+        .rsplit_once(") ")
+        .map_or("", |(_, rest)| rest)
+        .split(' ');
+    let state = fields.next().unwrap_or_default().to_owned();
+    let group = fields.nth(1).and_then(|group| group.parse().ok());
+    Some(group.map_or(unknown, |group| (state, group)))
+}
+
+/// Whether every process that `keep` accepts, given its pid and group, is dead: PID 1 of a job Pod
+/// does not reap orphans, and a zombie still answers `kill -0`. The stat of a process shows its main
+/// thread only, so each thread must be dead. `false` in doubt and without `/proc`.
+fn u11_only_zombies(keep: impl Fn(i32, i32) -> bool) -> bool {
+    let dead = |state: &str| matches!(state, "Z" | "X");
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let stat = entry.path().join("stat");
+        let Some((state, group)) = u11_stat(&stat) else {
+            continue;
+        };
+        if state.is_empty() {
+            return false;
+        }
+        if !keep(pid, group) {
+            continue;
+        }
+        if !dead(&state) {
+            return false;
+        }
+        let Ok(threads) = std::fs::read_dir(entry.path().join("task")) else {
+            if stat.exists() {
+                return false;
+            }
+            continue;
+        };
+        for thread in threads.flatten() {
+            let thread = u11_stat(&thread.path().join("stat"));
+            if !thread.map_or_else(|| !stat.exists(), |(state, _)| dead(&state)) {
+                return false;
+            }
+        }
+        found = true;
+    }
+    found
+}
+
 fn u11_pid_alive(pid: i32) -> bool {
     let script = format!("kill -0 {pid} 2>/dev/null");
     Command::new("/bin/bash")
         .args(["-c", script.as_str()])
         .status()
         .is_ok_and(|status| status.success())
+        && !u11_only_zombies(|other, _| other == pid)
 }
 
 fn u11_group_alive(pgid: i32) -> bool {
@@ -2796,6 +2861,7 @@ fn u11_group_alive(pgid: i32) -> bool {
         .args(["-c", script.as_str()])
         .status()
         .is_ok_and(|status| status.success())
+        && !u11_only_zombies(|_, group| group == pgid)
 }
 
 async fn u11_tcp_open(port: u16) -> bool {
@@ -4440,7 +4506,7 @@ async fn spawn_api(state: &AppState) -> String {
         .await
         .expect("bind api");
     let address = listener.local_addr().expect("api address");
-    let router = app(state.clone());
+    let router = coding::sandbox_listener::router(state.pool.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });

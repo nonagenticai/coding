@@ -15,12 +15,15 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::github_gateway::{self, GithubAllowlists, GithubOp, GithubRequest};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::tenant_github::{self, AuditOutcome};
+use crate::workspace::EditOp;
+use crate::workspace_store;
 
 /// Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,
 /// `workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops
@@ -132,7 +135,13 @@ pub async fn execute(
             output: &resolved.allowlists.output_repos,
             admin: resolved.allowlists.admin_repos.as_deref(),
         };
-        match github_gateway::execute(resolved.app(), &lists, &req).await {
+        let mut outcome = github_gateway::execute(resolved.app(), &lists, &req).await;
+        if req.op == GithubOp::ActionsArtifactExtract
+            && let Ok(file) = outcome
+        {
+            outcome = store_artifact_file(&state, tenant.as_str(), &req, file).await;
+        }
+        match outcome {
             Ok(body) => {
                 tenant_github::record_audit(
                     &state.pool,
@@ -167,6 +176,48 @@ pub async fn execute(
         Ok(body) => Json(body).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+/// Write the file `actions_artifact_extract` read into the caller's workspace. The store checks
+/// the tenant, the path, read-only roots and the size limits.
+async fn store_artifact_file(
+    state: &AppState,
+    tenant: &str,
+    req: &GithubRequest,
+    file: Value,
+) -> Result<Value, AppError> {
+    let (Some(workspace_id), Some(source)) = (req.workspace_id.as_deref(), req.path.as_deref())
+    else {
+        return Err(AppError::BadRequest(
+            "actions_artifact_extract requires workspace_id and path".to_owned(),
+        ));
+    };
+    let path = req.workspace_path.as_deref().unwrap_or(source);
+    let write = EditOp::Write {
+        path: path.to_owned(),
+        text: None,
+        base64: file["content"].as_str().map(str::to_owned),
+        encoding: None,
+        executable: None,
+    };
+    let (revision, results) = workspace_store::apply(
+        &state.pool,
+        tenant,
+        workspace_id,
+        req.expected_revision,
+        &[write],
+    )
+    .await?;
+    Ok(json!({
+        "repo": file["repo"],
+        "artifact_id": file["artifact_id"],
+        "path": source,
+        "bytes": file["bytes"],
+        "workspace_id": workspace_id,
+        "workspace_path": path,
+        "revision": revision,
+        "results": results,
+    }))
 }
 
 fn error_code(error: &AppError) -> &'static str {

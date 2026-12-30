@@ -345,6 +345,10 @@ async fn serve() -> Result<(), StartupError> {
     }
     let listener = TcpListener::bind(cfg.bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
+    let sandbox_listener = match cfg.sandbox_bind_addr {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
     let mcp_http = if cfg.mcp_http {
         let base_url = cfg
             .mcp_http_url
@@ -375,22 +379,45 @@ async fn serve() -> Result<(), StartupError> {
     } else {
         None
     };
-    axum::serve(
-        listener,
-        app(AppState {
-            pool,
-            default_tenant: cfg.default_tenant.clone(),
-            source_repos: coding::allowlist::configured_source_repos(),
-            output_repos: coding::deliver::configured_output_repos(),
-            github_app,
-            create_orgs: coding::repo_create::configured_create_orgs(),
-            github_admin_repos: coding::allowlist::configured_github_admin_repos(),
-            mcp_http,
-            github_key_root: cfg.github_key_root.clone(),
-        }),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    let state = AppState {
+        pool,
+        default_tenant: cfg.default_tenant.clone(),
+        source_repos: coding::allowlist::configured_source_repos(),
+        output_repos: coding::deliver::configured_output_repos(),
+        github_app,
+        create_orgs: coding::repo_create::configured_create_orgs(),
+        github_admin_repos: coding::allowlist::configured_github_admin_repos(),
+        mcp_http,
+        github_key_root: cfg.github_key_root.clone(),
+    };
+    coding::routes::workspaces::spawn_ingest_worker(state.clone());
+    serve_listeners(listener, sandbox_listener, state).await?;
+    Ok(())
+}
+
+/// Serve the API and, when it is configured, the listener for job Pods. Either one failing ends
+/// the process, so a Pod that is up always serves both.
+async fn serve_listeners(
+    listener: TcpListener,
+    sandbox_listener: Option<TcpListener>,
+    state: AppState,
+) -> std::io::Result<()> {
+    let pool = state.pool.clone();
+    let api = async {
+        axum::serve(listener, app(state))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    };
+    let sandbox = async {
+        let Some(listener) = sandbox_listener else {
+            return Ok(());
+        };
+        tracing::info!(addr = %listener.local_addr()?, "listening for job pods");
+        axum::serve(listener, coding::sandbox_listener::router(pool))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    };
+    tokio::try_join!(api, sandbox)?;
     Ok(())
 }
 

@@ -207,7 +207,10 @@ jacocoTestReport`, where the runner-owned init script enables the XML report) an
 (`ctest -N`; a Makefile-only C tree answers `unsupported` at run) and C# (`dotnet test
 --list-tests`); JS and Java answer `unsupported`. `format`
 covers all profiles (Java runs `google-java-format --replace`, C# `dotnet format`); `lock` covers
-Rust, Python, JS and Go.
+Rust, Python, JS and Go. `dependency_upgrade` covers Rust (`Cargo.lock`), Python (`uv.lock`),
+JavaScript/TypeScript (`package-lock.json`/`pnpm-lock.yaml`/`bun.lock` — npm, pnpm and bun, no
+yarn) and Go (`go.mod`) for the outdated lookup and both `in_range` and `mode: latest` apply;
+C/C++, Java and C# answer `unsupported` with an explicit reason.
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
 several toolchains must choose with `--profile rust|python|js|go|c|java|csharp`, and a tree
@@ -219,9 +222,11 @@ existed. The runner checks the same marker again against the materialised tree a
 The Python plan mirrors the estate's Python CI command for command — including `ty check src`, the
 archetype's scope: checking the whole project reports diagnostics in `tests/` that CI never sees,
 and a gate stricter than CI blocks a push CI would accept. Two limits today: the image carries
-CPython 3.14 only (a repository pinning another version fails with uv's own message), and
-`--kind build` is `unsupported` for Python because the Python archetype has no build gate to
-mirror.
+CPython 3.12, 3.13 and 3.14 with `UV_PYTHON_DOWNLOADS=never` (a repository pinning another
+version fails with uv's own message), and `--kind build` is `unsupported` for Python because the
+Python archetype has no build gate to mirror. A project pin such as `requires-python =
+">=3.12,<3.13"` is respected and never changed by `dependency_upgrade mode: latest`; migrating
+it is an explicit workspace edit.
 
 ### Multi-source jobs (the unified run)
 
@@ -291,7 +296,8 @@ The result carries `parity` beside `checks`: `mode`, `counts` (`routes`, `equal`
 `actual`), and `truncated`. The report states what was computed and adds no judgement; it is
 capped at 96 KiB, and the counts always describe the whole comparison.
 
-The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4). Every claim carries
+The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4); all workers together never
+claim more heavy jobs than that, and a job whose worker died still counts. Every claim carries
 its own fencing token, so a slot that lost its lease can never heartbeat, complete, fail or
 cancel the job a newer claim owns, and a slot that panics cannot leave its lease renewing;
 shutdown drains every in-flight job. A job's Pod lives for that job's own deadline (the request
@@ -331,14 +337,15 @@ Rust 1.101.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/source_archive.rs` | the gzip-tar packer and the hostile-input validator |
 | `src/client/` | `coding check` (pack → upload → poll → verdict) and `coding hook install` |
 | `src/tenant.rs` | `TenantId` extractor for the trusted `X-Tenant-Id` header |
-| `src/config.rs` | env config: `DATABASE_URL`, `BIND_ADDR` (required, no default port), optional `DATABASE_MIGRATE_URL` |
+| `src/config.rs` | env config: `DATABASE_URL`, `BIND_ADDR` (required, no default port), optional `DATABASE_MIGRATE_URL` and `CODING_SANDBOX_BIND_ADDR` |
+| `src/sandbox_listener.rs` | the separate listener for job Pods: four routes, each checked with a per-job token |
 | `src/routes/mcp.rs` | `POST /mcp` Streamable HTTP MCP endpoint (gated by `CODING_MCP_HTTP`) |
 | `src/mcp/` | shared MCP protocol/tools plus the stdio adapter (`coding-mcp`) and HTTP transport (`http.rs`) |
 | `migrations/` | `0001_init`, `0002_core` (jobs, events, workspaces), `0003_sources`, … `0013_mcp_http_state` (tenant-scoped HTTP MCP state) |
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) and scanners; no `coding-runner` |
+| `images/runner-base/` | the toolchain base image: postgres:19, the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#), scanners, and Chromium plus ffmpeg/ffprobe for browser and film tests; no `coding-runner` |
 | `images/runner/` | the thin per-merge job image: the digest-pinned base + the `coding-runner` binary |
 | `Dockerfile` | the control-plane image |
 | `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`): login, jobs UI, BFF proxy, tests, Dockerfile |

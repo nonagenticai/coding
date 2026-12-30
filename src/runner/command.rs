@@ -6,9 +6,12 @@
 //! * `argv` is executed directly with `exec`; nothing is interpolated into `sh -c`, so `;`, `|`,
 //!   `$()` and backticks in an argument are literal bytes of that argument;
 //! * `argv[0]` must be a bare name from the compiled-in toolchain allowlist, and the subcommand
-//!   (where the tool has one) must be explicitly listed. `publish`, `login`, arbitrary `-c`/`-e`
+//!   (where the tool has one) must be explicitly listed. The one other program is `bash`, and only
+//!   to run a script file of the source tree: `bash <relative script path> [literal args]`, with no
+//!   option before the path, so never `-c`. `publish`, `login`, arbitrary `-c`/`-e`
 //!   evaluation flags, `--git`/install-from-URL forms and any argument carrying a URL are refused;
-//! * argument count, per-argument length, total size and captured stdout/stderr are bounded;
+//! * argument count, per-argument length, total size and captured stdout/stderr are bounded; the
+//!   whole output also goes to the Pod log, which the worker keeps as the `runner_log` artifact;
 //! * the command runs in the same isolated kata Pod as every other kind, with no credentials
 //!   added beyond the existing sandbox environment;
 //! * `mutates: true` snapshots the source tree before and after and returns changed files in the
@@ -33,7 +36,7 @@ pub const MAX_ARGV_LEN: usize = 64;
 pub const MAX_ARG_BYTES: usize = 4096;
 /// The most bytes the whole argv may occupy.
 pub const MAX_ARGV_TOTAL_BYTES: usize = 16 * 1024;
-/// Captured stdout cap carried in the result.
+/// Captured stdout cap carried in the result. The whole output is in the job's `runner_log`.
 pub const MAX_STDOUT_BYTES: usize = 32 * 1024;
 /// Captured stderr cap carried in the result.
 pub const MAX_STDERR_BYTES: usize = 16 * 1024;
@@ -84,6 +87,7 @@ const CARGO_SAFE: &[&str] = &[
     "test",
     "build",
     "clippy",
+    "fix",
     "metadata",
     "tree",
     "fetch",
@@ -180,7 +184,7 @@ const PNPM_SAFE: &[&str] = &[
 ];
 const GO_SAFE: &[&str] = &[
     "build", "test", "vet", "fmt", "run", "generate", "mod", "doc", "list", "version", "env",
-    "clean", "bench",
+    "clean", "bench", "get",
 ];
 const GO_MOD_SAFE: &[&str] = &[
     "tidy", "download", "verify", "graph", "why", "vendor", "edit",
@@ -198,6 +202,8 @@ pub struct Outcome {
     pub summary: String,
     pub check: Option<Check>,
     pub files: Vec<ChangedFile>,
+    /// Files the command removed.
+    pub deleted: Vec<String>,
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
@@ -212,6 +218,7 @@ impl Outcome {
             summary,
             check: None,
             files: Vec::new(),
+            deleted: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
             stdout_truncated: false,
@@ -228,7 +235,11 @@ impl Outcome {
 /// A human-readable reason naming the first broken rule (program/subcommand, argument, cwd,
 /// timeout).
 pub fn validate_spec(spec: &CommandSpec) -> Result<(), String> {
-    validate_argv(&spec.argv)?;
+    if spec.argv.first().is_some_and(|program| program == BASH) {
+        validate_script_argv(&spec.argv)?;
+    } else {
+        validate_argv(&spec.argv)?;
+    }
     if let Some(cwd) = &spec.cwd {
         validate_cwd(cwd)?;
     }
@@ -238,6 +249,51 @@ pub fn validate_spec(spec: &CommandSpec) -> Result<(), String> {
         return Err(format!(
             "command.timeout must be between 1 and {MAX_DEADLINE_SECONDS} seconds"
         ));
+    }
+    Ok(())
+}
+
+/// The one shell a `command` job may start, and only through [`validate_script_argv`]. It is not in
+/// [`ALLOWED_PROGRAMS`], so sessions, package operations and parity sides keep refusing it.
+const BASH: &str = "bash";
+
+/// Validate `bash <relative script path> [literal args]`.
+///
+/// The script is a file of the source tree, so this runs repository code exactly as `make` or
+/// `npm run` do. The first argument must be a path: an option there (`-c`, `+c`, `-s`, `-i`,
+/// `--rcfile`) or `-` would make bash read its program from somewhere else. Everything after the
+/// path is the script's own argument list, passed as literal argv.
+fn validate_script_argv(argv: &[String]) -> Result<(), String> {
+    validate_argv_lengths(argv)?;
+    let Some(script) = argv.get(1) else {
+        return Err("bash: expected a script path relative to command.cwd".to_owned());
+    };
+    if script.starts_with(['-', '+']) {
+        return Err(format!(
+            "bash: option {script:?} is not allowed; only `bash <script path> [args]` runs"
+        ));
+    }
+    validate_relative_path_arg(BASH, script)?;
+    if script == "." {
+        return Err("bash: the script path names a directory".to_owned());
+    }
+    reject_remote_specs(BASH, &argv[2..])
+}
+
+/// Refuse a script that is missing, not a file, or a symlink to somewhere outside the source tree.
+/// `cwd` is already resolved; bash resolves the path against it too.
+fn check_script(dir: &Path, cwd: &Path, script: &str) -> Result<(), String> {
+    let root = std::fs::canonicalize(dir)
+        .map_err(|err| format!("the source tree is unavailable: {err}"))?;
+    let resolved = std::fs::canonicalize(cwd.join(script))
+        .map_err(|err| format!("script {script:?} is not present in the source tree: {err}"))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "script {script:?} resolves outside the source tree"
+        ));
+    }
+    if !resolved.is_file() {
+        return Err(format!("script {script:?} is not a file"));
     }
     Ok(())
 }
@@ -873,14 +929,31 @@ pub async fn run_unit(
         Ok(cwd) => cwd,
         Err(message) => return Outcome::plain(Status::InvalidSpec, message.clone(), Some(message)),
     };
+    if spec.argv[0] == BASH
+        && let Err(message) = check_script(dir, &cwd, &spec.argv[1])
+    {
+        return Outcome::plain(Status::InvalidSpec, message.clone(), Some(message));
+    }
     let before = spec.mutates.then(|| mutate::snapshot(dir));
     let program = spec.argv[0].as_str();
-    let args: Vec<&str> = spec.argv[1..].iter().map(String::as_str).collect();
+    // `--` ends bash's own options, so the script path can never be read as one.
+    let args: Vec<&str> = (program == BASH)
+        .then_some("--")
+        .into_iter()
+        .chain(spec.argv[1..].iter().map(String::as_str))
+        .collect();
+    // The worker reads the job's current phase from this line.
+    println!(
+        "{}{}",
+        crate::log_text::STEP_MARKER,
+        display_argv(&spec.argv)
+    );
     let started = Instant::now();
     let outcome = match run_child(
         Mode::Bounded {
             stdout_cap: MAX_STDOUT_BYTES,
             stderr_cap: MAX_STDERR_BYTES,
+            stream: true,
         },
         program,
         &args,
@@ -932,12 +1005,12 @@ pub async fn run_unit(
         Stop::Exited { code, .. } => {
             let succeeded = code == Some(0);
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let files = if succeeded && spec.mutates {
+            let (files, deleted) = if succeeded && spec.mutates {
                 match before.as_ref() {
                     Some(before) => {
                         let after = mutate::snapshot(dir);
                         match mutate::collect_changed_command(dir, before, &after) {
-                            Ok(files) => files,
+                            Ok(changes) => changes,
                             Err(reason) => {
                                 let check = Check {
                                     source: None,
@@ -957,6 +1030,7 @@ pub async fn run_unit(
                                     ),
                                     check: Some(check),
                                     files: Vec::new(),
+                                    deleted: Vec::new(),
                                     stdout,
                                     stderr,
                                     stdout_truncated,
@@ -966,10 +1040,10 @@ pub async fn run_unit(
                             }
                         }
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new()),
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let failed = !succeeded;
             let output_tail = failed.then(|| bounded_tail(&combined_output(&stderr, &stdout)));
@@ -1005,6 +1079,7 @@ pub async fn run_unit(
                 summary,
                 check: Some(check),
                 files,
+                deleted,
                 stdout,
                 stderr,
                 stdout_truncated,
@@ -1495,7 +1570,7 @@ fn validate_go(args: &[String]) -> Result<(), String> {
     let sub = subcommand("go", args)?;
     if !GO_SAFE.contains(&sub) {
         return Err(format!(
-            "go: subcommand {sub:?} is not on the allowlist (get and install are refused)"
+            "go: subcommand {sub:?} is not on the allowlist (install is refused)"
         ));
     }
     if sub == "mod" {
@@ -1509,8 +1584,89 @@ fn validate_go(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    if sub == "get" {
+        validate_go_get(&args[1..])?;
+    }
     reject_options("go", &args[1..], &["-c", "-e"])?;
     Ok(())
+}
+
+/// Safe `go get` arguments: `-u` / `-u=patch` plus relative package patterns (`./...`) or module
+/// paths with an optional `@version` (`example.com/mod@latest`). URLs, absolute or `..` paths,
+/// other flags and shell metacharacters are refused.
+fn validate_go_get(args: &[String]) -> Result<(), String> {
+    let mut targets = 0usize;
+    for arg in args {
+        if arg.starts_with('-') {
+            if !matches!(arg.as_str(), "-u" | "-u=patch") {
+                return Err(format!("go get: option {arg:?} is not on the allowlist"));
+            }
+            continue;
+        }
+        if arg == "." || arg == "..." || arg.starts_with("./") {
+            let relative = arg.strip_prefix("./").unwrap_or(arg);
+            let valid = if relative.is_empty() {
+                true
+            } else {
+                relative.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && segment != "."
+                        && segment != ".."
+                        && segment.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'.' | b'_' | b'-' | b'*')
+                        })
+                })
+            };
+            if !valid {
+                return Err(format!("go get: package pattern {arg:?} is not allowed"));
+            }
+            targets += 1;
+            continue;
+        }
+        if arg.starts_with('/') || arg.starts_with('~') {
+            return Err(format!(
+                "go get: argument {arg:?} must be a module path, not a path"
+            ));
+        }
+        let (module, version) = match arg.split_once('@') {
+            Some((module, version)) => (module, Some(version)),
+            None => (arg.as_str(), None),
+        };
+        if !valid_go_module_arg(module) {
+            return Err(format!("go get: module path {module:?} is not valid"));
+        }
+        if let Some(version) = version {
+            let valid = !version.is_empty()
+                && version.len() <= 64
+                && version.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                });
+            if !valid {
+                return Err(format!("go get: version {version:?} is not allowed"));
+            }
+        }
+        targets += 1;
+    }
+    if targets == 0 {
+        return Err("go get: expected at least one module path or package pattern".to_owned());
+    }
+    Ok(())
+}
+
+fn valid_go_module_arg(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 200
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                })
+        })
 }
 
 fn validate_cmake(args: &[String]) -> Result<(), String> {
@@ -2226,6 +2382,11 @@ mod tests {
             &["go", "build", "./..."][..],
             &["go", "vet", "./..."][..],
             &["go", "test", "-json", "-count=1", "./..."][..],
+            &["go", "get", "-u", "./..."][..],
+            &["go", "get", "-u=patch", "./internal/..."][..],
+            &["go", "get", "example.com/pkg"][..],
+            &["go", "get", "github.com/pkg/errors@latest"][..],
+            &["go", "get", "github.com/pkg/errors@v1.2.3"][..],
             &["java", "-jar", "app.jar"][..],
             &["java", "--version"][..],
         ] {
@@ -2257,7 +2418,12 @@ mod tests {
             &["dotnet", "test", "--configuration", "Evil"][..],
             &["dotnet", "test", "--filter", "a|b"][..],
             &["dotnet", "test", "--filter", "$(id)"][..],
-            &["go", "get", "example.com/pkg"][..],
+            &["go", "get", "-modfile=/tmp/go.mod", "example.com/pkg"][..],
+            &["go", "get", "../escape"][..],
+            &["go", "get", "example.com/pkg@../evil"][..],
+            &["go", "get", "https://example.com/pkg"][..],
+            &["go", "get"][..],
+            &["go", "install", "example.com/pkg"][..],
             &["go", "test", "-run=foo|bar", "./..."][..],
             &["go", "test", ";", "sh", "-c", "id"][..],
             &["java", "-jar", "../escape.jar"][..],

@@ -75,6 +75,21 @@ pub fn stub_app(stub: Stub) -> Router {
         .with_state(stub)
 }
 
+/// The Pod a create brings into being: the manifest the client actually sent (name, labels,
+/// annotations) plus the configured status. Keeping the manifest's metadata means a later read
+/// returns the annotations the client stamped, as the real API does.
+fn created_pod(manifest: &Value, template: &Value) -> Value {
+    let mut pod = manifest.clone();
+    if let (Some(pod), Some(template)) = (pod.as_object_mut(), template.as_object()) {
+        for (key, value) in template {
+            if key != "metadata" {
+                pod.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    pod
+}
+
 async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Response {
     let inner = stub.inner.lock().expect("stub lock");
     let name_taken = inner.pod_on_create.is_some() && inner.pod.is_some();
@@ -90,11 +105,11 @@ async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Re
         .unwrap_or_default()
         .to_owned();
     let mut inner = inner;
-    inner.created.push(manifest);
-    if inner.pod_on_create.is_some() {
-        inner.pod = inner.pod_on_create.clone();
+    if let Some(template) = inner.pod_on_create.clone() {
+        inner.pod = Some(created_pod(&manifest, &template));
         inner.terminating = None;
     }
+    inner.created.push(manifest);
     (
         StatusCode::CREATED,
         Json(json!({ "metadata": { "name": name } })),
@@ -200,6 +215,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         mutate: true,
         command: true,
         test_filter: true,
+        test_run_options: true,
         options: true,
         roots: true,
         js: true,

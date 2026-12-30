@@ -1393,6 +1393,9 @@ pub async fn open(
 ) -> Result<DevContainerView, AppError> {
     validate_uuid_field(&req.workspace_id, "workspace id")?;
     let meta = workspace_store::get(&state.pool, tenant, &req.workspace_id).await?;
+    if meta.state != "ready" {
+        return Err(workspace_store::workspace_not_ready(&meta.id, &meta.state));
+    }
     if let Some(expected) = req.expected_revision
         && expected != meta.revision
     {

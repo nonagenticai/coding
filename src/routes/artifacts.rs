@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -25,7 +26,7 @@ use crate::tenant::{TenantHeader, TenantId};
 
 /// Artifact kinds accepted by this transport.
 ///
-/// `runner_log` is the retained Pod log of a failed job (`coding.log/1`): `{"format":
+/// `runner_log` is the retained Pod log of a job that ran in a Pod (`coding.log/1`): `{"format":
 /// "coding.log/1","truncated":bool,"log":"..."}`. It is written by the worker through the store
 /// before the Pod is deleted and fetched through the same tenant-scoped route.
 const KNOWN_ARTIFACT_KINDS: &[&str] = &[
@@ -115,7 +116,7 @@ pub struct JobArtifactRequest {
 )]
 #[allow(clippy::too_many_lines)] // reason: one linear token-check/validate/decompress/store flow.
 pub async fn job_artifact_upload(
-    State(state): State<AppState>,
+    State(pool): State<PgPool>,
     headers: HeaderMap,
     payload: Result<Json<JobArtifactUpload>, JsonRejection>,
 ) -> Result<Json<JobArtifactUploaded>, AppError> {
@@ -133,7 +134,7 @@ pub async fn job_artifact_upload(
             AppError::BadRequest(rejection.body_text())
         }
     })?;
-    let Some((job_id, tenant_id)) = store_token(&state, token).await? else {
+    let Some((job_id, tenant_id)) = crate::store::job_artifact_token(&pool, token).await? else {
         return Err(AppError::NotFound("job artifact token".to_owned()));
     };
     if !KNOWN_ARTIFACT_KINDS.contains(&body.kind.as_str()) {
@@ -212,7 +213,7 @@ pub async fn job_artifact_upload(
         compressed_bytes,
         data: body.data,
     };
-    crate::store::upsert_job_artifact(&state.pool, &job_id, &tenant_id, &artifact).await?;
+    crate::store::upsert_job_artifact(&pool, &job_id, &tenant_id, &artifact).await?;
     Ok(Json(JobArtifactUploaded {
         kind: body.kind,
         source: body.source,
@@ -221,10 +222,6 @@ pub async fn job_artifact_upload(
         compressed_bytes: u64::try_from(compressed.len()).unwrap_or(u64::MAX),
         uncompressed_bytes: u64::try_from(uncompressed.len()).unwrap_or(u64::MAX),
     }))
-}
-
-async fn store_token(state: &AppState, token: &str) -> Result<Option<(String, String)>, AppError> {
-    crate::store::job_artifact_token(&state.pool, token).await
 }
 
 /// Fetch one stored complete report artifact as the exact uncompressed JSON bytes the runner
@@ -245,6 +242,7 @@ async fn store_token(state: &AppState, token: &str) -> Result<Option<(String, St
         (status = 200, description = "Stored report artifact JSON", body = serde_json::Value),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Job or artifact not found for this tenant"),
+        (status = 410, description = "The runner log expired and its content was deleted"),
         (status = 503, description = "Stored artifact failed verification"),
     )
 )]
@@ -280,6 +278,16 @@ pub async fn job_artifact(
             "no stored artifact for this job, kind and source",
         ));
     };
+    if stored.data.is_empty() {
+        return Err(AppError::coded(
+            StatusCode::GONE,
+            "artifact_expired",
+            format!(
+                "the {} of this job expired and its content was deleted; the job's result is kept",
+                req.kind
+            ),
+        ));
+    }
     if stored.encoding != ARTIFACT_ENCODING {
         return Err(AppError::Unavailable(
             "stored artifact has an unsupported encoding".to_owned(),

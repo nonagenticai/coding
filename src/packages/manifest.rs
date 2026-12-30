@@ -5,7 +5,7 @@
 //! its common lockfiles). Every parser is bounded and deterministic; no registry or network data
 //! is consulted. Manifest rewrites validate the resulting TOML/JSON before returning it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,23 @@ const SKIP_DIRS: &[&str] = &[
 pub fn path_skipped(path: &str) -> bool {
     path.split('/')
         .any(|component| SKIP_DIRS.contains(&component))
+}
+
+/// Whether the workspace tree carries a lockfile named `name` that [`scan_workspace`] would
+/// consider: outside skipped directories and within the manifest depth cap.
+#[must_use]
+pub fn has_lockfile(tree: &Tree, name: &str) -> bool {
+    tree.keys().any(|path| {
+        path.rsplit('/').next() == Some(name)
+            && !path_skipped(path)
+            && path.matches('/').count() <= MAX_MANIFEST_DEPTH
+    })
+}
+
+/// Whether the workspace tree carries a `yarn.lock` outside skipped directories.
+#[must_use]
+pub fn has_yarn_lock(tree: &Tree) -> bool {
+    has_lockfile(tree, "yarn.lock")
 }
 
 /// A dependency ecosystem recognized by package operations.
@@ -165,7 +182,7 @@ pub struct WorkspaceScan {
 /// Normalize a Python/package name for comparison (`_` and case insensitive in Python).
 #[must_use]
 pub fn normalized_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('_', "-")
+    name.trim().to_ascii_lowercase().replace(['_', '.'], "-")
 }
 
 struct RequirementParts {
@@ -224,6 +241,21 @@ fn rebuild_requirement(parts: &RequirementParts, constraint: &str) -> String {
         "{}{}{}{}",
         parts.name, parts.extras, constraint, parts.marker
     )
+}
+
+/// The normalized dependency name of one requirement entry when it is a registry requirement
+/// (not a direct URL or path reference).
+#[must_use]
+pub fn requirement_registry_name(text: &str) -> Option<String> {
+    let parts = parse_requirement_parts(text)?;
+    if parts
+        .constraint
+        .as_deref()
+        .is_some_and(|constraint| constraint.starts_with('@') || constraint.contains("://"))
+    {
+        return None;
+    }
+    Some(normalized_name(&parts.name))
 }
 
 fn parse_requirement_entry(
@@ -431,14 +463,14 @@ fn push_python_table(
 fn parse_requirements(path: &str, text: &str) -> (Vec<PackageEntry>, bool) {
     let mut entries = Vec::new();
     let mut lines = 0usize;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+    for line in requirement_logical_lines(text) {
+        let requirement = requirement_text(&line);
+        if requirement.trim().is_empty() {
             continue;
         }
         lines += 1;
         if let Some(entry) =
-            parse_requirement_entry(trimmed, "requirement", path, Ecosystem::Python)
+            parse_requirement_entry(&requirement, "requirement", path, Ecosystem::Python)
         {
             entries.push(entry);
         }
@@ -773,6 +805,16 @@ pub fn scan_workspace(tree: &Tree) -> WorkspaceScan {
     scan
 }
 
+/// The normalized names of the registry requirements in a `requirements*.txt`, also when a
+/// requirement spans backslash-continued lines.
+#[must_use]
+pub fn requirements_registry_names(content: &str) -> BTreeSet<String> {
+    requirement_logical_lines(content)
+        .iter()
+        .filter_map(|line| requirement_registry_name(&requirement_text(line)))
+        .collect()
+}
+
 /// Whether `name` is a structurally valid package name for manifest edits.
 #[must_use]
 pub fn valid_package_name(name: &str) -> bool {
@@ -787,12 +829,17 @@ pub fn valid_package_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Whether a constraint/version string is safe to place in a manifest edit.
+/// Whether a constraint/version string is safe to place in a manifest edit. A word that starts
+/// with `-` is refused: in a requirements file it is an option such as `--index-url`. A lone `-`
+/// is an npm range.
 #[must_use]
 pub fn valid_constraint(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed.len() <= 128
+        && !trimmed
+            .split_whitespace()
+            .any(|word| word.len() > 1 && word.starts_with('-'))
         && !trimmed
             .chars()
             .any(|ch| ch.is_control() || matches!(ch, '`' | '$' | '\\' | '"' | '\'' | '\n' | '\r'))
@@ -809,13 +856,9 @@ fn validate_cargo_constraint(value: &str) -> Result<(), String> {
 }
 
 fn replace_quoted_version(value: &str, new_constraint: &str) -> Option<String> {
-    let start = value.find('"')?;
-    let end = start + 1 + value[start + 1..].find('"')?;
-    let mut out = String::with_capacity(value.len());
-    out.push_str(&value[..=start]);
-    out.push_str(new_constraint);
-    out.push_str(&value[end..]);
-    Some(out)
+    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
+    let end = 1 + value[1..].find(quote)?;
+    Some(format!("{quote}{new_constraint}{}", &value[end..]))
 }
 
 fn cargo_dependency_section(header: &str) -> bool {
@@ -825,14 +868,74 @@ fn cargo_dependency_section(header: &str) -> bool {
         || header == "build-dependencies"
         || header == "workspace.dependencies"
         || header.ends_with(".dependencies")
+        || header.ends_with(".dev-dependencies")
+        || header.ends_with(".build-dependencies")
+}
+
+/// The dependency name of a `[dependencies.<name>]`, `[workspace.dependencies.<name>]` or
+/// `[target.<cfg>.dependencies.<name>]` subtable header.
+fn cargo_dependency_subtable(header: &str) -> Option<&str> {
+    let direct = [
+        "dependencies.",
+        "dev-dependencies.",
+        "build-dependencies.",
+        "workspace.dependencies.",
+    ]
+    .into_iter()
+    .find_map(|prefix| header.strip_prefix(prefix));
+    if let Some(rest) = direct {
+        return Some(rest);
+    }
+    if !header.starts_with("target.") {
+        return None;
+    }
+    [
+        ".dependencies.",
+        ".dev-dependencies.",
+        ".build-dependencies.",
+    ]
+    .into_iter()
+    .find_map(|marker| {
+        header
+            .find(marker)
+            .map(|index| &header[index + marker.len()..])
+    })
+}
+
+/// Every dependency table of a `Cargo.toml`: the package's own, each `[target.<cfg>]`'s and
+/// `[workspace.dependencies]`.
+fn cargo_dependency_tables(value: &toml::Value) -> Vec<&toml::map::Map<String, toml::Value>> {
+    let mut owners = vec![value];
+    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
+        owners.extend(targets.values());
+    }
+    let mut tables: Vec<&toml::map::Map<String, toml::Value>> = Vec::new();
+    for owner in owners {
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            tables.extend(owner.get(section).and_then(toml::Value::as_table));
+        }
+    }
+    tables.extend(
+        value
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table),
+    );
+    tables
+}
+
+/// The version constraint a Cargo dependency declares, if any.
+fn cargo_declared_version(spec: &toml::Value) -> Option<&str> {
+    spec.as_str()
+        .or_else(|| spec.get("version").and_then(toml::Value::as_str))
 }
 
 /// Update constraints for existing packages in a Cargo.toml, preserving the file layout.
 ///
 /// # Errors
 ///
-/// A parse/edit failure that would otherwise produce invalid TOML.
-#[allow(clippy::too_many_lines)] // reason: line-oriented manifest rewrite keeps its parse/edit/validate steps together
+/// A parse/edit failure that would otherwise produce invalid TOML, or a declared constraint this
+/// line-oriented rewrite could not change: a dependency is never reported as updated when it was not.
 pub fn cargo_update_constraints(
     path: &str,
     content: &str,
@@ -840,51 +943,16 @@ pub fn cargo_update_constraints(
 ) -> ManifestUpdateResult {
     let value: toml::Value =
         toml::from_str(content).map_err(|error| format!("{path} is not valid TOML: {error}"))?;
-    let mut existing: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (table_name, _) in [
-        ("dependencies", "direct"),
-        ("dev-dependencies", "dev"),
-        ("build-dependencies", "build"),
-    ] {
-        if let Some(table) = value.get(table_name).and_then(toml::Value::as_table) {
-            for (name, spec) in table {
-                existing.insert(
-                    name.clone(),
-                    match spec {
-                        toml::Value::String(version) => Some(version.clone()),
-                        other => other
-                            .get("version")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned),
-                    },
-                );
-            }
-        }
-    }
-    if let Some(table) = value
-        .get("workspace")
-        .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(toml::Value::as_table)
-    {
-        for (name, spec) in table {
-            existing.insert(
-                name.clone(),
-                match spec {
-                    toml::Value::String(version) => Some(version.clone()),
-                    other => other
-                        .get("version")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                },
-            );
-        }
-    }
+    let existing: BTreeSet<&str> = cargo_dependency_tables(&value)
+        .into_iter()
+        .flat_map(|table| table.keys().map(String::as_str))
+        .collect();
     let mut matched = Vec::new();
     let mut missing = Vec::new();
     let mut targets: BTreeMap<String, String> = BTreeMap::new();
     for (name, constraint) in updates {
         validate_cargo_constraint(constraint)?;
-        if existing.contains_key(name) {
+        if existing.contains(name.as_str()) {
             matched.push(name.clone());
             targets.insert(name.clone(), constraint.clone());
         } else {
@@ -899,19 +967,14 @@ pub fn cargo_update_constraints(
     let mut lines: Vec<String> = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        let replacement = if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed.trim_start_matches('[').trim_end_matches(']');
-            if let Some(rest) = header
-                .strip_prefix("dependencies.")
-                .or_else(|| header.strip_prefix("dev-dependencies."))
-                .or_else(|| header.strip_prefix("build-dependencies."))
-            {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else if let Some(rest) = header.strip_prefix("workspace.dependencies.") {
-                subtable = targets.contains_key(rest).then(|| rest.to_owned());
-            } else {
-                subtable = None;
-            }
+        // A table header may carry a trailing comment.
+        let heading = trimmed.split('#').next().unwrap_or(trimmed).trim_end();
+        let replacement = if heading.starts_with('[') && heading.ends_with(']') {
+            let header = heading.trim_start_matches('[').trim_end_matches(']');
+            subtable = cargo_dependency_subtable(header)
+                .map(|rest| rest.trim_matches(['"', '\'']))
+                .filter(|rest| targets.contains_key(*rest))
+                .map(str::to_owned);
             header.clone_into(&mut section);
             None
         } else if cargo_dependency_section(&section) {
@@ -936,8 +999,19 @@ pub fn cargo_update_constraints(
     if content.ends_with('\n') {
         out.push('\n');
     }
-    toml::from_str::<toml::Value>(&out)
+    let rewritten: toml::Value = toml::from_str(&out)
         .map_err(|error| format!("{path}: rewritten manifest is not valid TOML: {error}"))?;
+    for table in cargo_dependency_tables(&rewritten) {
+        for (name, constraint) in &targets {
+            let declared = table.get(name).and_then(cargo_declared_version);
+            if declared.is_some_and(|version| version != constraint) {
+                return Err(format!(
+                    "{path}: the version constraint of `{name}` is written in a form this edit \
+                     cannot rewrite; no manifest was changed"
+                ));
+            }
+        }
+    }
     Ok((Some(out), matched, missing))
 }
 
@@ -949,10 +1023,12 @@ fn line_dependency_target(
     if trimmed.starts_with('#') {
         return None;
     }
-    let (key, rest) = trimmed.split_once('=')?;
-    let key = key.trim().trim_matches('"').trim_matches('\'');
+    let (key, _) = trimmed.split_once('=')?;
+    let key = key.trim();
+    // `name.version = "1"` is the dotted spelling of `name = { version = "1" }`.
+    let key = key.strip_suffix(".version").unwrap_or(key);
+    let key = key.trim_matches('"').trim_matches('\'');
     let new_constraint = targets.get(key)?;
-    let _ = rest;
     Some((key.to_owned(), new_constraint.clone()))
 }
 
@@ -1084,6 +1160,196 @@ pub fn pyproject_update_constraints(
     }
     toml::from_str::<toml::Value>(&out)
         .map_err(|error| format!("{path}: rewritten manifest is not valid TOML: {error}"))?;
+    Ok((Some(out), matched_names, missing))
+}
+
+/// The logical lines of a requirements file: a physical line ending in a backslash continues on
+/// the next one, and a comment line ends the continuation (pip's rules). Each logical line keeps
+/// its original text, line breaks included.
+fn requirement_logical_lines(content: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut open: Option<String> = None;
+    for raw in content.lines() {
+        let line = match open.take() {
+            Some(head) => format!("{head}\n{raw}"),
+            None => raw.to_owned(),
+        };
+        if raw.ends_with('\\') && !raw.trim_start().starts_with('#') {
+            open = Some(line);
+        } else {
+            logical.push(line);
+        }
+    }
+    logical.extend(open);
+    logical
+}
+
+/// Where the per-requirement options (`--hash`, `--config-settings`, ...) of a requirement start:
+/// the first `-` after whitespace, or the end of `code`.
+fn requirement_options_start(code: &str) -> usize {
+    let mut after_space = false;
+    for (index, ch) in code.char_indices() {
+        if ch == '-' && after_space {
+            return index;
+        }
+        after_space = ch.is_whitespace();
+    }
+    code.len()
+}
+
+/// The requirement at the start of a logical line, without its options, comment and trailing
+/// continuation. Empty for a comment line.
+fn requirement_head(raw: &str) -> &str {
+    let code = &raw[..raw.find('#').unwrap_or(raw.len())];
+    code[..requirement_options_start(code)]
+        .trim_end_matches(|ch: char| ch.is_whitespace() || ch == '\\')
+}
+
+/// [`requirement_head`] as one line: continuations inside the requirement are joined.
+fn requirement_text(raw: &str) -> String {
+    let text = requirement_head(raw).replace("\\\n", "");
+    if text.trim_start().starts_with('-') {
+        // A file-level option (`-r other.txt`) is not a requirement.
+        return String::new();
+    }
+    text
+}
+
+/// Whether a logical line pins its requirement with `--hash`.
+fn requirement_is_hash_pinned(raw: &str) -> bool {
+    let options = &raw[requirement_head(raw).len()..];
+    options
+        .split('#')
+        .next()
+        .is_some_and(|options| options.contains("--hash"))
+}
+
+/// Refuse to put `name` into a requirements file that pins hashes. One hash makes pip require a
+/// hash for every requirement, and none can be generated here.
+///
+/// # Errors
+///
+/// `content` is a requirements file with `--require-hashes` or a `--hash` pin.
+pub fn refuse_unhashed_requirement(
+    ecosystem: Ecosystem,
+    path: &str,
+    content: &str,
+    name: &str,
+) -> Result<(), String> {
+    let hashed = ecosystem == Ecosystem::Python
+        && !path.ends_with("pyproject.toml")
+        && requirement_logical_lines(content).iter().any(|line| {
+            line.trim_start().starts_with("--require-hashes") || requirement_is_hash_pinned(line)
+        });
+    if hashed {
+        return Err(format!(
+            "{path} pins requirements with --hash: `{name}` would need a hash too and none can be \
+             generated here, so no manifest was rewritten; regenerate {path} with its own tool"
+        ));
+    }
+    Ok(())
+}
+
+enum RequirementRewrite {
+    /// Not a registry requirement for a target package.
+    Keep,
+    /// A target package pinned with `--hash`; a new version needs hashes nobody has here.
+    HashPinned(String),
+    /// The rewritten logical line for this normalized name.
+    Updated { name: String, line: String },
+}
+
+fn rewrite_requirement(raw: &str, targets: &BTreeMap<String, String>) -> RequirementRewrite {
+    let head = requirement_head(raw);
+    if head.contains("://") || head.contains('@') {
+        // A direct-URL requirement (`name @ url`) is not a registry constraint to rewrite.
+        return RequirementRewrite::Keep;
+    }
+    let Some(parts) = parse_requirement_parts(&requirement_text(raw)) else {
+        return RequirementRewrite::Keep;
+    };
+    let name = normalized_name(&parts.name);
+    let Some(constraint) = targets.get(&name) else {
+        return RequirementRewrite::Keep;
+    };
+    if requirement_is_hash_pinned(raw) {
+        return RequirementRewrite::HashPinned(name);
+    }
+    // Whitespace, continuations, options and the comment after the requirement stay as written.
+    let rest = &raw[head.len()..];
+    let leading = &raw[..raw.len() - raw.trim_start().len()];
+    let line = format!("{leading}{}{rest}", rebuild_requirement(&parts, constraint));
+    RequirementRewrite::Updated { name, line }
+}
+
+/// Update constraints for existing packages in a `requirements*.txt` file.
+///
+/// Each requirement keeps its name, extras, environment marker, per-requirement options and
+/// trailing comment, also when it spans backslash-continued lines; options (`-r`, `-e`,
+/// `--index-url`, ...), comments, blank lines and direct-URL requirements (`name @ url`) are left
+/// untouched.
+///
+/// # Errors
+///
+/// An invalid replacement constraint, or a requirement to update that is pinned with `--hash`:
+/// the old hashes cannot match a new version and this function has no source for new ones.
+pub fn requirements_update_constraints(
+    path: &str,
+    content: &str,
+    updates: &[(String, String)],
+) -> ManifestUpdateResult {
+    for (_, constraint) in updates {
+        if !valid_constraint(constraint) {
+            return Err(format!("invalid constraint {constraint:?}"));
+        }
+    }
+    let targets: BTreeMap<String, String> = updates
+        .iter()
+        .map(|(name, constraint)| (normalized_name(name), constraint.clone()))
+        .collect();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    let mut hash_pinned: BTreeSet<String> = BTreeSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw in requirement_logical_lines(content) {
+        match rewrite_requirement(&raw, &targets) {
+            RequirementRewrite::Keep => lines.push(raw),
+            RequirementRewrite::HashPinned(name) => {
+                hash_pinned.insert(name);
+            }
+            RequirementRewrite::Updated { name, line } => {
+                matched.insert(name);
+                lines.push(line);
+            }
+        }
+    }
+    if !hash_pinned.is_empty() {
+        const SHOWN: usize = 5;
+        let mut names = hash_pinned
+            .iter()
+            .take(SHOWN)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if hash_pinned.len() > SHOWN {
+            let _ = write!(names, " and {} more", hash_pinned.len() - SHOWN);
+        }
+        return Err(format!(
+            "{path} pins {names} with --hash: the old hashes cannot match a new version and new \
+             ones cannot be generated here, so no manifest was rewritten; select only packages \
+             that are not hash-pinned, or regenerate {path} with its own tool"
+        ));
+    }
+    let (matched_names, missing): (Vec<String>, Vec<String>) = updates
+        .iter()
+        .map(|(name, _)| name.clone())
+        .partition(|name| matched.contains(&normalized_name(name)));
+    if matched_names.is_empty() {
+        return Ok((None, matched_names, missing));
+    }
+    let mut out = lines.join("\n");
+    if content.ends_with('\n') {
+        out.push('\n');
+    }
     Ok((Some(out), matched_names, missing))
 }
 
@@ -1354,6 +1620,7 @@ pub fn add_manifest_dependency(
             if path.ends_with("pyproject.toml") {
                 pyproject_add_dependency(path, content, name, constraint, dev)
             } else {
+                refuse_unhashed_requirement(ecosystem, path, content, name)?;
                 let mut out = content.to_owned();
                 if !out.ends_with('\n') && !out.is_empty() {
                     out.push('\n');
@@ -1726,6 +1993,26 @@ fn package_json_remove_dependency(path: &str, content: &str, name: &str) -> Resu
     Ok(text)
 }
 
+/// Remove a requirement with everything that belongs to it: its `--hash` and other options and any
+/// further backslash-continued lines.
+fn requirements_remove_dependency(path: &str, content: &str, name: &str) -> Result<String, String> {
+    let target = normalized_name(name);
+    let mut lines = requirement_logical_lines(content);
+    let before = lines.len();
+    lines.retain(|line| {
+        parse_requirement_parts(&requirement_text(line))
+            .is_none_or(|parts| normalized_name(&parts.name) != target)
+    });
+    if lines.len() == before {
+        return Err(format!("{path} does not contain dependency {name:?}"));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Remove one dependency from a manifest, validating the result before returning.
 ///
 /// # Errors
@@ -1746,20 +2033,7 @@ pub fn remove_manifest_dependency(
             if path.ends_with("pyproject.toml") {
                 pyproject_remove_dependency(path, content, name)
             } else {
-                let target = normalized_name(name);
-                let kept: Vec<&str> = content
-                    .lines()
-                    .filter(|line| {
-                        parse_requirement_parts(line)
-                            .is_none_or(|parts| normalized_name(&parts.name) != target)
-                    })
-                    .collect();
-                if kept.len() == content.lines().count() {
-                    return Err(format!("{path} does not contain dependency {name:?}"));
-                }
-                let mut out = kept.join("\n");
-                out.push('\n');
-                Ok(out)
+                requirements_remove_dependency(path, content, name)
             }
         }
         Ecosystem::JavaScript => package_json_remove_dependency(path, content, name),
@@ -1872,23 +2146,49 @@ mod tests {
     }
 
     #[test]
+    fn an_option_is_neither_a_package_name_nor_a_constraint() {
+        for name in ["--latest", "-g", "-"] {
+            assert!(!valid_package_name(name), "{name}");
+        }
+        for constraint in ["--latest", "-r", "==1.0 --index-url https://example.com"] {
+            assert!(!valid_constraint(constraint), "{constraint}");
+        }
+        for constraint in ["1.0 - 2.0", ">=1.0, <2.0", "^1.0.0-rc.1", "*"] {
+            assert!(valid_constraint(constraint), "{constraint}");
+        }
+        assert_eq!(normalized_name("Zope.Interface_x"), "zope-interface-x");
+    }
+
+    #[test]
     fn cargo_constraint_update_add_remove_validate_toml() {
-        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n";
+        let content = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n[target.'cfg(unix)'.dependencies.clap]\nversion = \"4\"\n";
         let (updated, matched, missing) = cargo_update_constraints(
             "Cargo.toml",
             content,
             &[
                 ("serde".to_owned(), "2".to_owned()),
                 ("tokio".to_owned(), "1.40".to_owned()),
+                ("libc".to_owned(), "0.3".to_owned()),
+                ("clap".to_owned(), "4.5".to_owned()),
                 ("nope".to_owned(), "1".to_owned()),
             ],
         )
         .expect("update");
-        assert_eq!(matched, vec!["serde".to_owned(), "tokio".to_owned()]);
+        assert_eq!(
+            matched,
+            vec![
+                "serde".to_owned(),
+                "tokio".to_owned(),
+                "libc".to_owned(),
+                "clap".to_owned()
+            ]
+        );
         assert_eq!(missing, vec!["nope".to_owned()]);
         let updated = updated.expect("changed");
         assert!(updated.contains("serde = \"2\""));
         assert!(updated.contains("tokio = { version = \"1.40\", features = [\"full\"] }"));
+        assert!(updated.contains("libc = \"0.3\""), "{updated}");
+        assert!(updated.contains("version = \"4.5\""), "{updated}");
         let added = add_manifest_dependency(
             Ecosystem::Rust,
             "Cargo.toml",
@@ -1958,6 +2258,279 @@ mod tests {
         .expect("poetry update");
         assert_eq!(matched, vec!["requests".to_owned()]);
         assert!(poetry_out.expect("changed").contains("requests = \"^3.0\""));
+    }
+
+    #[test]
+    fn requirements_constraint_update_keeps_markers_comments_and_skips_direct_urls() {
+        let content = concat!(
+            "# pinned runtime deps\n",
+            "-r other.txt\n",
+            "fastapi==0.110.0  # web framework\n",
+            "pytest[dev]>=8.0; python_version >= \"3.12\"\n",
+            "gitdep @ git+https://example.invalid/repo.git\n",
+            "requests_oauthlib>=1.0\n",
+        );
+        let (updated, matched, missing) = requirements_update_constraints(
+            "requirements.txt",
+            content,
+            &[
+                ("fastapi".to_owned(), ">=0.115.0".to_owned()),
+                ("pytest".to_owned(), ">=8.3.0".to_owned()),
+                ("requests-oauthlib".to_owned(), ">=2.0.0".to_owned()),
+                ("absent".to_owned(), ">=1".to_owned()),
+            ],
+        )
+        .expect("update");
+        assert_eq!(
+            matched,
+            vec![
+                "fastapi".to_owned(),
+                "pytest".to_owned(),
+                "requests-oauthlib".to_owned()
+            ]
+        );
+        assert_eq!(missing, vec!["absent".to_owned()]);
+        let updated = updated.expect("changed");
+        assert!(updated.contains("# pinned runtime deps"), "{updated}");
+        assert!(updated.contains("-r other.txt"), "{updated}");
+        assert!(
+            updated.contains("fastapi>=0.115.0  # web framework"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("pytest[dev]>=8.3.0; python_version >= \"3.12\""),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("gitdep @ git+https://example.invalid/repo.git"),
+            "direct-URL requirement is untouched: {updated}"
+        );
+        assert!(updated.contains("requests_oauthlib>=2.0.0"), "{updated}");
+        assert!(updated.ends_with('\n'));
+        assert!(
+            requirements_update_constraints("requirements.txt", content, &[])
+                .expect("empty")
+                .0
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cargo_constraint_update_covers_every_spelling_or_refuses() {
+        let updates = [("foo".to_owned(), "2.0.0".to_owned())];
+        for (content, expected) in [
+            (
+                "[dependencies] # runtime\nfoo = '1' # pinned \"why\"\n",
+                "[dependencies] # runtime\nfoo = '2.0.0' # pinned \"why\"\n",
+            ),
+            (
+                "[dependencies]\nfoo.version = \"1\"\nfoo.default-features = false\n",
+                "[dependencies]\nfoo.version = \"2.0.0\"\nfoo.default-features = false\n",
+            ),
+            (
+                "[target.'cfg(unix)'.dependencies.\"foo\"]\nversion = \"1\"\n",
+                "[target.'cfg(unix)'.dependencies.\"foo\"]\nversion = \"2.0.0\"\n",
+            ),
+            (
+                "[workspace.dependencies]\nfoo = { package = \"bar\", version = \"1\" }\n",
+                "[workspace.dependencies]\nfoo = { package = \"bar\", version = \"2.0.0\" }\n",
+            ),
+        ] {
+            let (rewritten, matched, _) =
+                cargo_update_constraints("Cargo.toml", content, &updates).expect(content);
+            assert_eq!(matched, vec!["foo".to_owned()], "{content}");
+            assert_eq!(rewritten.as_deref(), Some(expected));
+        }
+        // The word "version" inside another value must not be edited in place of the constraint.
+        let misleading = "[dependencies]\nfoo = { features = [\"version-x\"], package = \"bar\", version = \"1\" }\n";
+        let error = cargo_update_constraints("Cargo.toml", misleading, &updates)
+            .expect_err("an edit that misses the constraint is refused");
+        assert!(error.contains("`foo`"), "{error}");
+    }
+
+    #[test]
+    fn removing_a_requirement_takes_its_hashes_and_continuations_with_it() {
+        let content = concat!(
+            "# header\n",
+            "bar==1.0 \\\n",
+            "    --hash=sha256:cccc\n",
+            "foo[extra]==1.0 ; python_version >= \"3.12\" \\\n",
+            "    --hash=sha256:aaaa \\\n",
+            "    --hash=sha256:bbbb\n",
+            "baz==1.0 --hash=sha256:dddd\n",
+        );
+        for (name, expected) in [
+            (
+                "foo",
+                "# header\nbar==1.0 \\\n    --hash=sha256:cccc\nbaz==1.0 --hash=sha256:dddd\n",
+            ),
+            (
+                "Baz",
+                "# header\nbar==1.0 \\\n    --hash=sha256:cccc\nfoo[extra]==1.0 ; python_version >= \"3.12\" \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n",
+            ),
+        ] {
+            let removed =
+                remove_manifest_dependency(Ecosystem::Python, "requirements.txt", content, name)
+                    .expect(name);
+            assert_eq!(removed, expected);
+        }
+        // A constraint or URL on a continuation line goes too; the only requirement leaves nothing.
+        for content in [
+            "foo \\\n    ==1.0\n",
+            "foo \\\n    @ https://example.invalid/foo.whl \\\n    --hash=sha256:aaaa\n",
+        ] {
+            let removed =
+                remove_manifest_dependency(Ecosystem::Python, "requirements.txt", content, "foo")
+                    .expect(content);
+            assert_eq!(removed, "");
+        }
+        let error =
+            remove_manifest_dependency(Ecosystem::Python, "requirements.txt", content, "absent")
+                .expect_err("absent");
+        assert!(error.contains("does not contain"), "{error}");
+    }
+
+    #[test]
+    fn adding_an_unhashed_requirement_to_a_hash_pinned_file_is_refused() {
+        for content in [
+            "foo==1.0 \\\n    --hash=sha256:aaaa\n",
+            "foo==1.0 --hash=sha256:aaaa\nbar==1.0\n",
+            "--require-hashes\n",
+        ] {
+            let error = add_manifest_dependency(
+                Ecosystem::Python,
+                "requirements.txt",
+                content,
+                "new",
+                Some("==1.0"),
+                false,
+            )
+            .expect_err(content);
+            assert!(
+                error.contains("--hash") && error.contains("`new`"),
+                "{error}"
+            );
+        }
+        // A comment that mentions --hash pins nothing.
+        let added = add_manifest_dependency(
+            Ecosystem::Python,
+            "requirements.txt",
+            "# pip --hash is not used here\nfoo==1.0  # no --hash\n",
+            "new",
+            Some("==1.0"),
+            false,
+        )
+        .expect("not hash-pinned");
+        assert!(added.ends_with("new==1.0\n"), "{added}");
+    }
+
+    #[test]
+    fn requirements_status_reads_continuations_without_hashes() {
+        let content = concat!(
+            "-r other.txt\n",
+            "foo==1.0 \\\n",
+            "    --hash=sha256:aaaa\n",
+            "bar \\\n",
+            "    >=2.0 --hash=sha256:bbbb  # note\n",
+            "url \\\n",
+            "    @ https://example.invalid/url.whl\n",
+        );
+        let (entries, truncated) = parse_requirements("requirements.txt", content);
+        assert!(!truncated);
+        let read: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.constraint.as_deref()))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                ("foo", Some("==1.0")),
+                ("bar", Some(">=2.0")),
+                ("url", Some("@ https://example.invalid/url.whl")),
+            ]
+        );
+        assert_eq!(
+            requirements_registry_names(content),
+            BTreeSet::from(["bar".to_owned(), "foo".to_owned()])
+        );
+    }
+
+    #[test]
+    fn requirements_constraint_update_refuses_hash_pinned_targets() {
+        let updates = [("foo".to_owned(), ">=2.0".to_owned())];
+        for content in [
+            "foo==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n    # via bar\n",
+            "foo==1.0 --hash=sha256:aaaa\n",
+            "foo==1.0 ; python_version >= \"3.12\" \\\n    --hash=sha256:aaaa\n",
+            "foo \\\n    ==1.0 \\\r\n    --hash=sha256:aaaa\n",
+            "foo==1.0 \\\n--hash=sha256:aaaa",
+        ] {
+            let error = requirements_update_constraints("requirements.txt", content, &updates)
+                .expect_err(content);
+            assert!(error.contains("requirements.txt"), "{error}");
+            assert!(error.contains("`foo`"), "{error}");
+            assert!(error.contains("--hash"), "{error}");
+        }
+    }
+
+    #[test]
+    fn requirements_constraint_update_leaves_other_hash_pins_byte_identical() {
+        let content = concat!(
+            "foo==1.0 \\\n",
+            "    --hash=sha256:aaaa \\\n",
+            "    --hash=sha256:bbbb\n",
+            "bar==1.0\n",
+        );
+        let (updated, matched, missing) = requirements_update_constraints(
+            "requirements.txt",
+            content,
+            &[("bar".to_owned(), ">=2.0".to_owned())],
+        )
+        .expect("update");
+        assert_eq!(matched, vec!["bar".to_owned()]);
+        assert_eq!(missing, Vec::<String>::new());
+        assert_eq!(
+            updated.expect("changed"),
+            content.replace("bar==1.0", "bar>=2.0")
+        );
+    }
+
+    #[test]
+    fn requirements_constraint_update_handles_continuation_lines() {
+        let updates = [("foo".to_owned(), ">=2.0".to_owned())];
+        for (content, expected) in [
+            // Options on continuation lines stay attached to the requirement.
+            (
+                "foo==1.0 \\\n    --config-settings=\"a=b\"\nbar==1.0\n",
+                "foo>=2.0 \\\n    --config-settings=\"a=b\"\nbar==1.0\n",
+            ),
+            // A constraint or marker on a continuation line is replaced or kept, never orphaned.
+            ("foo \\\n    ==1.0\nbar==1.0\n", "foo>=2.0\nbar==1.0\n"),
+            (
+                "foo==1.0 \\\n    ; python_version >= \"3.12\"\n",
+                "foo>=2.0; python_version >= \"3.12\"\n",
+            ),
+            // A comment line ends the continuation; the next line is its own requirement.
+            (
+                "foo==1.0 \\\n    # note\nbar==1.0\n",
+                "foo>=2.0 \\\n    # note\nbar==1.0\n",
+            ),
+            // A comment ending in a backslash does not swallow the next requirement.
+            ("# note \\\nfoo==1.0\n", "# note \\\nfoo>=2.0\n"),
+        ] {
+            let (rewritten, matched, _) =
+                requirements_update_constraints("requirements.txt", content, &updates)
+                    .expect(content);
+            assert_eq!(matched, vec!["foo".to_owned()], "{content}");
+            assert_eq!(rewritten.as_deref(), Some(expected));
+        }
+        // A direct URL on a continuation line is still a direct-URL requirement.
+        let direct = "foo \\\n    @ https://example.invalid/foo.whl \\\n    --hash=sha256:aaaa\n";
+        let (rewritten, matched, missing) =
+            requirements_update_constraints("requirements.txt", direct, &updates).expect("direct");
+        assert_eq!(rewritten, None);
+        assert_eq!(matched, Vec::<String>::new());
+        assert_eq!(missing, vec!["foo".to_owned()]);
     }
 
     #[test]

@@ -558,7 +558,9 @@ async fn gateway_pulls_files_and_commits_are_bounded() {
             .len()
             <= MAX_COMMIT_SUMMARY_BYTES
     );
-    assert_eq!(commits["truncated"], true);
+    assert_eq!(commits["commits"][0]["message_truncated"], true);
+    assert!(commits["commits"][1]["message_truncated"].is_null());
+    assert_eq!(commits["truncated"], false, "every commit is listed");
     assert_eq!(commits["next"], 2);
     assert!(commits["commits"][1]["author_login"].is_null());
 

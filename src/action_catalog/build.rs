@@ -463,6 +463,38 @@ struct JobRequest<'a> {
 /// Default job timeout in seconds, matching `POST /api/jobs`.
 pub const DEFAULT_JOB_TIMEOUT_SECONDS: u32 = 900;
 
+/// The Rust suite options shared by every catalog action that runs a test plan. `partition` is
+/// for `test` alone: a `check` would repeat its lint steps in every shard.
+#[must_use]
+pub fn test_run_fields(partition: bool) -> Vec<FieldDescriptor> {
+    let mut fields = vec![
+        FieldDescriptor::boolean(
+            "no_fail_fast",
+            "No fail fast",
+            "Rust test/check only: run every test even after one failed.",
+        ),
+        FieldDescriptor::integer(
+            "test_threads",
+            "Test threads",
+            "Rust test/check only: concurrent test processes, 1..=8.",
+            1,
+            i64::from(crate::domain::MAX_TEST_THREADS),
+        ),
+    ];
+    if partition {
+        fields.push(
+            FieldDescriptor::string(
+                "partition",
+                "Partition",
+                "Rust test only: run one shard, count:M/N or hash:M/N (N <= 64). Doctests run in \
+                 shard 1.",
+            )
+            .limits(string_limits(16)),
+        );
+    }
+    fields
+}
+
 /// Build a typed `POST /api/jobs` request from catalog fields, letting `customize` set the
 /// kind-specific typed spec on [`JobInput`].
 ///
@@ -505,6 +537,11 @@ pub fn job_request(
     if !build_args.is_empty() {
         options.build_args = build_args;
     }
+    if let Some(value) = boolean(values, "no_fail_fast") {
+        options.no_fail_fast = value;
+    }
+    options.partition = string(values, "partition");
+    options.test_threads = u32_field(values, "test_threads")?;
     if !options.is_default() {
         input.options = options;
     }

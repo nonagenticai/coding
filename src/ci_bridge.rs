@@ -783,20 +783,20 @@ pub fn failure_summary(run: &Value, jobs: &Value, log_text: &str) -> Value {
     })
 }
 
-fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+pub(crate) fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let end = offset.checked_add(2)?;
     let slice: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
     Some(u16::from_le_bytes(slice))
 }
 
-fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     let slice: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
     Some(u32::from_le_bytes(slice))
 }
 
 /// Offset of the ZIP end-of-central-directory record, when `bytes` is a ZIP archive.
-fn zip_eocd_offset(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn zip_eocd_offset(bytes: &[u8]) -> Option<usize> {
     let last = bytes.len().checked_sub(22)?;
     let earliest = last.saturating_sub(usize::from(u16::MAX));
     (earliest..=last)
@@ -912,6 +912,75 @@ pub fn failure_summary_from_documents(run: &Value, jobs: &Value, logs: &Value) -
     failure_summary(run, jobs, &text)
 }
 
+/// A zip archive of `(name, data, deflate)` entries, for this module's and the gateway's tests.
+#[cfg(test)]
+pub(crate) fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data, deflate) in entries {
+        let compressed = if *deflate {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).expect("deflate");
+            encoder.finish().expect("finish deflate")
+        } else {
+            (*data).to_vec()
+        };
+        let local_offset = u32::try_from(out.len()).expect("offset fits");
+        let method: u16 = if *deflate { 8 } else { 0 };
+        let name_len = u16::try_from(name.len()).expect("name fits");
+        let comp_len = u32::try_from(compressed.len()).expect("compressed fits");
+        let raw_len = u32::try_from(data.len()).expect("raw fits");
+        let mut checksum = flate2::Crc::new();
+        checksum.update(data);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&checksum.sum().to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&compressed);
+        directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&method.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&checksum.sum().to_le_bytes());
+        directory.extend_from_slice(&comp_len.to_le_bytes());
+        directory.extend_from_slice(&raw_len.to_le_bytes());
+        directory.extend_from_slice(&name_len.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u16.to_le_bytes());
+        directory.extend_from_slice(&0u32.to_le_bytes());
+        directory.extend_from_slice(&local_offset.to_le_bytes());
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let directory_offset = u32::try_from(out.len()).expect("offset fits");
+    let directory_size = u32::try_from(directory.len()).expect("size fits");
+    let count = u16::try_from(entries.len()).expect("count fits");
+    out.extend_from_slice(&directory);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&directory_size.to_le_bytes());
+    out.extend_from_slice(&directory_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,71 +1062,6 @@ mod tests {
         assert_eq!(summary["log_excerpt_truncated"], true);
         assert_eq!(summary["truncated"], true);
         assert_eq!(summary["first_error_line"], "error: first problem");
-    }
-
-    fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        use std::io::Write as _;
-        let mut out = Vec::new();
-        let mut directory = Vec::new();
-        for (name, data, deflate) in entries {
-            let compressed = if *deflate {
-                let mut encoder =
-                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder.write_all(data).expect("deflate");
-                encoder.finish().expect("finish deflate")
-            } else {
-                (*data).to_vec()
-            };
-            let local_offset = u32::try_from(out.len()).expect("offset fits");
-            let method: u16 = if *deflate { 8 } else { 0 };
-            let name_len = u16::try_from(name.len()).expect("name fits");
-            let comp_len = u32::try_from(compressed.len()).expect("compressed fits");
-            let raw_len = u32::try_from(data.len()).expect("raw fits");
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&comp_len.to_le_bytes());
-            out.extend_from_slice(&raw_len.to_le_bytes());
-            out.extend_from_slice(&name_len.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&compressed);
-            directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            directory.extend_from_slice(&20u16.to_le_bytes());
-            directory.extend_from_slice(&20u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&method.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u32.to_le_bytes());
-            directory.extend_from_slice(&comp_len.to_le_bytes());
-            directory.extend_from_slice(&raw_len.to_le_bytes());
-            directory.extend_from_slice(&name_len.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u32.to_le_bytes());
-            directory.extend_from_slice(&local_offset.to_le_bytes());
-            directory.extend_from_slice(name.as_bytes());
-        }
-        let directory_offset = u32::try_from(out.len()).expect("offset fits");
-        let directory_size = u32::try_from(directory.len()).expect("size fits");
-        let count = u16::try_from(entries.len()).expect("count fits");
-        out.extend_from_slice(&directory);
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&directory_size.to_le_bytes());
-        out.extend_from_slice(&directory_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
     }
 
     #[test]

@@ -8,6 +8,8 @@ use std::time::Duration;
 use crate::github_app::TENANT_KEY_ROOT_ENV;
 use crate::mcp::filter::{TOOLS_ENV, ToolFilter};
 
+const SANDBOX_BIND_ADDR_ENV: &str = "CODING_SANDBOX_BIND_ADDR";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("{0} is not set")]
@@ -26,6 +28,9 @@ pub struct Config {
     pub database_migrate_url: Option<String>,
     /// `BIND_ADDR`, e.g. `0.0.0.0:<port>`. Required.
     pub bind_addr: SocketAddr,
+    /// `CODING_SANDBOX_BIND_ADDR` (optional), e.g. `0.0.0.0:<port>`: a second listener with only
+    /// the routes job Pods call ([`crate::sandbox_listener`]). Unset serves no second listener.
+    pub sandbox_bind_addr: Option<SocketAddr>,
     /// `CODING_DEFAULT_TENANT` (optional). Used when a request carries no `X-Tenant-Id`.
     /// Only for in-cluster callers with no trusted edge (conveyor). Unset is fail-closed.
     pub default_tenant: Option<String>,
@@ -68,13 +73,16 @@ impl Config {
         let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
         let database_url = get("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
         let bind_raw = get("BIND_ADDR").ok_or(ConfigError::Missing("BIND_ADDR"))?;
-        let bind_addr = bind_raw
-            .trim()
-            .parse()
-            .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
-                name: "BIND_ADDR",
-                reason: format!("{e} (expected host:port, e.g. 0.0.0.0:9000)"),
-            })?;
+        let bind_addr = parse_addr("BIND_ADDR", &bind_raw)?;
+        let sandbox_bind_addr = get(SANDBOX_BIND_ADDR_ENV)
+            .map(|raw| parse_addr(SANDBOX_BIND_ADDR_ENV, &raw))
+            .transpose()?;
+        if sandbox_bind_addr.is_some_and(|addr| addr.port() == bind_addr.port()) {
+            return Err(ConfigError::Invalid {
+                name: SANDBOX_BIND_ADDR_ENV,
+                reason: "it must use another port than BIND_ADDR".to_owned(),
+            });
+        }
         let mcp_http = crate::mcp::client::parse_tasks_enabled(get("CODING_MCP_HTTP").as_deref());
         let mcp_http_url = get("CODING_MCP_HTTP_URL")
             .map(|url| url.trim().trim_end_matches('/').to_owned())
@@ -98,6 +106,7 @@ impl Config {
             database_url,
             database_migrate_url: get("DATABASE_MIGRATE_URL"),
             bind_addr,
+            sandbox_bind_addr,
             default_tenant: get("CODING_DEFAULT_TENANT"),
             mcp_http,
             mcp_http_url,
@@ -108,6 +117,15 @@ impl Config {
             github_key_root,
         })
     }
+}
+
+fn parse_addr(name: &'static str, raw: &str) -> Result<SocketAddr, ConfigError> {
+    raw.trim()
+        .parse()
+        .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
+            name,
+            reason: format!("{e} (expected host:port, e.g. 0.0.0.0:9000)"),
+        })
 }
 
 /// Configuration for `coding worker`: the same database settings, no bind address, and an
@@ -226,6 +244,32 @@ mod tests {
             cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "nope")]),
             Err(ConfigError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn the_sandbox_listener_is_optional_and_needs_its_own_port() {
+        let with = |sandbox: &str| {
+            cfg(&[
+                ("DATABASE_URL", "postgres://x"),
+                ("BIND_ADDR", "0.0.0.0:9"),
+                ("CODING_SANDBOX_BIND_ADDR", sandbox),
+            ])
+        };
+        assert_eq!(with(" ").unwrap().sandbox_bind_addr, None);
+        let addr = with("0.0.0.0:10").unwrap().sandbox_bind_addr;
+        assert_eq!(addr.map(|addr| addr.port()), Some(10));
+        for invalid in ["nope", "127.0.0.1:9"] {
+            assert!(
+                matches!(
+                    with(invalid),
+                    Err(ConfigError::Invalid {
+                        name: "CODING_SANDBOX_BIND_ADDR",
+                        ..
+                    })
+                ),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

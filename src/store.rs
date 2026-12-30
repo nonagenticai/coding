@@ -289,7 +289,9 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
     Job::try_from(row)
 }
 
-/// List jobs for a tenant with an id keyset cursor and optional kind/status and context filters.
+/// List jobs for a tenant, newest first, with optional kind/status, context and workspace filters.
+/// The cursor is the id of the last job already read; jobs queued later never shift a page.
+/// `workspace_id` matches a job whose source, or one of whose sources, is that workspace.
 /// `project_id` and `action_id` match `context->>'project_id'` / `context->>'action_id'`; jobs
 /// without context never match a context filter.
 ///
@@ -299,7 +301,7 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
+/// `AppError::BadRequest` for an `after` that is not one of the tenant's jobs, `AppError::Unavailable` when a stored row
 /// cannot be decoded, and `AppError::Database` when the query fails.
 #[allow(clippy::too_many_arguments)] // reason: one list contract; every filter is its own bind.
 pub async fn list_jobs(
@@ -311,17 +313,40 @@ pub async fn list_jobs(
     status: Option<JobStatus>,
     project_id: Option<&str>,
     action_id: Option<&str>,
+    workspace_id: Option<&str>,
 ) -> Result<(Vec<Job>, bool), AppError> {
+    if let Some(cursor) = after {
+        // Without this an unknown cursor would compare as NULL and read as an empty last page.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $1 AND id::text = lower($2))",
+        )
+        .bind(tenant)
+        .bind(cursor)
+        .fetch_one(pool)
+        .await?;
+        if !known {
+            return Err(AppError::BadRequest(format!(
+                "invalid job cursor: {cursor}"
+            )));
+        }
+    }
+    // The sort names the table: a bare `queued_at` is the output column, which is text rounded to
+    // seconds, while the cursor compares the exact time.
     let sql = format!(
         r"
         SELECT {JOB_SUMMARY_COLUMNS} FROM jobs
         WHERE tenant_id = $1
-          AND ($3::uuid IS NULL OR id > $3::uuid)
+          AND ($3::uuid IS NULL OR (queued_at, id) < (
+              SELECT cursor.queued_at, cursor.id FROM jobs cursor WHERE cursor.id = $3::uuid
+          ))
           AND ($4::text IS NULL OR kind = $4)
           AND ($5::text IS NULL OR status = $5)
           AND ($6::text IS NULL OR context->>'project_id' = $6)
           AND ($7::text IS NULL OR context->>'action_id' = $7)
-        ORDER BY id ASC
+          AND ($8::text IS NULL OR workspace_id::text = $8 OR input->'source'->>'id' = $8
+               OR input->'sources' @> jsonb_build_array(
+                   jsonb_build_object('source', jsonb_build_object('id', $8::text))))
+        ORDER BY jobs.queued_at DESC, jobs.id DESC
         LIMIT $2
         "
     );
@@ -333,16 +358,9 @@ pub async fn list_jobs(
         .bind(status.map(JobStatus::as_str))
         .bind(project_id)
         .bind(action_id)
+        .bind(workspace_id)
         .fetch_all(pool)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref db)
-                if db.code().as_deref() == Some("22P02") && after.is_some() =>
-            {
-                AppError::BadRequest(format!("invalid job cursor: {}", after.unwrap_or_default()))
-            }
-            other => AppError::Database(other),
-        })?;
+        .await?;
     let has_more = rows.len() > limit as usize;
     let jobs: Vec<Job> = rows
         .into_iter()
@@ -354,6 +372,10 @@ pub async fn list_jobs(
 
 /// Ask a queued job to stop. Terminal jobs are returned unchanged.
 ///
+/// A job the reaper put back in the queue may still have a running Pod. It becomes a `running` row
+/// with a lapsed lease again, so it keeps its place under the heavy cap until the worker's reaper
+/// has deleted that Pod and ended the job.
+///
 /// # Errors
 ///
 /// `AppError::BadRequest` for an id that is not a UUID, `AppError::Database` when the update
@@ -363,8 +385,12 @@ pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, Ap
         r"
         UPDATE jobs
         SET cancel_requested = true,
-            status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
-            finished_at = CASE WHEN status = 'queued' THEN now() ELSE finished_at END
+            status = CASE WHEN status <> 'queued' THEN status
+                          WHEN {LEASE_LAPSED} THEN 'running' ELSE 'cancelled' END,
+            lease_expires_at = CASE WHEN status = 'queued' AND {LEASE_LAPSED} THEN now()
+                                    ELSE lease_expires_at END,
+            finished_at = CASE WHEN status = 'queued' AND NOT {LEASE_LAPSED} THEN now()
+                               ELSE finished_at END
         WHERE id = $2::uuid AND tenant_id = $1 AND status IN ('queued', 'running')
         RETURNING {JOB_COLUMNS}
         "
@@ -452,8 +478,29 @@ struct ClaimRow {
     lease_owner: String,
 }
 
-/// Claim one queued job. The lock is released on commit, so the lease (not the row lock) is what
-/// keeps two workers off the same job.
+/// SQL: this queued row lost its lease, so its Pod may still run. The reaper leaves `not_before`
+/// NULL, while a retry ([`requeue_job`]) always sets it, after its Pod is gone.
+const LEASE_LAPSED: &str = "(attempts > 0 AND not_before IS NULL)";
+
+/// Advisory lock that serialises the claims of all general slots, in every worker.
+const HEAVY_CLAIM_LOCK: i64 = 4_204_171_003;
+
+/// Which jobs a worker slot may claim.
+#[derive(Debug, Clone, Copy)]
+pub enum Slot<'a> {
+    /// Only these kinds.
+    Light(&'a [JobKind]),
+    /// Any kind. A job whose kind is not in `light`, known to this build or not, is heavy, and is
+    /// claimed only while fewer than `heavy_cap` heavy jobs run in all workers together.
+    General {
+        light: &'a [JobKind],
+        heavy_cap: usize,
+    },
+}
+
+/// Claim one queued job of any kind, with no cap on heavy jobs; a worker uses [`claim_job_of`].
+/// The lock is released on commit, so the lease (not the row lock) is what keeps two workers off
+/// the same job.
 ///
 /// The owner is minted in the same statement — `worker_id/gen_random_uuid()` — so two claims by
 /// the same process never share a fencing token, and a stale slot cannot heartbeat, complete,
@@ -468,8 +515,52 @@ pub async fn claim_job(
     worker_id: &str,
     lease_seconds: i64,
 ) -> Result<Option<JobClaim>, AppError> {
-    let row: Option<ClaimRow> = sqlx::query_as(
+    let slot = Slot::General {
+        light: &[],
+        heavy_cap: usize::MAX,
+    };
+    claim_job_of(pool, worker_id, lease_seconds, slot).await
+}
+
+/// [`claim_job`] for one worker slot. Every slot uses the same statement, so two claims can never
+/// take the same row.
+///
+/// A heavy job holds its place under the cap from its claim until its row is terminal or waits for
+/// a retry: while it is `running`, with a valid or a lapsed lease, and while it is queued again
+/// after its lease lapsed, because its Pod may still run. Such a requeued job is claimed first, so
+/// that its Pod is adopted, and no other heavy job can take its place. Light jobs are not held up.
+///
+/// # Errors
+///
+/// As [`claim_job`].
+pub async fn claim_job_of(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i64,
+    slot: Slot<'_>,
+) -> Result<Option<JobClaim>, AppError> {
+    let (light, heavy_cap) = match slot {
+        Slot::Light(kinds) => (kinds, 0),
+        Slot::General { light, heavy_cap } => (light, i64::try_from(heavy_cap).unwrap_or(i64::MAX)),
+    };
+    let light: Vec<&str> = light.iter().map(|kind| kind.as_str()).collect();
+    let mut tx = pool.begin().await?;
+    if heavy_cap > 0 {
+        // Taken in its own statement: the claim below then sees every claim committed before it.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(HEAVY_CLAIM_LOCK)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let sql = format!(
         r"
+        WITH heavy AS (
+            SELECT count(*) FILTER (WHERE status = 'running') AS running, count(*) AS held
+            FROM jobs
+            WHERE kind <> ALL($3)
+              AND (status = 'running'
+                   OR (status = 'queued' AND cancel_requested = false AND {LEASE_LAPSED}))
+        )
         UPDATE jobs
         SET status = 'running',
             lease_owner = $1 || '/' || gen_random_uuid()::text,
@@ -478,21 +569,27 @@ pub async fn claim_job(
             not_before = NULL,
             attempts = attempts + 1
         WHERE id = (
-            SELECT id FROM jobs
+            SELECT id FROM jobs, heavy
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
-            ORDER BY queued_at
+              AND (kind = ANY($3)
+                   OR CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $4)
+            ORDER BY (kind <> ALL($3) AND {LEASE_LAPSED}) DESC, queued_at
             LIMIT 1
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF jobs SKIP LOCKED
         )
         RETURNING id::text, tenant_id, kind, workspace_id::text, input, timeout_seconds::bigint,
                   attempts, lease_owner
-        ",
-    )
-    .bind(worker_id)
-    .bind(lease_seconds)
-    .fetch_optional(pool)
-    .await?;
+        "
+    );
+    let row: Option<ClaimRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(worker_id)
+        .bind(lease_seconds)
+        .bind(light)
+        .bind(heavy_cap)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     row.map(
         |ClaimRow {
@@ -806,12 +903,36 @@ pub async fn cancel_claimed(pool: &PgPool, owner: &LeaseOwner, id: &str) -> Resu
     Ok(cancelled)
 }
 
+/// The jobs with a lapsed lease that [`reap_cancelled`] and [`reap_expired`] would end instead of
+/// requeue, as `(id, kind)`. The worker deletes their Pods first.
+///
+/// # Errors
+///
+/// `AppError::Database` when the read fails.
+pub async fn lapsed_to_end(pool: &PgPool) -> Result<Vec<(String, String)>, AppError> {
+    Ok(sqlx::query_as(
+        r"
+        SELECT id::text, kind FROM jobs
+        WHERE status = 'running' AND lease_expires_at < now()
+          AND (cancel_requested = true OR attempts >= max_attempts)
+        ",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Requeue jobs whose lease expired with attempts left; fail the rest. Returns (requeued, failed).
+///
+/// With `pod_gone`, only the jobs it names are failed: the others stay `running`, and count under
+/// the heavy cap, until their Pod is deleted.
 ///
 /// # Errors
 ///
 /// `AppError::Database` when either update fails.
-pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
+pub async fn reap_expired(
+    pool: &PgPool,
+    pod_gone: Option<&[String]>,
+) -> Result<(u64, u64), AppError> {
     let mut tx = pool.begin().await?;
     let requeued = sqlx::query(
         r"
@@ -835,9 +956,11 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
                 'retryable', false)
         WHERE status = 'running' AND lease_expires_at < now() AND attempts >= max_attempts
           AND cancel_requested = false
+          AND ($1::text[] IS NULL OR id::text = ANY($1))
         RETURNING id::text
         ",
     )
+    .bind(pod_gone)
     .fetch_all(&mut *tx)
     .await?;
     for id in &failed_ids {
@@ -865,10 +988,12 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
 /// cancel-requested row at all, but a row requeued by an older build can already be sitting in
 /// `queued` with the flag set; the `queued` arm heals those.
 ///
+/// With `pod_gone`, only the `running` jobs it names are ended, as in [`reap_expired`].
+///
 /// # Errors
 ///
 /// `AppError::Database` when the update fails.
-pub async fn reap_cancelled(pool: &PgPool) -> Result<u64, AppError> {
+pub async fn reap_cancelled(pool: &PgPool, pod_gone: Option<&[String]>) -> Result<u64, AppError> {
     let mut tx = pool.begin().await?;
     let cancelled_ids: Vec<String> = sqlx::query_scalar(
         r"
@@ -876,10 +1001,13 @@ pub async fn reap_cancelled(pool: &PgPool) -> Result<u64, AppError> {
         SET status = 'cancelled', finished_at = now(),
             lease_owner = NULL, lease_expires_at = NULL
         WHERE cancel_requested = true
-          AND (status = 'queued' OR (status = 'running' AND lease_expires_at < now()))
+          AND (status = 'queued'
+               OR (status = 'running' AND lease_expires_at < now()
+                   AND ($1::text[] IS NULL OR id::text = ANY($1))))
         RETURNING id::text
         ",
     )
+    .bind(pod_gone)
     .fetch_all(&mut *tx)
     .await?;
     for id in &cancelled_ids {
@@ -950,6 +1078,63 @@ pub async fn append_event(
 ) -> Result<(), AppError> {
     let mut conn = pool.acquire().await?;
     append_event_on(&mut conn, job_id, kind, payload).await
+}
+
+/// The kind of the events [`record_progress`] writes.
+pub const PROGRESS_EVENT: &str = "progress";
+/// How many progress events one job keeps; older ones are deleted.
+const PROGRESS_EVENTS_KEPT: i64 = 20;
+
+/// Append a progress event for a job this claim still runs, and drop its oldest ones.
+///
+/// Returns `false`, writing nothing, when the claim lost the job or the job has ended, so progress
+/// never follows a terminal event. A new event always has the highest `seq`, so a reader's cursor
+/// stays valid when older ones are deleted.
+///
+/// # Errors
+///
+/// `AppError::Database` when a statement fails.
+pub async fn record_progress(
+    pool: &PgPool,
+    owner: &LeaseOwner,
+    job_id: &str,
+    payload: &Value,
+) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    // The row lock keeps a concurrent cancel or completion from allocating the same `seq`.
+    let held: Option<i32> = sqlx::query_scalar(
+        r"
+        SELECT 1 FROM jobs
+        WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
+        FOR UPDATE
+        ",
+    )
+    .bind(job_id)
+    .bind(owner.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if held.is_none() {
+        return Ok(false);
+    }
+    append_event_on(&mut tx, job_id, PROGRESS_EVENT, payload).await?;
+    sqlx::query(
+        r"
+        DELETE FROM job_events
+        WHERE job_id = $1::uuid AND kind = $2 AND seq NOT IN (
+            SELECT seq FROM job_events
+            WHERE job_id = $1::uuid AND kind = $2
+            ORDER BY seq DESC
+            LIMIT $3
+        )
+        ",
+    )
+    .bind(job_id)
+    .bind(PROGRESS_EVENT)
+    .bind(PROGRESS_EVENTS_KEPT)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Events after `after_seq`, oldest first, tenant-scoped through the job.
@@ -1565,6 +1750,87 @@ pub async fn upsert_job_artifact(
     .await
     .map_err(|error| map_job_id_error(error, job_id))?;
     Ok(())
+}
+
+/// Drop the content of at most `limit` `runner_log` artifacts older than `retention_seconds`,
+/// oldest first. The rows stay with empty data, so a read can say that the log expired; no other
+/// artifact kind is touched.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn expire_runner_logs(
+    pool: &PgPool,
+    retention_seconds: i64,
+    limit: i64,
+) -> Result<u64, AppError> {
+    let result = sqlx::query(
+        r"
+        UPDATE job_artifacts SET data = '', compressed_bytes = 0
+        WHERE (job_id, kind, source_key) IN (
+            SELECT job_id, kind, source_key FROM job_artifacts
+            WHERE kind = 'runner_log' AND data <> ''
+              AND created_at < now() - make_interval(secs => $1)
+            ORDER BY created_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        ",
+    )
+    .bind(retention_seconds)
+    .bind(limit)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// The revision of `workspace_id` that the first attempt of a job ran on.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the read fails.
+pub async fn job_workspace_revision(
+    pool: &PgPool,
+    job_id: &str,
+    workspace_id: &str,
+) -> Result<Option<i64>, AppError> {
+    let revision: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT (workspace_revisions ->> $2::text)::bigint FROM jobs WHERE id = $1::uuid",
+    )
+    .bind(job_id)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok(revision.flatten())
+}
+
+/// Record the revision of `workspace_id` a job runs on, unless an earlier attempt already did.
+/// Returns the recorded one, or `None` when the job does not exist.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the write fails.
+pub async fn keep_job_workspace_revision(
+    pool: &PgPool,
+    job_id: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<Option<i64>, AppError> {
+    sqlx::query_scalar(
+        r"
+        UPDATE jobs
+        SET workspace_revisions = jsonb_build_object($2::text, $3::bigint) || workspace_revisions
+        WHERE id = $1::uuid
+        RETURNING (workspace_revisions ->> $2::text)::bigint
+        ",
+    )
+    .bind(job_id)
+    .bind(workspace_id)
+    .bind(revision)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))
 }
 
 /// Fetch one stored complete report artifact for a tenant-owned job.

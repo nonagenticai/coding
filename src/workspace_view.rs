@@ -247,6 +247,7 @@ fn invalid_id(error: sqlx::Error, id: &str) -> AppError {
 }
 
 type ManifestRow = (
+    String,
     i64,
     Option<String>,
     Option<String>,
@@ -269,7 +270,7 @@ type ManifestRow = (
 pub async fn load_manifest(pool: &PgPool, tenant: &str, id: &str) -> Result<Manifest, AppError> {
     let rows: Vec<ManifestRow> = sqlx::query_as(
         r"
-        SELECT w.revision, f.path, f.sha256, f.size, f.mode, f.is_binary
+        SELECT w.state, w.revision, f.path, f.sha256, f.size, f.mode, f.is_binary
         FROM workspaces w
         LEFT JOIN workspace_files f ON f.tenant_id = w.tenant_id AND f.workspace_id = w.id
         WHERE w.tenant_id = $1 AND w.id = $2::uuid
@@ -280,16 +281,19 @@ pub async fn load_manifest(pool: &PgPool, tenant: &str, id: &str) -> Result<Mani
     .fetch_all(pool)
     .await
     .map_err(|error| invalid_id(error, id))?;
-    let Some(revision) = rows.first().map(|row| row.0) else {
+    let Some((state, revision)) = rows.first().map(|row| (row.0.clone(), row.1)) else {
         return Err(AppError::coded(
             StatusCode::NOT_FOUND,
             "workspace_not_found",
             format!("workspace {id}"),
         ));
     };
+    if state != "ready" {
+        return Err(crate::workspace_store::workspace_not_ready(id, &state));
+    }
     let mut files: Vec<FileMeta> = rows
         .into_iter()
-        .filter_map(|(_, path, sha256, size, mode, binary)| {
+        .filter_map(|(_, _, path, sha256, size, mode, binary)| {
             Some(FileMeta {
                 path: path?,
                 sha256: sha256?,

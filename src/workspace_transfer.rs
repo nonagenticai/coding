@@ -164,15 +164,16 @@ impl Transfer {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
     ) -> Result<PinnedRevision, AppError> {
         let session = self
             .cache
             .as_ref()
             .map(|cache| CacheSession::new(cache, tenant));
-        PinnedRevision::open(pool, tenant, id, session).await
+        PinnedRevision::open(pool, tenant, id, revision, session).await
     }
 
-    /// Load the workspace's current revision number and its whole tree.
+    /// Load the number and the whole tree of a recorded revision, by default the current one.
     ///
     /// # Errors
     ///
@@ -182,8 +183,9 @@ impl Transfer {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
     ) -> Result<(i64, Tree), AppError> {
-        let mut pinned = self.open(pool, tenant, id).await?;
+        let mut pinned = self.open(pool, tenant, id, revision).await?;
         let files = std::mem::take(&mut pinned.files);
         let shas: Vec<String> = files
             .iter()
@@ -337,21 +339,26 @@ impl PinnedRevision {
         pool: &PgPool,
         tenant: &str,
         id: &str,
+        revision: Option<i64>,
         cache: Option<CacheSession>,
     ) -> Result<Self, AppError> {
         let started = Instant::now();
         let mut tx = pool.begin().await?;
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1",
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT revision, state FROM workspaces WHERE id = $2::uuid AND tenant_id = $1",
         )
         .bind(tenant)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| workspace_store::map_uuid(error, "workspace", id))?;
-        let Some((revision,)) = row else {
+        let Some((current, state)) = row else {
             return Err(workspace_store::workspace_not_found(id));
         };
+        if state != "ready" {
+            return Err(workspace_store::workspace_not_ready(id, &state));
+        }
+        let revision = revision.unwrap_or(current);
         let pinned = sqlx::query(
             r"
             SELECT 1 FROM workspace_revision_files

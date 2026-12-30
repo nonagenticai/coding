@@ -169,21 +169,18 @@ pub(crate) enum Mode {
     Report,
     /// Child output is streamed and stdout is also captured (bounded) for structured parsing.
     StreamCapture,
-    /// Child stdout/stderr are captured separately, each bounded from the front.
+    /// Child stdout/stderr are captured separately, each bounded from the front. With `stream`
+    /// the whole output also goes to the Pod log.
     Bounded {
         stdout_cap: usize,
         stderr_cap: usize,
+        stream: bool,
     },
 }
 
 /// The byte cap on a report child's stdout. Clippy JSON for a large workspace and a secret scan
 /// of a big repository both fit; beyond this the report is truncated and marked so.
 const REPORT_CAPTURE_CAP: usize = 32 * 1024 * 1024;
-
-/// Run a job. Always returns a result; a crash is the only way to get no result line.
-pub async fn run(spec: &RunnerSpec, cancel: &mut Cancellation) -> RunnerResult {
-    run_in(spec, cancel, Path::new(WORK_DIR)).await
-}
 
 /// A scratch file removed when the guard drops, including on an early return from the plan.
 struct ScopedFile(PathBuf);
@@ -194,18 +191,24 @@ impl Drop for ScopedFile {
     }
 }
 
-/// [`run`] with the image's scanner binaries.
+/// Run a job in `work_dir` ([`WORK_DIR`] in a Pod) with the image's scanner binaries. Its `src` is
+/// emptied first. Always returns a result; a crash is the only way to get no result line.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
     // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
     // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
     // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
-    Box::pin(run_in_with(
+    let mut result = Box::pin(run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
     ))
-    .await
+    .await;
+    if let Some(partition) = &spec.input.options.partition {
+        result.summary = format!("partition {partition} only: {}", result.summary);
+        result.partition = Some(partition.clone());
+    }
+    result
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -593,7 +596,7 @@ async fn run_test_discovery(
     result
 }
 
-/// [`run`] against an explicit work base. Tests use this; the Pod uses [`WORK_DIR`].
+/// [`run_in`] with the given scanner binaries.
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
 pub async fn run_in_with(
@@ -859,6 +862,10 @@ pub async fn run_in_with(
             match crate::runner::reports::run_unit(
                 tools,
                 spec.kind,
+                spec.input
+                    .upgrade
+                    .as_ref()
+                    .and_then(|upgrade| upgrade.ecosystem),
                 &plan_dir,
                 unit.name,
                 &target_dir,
@@ -927,6 +934,7 @@ pub async fn run_in_with(
     if matches!(spec.kind, JobKind::Format | JobKind::Lock) || upgrade_apply {
         let mut summaries: Vec<String> = Vec::new();
         let mut collected_files: Vec<crate::runner::result::ChangedFile> = Vec::new();
+        let mut ignored = std::collections::BTreeMap::new();
         let mut any_failed = false;
         let mut any_unsupported = false;
         for unit in &units {
@@ -935,17 +943,20 @@ pub async fn run_in_with(
             }
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
+            let ignored_before = crate::runner::mutate::ignored_snapshot(&plan_dir);
             let outcome = if upgrade_apply {
-                let packages: &[String] = spec
-                    .input
-                    .upgrade
-                    .as_ref()
-                    .map_or(&[], |upgrade| upgrade.packages.as_slice());
+                let upgrade = spec.input.upgrade.as_ref();
+                let packages: &[String] =
+                    upgrade.map_or(&[], |upgrade| upgrade.packages.as_slice());
+                let mode =
+                    upgrade.map_or(crate::domain::UpgradeMode::InRange, |upgrade| upgrade.mode);
                 crate::runner::mutate::run_upgrade(
                     tools,
                     &plan_dir,
                     unit.name,
                     packages,
+                    mode,
+                    upgrade.and_then(|upgrade| upgrade.ecosystem),
                     unit.root,
                     &spec.input.options,
                     &target_dir,
@@ -967,6 +978,12 @@ pub async fn run_in_with(
                 )
                 .await
             };
+            crate::runner::mutate::count_ignored(
+                &ignored_before,
+                &crate::runner::mutate::ignored_snapshot(&plan_dir),
+                unit.root,
+                &mut ignored,
+            );
             match outcome {
                 crate::runner::mutate::Outcome::Changed {
                     checks,
@@ -1013,6 +1030,12 @@ pub async fn run_in_with(
             Status::Succeeded
         };
         result.summary = summaries.join("; ");
+        // A failed upgrade returns no files, so one failed source also drops the files of the
+        // sources that succeeded.
+        if upgrade_apply && any_failed {
+            collected_files.clear();
+        }
+        crate::runner::mutate::note_ignored(&mut result, ignored);
         match crate::runner::mutate::finalize_files(
             collected_files,
             spec.input.options.result_files,
@@ -1588,12 +1611,15 @@ pub async fn run_in_with(
                     }
                     env
                 };
+                // The worker reads the job's current phase from this line.
+                println!("{}{label}", crate::log_text::STEP_MARKER);
                 let started = TokioInstant::now();
                 let mut argv: Vec<String> = crate::runner::step_argv_with_race(
                     step,
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
                 );
+                crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a
@@ -2253,17 +2279,10 @@ async fn run_command_kind(
     let plan_dir = unit_plan_dir(unit);
     let target_dir = target_dir_for(&plan_dir);
     let program_name = command.argv.first().map_or("", String::as_str);
-    let mut env_owned: Vec<(String, String)> = if matches!(
-        program_name,
-        "uv" | "ruff" | "python" | "python3" | "pytest"
-    ) {
-        crate::runner::mutate::python_env()
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut env_owned: Vec<(String, String)> = crate::runner::mutate::command_env(program_name)
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     let services = command.services.as_ref();
     if services.is_some_and(|services| services.postgres) {
         if !database.available() {
@@ -2373,6 +2392,9 @@ async fn run_command_kind(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    let ignored_before = command
+        .mutates
+        .then(|| crate::runner::mutate::ignored_snapshot(&plan_dir));
     let outcome = crate::runner::command::run_unit(
         command,
         &plan_dir,
@@ -2385,9 +2407,27 @@ async fn run_command_kind(
     result.status = outcome.status;
     result.summary = outcome.summary;
     result.error = outcome.error;
+    if let Some(before) = ignored_before {
+        let mut ignored = std::collections::BTreeMap::new();
+        crate::runner::mutate::count_ignored(
+            &before,
+            &crate::runner::mutate::ignored_snapshot(&plan_dir),
+            None,
+            &mut ignored,
+        );
+        crate::runner::mutate::note_ignored(&mut result, ignored);
+    }
+    // With deletions the files never travel inline: a client that applies only inline files would
+    // otherwise leave the deleted ones in place.
+    let transport = if outcome.deleted.is_empty() {
+        spec.input.options.result_files
+    } else {
+        Some(crate::domain::ResultFiles::Artifact)
+    };
+    result.deleted_files = outcome.deleted;
     match crate::runner::mutate::finalize_files(
         outcome.files,
-        spec.input.options.result_files,
+        transport,
         spec.files_upload.as_ref(),
     )
     .await
@@ -2398,6 +2438,7 @@ async fn run_command_kind(
         }
         Err(reason) => {
             result.status = Status::Failed;
+            result.deleted_files = Vec::new();
             result.summary =
                 format!("the command changed files could not be transported: {reason}");
             result.error = Some(reason);
@@ -4254,19 +4295,20 @@ pub(crate) async fn run_child(
         Mode::Bounded {
             stdout_cap,
             stderr_cap,
+            stream,
         } => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = command.spawn()?;
             let out_buffer = BoundedCapture::new(stdout_cap);
             let err_buffer = BoundedCapture::new(stderr_cap);
-            let out = child
-                .stdout
-                .take()
-                .map(|stdout| tokio::spawn(pump_bounded(stdout, out_buffer.clone())));
-            let err = child
-                .stderr
-                .take()
-                .map(|stderr| tokio::spawn(pump_bounded(stderr, err_buffer.clone())));
+            let out = child.stdout.take().map(|stdout| {
+                let sink = stream.then(tokio::io::stdout);
+                tokio::spawn(pump_bounded(stdout, sink, out_buffer.clone()))
+            });
+            let err = child.stderr.take().map(|stderr| {
+                let sink = stream.then(tokio::io::stderr);
+                tokio::spawn(pump_bounded(stderr, sink, err_buffer.clone()))
+            });
             let stop = tokio::select! {
                 status = child.wait() => Stop::from_status(status?),
                 () = tokio::time::sleep_until(deadline) => {
@@ -4515,17 +4557,35 @@ impl BoundedCapture {
     }
 }
 
-/// Drain one child stream into a [`BoundedCapture`] until the pipe closes.
-async fn pump_bounded<R>(mut reader: R, capture: BoundedCapture)
+/// Drain one child stream into a [`BoundedCapture`], and all of it into `sink` when there is one,
+/// until the pipe closes.
+///
+/// Output that ends without a newline gets one in `sink`: the runner's result line follows on the
+/// same stream and must start a line of its own.
+async fn pump_bounded<R, W>(mut reader: R, mut sink: Option<W>, capture: BoundedCapture)
 where
     R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let mut chunk = vec![0u8; 8192];
+    let mut line_open = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => capture.push(&chunk[..read]),
+            Ok(read) => {
+                let bytes = &chunk[..read];
+                capture.push(bytes);
+                if let Some(sink) = sink.as_mut() {
+                    let _ = sink.write_all(bytes).await;
+                    let _ = sink.flush().await;
+                }
+                line_open = !bytes.ends_with(b"\n");
+            }
         }
+    }
+    if line_open && let Some(sink) = sink.as_mut() {
+        let _ = sink.write_all(b"\n").await;
+        let _ = sink.flush().await;
     }
 }
 
@@ -4631,6 +4691,19 @@ mod tests {
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
         OUTPUT_TRUNCATED_MARKER,
     };
+
+    #[tokio::test]
+    async fn bounded_output_is_streamed_whole_and_leaves_the_line_closed() {
+        for (output, streamed) in [("abcdef", "abcdef\n"), ("abc\n", "abc\n"), ("", "")] {
+            let capture = BoundedCapture::new(3);
+            let mut log = Vec::new();
+            pump_bounded(output.as_bytes(), Some(&mut log), capture.clone()).await;
+            assert_eq!(String::from_utf8_lossy(&log), streamed);
+            let (kept, truncated) = capture.snapshot();
+            assert_eq!(kept, output.chars().take(3).collect::<String>());
+            assert_eq!(truncated, output.len() > 3);
+        }
+    }
 
     #[test]
     fn a_fetch_waits_longer_than_a_lease_for_the_next_worker() {

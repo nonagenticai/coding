@@ -137,6 +137,9 @@ fn base_image_definition_has_toolchain_and_no_runner_binary() {
         "perl",
         "pkg-config",
         "redis-server",
+        "chromium",
+        "ffmpeg",
+        "fonts-dejavu-core",
     ] {
         assert!(
             dockerfile.contains(needle),
@@ -182,6 +185,55 @@ fn base_image_definition_has_toolchain_and_no_runner_binary() {
     );
     assert!(body.contains(&"WORKDIR /tmp"));
     assert!(body.contains(&"USER 65532:65532"));
+}
+
+/// Browser and film tests need more than the packages: Chromium must start without its own
+/// sandbox, `CHROME_BIN` must name it, and the build must fail when a filter goes missing.
+#[test]
+fn base_image_proves_its_browser_and_ffmpeg() {
+    let dockerfile = repo_file("images/runner-base/Dockerfile");
+    let lines = logical_lines(&dockerfile);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("apt-get install") && line.contains(" chromium ")),
+        "chromium is an installed package"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("--no-sandbox")
+            && line.contains("--disable-dev-shm-usage")
+            && line.contains("/etc/chromium.d/")),
+        "the launcher starts under uid 65532 without capabilities"
+    );
+    assert!(lines.contains(&"ENV CHROME_BIN=/usr/bin/chromium".to_owned()));
+    for filter in [
+        "drawtext",
+        "subtitles",
+        "loudnorm",
+        "xfade",
+        "sidechaincompress",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("for filter in") && line.contains(filter)),
+            "the image build checks ffmpeg's {filter} filter"
+        );
+    }
+
+    let workflow = repo_file(".github/workflows/runner-base-image.yml");
+    for needle in [
+        "--read-only",
+        "--cap-drop ALL",
+        "no-new-privileges",
+        "--dump-dom",
+        "ffprobe -v error",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "the smoke runs like a job Pod: missing {needle}"
+        );
+    }
 }
 
 // @verify=CC-U30-01
