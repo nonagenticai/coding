@@ -505,6 +505,115 @@ async fn in_range_upgrade_serves_only_the_named_ecosystem() {
     db.finish().await;
 }
 
+/// Every `ecosystem` choice on a root `Cargo.toml` beside a root JavaScript lockfile.
+#[tokio::test]
+async fn in_range_upgrade_resolves_each_ecosystem_choice_beside_a_root_javascript_lockfile() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let locked = [
+        ("Cargo.toml", CARGO_TOML),
+        ("Cargo.lock", CARGO_LOCK),
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ];
+    let unlocked = [locked[0], locked[2], locked[3]];
+    for (files, requested, expected) in [
+        (&locked[..], None, Some("rust")),
+        (&locked[..], Some("rust"), Some("rust")),
+        (&locked[..], Some("javascript"), Some("javascript")),
+        (&locked[..], Some("python"), None),
+        // Without a Cargo.lock there is nothing to upgrade for Rust, and it is not the default.
+        (&unlocked[..], None, Some("javascript")),
+        (&unlocked[..], Some("rust"), None),
+    ] {
+        let case = format!("{} files, {requested:?}", files.len());
+        let (workspace_id, revision) = create_workspace(&db.pool, TENANT, files).await;
+        let mut request = json!({"workspace_id": workspace_id, "expected_revision": revision});
+        if let Some(requested) = requested {
+            request["ecosystem"] = json!(requested);
+        }
+        let response = post_json(&state, TENANT, "/api/packages/upgrade/in-range", request).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        if let Some(expected) = expected {
+            assert_eq!(status, StatusCode::ACCEPTED, "{case}: {body}");
+            assert_eq!(body["ecosystem"], expected, "{case}: {body}");
+            assert_eq!(
+                submitted_upgrade_ecosystem(&db.pool, &body).await,
+                expected,
+                "{case}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert_eq!(body["state"], "unavailable", "{case}: {body}");
+            assert!(body["job"].is_null(), "{case}: {body}");
+        }
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn removing_a_hash_pinned_requirement_leaves_no_orphaned_hashes() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let requirements = "bar==1.0 \\\n    --hash=sha256:cccc\nfoo==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+    let (workspace_id, revision) =
+        create_workspace(&db.pool, TENANT, &[("requirements.txt", requirements)]).await;
+    let response = post_json(
+        &state,
+        TENANT,
+        "/api/packages/remove",
+        json!({"workspace_id": workspace_id, "expected_revision": revision, "name": "foo"}),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+    let after = read_workspace_file(&db.pool, TENANT, &workspace_id, "requirements.txt").await;
+    assert_eq!(after, "bar==1.0 \\\n    --hash=sha256:cccc\n");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn major_upgrade_edits_packages_that_live_in_different_manifests() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            ("a/Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+            ("b/Cargo.toml", "[dependencies]\ntokio = \"1\"\n"),
+        ],
+    )
+    .await;
+    let response = post_json(
+        &state,
+        TENANT,
+        "/api/packages/upgrade/major",
+        json!({
+            "workspace_id": workspace_id,
+            "expected_revision": revision,
+            "packages": ["serde", "tokio"],
+            "new_constraint": "2"
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+    for (path, line) in [
+        ("a/Cargo.toml", "serde = \"2\""),
+        ("b/Cargo.toml", "tokio = \"2\""),
+    ] {
+        let text = read_workspace_file(&db.pool, TENANT, &workspace_id, path).await;
+        assert!(text.contains(line), "{text}");
+    }
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn manifest_edits_major_cve_add_remove_replace() {
     let db = TestDb::new().await;

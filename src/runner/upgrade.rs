@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -68,6 +68,9 @@ const MANIFEST_SKIP_DIRS: &[&str] = &[
     ".gradle",
     "obj",
 ];
+
+/// The source `cargo metadata` and `Cargo.lock` give a crates.io package.
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// The dependency ecosystem a tree declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -990,9 +993,6 @@ fn select_direct(
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     for requested in packages {
-        if !seen.insert(requested.as_str()) {
-            continue;
-        }
         let Some(found) = direct.iter().find(|dependency| {
             dependency.name.as_str() == requested.as_str()
                 || dependency
@@ -1004,7 +1004,10 @@ fn select_direct(
                 "`{requested}` is not a direct crates.io dependency of this workspace"
             ));
         };
-        selected.push(found.clone());
+        // The crate name and its alias select the same dependency once.
+        if seen.insert(found.name.as_str()) {
+            selected.push(found.clone());
+        }
     }
     selected.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(selected)
@@ -1169,72 +1172,79 @@ fn direct_dependencies_with_keys(metadata: &str, lock: &str) -> Result<Vec<Direc
         .get("packages")
         .and_then(Value::as_array)
         .ok_or_else(|| "`cargo metadata` returned no packages".to_owned())?;
-    let mut members: BTreeSet<String> = value
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .into_iter()
+    let mut declared: BTreeMap<String, DeclaredCrate> = BTreeMap::new();
+    for dependency in packages
+        .iter()
+        .filter_map(|package| package.get("dependencies").and_then(Value::as_array))
         .flatten()
-        .filter_map(|id| id.as_str())
-        .filter_map(member_name)
-        .collect();
-    if members.is_empty() {
-        // `--no-deps` returns only the workspace members, so their names are the member set when
-        // the ids are absent or unreadable.
-        members = packages
-            .iter()
-            .filter_map(|package| package.get("name").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect();
-    }
-    let mut keys_by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for package in packages {
-        for dependency in package
-            .get("dependencies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // `name` is the rename in Cargo.toml; `package` is the published crate name. The
-            // lockfile and the crates.io index know the published name only, while a manifest
-            // rewrite must target the key Cargo.toml actually writes.
-            let Some(name) = dependency
-                .get("package")
-                .and_then(Value::as_str)
-                .or_else(|| dependency.get("name").and_then(Value::as_str))
-            else {
-                continue;
-            };
-            if members.contains(name) {
-                continue;
-            }
-            let manifest_key = dependency
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(name);
-            keys_by_crate
-                .entry(name.to_owned())
-                .or_default()
-                .insert(manifest_key.to_owned());
-        }
-    }
-    let locked = locked_versions(lock)?;
-    let mut direct = Vec::with_capacity(keys_by_crate.len());
-    for (name, dependency_keys) in keys_by_crate {
-        let Some(resolved) = locked.get(&name) else {
-            return Err(format!("Cargo.lock has no resolved version for `{name}`"));
+    {
+        // `name` is the published crate name, which the lockfile and the index know; `rename` is
+        // the key Cargo.toml writes when it differs, which a manifest rewrite must target.
+        let Some(name) = dependency.get("name").and_then(Value::as_str) else {
+            continue;
         };
-        // A path or git dependency is not a crates.io release: there is no newer index version
-        // to point at, so it is not an upgrade candidate.
-        if !resolved.crates_io {
+        // A path dependency has a null source; git and other registries name their own. None of
+        // them has a newer crates.io release to point at.
+        if dependency.get("source").is_some_and(|source| {
+            source
+                .as_str()
+                .is_none_or(|source| !source.starts_with(CRATES_IO_SOURCE))
+        }) {
             continue;
         }
+        let key = dependency
+            .get("rename")
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        let entry = declared.entry(name.to_owned()).or_default();
+        entry.keys.insert(key.to_owned());
+        entry.requirements.extend(
+            dependency
+                .get("req")
+                .and_then(Value::as_str)
+                .and_then(|req| VersionReq::parse(req).ok()),
+        );
+    }
+    let locked = locked_versions(lock)?;
+    let mut direct = Vec::with_capacity(declared.len());
+    for (name, declared) in declared {
+        let Some(versions) = locked.get(&name) else {
+            return Err(format!("Cargo.lock has no resolved version for `{name}`"));
+        };
+        // Only path or git packages of that name are locked: not an upgrade candidate.
+        let Some(current) = declared.current(versions) else {
+            continue;
+        };
         direct.push(DirectCrate {
             name,
-            current: resolved.version.clone(),
-            keys: dependency_keys.into_iter().collect(),
+            current: current.to_string(),
+            keys: declared.keys.into_iter().collect(),
         });
     }
     Ok(direct)
+}
+
+/// How the workspace's manifests declare one crate.
+#[derive(Default)]
+struct DeclaredCrate {
+    /// The `Cargo.toml` keys that declare it.
+    keys: BTreeSet<String>,
+    /// The version requirement of each declaration.
+    requirements: Vec<VersionReq>,
+}
+
+impl DeclaredCrate {
+    /// The oldest locked crates.io version a declaration resolves to. The same crate may also be
+    /// locked at a newer version that only a transitive dependency uses; reporting that one would
+    /// call an outdated direct dependency current. Falls back to the newest locked version when no
+    /// requirement matches.
+    fn current<'a>(&self, locked: &'a [Version]) -> Option<&'a Version> {
+        locked
+            .iter()
+            .filter(|version| self.requirements.iter().any(|req| req.matches(version)))
+            .min()
+            .or_else(|| locked.iter().max())
+    }
 }
 
 /// Every manifest matching `wanted` under `dir` (relative path, absolute path), bounded by file
@@ -1513,21 +1523,6 @@ fn add_poetry_names(table: &toml::map::Map<String, toml::Value>, names: &mut BTr
     }
 }
 
-/// The direct registry dependency names declared in one `requirements*.txt` (normalized).
-fn requirements_direct_names(text: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
-            continue;
-        }
-        if let Some(name) = manifest_helpers::requirement_registry_name(trimmed) {
-            names.insert(name);
-        }
-    }
-    names
-}
-
 /// Rewrite `pyproject.toml` and `requirements*.txt` version constraints for the selected
 /// outdated Python dependencies to `>=<latest>`, returning the selected entries. `packages`
 /// restricts the selection to named direct dependencies (an unknown name fails). Toolchain pins
@@ -1563,7 +1558,7 @@ pub fn rewrite_python_manifests_for_latest(
         let names = if is_pyproject {
             pyproject_direct_names(&text, &relative)?
         } else {
-            requirements_direct_names(&text)
+            manifest_helpers::requirements_registry_names(&text)
         };
         declared.extend(names);
         texts.push((relative, path, text));
@@ -2156,17 +2151,6 @@ pub fn select_go_outdated(
     Ok(selected)
 }
 
-/// The package name out of a `cargo metadata` package id (`path+file:///…#name@version`).
-fn member_name(id: &str) -> Option<String> {
-    let fragment = id.rsplit_once('#')?.1;
-    Some(
-        fragment
-            .split_once('@')
-            .map_or(fragment, |(name, _)| name)
-            .to_owned(),
-    )
-}
-
 /// The `Cargo.lock` shape this report reads.
 #[derive(Debug, Deserialize)]
 struct CargoLock {
@@ -2184,50 +2168,28 @@ struct LockedCargoPackage {
     source: Option<String>,
 }
 
-/// One resolved version, and whether it came from crates.io.
-struct ResolvedVersion {
-    version: String,
-    crates_io: bool,
-}
-
-/// The version `Cargo.lock` resolved for each package.
-///
-/// A name locked at several versions keeps the highest, so the report never claims a package is
-/// current while one of its locked versions is not.
-fn locked_versions(text: &str) -> Result<BTreeMap<String, ResolvedVersion>, String> {
+/// The crates.io versions `Cargo.lock` resolved for each package name; empty for a name that is
+/// locked from another source only.
+fn locked_versions(text: &str) -> Result<BTreeMap<String, Vec<Version>>, String> {
     let lock: CargoLock =
         toml::from_str(text).map_err(|err| format!("Cargo.lock could not be read: {err}"))?;
-    let mut versions: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    let mut versions: BTreeMap<String, Vec<Version>> = BTreeMap::new();
     for package in lock.package {
-        let crates_io = package.source.as_deref().is_some_and(|source| {
-            source.starts_with("registry+https://github.com/rust-lang/crates.io-index")
-        });
-        versions
-            .entry(package.name)
-            .or_default()
-            .push((package.version, crates_io));
+        let LockedCargoPackage {
+            name,
+            version,
+            source,
+        } = package;
+        let crates_io = source.is_some_and(|source| source.starts_with(CRATES_IO_SOURCE));
+        let parsed = Version::parse(&version).map_err(|err| {
+            format!("the locked version of `{name}` (`{version}`) is not semver: {err}")
+        })?;
+        let known = versions.entry(name).or_default();
+        if crates_io {
+            known.push(parsed);
+        }
     }
-    Ok(versions
-        .into_iter()
-        .map(|(name, versions)| {
-            let highest = versions
-                .into_iter()
-                .max_by(
-                    |(a, _), (b, _)| match (Version::parse(a), Version::parse(b)) {
-                        (Ok(a), Ok(b)) => a.cmp(&b),
-                        _ => a.cmp(b),
-                    },
-                )
-                .unwrap_or_else(|| (String::new(), false));
-            (
-                name,
-                ResolvedVersion {
-                    version: highest.0,
-                    crates_io: highest.1,
-                },
-            )
-        })
-        .collect())
+    Ok(versions)
 }
 
 /// The newest non-yanked, non-prerelease version above `current` in a sparse-index body.
@@ -2445,21 +2407,101 @@ mod tests {
         assert!(parse_uv_tree("error: no solution").is_err());
     }
 
+    /// `cargo metadata --no-deps` output for these dependency objects, in the shape cargo emits.
+    fn metadata_with(dependencies: &str) -> String {
+        format!(
+            r#"{{"packages":[{{"name":"sample","version":"0.1.0","dependencies":[{dependencies}]}}],
+            "workspace_members":["path+file:///tmp/sample#0.1.0"]}}"#
+        )
+    }
+
+    /// One `[[package]]` entry locked from crates.io.
+    fn locked(name: &str, version: &str) -> String {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{CRATES_IO_SOURCE}\"\n\n"
+        )
+    }
+
     #[test]
-    fn direct_dependencies_use_the_published_package_name() {
-        // A renamed dependency: `name` is the local alias, `package` is the crates.io crate.
-        let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0",
-            "dependencies":[{"name":"alias","package":"real-crate","kind":null}]}],
-            "workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
-        let lock = concat!(
-            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n",
-            "[[package]]\nname = \"real-crate\"\nversion = \"1.2.3\"\n",
-            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    fn a_renamed_dependency_keeps_its_published_name_and_its_manifest_key() {
+        let metadata = metadata_with(
+            r#"{"name":"real-crate","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1","kind":null,"rename":"alias","target":null}"#,
         );
-        let direct = direct_dependencies(metadata, lock).expect("parses");
+        let lock = locked("real-crate", "1.2.3");
+        let direct = direct_dependencies(&metadata, &lock).expect("parses");
         assert_eq!(direct, vec![("real-crate".to_owned(), "1.2.3".to_owned())]);
-        let keyed = direct_dependencies_with_keys(metadata, lock).expect("parses");
+        let keyed = direct_dependencies_with_keys(&metadata, &lock).expect("parses");
         assert_eq!(keyed[0].keys, vec!["alias".to_owned()]);
+        // The alias and the published name both select it, once.
+        let both = ["alias".to_owned(), "real-crate".to_owned()];
+        let selected = select_direct(keyed, &both).expect("selects");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "real-crate");
+    }
+
+    #[test]
+    fn a_newer_transitive_version_does_not_hide_an_outdated_direct_one() {
+        let source = CRATES_IO_SOURCE;
+        let metadata = metadata_with(&format!(
+            r#"{{"name":"syn","source":"{source}","req":"^1","rename":null}},
+               {{"name":"rand","source":"{source}","req":"^0.8","rename":null}},
+               {{"name":"rand","source":"{source}","req":"^0.9","rename":null}}"#
+        ));
+        let lock = [
+            locked("syn", "1.0.109"),
+            locked("syn", "3.0.12"),
+            locked("rand", "0.8.5"),
+            locked("rand", "0.9.1"),
+        ]
+        .concat();
+        assert_eq!(
+            direct_dependencies(&metadata, &lock).expect("parses"),
+            vec![
+                ("rand".to_owned(), "0.8.5".to_owned()),
+                ("syn".to_owned(), "1.0.109".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn requested_ecosystem_is_served_only_from_its_own_root_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-requested-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "package.json",
+            "package-lock.json",
+        ] {
+            std::fs::write(dir.join(name), "").expect(name);
+        }
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Rust));
+        assert_eq!(
+            Ecosystem::requested(&dir, UpgradeEcosystem::Rust),
+            Ok(Ecosystem::Rust)
+        );
+        assert_eq!(
+            Ecosystem::requested(&dir, UpgradeEcosystem::JavaScript),
+            Ok(Ecosystem::Js(JsManager::Npm))
+        );
+        for (target, needs) in [
+            (UpgradeEcosystem::Python, "uv.lock"),
+            (UpgradeEcosystem::Go, "go.mod"),
+        ] {
+            let reason = Ecosystem::requested(&dir, target).expect_err(needs);
+            assert!(reason.contains(needs), "{reason}");
+            assert!(reason.contains("nothing was upgraded"), "{reason}");
+        }
+        // A Cargo.toml without its lockfile does not serve `rust`, whatever else is there.
+        std::fs::remove_file(dir.join("Cargo.lock")).expect("remove lock");
+        let reason = Ecosystem::requested(&dir, UpgradeEcosystem::Rust).expect_err("no lock");
+        assert!(reason.contains("Cargo.lock"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2561,12 +2603,11 @@ mod tests {
 
     #[test]
     fn direct_dependencies_skip_path_and_git_sources() {
-        let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0",
-            "dependencies":[
-                {"name":"local","kind":null},
-                {"name":"from-git","kind":null},
-                {"name":"from-index","kind":null}]}],
-            "workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+        let metadata = metadata_with(
+            r#"{"name":"local","source":null,"req":"*","path":"/tmp/local"},
+               {"name":"from-git","source":"git+https://example.invalid/repo?rev=abc","req":"*"},
+               {"name":"from-index","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^3"}"#,
+        );
         let lock = concat!(
             "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n",
             "[[package]]\nname = \"local\"\nversion = \"0.1.0\"\n\n",
@@ -2575,7 +2616,7 @@ mod tests {
             "[[package]]\nname = \"from-index\"\nversion = \"3.0.0\"\n",
             "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         );
-        let direct = direct_dependencies(metadata, lock).expect("parses");
+        let direct = direct_dependencies(&metadata, lock).expect("parses");
         assert_eq!(direct, vec![("from-index".to_owned(), "3.0.0".to_owned())]);
     }
 

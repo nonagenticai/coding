@@ -3351,7 +3351,16 @@ const TOKIO_INDEX: &str = r#"{"name":"tokio","vers":"1.2.0","yanked":false}
 /// A fake `cargo` for the `latest` upgrade: answers `metadata` with two direct crates.io
 /// dependencies and rewrites `Cargo.lock` on `update`, logging every invocation.
 fn latest_cargo_tool(work: &Path, log: &Path) -> coding::runner::security::Tools {
-    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","kind":null},{"name":"tokio","kind":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.0","kind":null,"rename":null},{"name":"tokio","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.2","kind":null,"rename":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    cargo_tool_with_metadata(work, log, metadata)
+}
+
+/// [`latest_cargo_tool`] for the workspace `cargo metadata` describes as `metadata`.
+fn cargo_tool_with_metadata(
+    work: &Path,
+    log: &Path,
+    metadata: &str,
+) -> coding::runner::security::Tools {
     let body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "metadata" ]; then
@@ -3500,6 +3509,56 @@ async fn dependency_upgrade_latest_honours_package_selection_and_refuses_unknown
         "{result:?}"
     );
     assert!(result.files.is_empty(), "{result:?}");
+}
+
+/// A virtual workspace whose member inherits a renamed dependency and declares a target-specific
+/// one, with metadata in the shape real cargo emits (`name` published, `rename` the manifest key).
+#[tokio::test]
+async fn dependency_upgrade_latest_covers_workspace_renamed_and_target_dependencies() {
+    const ROOT: &str = "[workspace]\nmembers = [\"crates/a\"]\n\n[workspace.dependencies]\nwire = { package = \"serde\", version = \"1.0\" }\n";
+    const MEMBER: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n\n[dependencies]\nwire = { workspace = true }\n\n[target.'cfg(unix)'.dependencies]\ntokio = \"1.2\"\n";
+    const METADATA: &str = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.0","kind":null,"rename":"wire","target":null},{"name":"tokio","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1.2","kind":null,"rename":null,"target":"cfg(unix)"}]}],"workspace_members":["path+file:///tmp/src/crates/a#sample@0.1.0"]}"#;
+    for (name, packages, update, tokio) in [
+        ("upgrade-latest-ws-all", vec![], "update", "1.40.0"),
+        (
+            "upgrade-latest-ws-alias",
+            vec!["wire".to_owned()],
+            "update -p serde",
+            "1.2",
+        ),
+    ] {
+        let work = WorkDir::new(name);
+        let log = work.source().join("cargo-lines");
+        let mut tools = cargo_tool_with_metadata(work.source(), &log, METADATA);
+        tools.crates_index =
+            serve_crates_index(&[("se/rd/serde", SERDE_INDEX), ("to/ki/tokio", TOKIO_INDEX)]).await;
+        let source = inline_source(&[
+            ("Cargo.toml", ROOT),
+            ("crates/a/Cargo.toml", MEMBER),
+            ("Cargo.lock", LATEST_CARGO_LOCK),
+        ]);
+        let mut request = spec(JobKind::DependencyUpgrade, Some(source));
+        request.input.upgrade = Some(coding::domain::UpgradeSpec {
+            apply: true,
+            packages,
+            mode: coding::domain::UpgradeMode::Latest,
+            ecosystem: Some(coding::domain::UpgradeEcosystem::Rust),
+        });
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Succeeded, "{name}: {result:?}");
+        let root = std::fs::read_to_string(work.source().join("src/Cargo.toml")).expect("root");
+        assert_eq!(root, ROOT.replace("\"1.0\"", "\"2.0.1\""), "{name}");
+        let member =
+            std::fs::read_to_string(work.source().join("src/crates/a/Cargo.toml")).expect("member");
+        assert_eq!(
+            member,
+            MEMBER.replace("\"1.2\"", &format!("\"{tokio}\"")),
+            "{name}"
+        );
+        let invocations = std::fs::read_to_string(&log).expect("cargo invocations");
+        assert_eq!(invocations.lines().last(), Some(update), "{name}");
+    }
 }
 
 #[tokio::test]

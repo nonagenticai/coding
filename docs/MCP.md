@@ -496,7 +496,8 @@ Details and limits per language:
 - **Rust** — `mode: "latest"` rewrites `Cargo.toml` version constraints (renames, workspace
   dependencies, target-specific sections and dev/build dependencies included) to the newest
   stable index release, then `cargo update` (or `cargo update -p <crate>` for a named subset).
-  Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
+  A constraint written in a form the edit cannot rewrite fails the job before any manifest is
+  written. Path/git dependencies are skipped. The runner image compiles with its pinned toolchain
   (`RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}`), not the workspace's `rust-toolchain.toml`.
 - **Python** — `mode: "latest"` rewrites `pyproject.toml` (`[project] dependencies`,
   optional dependencies, dependency groups, Poetry tables) and `requirements*.txt` constraints

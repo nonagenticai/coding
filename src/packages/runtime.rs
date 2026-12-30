@@ -1018,14 +1018,12 @@ async fn apply_constraint_upgrade(
             .iter()
             .map(|name| (name.clone(), constraint.clone()))
             .collect();
-        let (new_content, found, missing) =
+        // A package may live in another matching manifest; one found nowhere is refused below.
+        let (new_content, found, _missing) =
             manifest::update_manifest_constraints(file.ecosystem, &file.path, content, &updates)
                 .map_err(|error| map_edit_error(&error, &file.path))?;
         for name in found {
             matched.insert(normalized_name(&name));
-        }
-        if !missing.is_empty() {
-            continue;
         }
         if let Some(new_content) = new_content
             && new_content != content
