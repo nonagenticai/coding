@@ -102,6 +102,41 @@ impl History {
     }
 }
 
+/// Store ancestor facts as `(descendant, ancestor)`.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn record_facts(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    facts: &BTreeSet<(String, String)>,
+) -> Result<(), AppError> {
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let (descendants, ancestors): (Vec<&str>, Vec<&str>) = facts
+        .iter()
+        .map(|(descendant, ancestor)| (descendant.as_str(), ancestor.as_str()))
+        .unzip();
+    sqlx::query(
+        r"
+        INSERT INTO workspace_git_ancestry (tenant_id, workspace_id, descendant, ancestor)
+        SELECT $1, $2::uuid, t.descendant, t.ancestor
+        FROM unnest($3::text[], $4::text[]) AS t(descendant, ancestor)
+        ON CONFLICT (workspace_id, descendant, ancestor) DO NOTHING
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(&descendants)
+    .bind(&ancestors)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::History;

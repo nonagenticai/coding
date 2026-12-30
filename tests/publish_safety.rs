@@ -687,6 +687,122 @@ async fn removed_remote_commits_do_not_come_back() {
     bench.finish().await;
 }
 
+/// A workspace that pushed `ours.txt` to the lane, and that commit.
+async fn pushed_lane(bench: &Bench) -> (String, String) {
+    claimed_lane(bench);
+    let workspace = bench.open(LANE).await;
+    bench.write(&workspace, "ours.txt", "ours\n").await;
+    let ours = bench.commit(&workspace, "ours").await;
+    push_ok(bench, &workspace).await;
+    (workspace, ours)
+}
+
+/// The lane is reset behind the commit this workspace pushed; a push must not publish it again.
+async fn assert_push_refused_after_reset(bench: &Bench, workspace: &str, ours: &str) {
+    let start = bench.remote.history(ours)[1].clone();
+    bench.remote.set_ref(LANE, &start);
+    let (status, refused) = bench.push(workspace, LANE).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "remote_branch_rewound", "{refused}");
+    let refused = bench
+        .deliver(workspace_source(workspace), LANE, json!({}))
+        .await
+        .expect_err("the workspace still has the removed commit");
+    assert_eq!(refused.code, "output_branch_rewound");
+    assert_eq!(bench.remote.head(LANE).as_deref(), Some(start.as_str()));
+}
+
+/// The fetch records the head it saw and then fails, so the workspace never stores that commit.
+#[tokio::test]
+async fn a_failed_fetch_does_not_let_removed_commits_back() {
+    let bench = Bench::new().await;
+    let (workspace, ours) = pushed_lane(&bench).await;
+    other_session(&bench, &ours);
+    bench.remote.set_download_down(true);
+    let fetch = json!({
+        "workspace_id": workspace, "repo": REPO, "ref": LANE, "branch": "upstream",
+    });
+    let (status, failed) = bench.post("/api/git/fetch", fetch).await;
+    assert!(!status.is_success(), "{failed}");
+    bench.remote.set_download_down(false);
+    assert_push_refused_after_reset(&bench, &workspace, &ours).await;
+    bench.finish().await;
+}
+
+/// An import stores the files of a commit and nothing about its history.
+#[tokio::test]
+async fn an_import_does_not_let_removed_commits_back() {
+    let bench = Bench::new().await;
+    let (workspace, ours) = pushed_lane(&bench).await;
+    other_session(&bench, &ours);
+    let import = json!({
+        "id": workspace,
+        "from": {"kind": "git", "repo": REPO, "ref": LANE},
+        "replace": true,
+    });
+    bench.ok("/api/workspaces/import", import).await;
+    bench.commit(&workspace, "imported").await;
+    assert_push_refused_after_reset(&bench, &workspace, &ours).await;
+    bench.finish().await;
+}
+
+/// The workspace does not store the commit a delivery makes, nor another session's commit under it.
+#[tokio::test]
+async fn a_delivery_does_not_let_removed_commits_back() {
+    for pinned in [false, true] {
+        let bench = Bench::new().await;
+        let (workspace, ours) = pushed_lane(&bench).await;
+        let extra = if pinned {
+            json!({"expected_head": other_session(&bench, &ours)})
+        } else {
+            json!({})
+        };
+        bench.write(&workspace, "c.txt", "c\n").await;
+        bench.commit(&workspace, "next").await;
+        bench
+            .deliver(workspace_source(&workspace), LANE, extra)
+            .await
+            .expect("deliver on the lane");
+        assert_push_refused_after_reset(&bench, &workspace, &ours).await;
+        bench.finish().await;
+    }
+}
+
+/// Fetching and merging another session's work is ordinary, also after a fetch that failed, and so
+/// is pushing the same work to a second branch.
+#[tokio::test]
+async fn work_continues_after_a_failed_fetch() {
+    let bench = Bench::new().await;
+    let (workspace, ours) = pushed_lane(&bench).await;
+    let other = other_session(&bench, &ours);
+    bench.write(&workspace, "c.txt", "c\n").await;
+    bench.commit(&workspace, "next").await;
+    bench.remote.set_download_down(true);
+    let fetch = json!({
+        "workspace_id": workspace, "repo": REPO, "ref": LANE, "branch": "upstream",
+    });
+    let (status, failed) = bench.post("/api/git/fetch", fetch).await;
+    assert!(!status.is_success(), "{failed}");
+    bench.remote.set_download_down(false);
+
+    bench.fetch(&workspace, LANE, Some("upstream")).await;
+    let (status, merged) = merge(&bench, &workspace, "upstream").await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    push_ok(&bench, &workspace).await;
+    assert_remote(&bench, LANE, "b.txt", Some("theirs\n"));
+    assert_remote(&bench, LANE, "c.txt", Some("c\n"));
+    let history = bench
+        .remote
+        .history(&bench.remote.head(LANE).expect("lane"));
+    assert!(history.contains(&ours) && history.contains(&other));
+
+    let (status, second) = bench.push(&workspace, "lane/second").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(bench.remote.head("lane/second"), bench.remote.head(LANE));
+    assert!(!bench.remote.forced());
+    bench.finish().await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Concurrent work on one workspace
 // ─────────────────────────────────────────────────────────────────────────────

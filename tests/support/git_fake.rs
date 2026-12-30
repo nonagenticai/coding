@@ -523,6 +523,7 @@ struct PushRemoteState {
     default_branch: Arc<Mutex<String>>,
     race: Race,
     compare_down: Arc<Mutex<bool>>,
+    download_down: Arc<Mutex<bool>>,
 }
 
 /// A commit someone else pushes to a branch just before the next ref update.
@@ -545,6 +546,7 @@ pub struct PushRemote {
     default_branch: Arc<Mutex<String>>,
     race: Race,
     compare_down: Arc<Mutex<bool>>,
+    download_down: Arc<Mutex<bool>>,
 }
 
 impl PushRemote {
@@ -578,6 +580,7 @@ impl PushRemote {
         let default_branch = Arc::new(Mutex::new("main".to_owned()));
         let race = Race::default();
         let compare_down = Arc::new(Mutex::new(false));
+        let download_down = Arc::new(Mutex::new(false));
         let state = PushRemoteState {
             repo: repo.to_owned(),
             requests: Arc::clone(&requests),
@@ -589,6 +592,7 @@ impl PushRemote {
             default_branch: Arc::clone(&default_branch),
             race: Arc::clone(&race),
             compare_down: Arc::clone(&compare_down),
+            download_down: Arc::clone(&download_down),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -608,6 +612,7 @@ impl PushRemote {
                 default_branch,
                 race,
                 compare_down,
+                download_down,
             },
             format!("http://{address}"),
         )
@@ -667,6 +672,11 @@ impl PushRemote {
     /// Let GitHub fail every compare request, or answer again.
     pub fn set_compare_down(&self, down: bool) {
         *self.compare_down.lock().expect("compare") = down;
+    }
+
+    /// Let GitHub fail every download of a commit's files, or answer again.
+    pub fn set_download_down(&self, down: bool) {
+        *self.download_down.lock().expect("download") = down;
     }
 
     /// The commit a remote branch points at.
@@ -789,6 +799,9 @@ async fn push_remote_api(
     if method == Method::GET
         && let Some(sha) = path.strip_prefix(&format!("{repo_prefix}/tarball/"))
     {
+        if *state.download_down.lock().expect("download") {
+            return refusal(StatusCode::BAD_GATEWAY, "Server Error");
+        }
         let objects = state.objects.lock().expect("objects");
         let Some(entries) = objects
             .commits

@@ -1118,7 +1118,9 @@ relates to the commits the workspace builds on. The answers are kept as ancestor
   commit or delivery undo that branch. A restore goes back to the older revision's contents, so
   commits merged since then no longer count as taken in.
 - `workspace_git_remotes` keeps the last head seen per remote branch. A push or delivery is refused
-  when that head is no longer in the remote branch and its commits would come back.
+  when that head is no longer in the remote branch and its commits would come back. The head may be
+  a commit the workspace does not store (another session's, or a delivery's), so the earlier head
+  that is part of it is recorded with it in `workspace_git_ancestry`.
 - Commit, merge, rebase, switch and fetch lock the workspace and the branch, and compare the
   revision and head they read before they write (`revision_conflict`, `branch_moved`).
 - Every import is compared with the tree of its commit (`workspace_git_import_checks`), at import
@@ -1126,7 +1128,9 @@ relates to the commits the workspace builds on. The answers are kept as ancestor
 - The base a delivery compares with (`workspace_bases`) advances when the working tree takes in an
   upstream commit of the same ref, not when a ref is only fetched.
 
-Trees are compared by content hash; only files changed on both sides are loaded.
+Trees are compared by content hash; only files changed on both sides are loaded. A file that both
+sides added with the same content but a different mode becomes executable, where git reports a
+conflict.
 
 ### Delivery from a workspace
 

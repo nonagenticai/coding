@@ -17,7 +17,7 @@ use crate::source_archive::SkippedEntry;
 use crate::workspace_git::{UpstreamCommit, UpstreamRepo, is_commit_sha};
 use crate::workspace_store::{self, WorkspaceMeta};
 
-use super::ancestry::History;
+use super::ancestry::{History, record_facts};
 use super::state::{
     self, BranchRow, CommitRow, GitFetchRequest, GitStatusRequest, MAX_AUTHOR_BYTES,
     MAX_COMMIT_MESSAGE_BYTES, TreeSource, check_expected, clip_chars, commit_not_found,
@@ -280,36 +280,6 @@ async fn insert_upstream_tx(
     Ok(())
 }
 
-async fn insert_facts_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: &str,
-    workspace_id: &str,
-    facts: &BTreeSet<(String, String)>,
-) -> Result<(), AppError> {
-    if facts.is_empty() {
-        return Ok(());
-    }
-    let (descendants, ancestors): (Vec<&str>, Vec<&str>) = facts
-        .iter()
-        .map(|(descendant, ancestor)| (descendant.as_str(), ancestor.as_str()))
-        .unzip();
-    sqlx::query(
-        r"
-        INSERT INTO workspace_git_ancestry (tenant_id, workspace_id, descendant, ancestor)
-        SELECT $1, $2::uuid, t.descendant, t.ancestor
-        FROM unnest($3::text[], $4::text[]) AS t(descendant, ancestor)
-        ON CONFLICT (workspace_id, descendant, ancestor) DO NOTHING
-        ",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(&descendants)
-    .bind(&ancestors)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Store the merge base of a diverged branch when the workspace has no tree for it, so the merge
 /// compares both sides with the commit they really share.
 async fn store_merge_base(
@@ -529,7 +499,7 @@ async fn record(
         )
         .await?;
     }
-    insert_facts_tx(&mut tx, tenant, id, plan.facts).await?;
+    record_facts(&mut tx, tenant, id, plan.facts).await?;
     if plan.relation.moves_branch() {
         move_branch_tx(
             &mut tx,
@@ -673,7 +643,7 @@ pub async fn fetch(
         branch: &branch_name,
     };
     // Before anything is stored: GitHub not answering then fails a fetch that changed nothing. If
-    // the fetch fails later, the record only makes the next push stricter.
+    // the fetch fails later, the record stays, with the fact that the earlier head is below it.
     let heads = remote_heads::branches_of(&upstream, &req.git_ref, &fetched.sha).await?;
     remote_heads::saw_import(pool, tenant, &meta.id, &upstream, &heads, &fetched.sha).await?;
 

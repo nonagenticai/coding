@@ -404,26 +404,32 @@ pub(super) async fn reference(
 
 /// Refuse a branch that no longer contains the head this workspace last saw on it: somebody
 /// removed commits, and the workspace still has their changes. `head` is `None` when the branch is
-/// gone; that is fine once its commits are on the base, from which it would be created again.
+/// gone; that is fine once its commits are on the base, from which it would be created again. With
+/// `pinned` the caller chose the head, and nothing is refused. Returns the last seen head when it is
+/// still part of the branch.
 pub(super) async fn refuse_rewound(
     context: &DeliveryContext<'_>,
     repo: &str,
     branch: &str,
     head: Option<&str>,
     base: &str,
-) -> Result<(), JobError> {
+    pinned: bool,
+) -> Result<Option<String>, JobError> {
     let Some(workspace_id) = context.workspace_id else {
-        return Ok(());
+        return Ok(None);
     };
     let tenant = &context.claim.tenant_id;
     let seen = remote_heads::last_seen(context.pool, tenant, workspace_id, repo, branch)
         .await
         .map_err(deliver_app_error)?;
     let Some(seen) = seen else {
-        return Ok(());
+        return Ok(None);
     };
     if contains(context, repo, head.unwrap_or(base), &seen).await? {
-        return Ok(());
+        return Ok(Some(seen));
+    }
+    if pinned {
+        return Ok(None);
     }
     let (what, way_out) = match head {
         Some(head) => (
@@ -626,12 +632,14 @@ pub(super) async fn is_own_head(
     Ok(last.as_deref() == Some(head))
 }
 
-/// Remember which commit, and for a workspace which revision, the branch now carries.
+/// Remember which commit, and for a workspace which revision, the branch now carries. The commits
+/// `below` are part of its history.
 pub(super) async fn record(
     context: &DeliveryContext<'_>,
     output: &OutputSpec,
     branch: &str,
     commit: &str,
+    below: &[&str],
 ) -> Result<(), JobError> {
     sqlx::query(
         "INSERT INTO delivered_branch_heads (tenant_id, repo, branch, commit_id) \
@@ -678,6 +686,7 @@ pub(super) async fn record(
         &output.repo,
         branch,
         commit,
+        below,
     )
     .await
     .map_err(deliver_app_error)

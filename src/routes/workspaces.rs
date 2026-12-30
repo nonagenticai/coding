@@ -712,8 +712,8 @@ async fn create_workspace_inner(
             let (pool, tenant_id) = (&state.pool, tenant.as_str());
             // A new workspace has no earlier head to compare with, so GitHub is not asked here.
             for branch in &heads {
-                remote_heads::saw(pool, tenant_id, &meta.id, upstream.name(), branch, &commit)
-                    .await?;
+                let repo = upstream.name();
+                remote_heads::saw(pool, tenant_id, &meta.id, repo, branch, &commit, &[]).await?;
             }
             let import_check =
                 import_check::after_import(&state.pool, tenant.as_str(), &meta.id, &upstream)
@@ -1641,7 +1641,8 @@ pub async fn workspace_import(
                 read_only: req.read_only,
             };
             // Before the import is stored: GitHub not answering then fails an import that changed
-            // nothing. If the import fails later, the record only makes the next push stricter.
+            // nothing. If the import fails later, the record stays, with the fact that the
+            // earlier head is below it.
             if let (Some(upstream), Some((_, git_ref, commit))) = (&upstream, &git_base) {
                 let (pool, tenant_id) = (&run_state.pool, run_tenant.as_str());
                 workspace_store::get(pool, tenant_id, &req.id).await?;

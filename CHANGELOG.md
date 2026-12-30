@@ -99,7 +99,8 @@ All notable changes to this project are documented here. The format follows
 
 - `POST /api/git/merge` and `/rebase` no longer report a conflict for a text file that both sides
   changed on different lines. It was listed with empty `hunks`, although its content was already merged,
-  and `continue` asked for another change to it.
+  and `continue` asked for another change to it. A file that both sides added with different modes
+  becomes executable; git reports a conflict there.
 - `CODING_WORKER_CONCURRENCY` caps heavy jobs over all workers. A new worker no longer starts a second
   compile while the Pod of a dead worker's job still runs: it takes that job over first. A lapsed
   job that is cancelled or out of attempts ends only after its Pod is deleted.
@@ -137,7 +138,8 @@ All notable changes to this project are documented here. The format follows
   committed or delivered after an abort (`unresolved_conflict`).
 - Commits that were removed from a remote branch are not brought back by the next push or delivery
   (`remote_branch_rewound`, `output_branch_rewound`), also when the workspace only opened or fetched
-  them, and when the branch was deleted.
+  them, when the branch was deleted, and when the last head seen there is a commit the workspace does
+  not store (after a failed fetch, an import or a delivery).
 - Ref names must be valid for git everywhere. `./main` passed the protected-branch check and reached
   the default branch, because a URL turns it into `main`.
 - A merge, rebase, switch or fetch that overlaps with another change of the workspace is refused

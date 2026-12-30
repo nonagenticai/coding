@@ -519,10 +519,10 @@ async fn deliver_one(
     // tree is what the entries overlay.
     let existing = branch::head(context, &repo, &branch_name).await?;
     let must_have_landed = branch::check_expected_head(output, &branch_name, existing.as_ref())?;
-    if output.expected_head.is_none() {
-        let head = existing.as_ref().map(|head| head.sha.as_str());
-        branch::refuse_rewound(context, &repo, &branch_name, head, &base_sha).await?;
-    }
+    let head = existing.as_ref().map(|head| head.sha.as_str());
+    let pinned = output.expected_head.is_some();
+    let seen =
+        branch::refuse_rewound(context, &repo, &branch_name, head, &base_sha, pinned).await?;
     let target_tree = existing
         .as_ref()
         .map_or_else(|| base_tree.clone(), |head| head.tree.clone());
@@ -806,7 +806,13 @@ async fn deliver_one(
     if branch_updated {
         branch::publish(context, &repo, &branch_name, existing.as_ref(), &head_sha).await?;
     }
-    branch::record(context, output, &branch_name, &head_sha).await?;
+    // The workspace does not store the new commit, so a later push needs to be told what is in it.
+    let parent = existing.as_ref().map_or(&base_sha, |head| &head.sha);
+    let below: Vec<&str> = std::iter::once(parent)
+        .chain(&seen)
+        .map(String::as_str)
+        .collect();
+    branch::record(context, output, &branch_name, &head_sha, &below).await?;
     let mut delivered = json!({
         "repo": output.repo,
         "root": output.root,

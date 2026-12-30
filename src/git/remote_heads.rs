@@ -3,9 +3,17 @@
 //! A branch that no longer contains it was rewound, for example to take a secret out again. The
 //! workspace still has the removed commits in its history, so a push that is a fast-forward for
 //! GitHub would publish them a second time.
+//!
+//! The recorded head can be a commit the workspace does not store: another session's, or one that a
+//! delivery made. A push then sees that the workspace's own commits were below it only through the
+//! ancestor facts recorded with the head.
+
+use std::collections::BTreeSet;
 
 use crate::error::AppError;
-use crate::workspace_git::UpstreamRepo;
+use crate::workspace_git::{UpstreamRepo, is_commit_sha};
+
+use super::ancestry::record_facts;
 
 /// The branch that `git_ref` names, unless it is a commit id, a tag or `HEAD`.
 fn named_branch(git_ref: &str) -> Option<&str> {
@@ -59,7 +67,17 @@ pub(crate) async fn saw_import(
             _ => false,
         };
         if !rewound {
-            saw(pool, tenant, workspace_id, repo, branch, commit).await?;
+            let below = before.as_deref();
+            saw(
+                pool,
+                tenant,
+                workspace_id,
+                repo,
+                branch,
+                commit,
+                below.as_slice(),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -134,7 +152,8 @@ async fn seen(
     .await?)
 }
 
-/// Record that `branch` is at `commit`. The caller has checked that nothing was rewound.
+/// Record that `branch` is at `commit`, and that the commits `below` are part of its history. The
+/// caller has checked both.
 ///
 /// # Errors
 ///
@@ -146,7 +165,15 @@ pub(crate) async fn saw(
     repo: &str,
     branch: &str,
     commit: &str,
+    below: &[&str],
 ) -> Result<(), AppError> {
+    let facts: BTreeSet<(String, String)> = below
+        .iter()
+        .filter(|id| **id != commit && is_commit_sha(id) && is_commit_sha(commit))
+        .map(|id| (commit.to_owned(), (*id).to_owned()))
+        .collect();
+    let mut tx = pool.begin().await?;
+    record_facts(&mut tx, tenant, workspace_id, &facts).await?;
     sqlx::query(
         "INSERT INTO workspace_git_remotes (tenant_id, workspace_id, repo, branch, commit_id) \
          VALUES ($1, $2::uuid, $3, $4, $5) \
@@ -158,8 +185,9 @@ pub(crate) async fn saw(
     .bind(repo.to_ascii_lowercase())
     .bind(branch)
     .bind(commit)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

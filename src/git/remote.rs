@@ -819,7 +819,9 @@ pub async fn push(
         )
         .await?;
         let head = &head_commit.commit_id;
-        remote_heads::saw(pool, tenant, &meta.id, &req.repo, &remote_branch, head).await?;
+        // A pushed commit is stored with its parents, so no fact has to be recorded for it.
+        let branch = &remote_branch;
+        remote_heads::saw(pool, tenant, &meta.id, &req.repo, branch, head, &[]).await?;
         return Ok(json!({
             "workspace_id": meta.id,
             "repo": req.repo,
@@ -1266,6 +1268,7 @@ pub async fn push(
         &req.repo,
         &remote_branch,
         &pushed_commit,
+        &[],
     )
     .await?;
 
