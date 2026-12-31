@@ -135,6 +135,42 @@ fn within(spans: &[(i64, i64)], revision: i64) -> bool {
         .any(|(low, high)| (*low..=*high).contains(&revision))
 }
 
+/// Whether the workspace has an unresolved conflict in the descent of `at`: a
+/// `workspace_git_conflicts` row whose `settled` revision did not finish in these files. A row
+/// left by an aborted merge or rebase is not open, because its files jump behind the conflicted
+/// revision and no longer descend from it.
+pub(crate) async fn has_open_conflict(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    workspace_id: &str,
+    at: i64,
+) -> Result<bool, AppError> {
+    let steps: Vec<Step> = sqlx::query_as(
+        "SELECT revision, follows, commit_id FROM workspace_git_lineage \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision <= $3 \
+         ORDER BY revision DESC",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(at)
+    .fetch_all(&mut *conn)
+    .await?;
+    let spans = spans(&steps, at);
+    let conflicts: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT revision, settled FROM workspace_git_conflicts \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision <= $3 \
+         ORDER BY revision DESC",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(at)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(conflicts.into_iter().any(|(revision, settled)| {
+        within(&spans, revision) && !settled.is_some_and(|end| within(&spans, end))
+    }))
+}
+
 /// What the files of one revision descend from.
 #[derive(Debug, Default)]
 pub(crate) struct Descent {
