@@ -2084,16 +2084,17 @@ async fn working_delta(
                 (SELECT count(*) FROM modified_all),
                 (SELECT count(*) FROM removed_all),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM added_all ORDER BY path LIMIT 500) a), '{}'::text[]),
+                    (SELECT path FROM added_all ORDER BY path LIMIT $4) a), '{}'::text[]),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM modified_all ORDER BY path LIMIT 500) m), '{}'::text[]),
+                    (SELECT path FROM modified_all ORDER BY path LIMIT $4) m), '{}'::text[]),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM removed_all ORDER BY path LIMIT 500) r), '{}'::text[])
+                    (SELECT path FROM removed_all ORDER BY path LIMIT $4) r), '{}'::text[])
             ",
         )
         .bind(tenant)
         .bind(workspace_id)
         .bind(reference)
+        .bind(i64::try_from(MAX_LISTED_PATHS).unwrap_or(i64::MAX))
         .fetch_one(pool)
         .await?;
     let total = usize::try_from(added + modified + removed).unwrap_or(usize::MAX);

@@ -109,7 +109,7 @@ pub(crate) async fn apply_heads_tx(
             .filter(|id| **id != head.commit && is_commit_sha(id) && is_commit_sha(&head.commit))
             .map(|id| (head.commit.clone(), id.clone()))
             .collect();
-        record_facts(&mut **tx, tenant, workspace_id, &facts).await?;
+        record_facts(&mut *tx, tenant, workspace_id, &facts).await?;
         sqlx::query(
             "INSERT INTO workspace_git_remotes (tenant_id, workspace_id, repo, branch, commit_id) \
              VALUES ($1, $2::uuid, $3, $4, $5) \

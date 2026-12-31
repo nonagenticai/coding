@@ -1292,7 +1292,7 @@ pub async fn fetch(
     if relation != Relation::UpToDate && stored.is_none() {
         let single_root =
             meta.roots.len() <= 1 && meta.roots.iter().all(|root| root.root.is_empty());
-        let delta_host = (checkout && is_current) || !checkout;
+        let delta_host = !checkout || is_current;
         if relation == Relation::FastForward
             && delta_host
             && single_root
