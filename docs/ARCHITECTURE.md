@@ -705,7 +705,11 @@ executor with a fixed step list has none, so the repository describes its steps 
 - Keywords are read in English and Dutch. A feature file in another language is not judged, and the
   checks say so.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor
-  runs it, so the scenario is its own test.
+  runs it, so the scenario is its own test. `@verify` ids of tests are read in Rust, Python,
+  JavaScript and TypeScript files, not in Go, Java, C#, C, C++ or Svelte. A tag on a whole file
+  counts as proof but is not named in the findings of its single tests.
+- Tags on an `Examples` block are not read, so `@skip` there is not seen. An outline is reported
+  as without a check only when that holds for every row.
 
 ### Runner tools
 

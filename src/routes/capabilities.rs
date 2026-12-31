@@ -927,7 +927,10 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
                       JavaScript and TypeScript). Gherkin feature files: \
                       scenario_without_check, step_without_check, absence_only, unbound_step \
                       (step definitions of playwright-bdd, cucumber-js, pytest-bdd, behave and \
-                      Rust cucumber, or a .coding-bdd.json step list) and unverified_scenario.",
+                      Rust cucumber, or a .coding-bdd.json step list) and unverified_scenario \
+                      (@verify ids in Rust, Python, JavaScript and TypeScript tests; not in Go, \
+                      Java, C#, C, C++ or Svelte files). Keywords are read in English and Dutch; \
+                      tags on an Examples block are not read.",
         result_key: "tests",
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],

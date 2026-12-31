@@ -541,9 +541,13 @@ pub(super) fn carriers<'n>(
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let known = by_path.get(path).map_or_default(Vec::as_slice);
         let spans = spans(path, &lines, known, &scan.calls);
+        let ranges: Vec<(u32, u32)> = spans
+            .iter()
+            .map(|span| (span.start_line, span.end_line))
+            .collect();
         for placed in &scan.tags {
             let linked = found.entry(placed.tag.id.clone()).or_default();
-            for carrier in resolve(placed, &lines, &spans) {
+            for carrier in resolve(placed, &lines, &spans, &ranges) {
                 if !linked.iter().any(|known| known.node_id == carrier.node_id) {
                     linked.push(carrier);
                 }
@@ -628,27 +632,55 @@ fn spans(path: &str, lines: &[&str], nodes: &[&GraphNode], calls: &[TestCall]) -
     spans
 }
 
-fn resolve(placed: &PlacedTag, lines: &[&str], spans: &[Span]) -> Vec<Carrier> {
+/// The test each tag of a file belongs to, as an index into `tests`: the sorted start and end
+/// lines of its tests. A tag on the whole file or on a suite belongs to no single test.
+pub(crate) fn owners(path: &str, text: &str, tests: &[(u32, u32)]) -> Vec<(String, usize)> {
+    let tags = scan(path, text).tags;
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    tags.into_iter()
+        .filter_map(|placed| {
+            let test = owner(&placed, &lines, tests)?;
+            Some((placed.tag.id, test))
+        })
+        .collect()
+}
+
+/// The one test a tag belongs to, as an index into the sorted `tests`.
+fn owner(placed: &PlacedTag, lines: &[&str], tests: &[(u32, u32)]) -> Option<usize> {
     let line = placed.tag.line;
     let below = || {
-        let next = spans.partition_point(|span| span.start_line <= placed.end_line);
-        spans
+        let next = tests.partition_point(|(start, _)| *start <= placed.end_line);
+        tests
             .get(next)
-            .filter(|span| only_comments_between(lines, placed.end_line, span.start_line))
+            .filter(|(start, _)| only_comments_between(lines, placed.end_line, *start))
+            .map(|_| next)
     };
     let around = || {
-        spans
+        tests
             .iter()
-            .filter(|span| span.start_line <= line && line <= span.end_line)
-            .min_by_key(|span| span.end_line - span.start_line)
+            .enumerate()
+            .filter(|(_, (start, end))| *start <= line && line <= *end)
+            .min_by_key(|(_, (start, end))| end - start)
+            .map(|(index, _)| index)
     };
-    let one = match placed.place {
+    match placed.place {
         Place::File => None,
         Place::Header => below(),
         Place::Above => below().or_else(around),
         Place::Inside => around(),
-    };
-    if let Some(span) = one {
+    }
+}
+
+fn resolve(
+    placed: &PlacedTag,
+    lines: &[&str],
+    spans: &[Span],
+    ranges: &[(u32, u32)],
+) -> Vec<Carrier> {
+    if let Some(span) = owner(placed, lines, ranges).and_then(|index| spans.get(index)) {
         return vec![span.carrier.clone()];
     }
     if placed.place == Place::Above {

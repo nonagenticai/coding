@@ -736,6 +736,59 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_feature_keeps_its_full_trace() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            (
+                "specs/pay.feature",
+                "@web\nFeature: Payments\n\n  @verify=PAY.1\n  Scenario: Pay an invoice\n    Given an invoice\n    When I pay\n    Then it is settled\n    And I get a receipt\n\n  Scenario: Refund a payment\n    Given a payment\n    Then it is refunded\n",
+            ),
+            ("tests/test_pay.py", "def test_pay1():\n    pass\n"),
+        ];
+        let tree = tree_of(&files);
+        let selected = files.into_iter().collect::<BTreeMap<_, _>>();
+        let graph = build_graph(&tree, &Scope::default()).expect("graph");
+        let report = serde_json::to_value(trace(&graph, &[], &selected)).expect("report");
+        assert_eq!(
+            report["scenarios"],
+            serde_json::json!([
+                {
+                    "id": "scenario:specs/pay.feature#PAY.1:5",
+                    "name": "Pay an invoice",
+                    "feature": "Payments",
+                    "verify": "PAY.1",
+                    "path": "specs/pay.feature",
+                    "line": 5,
+                    "tags": ["@verify=PAY.1", "@web"],
+                    "steps": ["an invoice", "I pay", "it is settled", "I get a receipt"],
+                    "tests": ["test:tests/test_pay.py#test_pay1:function"],
+                    "symbols": ["tests/test_pay.py::test_pay1"],
+                    "status": "mapped",
+                },
+                {
+                    "id": "scenario:specs/pay.feature#refundapayment:11",
+                    "name": "Refund a payment",
+                    "feature": "Payments",
+                    "path": "specs/pay.feature",
+                    "line": 11,
+                    "tags": ["@web"],
+                    "steps": ["a payment", "it is refunded"],
+                    "tests": [],
+                    "symbols": [],
+                    "status": "unmapped",
+                },
+            ])
+        );
+        assert_eq!(
+            report["gaps"],
+            serde_json::json!([{
+                "kind": "scenario_without_test",
+                "id": "scenario:specs/pay.feature#refundapayment:11",
+                "detail": "scenario \"Refund a payment\" has no test referencing its @verify id",
+            }])
+        );
+    }
+
+    #[test]
     fn traceability_resolves_scenarios_anchors_and_gaps() {
         let files: Vec<(&'static str, &'static str)> = vec![
             ("src/lib.rs", "pub fn helper() {}\npub fn route() {}\n"),

@@ -339,7 +339,7 @@ async fn a_finding_names_the_acceptance_criterion() {
     let files = [
         (
             "tests/cart.rs",
-            "//! Cart tests.
+            "//! Cart tests, @verify=CART-9.
 
 fn helper() {}
 
@@ -372,6 +372,10 @@ fn untagged() {
   Scenario: total
     Then the total is right
 
+  @verify=CART-9
+  Scenario: proved by a whole file
+    Then the total is right
+
   @verify=CART-3
   Scenario: nobody proves this
     Then the total is right
@@ -396,7 +400,7 @@ fn untagged() {
             "e2e/cart.spec.ts:1 assertion_free [CART-2]",
             "tests/cart.rs:9 assertion_free [CART-1]",
             "tests/cart.rs:14 assertion_free []",
-            "features/cart.feature:8 unverified_scenario [CART-3]",
+            "features/cart.feature:12 unverified_scenario [CART-3]",
         ]
     );
     for finding in &report.findings {
@@ -645,7 +649,7 @@ Funktionalit\u{e4}t: Warenkorb
     let report = analyze("language", &files).await;
     assert_eq!(verdicts(&report), [] as [String; 0]);
     let (status, reason) = check(&report, "scenario_without_check");
-    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert_eq!(status, FamilyCheckStatus::NotComputed);
     assert!(reason.contains("language"), "{reason}");
 }
 

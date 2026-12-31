@@ -22,6 +22,9 @@ const RULES: [&str; 5] = [
     "unbound_step",
     "unverified_scenario",
 ];
+/// Where the ids that tests carry are read.
+const TAG_LANGUAGES: &str =
+    "@verify ids of tests are read in Rust, Python, JavaScript and TypeScript files only";
 /// Tags that keep a scenario from running.
 const SKIP_TAGS: &[&str] = &["@skip", "@fixme", "@ignore", "@wip"];
 /// The longest step matched after its placeholders are filled in, in bytes.
@@ -141,13 +144,32 @@ impl Report {
 
 /// Apply the BDD rules.
 pub(crate) fn check(input: &Input<'_>) -> Report {
+    let nothing_read = |reason: &str| Report {
+        checks: RULES
+            .iter()
+            .map(|rule| not_computed(rule, reason))
+            .collect(),
+        ..Report::default()
+    };
     if input.features.is_empty() {
+        return nothing_read("no feature files were read");
+    }
+    let (features, foreign): (Vec<_>, Vec<_>) = input
+        .features
+        .iter()
+        .map(|(path, text)| (*path, gherkin::parse(path, text)))
+        .partition(|(_, feature)| gherkin::reads_language(&feature.language));
+    let foreign = (!foreign.is_empty()).then(|| {
+        format!(
+            "feature files whose language is not English or Dutch: {}",
+            foreign.len()
+        )
+    });
+    if features.is_empty() {
+        let reason = foreign.unwrap_or_default();
         return Report {
-            checks: RULES
-                .iter()
-                .map(|rule| not_computed(rule, "no feature files were read"))
-                .collect(),
-            ..Report::default()
+            not_judged: Some(reason.clone()),
+            ..nothing_read(&reason)
         };
     }
     let index = StepIndex::build(&input.sources);
@@ -185,13 +207,7 @@ pub(crate) fn check(input: &Input<'_>) -> Report {
         undecided: 0,
         report: Report::default(),
     };
-    let mut foreign = 0_usize;
-    for (path, text) in &input.features {
-        let feature = gherkin::parse(path, text);
-        if !gherkin::reads_language(&feature.language) {
-            foreign += 1;
-            continue;
-        }
+    for (path, feature) in &features {
         for scenario in &feature.scenarios {
             rules.scenario(path, scenario);
         }
@@ -202,8 +218,6 @@ pub(crate) fn check(input: &Input<'_>) -> Report {
             rules.undecided
         )
     });
-    let foreign = (foreign > 0)
-        .then(|| format!("feature files whose language is not English or Dutch: {foreign}"));
     let undecided = foreign.clone().or(undecided);
     let unread = foreign.or_else(|| input.unread.clone());
     let mut report = rules.report;
@@ -274,7 +288,12 @@ fn checks(
             unbound,
         ]
     };
-    checks.push(computed("unverified_scenario", unread));
+    let mut unverified = computed("unverified_scenario", unread);
+    // A limit, not a failure: a tag in another language must not look like missing proof.
+    unverified
+        .reason
+        .get_or_insert_with(|| TAG_LANGUAGES.to_owned());
+    checks.push(unverified);
     checks
 }
 
@@ -381,7 +400,7 @@ fn fill(text: &str, row: &BTreeMap<String, String>) -> String {
     filled
 }
 
-/// What the steps of one scenario, over all its example rows, add up to.
+/// What the steps of one scenario add up to.
 #[derive(Clone, Copy)]
 enum Verdict {
     Checks,
@@ -476,6 +495,9 @@ impl Rules<'_> {
 
     /// The verdict over all example rows, and whether every step is known. Reports what is wrong
     /// with single steps.
+    ///
+    /// The best row counts, because the tags of an Examples block are not read: a row without a
+    /// check may be one that is skipped.
     fn judge(
         &mut self,
         path: &str,
@@ -485,17 +507,17 @@ impl Rules<'_> {
         if scenario.examples.is_empty() {
             return self.judge_row(path, steps, None);
         }
-        let mut worst = Verdict::Checks;
+        let mut best = Verdict::WithoutCheck;
         let mut runs = true;
         for row in &scenario.examples {
             if self.steps.exhausted() {
-                return (worse(worst, Verdict::Undecided), false);
+                return (Verdict::Undecided, false);
             }
             let (verdict, known) = self.judge_row(path, steps, Some(row));
-            worst = worse(worst, verdict);
+            best = better(best, verdict);
             runs &= known;
         }
-        (worst, runs)
+        (best, runs)
     }
 
     fn judge_row(
@@ -584,15 +606,15 @@ impl Rules<'_> {
     }
 }
 
-/// The verdict that says more about what is wrong.
-fn worse(left: Verdict, right: Verdict) -> Verdict {
+/// The verdict that accuses the scenario least.
+fn better(left: Verdict, right: Verdict) -> Verdict {
     let rank = |verdict: Verdict| match verdict {
-        Verdict::Checks => 0,
-        Verdict::Undecided => 1,
+        Verdict::Undecided => 0,
+        Verdict::Checks => 1,
         Verdict::AbsenceOnly => 2,
         Verdict::WithoutCheck => 3,
     };
-    if rank(right) > rank(left) {
+    if rank(right) < rank(left) {
         right
     } else {
         left

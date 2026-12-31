@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::intelligence::gherkin::{self, VerifyTag};
+use crate::intelligence::verify_tags;
 use crate::runner::result::{FamilyFinding, TestsMetrics};
 
 /// Maximum evidence characters kept on one finding.
@@ -627,7 +627,7 @@ pub(crate) fn check<'a>(
         let criteria = Criteria::read(file);
         for marker in &file.scan.skipped {
             let mut finding = skipped_finding(file.path, marker);
-            name_ids(&mut finding, criteria.at_line(marker.line));
+            name_ids(&mut finding, criteria.of_marker(marker));
             quality.findings.push(finding);
         }
         for test in &file.scan.tests {
@@ -637,7 +637,7 @@ pub(crate) fn check<'a>(
             }
             let asserts = |call: &Call| index.asserts(file_index, file.lang, call);
             if let Some(mut finding) = judge(file.path, test, &asserts) {
-                name_ids(&mut finding, criteria.at_line(test.start_line));
+                name_ids(&mut finding, criteria.of_test(test.start_line));
                 quality.findings.push(finding);
             }
         }
@@ -646,79 +646,56 @@ pub(crate) fn check<'a>(
     quality
 }
 
-/// How many tests before a line are searched for the one that holds it.
-const MAX_OWNER_SEARCH: usize = 64;
-
-/// The acceptance criteria (`@verify` ids) that the tests of one file prove.
+/// The acceptance criteria (`@verify` ids) that single tests of one file prove. A tag on the whole
+/// file is left out: it does not say which test it is about.
 struct Criteria {
     /// Start and end line of each test, sorted.
     tests: Vec<(u32, u32)>,
-    /// Lines without any text, sorted.
-    blank: Vec<u32>,
     /// Test, as an index into `tests`, to its ids.
     ids: BTreeMap<usize, Vec<String>>,
 }
 
 impl Criteria {
     fn read(file: &ScannedFile<'_>) -> Self {
-        let mut criteria = Self {
-            tests: Vec::new(),
-            blank: Vec::new(),
-            ids: BTreeMap::new(),
-        };
-        if file.scan.tests.is_empty() {
-            return criteria;
-        }
-        let tags = gherkin::verify_tags(file.path, file.text);
-        if tags.is_empty() {
-            return criteria;
-        }
-        criteria.tests = file
+        let mut tests: Vec<(u32, u32)> = file
             .scan
             .tests
             .iter()
             .map(|test| (test.start_line, test.end_line))
             .collect();
-        criteria.tests.sort_unstable();
-        criteria.blank = file
-            .text
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.trim().is_empty())
-            .map(|(row, _)| row_line(row))
-            .collect();
-        for VerifyTag { id, line } in tags {
-            if let Some(test) = criteria.owner(line) {
-                let ids = criteria.ids.entry(test).or_default();
-                if !ids.contains(&id) {
-                    ids.push(id);
+        tests.sort_unstable();
+        let mut ids: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        if !tests.is_empty() {
+            for (id, test) in verify_tags::owners(file.path, file.text, &tests) {
+                let known = ids.entry(test).or_default();
+                if !known.contains(&id) {
+                    known.push(id);
                 }
             }
         }
-        criteria
+        Self { tests, ids }
     }
 
-    /// The test a line belongs to: the innermost one around it, or the one whose comments and
-    /// attributes it is in, which are the lines directly above a test up to a blank one.
-    fn owner(&self, line: u32) -> Option<usize> {
-        let next = self.tests.partition_point(|(start, _)| *start <= line);
-        let around = (0..next)
-            .rev()
-            .take(MAX_OWNER_SEARCH)
-            .find(|index| self.tests[*index].1 >= line);
-        around.or_else(|| {
-            let (start, _) = self.tests.get(next)?;
-            let blank = self.blank.partition_point(|blank| *blank <= line);
-            self.blank
-                .get(blank)
-                .is_none_or(|blank| blank > start)
-                .then_some(next)
-        })
+    /// The ids of the test that starts on `line`.
+    fn of_test(&self, line: u32) -> &[String] {
+        let test = self.tests.partition_point(|(start, _)| *start < line);
+        self.ids.get(&test).map_or(&[], Vec::as_slice)
     }
 
-    fn at_line(&self, line: u32) -> &[String] {
-        self.owner(line)
-            .and_then(|test| self.ids.get(&test))
+    /// The ids of the test a skip marker belongs to: the one it is in, or the one right below an
+    /// attribute or decorator.
+    fn of_marker(&self, marker: &SkippedMarker) -> &[String] {
+        let next = self
+            .tests
+            .partition_point(|(start, _)| *start <= marker.line);
+        let is_above = marker.snippet.starts_with(['#', '@']);
+        let test = if is_above {
+            Some(next)
+        } else {
+            next.checked_sub(1)
+                .filter(|test| self.tests[*test].1 >= marker.line)
+        };
+        test.and_then(|test| self.ids.get(&test))
             .map_or(&[], Vec::as_slice)
     }
 }
