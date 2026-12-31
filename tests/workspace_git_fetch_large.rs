@@ -962,9 +962,21 @@ async fn sparse_revisions_resolve_across_readers() {
             .await
             .expect("blob candidates");
     assert!(candidates.iter().any(|(_, sha)| sha == &orphan_sha));
-    let deleted = workspace_store::delete_orphan_candidates(&bench.state.pool, &candidates)
-        .await
-        .expect("gc pass");
+    let deleted = {
+        // A GC pass skips while any transaction in the shared test database holds the blob
+        // lock; retry until one pass runs.
+        let mut deleted = 0;
+        for _ in 0..400 {
+            deleted = workspace_store::delete_orphan_candidates(&bench.state.pool, &candidates)
+                .await
+                .expect("gc pass");
+            if deleted > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        deleted
+    };
     assert_eq!(deleted, 1, "only the orphan blob is collected");
     for content in contents {
         let sha = coding::workspace::sha256_hex(content.as_bytes());
