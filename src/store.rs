@@ -2069,6 +2069,8 @@ mod tests {
             result: None,
             error: None,
             context: json!({}),
+            tier: None,
+            escalation: None,
             queued_at: "2026-12-17T10:00:00Z".to_owned(),
             started_at: None,
             finished_at: None,
