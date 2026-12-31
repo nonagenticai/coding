@@ -702,6 +702,8 @@ executor with a fixed step list has none, so the repository describes its steps 
   and not judged.
 - `unbound_step` is reported only when the tree has step definitions, every pattern was read and
   no file was left out by a scope or a bound.
+- Keywords are read in English and Dutch. A feature file in another language is not judged, and the
+  checks say so.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor
   runs it, so the scenario is its own test.
 

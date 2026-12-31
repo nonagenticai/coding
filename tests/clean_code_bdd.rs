@@ -630,6 +630,26 @@ async fn an_unbound_step_is_reported_only_when_all_definitions_were_read() {
 }
 
 #[tokio::test]
+async fn a_feature_in_an_unread_language_is_not_judged() {
+    let feature = "# language: de
+Funktionalit\u{e4}t: Warenkorb
+
+  Scenario: Summe
+    Gegeben sei ein leerer Warenkorb
+    Dann sehe ich die Summe 1
+";
+    let files = [
+        ("features/korb.feature", feature),
+        ("e2e/steps/cart.ts", PLAYWRIGHT_ACTS),
+    ];
+    let report = analyze("language", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    let (status, reason) = check(&report, "scenario_without_check");
+    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert!(reason.contains("language"), "{reason}");
+}
+
+#[tokio::test]
 async fn a_tree_without_feature_files_says_so() {
     let files = [("tests/test_a.py", "def test_a():\n    assert run() == 1\n")];
     let report = analyze("none", &files).await;

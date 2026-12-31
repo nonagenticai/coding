@@ -185,9 +185,15 @@ pub(crate) fn check(input: &Input<'_>) -> Report {
         undecided: 0,
         report: Report::default(),
     };
+    let mut foreign = 0_usize;
     for (path, text) in &input.features {
-        for scenario in gherkin::parse(path, text).scenarios {
-            rules.scenario(path, &scenario);
+        let feature = gherkin::parse(path, text);
+        if !gherkin::reads_language(&feature.language) {
+            foreign += 1;
+            continue;
+        }
+        for scenario in &feature.scenarios {
+            rules.scenario(path, scenario);
         }
     }
     let undecided = (rules.undecided > 0).then(|| {
@@ -196,12 +202,16 @@ pub(crate) fn check(input: &Input<'_>) -> Report {
             rules.undecided
         )
     });
+    let foreign = (foreign > 0)
+        .then(|| format!("feature files whose language is not English or Dutch: {foreign}"));
+    let undecided = foreign.clone().or(undecided);
+    let unread = foreign.or_else(|| input.unread.clone());
     let mut report = rules.report;
     report.checks = checks(
         &index,
         gap.as_deref(),
         undecided.as_deref(),
-        input.unread.as_deref(),
+        unread.as_deref(),
     );
     report.not_judged = gap.or(undecided);
     report
