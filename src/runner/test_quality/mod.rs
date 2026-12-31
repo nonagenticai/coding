@@ -1188,7 +1188,7 @@ mod tests {
 
     #[test]
     fn at_most_the_capped_number_of_files_is_planned() {
-        let names: Vec<String> = (0..MAX_HELPER_FILES + 1)
+        let names: Vec<String> = (0..=MAX_HELPER_FILES)
             .map(|index| format!("tests/helpers/h{index:04}.py"))
             .collect();
         let files: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();

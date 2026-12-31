@@ -60,7 +60,7 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
                 }
             }
             "mod_item" if node.child_by_field_name("body").is_none() => {
-                module(node, &context, scan)
+                module(node, &context, scan);
             }
             "use_declaration" => used(node, &context, scan),
             "function_item" => function(node, &context, scan),

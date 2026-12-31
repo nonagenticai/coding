@@ -350,6 +350,8 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
             checks.call(node_text(*argument, source), node.start_byte(), false);
         }
     }
+    let soft_check = SOFT_CHECKS.contains(&name)
+        && receiver.is_some_and(|object| node_text(object, source) == "check");
     let own_receiver =
         receiver.is_none_or(|object| matches!(node_text(object, source), "self" | "cls"));
     if name == "expect" && receiver.is_none() {
@@ -360,11 +362,7 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
         {
             checks.push(Kind::Real, node, source);
         }
-    } else if matches!(name, "raises" | "warns" | "deprecated_call" | "fail") {
-        checks.push(Kind::Real, node, source);
-    } else if SOFT_CHECKS.contains(&name)
-        && receiver.is_some_and(|object| node_text(object, source) == "check")
-    {
+    } else if matches!(name, "raises" | "warns" | "deprecated_call" | "fail") || soft_check {
         checks.push(Kind::Real, node, source);
     } else if let Some(kind) = vacuous_check(name, &args, source, names) {
         checks.push(kind, node, source);
