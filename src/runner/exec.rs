@@ -265,8 +265,7 @@ async fn refused_selection(
         }
         let place = unit
             .name
-            .map(|name| format!("source {name:?}: "))
-            .unwrap_or_default();
+            .map_or_default(|name| format!("source {name:?}: "));
         let metadata: crate::runner::selection::Metadata =
             match serde_json::from_str(&outcome.stdout) {
                 Ok(metadata) => metadata,

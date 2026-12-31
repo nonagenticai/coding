@@ -275,6 +275,6 @@ mod tests {
         let known = ["store", "store-pg", "stone", "actions", "web"];
         assert_eq!(close_matches("stor", known), ["store", "stone", "store-pg"]);
         assert_eq!(close_matches("store_pg", known)[0], "store-pg");
-        assert!(close_matches("zzz", known).is_empty());
+        assert_eq!(close_matches("zzz", known), [] as [&str; 0]);
     }
 }
