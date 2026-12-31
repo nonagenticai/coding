@@ -246,7 +246,9 @@ fn is_field(blanked: &str) -> bool {
         None => blanked.trim_end_matches('?'),
     };
     let value = value.trim();
-    value.contains('.') && !value.ends_with(".await")
+    value
+        .rsplit_once('.')
+        .is_some_and(|(_, field)| field != "await")
 }
 
 /// The names an expression calls one after the other, without those in arguments. A call without

@@ -8,7 +8,7 @@ use tree_sitter::Node;
 
 use super::super::{
     TestLang, children, common_segments, directory, field_text, node_start_line, node_text, parse,
-    path_stem, python, visit,
+    path_stem, python, source_lang, visit,
 };
 use super::absence::{
     about_address, called_name, equality_says_absent, guard_says_absent, says_absent,
@@ -65,7 +65,7 @@ impl Shared {
             .map(|(path, _, text)| (*path, uses_framework(text)));
         let unread = unread
             .iter()
-            .filter(|path| path.ends_with(".py"))
+            .filter(|path| source_lang(path) == Some(TestLang::Python))
             .map(|path| (*path, true));
         let mut shared = Self {
             wrappers: read
