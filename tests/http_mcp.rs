@@ -597,6 +597,102 @@ async fn tools_list_matches_stdio_and_marks_the_sixteen_task_tools() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn tool_filter_header_scopes_the_live_surface_to_exact_actions() {
+    let pool = test_pool().await;
+    let replica = spawn_replica(&pool, false).await;
+    let tenant = unique_tenant("filter");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string();
+    let response = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                (
+                    "x-coding-mcp-tools",
+                    "fixed,git.commit,action:github.gateway.pulls_create",
+                ),
+            ],
+            Some(&body),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let value = body_json(response).await;
+    let result = assert_rpc_result(&value);
+    let tools = result["tools"].as_array().expect("tools array");
+    let names: BTreeSet<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(tools.len(), 54);
+    assert!(names.contains("workspace_open"), "{names:?}");
+    assert!(names.contains("coding_action_git_commit"), "{names:?}");
+    assert!(
+        names.contains("coding_action_github_gateway_pulls_create"),
+        "{names:?}"
+    );
+    assert!(!names.contains("coding_action_git_push"), "{names:?}");
+    assert!(
+        !names.contains("coding_action_workspace_create"),
+        "{names:?}"
+    );
+
+    // A filtered-out tool is refused by tools/call before any loopback request.
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "coding_action_git_push",
+            "arguments": {"workspace_id": "w"}
+        }
+    })
+    .to_string();
+    let response = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                (
+                    "x-coding-mcp-tools",
+                    "fixed,git.commit,action:github.gateway.pulls_create",
+                ),
+            ],
+            Some(&call),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let value = body_json(response).await;
+    let error = tool_error_structured(&value);
+    assert_eq!(error["class"], json!("unsupported"), "{error}");
+
+    // An unknown action token is a 400 -32602 JSON-RPC error.
+    let response = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                ("x-coding-mcp-tools", "fixed,action:git.nope"),
+            ],
+            Some(&body),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 400);
+    let value = body_json(response).await;
+    let rpc_error = assert_rpc_error(&value, -32_602);
+    let message = rpc_error["message"].as_str().expect("message");
+    assert!(message.contains("unknown token"), "{message}");
+}
+
+#[tokio::test]
 async fn sync_tools_call_runs_against_the_callers_tenant() {
     let pool = test_pool().await;
     let replica = spawn_replica(&pool, false).await;

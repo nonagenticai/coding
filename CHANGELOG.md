@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
+  `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
+  `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
+  HTTP; startup/connection error on stdio). `fixed,git.commit,action:git.push` is 54 tools; the
+  minimal `coding-unit` set (`fixed` plus `git.commit`, `git.push`, `git.merge`, `git.fetch`,
+  `git.branch`, `git.continue`, `git.abort`, `git.status`) is 60 tools.
+- MCP `workspace_open` and `workspace_import` accept an optional `wait_seconds` (1..=90,
+  clamped; omitted or `0` unchanged; the cap stays under the ~100 s HTTP edge timeout): only
+  when the response state is `creating` does the tool poll `/api/workspaces/status` until
+  `ready` or `failed` or the deadline and return the final status (state, ingest progress,
+  skipped entries, revision); a synchronous open/import (no `state`) or a `ready`/`failed`
+  response is returned unchanged, so its own `skipped` is never overwritten by a stale
+  `ingest.skipped`. A deadline expiry returns the last observed status with
+  `wait_timed_out: true`, never an error.
+- The runner base image carries `jq` and `curl`, for the estate's gate and record scripts.
+- Docs: the README and `docs/ARCHITECTURE.md` describe repository allowlists as deployment
+  environment variables (`CODING_SOURCE_REPOS`, `CODING_OUTPUT_REPOS`, `CODING_GITHUB_ADMIN_REPOS`,
+  `CODING_CREATE_ORGS`, including `*/*`) rather than two fixed organisations; the S3 wire-test
+  `test_filter` workaround and the absence of a synthetic git context for `command` jobs are
+  documented.
 - Workspace readiness is now enforced on every boundary of the async create/import state
   machine (#325): synchronous upload import and restore check `state` inside their transaction;
   testing execution jobs (`tests/run`, `coverage/run`, `tests/list`, `tests/batch`,
@@ -377,8 +397,9 @@ All notable changes to this project are documented here. The format follows
 - MCP tool-surface filter: `CODING_MCP_TOOLS` (default `all`; `fixed` = the 52 fixed tools;
   or comma-separated `fixed`/action-group tokens) narrows `tools/list` and refuses
   `tools/call` for a tool outside the filter; the HTTP header `X-Coding-Mcp-Tools` overrides
-  it per request. The full surface is 303 definitions (~324 KB, ~80k tokens); `fixed` is
-  ~39 KB (~10k tokens). An unknown token is a startup error (`coding serve`), a refused
+  it per request. The full surface is 377 definitions (52 fixed + 325 generated, ~395 KB,
+  ~99k tokens); `fixed` is ~38 KB (~9k tokens). An unknown token is a startup error
+  (`coding serve`), a refused
   connection (stdio adapter) or `400 -32602` (header).
 - `CODING_RUNNER_CARGO_JOBS` (worker env, 1..=8, unset = 1): forwards a cargo compile-job count
   to the runner Pod, which sets `CARGO_BUILD_JOBS` from it (default stays 1; no behaviour

@@ -236,6 +236,51 @@ fn base_image_proves_its_browser_and_ffmpeg() {
     }
 }
 
+/// The runtime stage is the only stage whose packages ship in the runner image, and the build
+/// comment names `jq/curl` too: asserting over the whole Dockerfile would pass even when the
+/// runtime install and smoke are deleted. Pin the runtime apt-get line and both smoke commands.
+// @verify=CC-U30-01
+// @verify=MCP-3-UTILS
+#[test]
+fn base_image_runtime_installs_and_smokes_jq_and_curl() {
+    let dockerfile = repo_file("images/runner-base/Dockerfile");
+    let lines = logical_lines(&dockerfile);
+    let runtime_from = lines
+        .iter()
+        .rposition(|line| line.starts_with("FROM postgres:19@sha256:"))
+        .expect("base runtime stage is FROM postgres:19@sha256:");
+    let runtime = &lines[runtime_from..];
+
+    let install = runtime
+        .iter()
+        .find(|line| line.contains("apt-get install"))
+        .expect("the runtime stage installs packages with apt-get");
+    let packages: Vec<&str> = install.split_whitespace().collect();
+    for package in ["curl", "jq"] {
+        assert!(
+            packages.contains(&package),
+            "runtime-stage apt-get install lacks {package}: {install}"
+        );
+    }
+
+    let smoke = runtime
+        .iter()
+        .find(|line| line.starts_with("RUN ") && line.contains("jq --version"))
+        .expect("the runtime-stage build smoke runs jq --version");
+    assert!(
+        smoke.contains("curl --version"),
+        "runtime-stage build smoke lacks curl --version: {smoke}"
+    );
+
+    let workflow = repo_file(".github/workflows/runner-base-image.yml");
+    for command in ["jq --version", "curl --version"] {
+        assert!(
+            workflow.contains(command),
+            "runner-base-image.yml smoke lacks {command}"
+        );
+    }
+}
+
 // @verify=CC-U30-01
 #[test]
 fn base_rust_toolchain_matches_rust_toolchain_toml() {

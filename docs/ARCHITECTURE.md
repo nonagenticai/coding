@@ -180,7 +180,15 @@ cancellation within one 200 ms cancel poll.
   -run`, C `ctest -R`, C# `dotnet test --filter`, Java Maven `-Dtest=<filter>` and Gradle
   `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) honours `test_filter` (`bun test -t <filter>`; npm/pnpm test scripts get the
   filter after `--`). Gated
-  on the runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
+  on the runner image's `CODING_RUNNER_TEST_FILTER` flag. The runner starts throwaway
+  PostgreSQL 19 and Redis lazily for `test`/`check`, but ships no S3-compatible server: a suite
+  with un-ignored S3 wire tests (requiring `CONVEYOR_S3_ENDPOINT` and keys, as conveyor's
+  `s3_wire` / `tool_job_storage`) fails those tests in a job Pod, because CI starts RustFS for
+  them. On-demand jobs exclude them with `test_filter`, for example nextest
+  `not (test(/^s3_wire::the_s3_wire_round_trips_over_http_with_sigv4$/) | test(/^s3_wire::the_job_storage_adapter_round_trips_under_the_tenant_prefix$/) | test(/^tool_job_storage::a_job_storage_round_trip_survives_a_new_process$/))`,
+  or run the full suite in CI. A `command` job gets no synthetic git context: an upload or
+  workspace source has no `.git` and no base tree, so `scripts/ci/gate-affected.sh` stays a
+  checkout/CI gate rather than an MCP route. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
 - `input.options.coverage` (`test` only, supported profiles): run the profile's coverage-aware
@@ -1076,9 +1084,10 @@ ingest.
   `Retry-After`: wait and send the same request again to get its answer.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
-  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the
-  configured GitHub credential can access (the credential is then the access boundary).
-  `CODING_CREATE_ORGS` accepts `*` for any organisation.
+  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` (or `*`) for any
+  repository the configured GitHub credential can access (the credential is then the access
+  boundary). `CODING_CREATE_ORGS` accepts `*` for any organisation or an exact organisation
+  login.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
@@ -1315,8 +1324,12 @@ storage.
   editable, with entry/expanded/per-file/compressed caps enforced before upload), allowlisted git
   (`owner/repo` + ref, depth 1, `https://github.com/owner/repo`, offered only when capabilities
   report git enabled), inline files (48 KiB cap) and workspace id. Only repositories on the
-  server's git allowlist (`nonagenticai/*` and `conveyor-coding/*`) clone through the GitHub App,
-  so a private repository is scanned by packing the local folder or uploading an archive. A live
+  server's git allowlist clone through the GitHub App; the allowlists are deployment
+  environment variables (`CODING_SOURCE_REPOS` for reads, `CODING_OUTPUT_REPOS` for deliveries,
+  `CODING_GITHUB_ADMIN_REPOS` for elevated writes, `CODING_CREATE_ORGS` for `repo_create`); the
+  repository lists accept `owner/name`, `owner/*`, `*/*` or `*`, while `CODING_CREATE_ORGS`
+  accepts `*` or an exact organisation login. A repository the deployment's allowlist does not
+  include is scanned by packing the local folder or uploading an archive. A live
   **What will be scanned** panel shows the task/families, source summary, analyzer languages,
   fixed duplication exclusions, fixed thresholds and caps, scan checks, source limits and
   allowed git host. The live request preview shows the exact `POST /api/jobs` payload; the
