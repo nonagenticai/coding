@@ -75,7 +75,7 @@ pub fn sccache_server_environment() -> Vec<(String, OsString)> {
             continue;
         };
         if name.starts_with("SCCACHE_") || name.starts_with("AWS_") {
-            env.push((key, value));
+            env.push((name.to_owned(), value));
         }
     }
     // One explicit listener: the same local port every child is told to use.
