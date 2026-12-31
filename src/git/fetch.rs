@@ -1140,8 +1140,6 @@ pub async fn fetch(
 ) -> Result<Value, AppError> {
     validate_repo(&req.repo)?;
     validate_ref_name(&req.git_ref)?;
-    let started = std::time::Instant::now();
-    let phase = |name: &str| eprintln!("fetch phase {name}: {:?}", started.elapsed());
     if let Some(branch) = req.branch.as_deref() {
         validate_branch_name(branch)?;
     }
@@ -1156,17 +1154,14 @@ pub async fn fetch(
     let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     validate_branch_name(&branch_name)?;
     ensure_no_operation(pool, tenant, &meta.id).await?;
-    phase("setup");
 
     let upstream = UpstreamRepo::open(github_app, allowlist, &req.repo, &req.git_ref).await?;
     let fetched = upstream.resolve(&req.git_ref).await?;
-    phase("resolve");
     let commits = load_commits(pool, tenant, &meta.id).await?;
     let mut history = History::load(pool, tenant, &meta.id, &commits).await?;
     for parent in &fetched.parents {
         history.link(&fetched.sha, parent);
     }
-    phase("history");
     let creation = creation_base(&meta);
     let is_current = branch_name == current_branch;
     let target = match get_branch(pool, tenant, &meta.id, &branch_name).await? {
@@ -1219,7 +1214,6 @@ pub async fn fetch(
         )
         .await?,
     );
-    phase("connect");
     let relation = relate(
         &history,
         target_tip.as_ref(),
@@ -1249,7 +1243,6 @@ pub async fn fetch(
         }
     }
 
-    phase("relate");
     let origin = Origin {
         repo: &req.repo,
         git_ref: &req.git_ref,
@@ -1267,7 +1260,6 @@ pub async fn fetch(
     )
     .await?;
 
-    phase("heads");
     // Merge-base trees of a diverged branch, opened before the transaction that records them.
     let mut merge_bases = Vec::new();
     if relation != Relation::UpToDate {
@@ -1320,7 +1312,6 @@ pub async fn fetch(
             fetched_stream = Some(upstream.tree_stream(&fetched.sha).await?);
         }
     }
-    phase("prepare");
     let plan = Plan {
         meta: &meta,
         current_branch: &current_branch,
@@ -1343,7 +1334,6 @@ pub async fn fetch(
         heads,
     };
     let recorded = record(pool, tenant, &plan, prepared, req.expected_revision).await?;
-    phase("record");
 
     // Everything after the commit is best effort: an applied fetch must not become an error
     // because a follow-up read failed.
@@ -1360,7 +1350,6 @@ pub async fn fetch(
             }
         }
     };
-    phase("import");
     let status_value = match state::status_value(pool, tenant, &meta.id, &branch_name).await {
         Ok(value) => value,
         Err(error) => {
@@ -1368,7 +1357,6 @@ pub async fn fetch(
             fallback_status(&meta, &current_branch, &branch_name, &plan, &recorded)
         }
     };
-    phase("status");
     let checked_out = recorded.checked_out.is_some();
     let revision = if checked_out {
         recorded.final_revision
