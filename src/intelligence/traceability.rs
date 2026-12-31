@@ -8,7 +8,7 @@ use utoipa::ToSchema;
 
 use super::{
     EdgeKind, Graph, MAX_SCENARIO_STEPS, NodeKind, TRACEABILITY_SCHEMA, collapse, digest_value,
-    normalize_id,
+    gherkin, normalize_id,
 };
 
 /// The most matches one anchor resolution lists.
@@ -54,79 +54,49 @@ pub fn parse_features(selected: &BTreeMap<&str, &str>) -> Vec<FeatureDoc> {
 /// Parse one Gherkin feature document (bounded; tags, scenarios and steps).
 #[must_use]
 pub fn parse_feature(path: &str, text: &str) -> FeatureDoc {
-    let mut feature_name = String::new();
-    let mut scenarios: Vec<Scenario> = Vec::new();
-    let mut feature_tags: Vec<String> = Vec::new();
-    let mut pending_tags: Vec<String> = Vec::new();
-    let mut current: Option<Scenario> = None;
-    for (index, raw_line) in text.lines().enumerate() {
-        let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('@') {
-            for token in trimmed.split_whitespace() {
-                if token.starts_with('@') {
-                    pending_tags.push(collapse(token));
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Feature:") {
-            feature_name = collapse(rest);
-            feature_tags = std::mem::take(&mut pending_tags);
-            continue;
-        }
-        let scenario_name = trimmed
-            .strip_prefix("Scenario Outline:")
-            .or_else(|| trimmed.strip_prefix("Scenario Template:"))
-            .or_else(|| trimmed.strip_prefix("Scenario:"));
-        if let Some(rest) = scenario_name {
-            if let Some(scenario) = current.take() {
-                scenarios.push(scenario);
-            }
-            let mut tags = feature_tags.clone();
-            tags.extend(std::mem::take(&mut pending_tags));
-            tags.sort();
-            tags.dedup();
-            let verify = tags.iter().find_map(|tag| {
-                tag.strip_prefix("@verify=")
-                    .map(collapse)
-                    .filter(|value| !value.is_empty())
-            });
-            current = Some(Scenario {
-                feature: feature_name.clone(),
-                name: collapse(rest),
-                verify,
-                tags,
-                steps: Vec::new(),
-                path: path.to_owned(),
-                line: line_no,
-            });
-            continue;
-        }
-        if trimmed.starts_with("Examples:") || trimmed.starts_with("Background:") {
-            continue;
-        }
-        if let Some(scenario) = current.as_mut() {
-            let step = ["Given ", "When ", "Then ", "And ", "But ", "* "]
+    let documents = gherkin::documents(path, text);
+    let name = documents
+        .last()
+        .map_or_else(String::new, |document| collapse(&document.name));
+    let scenarios = documents
+        .iter()
+        .flat_map(|document| {
+            let feature = collapse(&document.name);
+            document
+                .scenarios
                 .iter()
-                .find_map(|prefix| trimmed.strip_prefix(prefix));
-            if let Some(step) = step
-                && scenario.steps.len() < MAX_SCENARIO_STEPS
-            {
-                scenario.steps.push(collapse(step));
-            }
-        }
-    }
-    if let Some(scenario) = current {
-        scenarios.push(scenario);
-    }
+                .map(move |scenario| scenario_of(&feature, path, scenario))
+        })
+        .collect();
     FeatureDoc {
-        name: feature_name,
+        name,
         path: path.to_owned(),
         scenarios,
+    }
+}
+
+fn scenario_of(feature: &str, path: &str, scenario: &gherkin::FeatureScenario) -> Scenario {
+    let mut tags: Vec<String> = scenario.tags.iter().map(|tag| collapse(tag)).collect();
+    tags.sort();
+    tags.dedup();
+    let verify = tags.iter().find_map(|tag| {
+        tag.strip_prefix("@verify=")
+            .map(collapse)
+            .filter(|value| !value.is_empty())
+    });
+    Scenario {
+        feature: feature.to_owned(),
+        name: collapse(&scenario.name),
+        verify,
+        tags,
+        steps: scenario
+            .steps
+            .iter()
+            .take(MAX_SCENARIO_STEPS)
+            .map(|step| collapse(&step.text))
+            .collect(),
+        path: path.to_owned(),
+        line: scenario.line,
     }
 }
 
@@ -261,10 +231,17 @@ pub fn trace(
     };
 
     // Scenario views with their linked tests and the tests' called symbols.
+    // A test beside the code it tests can be a plain symbol node.
+    let verified: BTreeSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Verifies)
+        .map(|edge| edge.to.as_str())
+        .collect();
     let tests_by_id: BTreeMap<&str, &super::GraphNode> = graph
         .nodes
         .iter()
-        .filter(|node| node.kind == NodeKind::Test)
+        .filter(|node| node.kind == NodeKind::Test || verified.contains(node.id.as_str()))
         .map(|node| (node.id.as_str(), node))
         .collect();
     let mut scenario_views: Vec<ScenarioView> = Vec::new();
@@ -356,12 +333,6 @@ pub fn trace(
     scenario_views.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Test nodes with no scenario verifying them (only test files/named tests; bounded gaps).
-    let verified: BTreeSet<&str> = graph
-        .edges
-        .iter()
-        .filter(|edge| edge.kind == EdgeKind::Verifies)
-        .map(|edge| edge.to.as_str())
-        .collect();
     for node in graph
         .nodes
         .iter()
@@ -717,6 +688,51 @@ mod tests {
         assert_eq!(doc.scenarios.len(), 1);
         assert_eq!(doc.scenarios[0].verify.as_deref(), Some("CI1.1"));
         assert_eq!(doc.scenarios[0].steps.len(), 3);
+    }
+
+    #[test]
+    fn scenarios_keep_their_document_form() {
+        let doc = parse_feature(
+            "specs/b.feature",
+            "@web @area\nFeature:  The   shop\n  Background:\n    Given a shop\n\n  # a note\n  @verify=B.2 @area\n  Scenario Outline: buy   <n>\n    Given  <n>   items\n    * paid\n    Examples:\n      | n |\n      | 1 |\n\n  Scenario: leave\n    But nothing\n",
+        );
+        assert_eq!(doc.name, "The shop");
+        assert_eq!(doc.path, "specs/b.feature");
+        let expected =
+            |name: &str, verify: Option<&str>, tags: &[&str], steps: &[&str], line| Scenario {
+                feature: "The shop".to_owned(),
+                name: name.to_owned(),
+                verify: verify.map(str::to_owned),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                steps: steps.iter().map(|step| (*step).to_owned()).collect(),
+                path: "specs/b.feature".to_owned(),
+                line,
+            };
+        assert_eq!(
+            doc.scenarios,
+            [
+                expected(
+                    "buy <n>",
+                    Some("B.2"),
+                    &["@area", "@verify=B.2", "@web"],
+                    &["<n> items", "paid"],
+                    8
+                ),
+                expected("leave", None, &["@area", "@web"], &["nothing"], 15),
+            ]
+        );
+
+        let two = parse_feature(
+            "c.feature",
+            "Scenario: loose\n  Given a\n@x\nFeature: one\nScenario: b\nFeature: two\nScenario: c\n",
+        );
+        assert_eq!(two.name, "two");
+        let read: Vec<(&str, &str, usize)> = two
+            .scenarios
+            .iter()
+            .map(|s| (s.feature.as_str(), s.name.as_str(), s.tags.len()))
+            .collect();
+        assert_eq!(read, [("", "loose", 0), ("one", "b", 1), ("two", "c", 0)]);
     }
 
     #[test]
