@@ -1576,8 +1576,8 @@ pub async fn restore(
                 ));
             }
             sqlx::query_as::<_, FileMeta>(
-                r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_files
-                   WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3 ORDER BY path"#,
+                r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_tree($1, $2::uuid, $3)
+                   ORDER BY path"#,
             )
             .bind(tenant)
             .bind(id)
@@ -1742,10 +1742,8 @@ const REVISION_SELECT: &str = r#"
     SELECT r.revision,
            r.label,
            r.cause,
-           COALESCE((SELECT count(*) FROM workspace_revision_files f
-                     WHERE f.workspace_id = r.workspace_id AND f.revision = r.revision), 0)::bigint AS files,
-           COALESCE((SELECT sum(f.size) FROM workspace_revision_files f
-                     WHERE f.workspace_id = r.workspace_id AND f.revision = r.revision), 0)::bigint AS bytes,
+           (SELECT count(*) FROM workspace_revision_tree($1, r.workspace_id, r.revision))::bigint AS files,
+           COALESCE((SELECT sum(f.size) FROM workspace_revision_tree($1, r.workspace_id, r.revision) f), 0)::bigint AS bytes,
            to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
     FROM workspace_revisions r
 "#;
@@ -1938,8 +1936,8 @@ pub async fn list_revision_files(
         ));
     }
     let rows: Vec<FileMeta> = sqlx::query_as(
-        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_files
-           WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3 ORDER BY path"#,
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_tree($1, $2::uuid, $3)
+           ORDER BY path"#,
     )
     .bind(tenant)
     .bind(id)

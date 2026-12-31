@@ -238,6 +238,38 @@ async fn settle(
     Ok((found, reason))
 }
 
+/// Record that the files of `revision` are exactly those of `commit_id`, inside the caller's
+/// transaction. A delta fetch that started from a verified exact base and applied GitHub's own
+/// changed-file list and blob ids builds an exact tree, so it records the check without a second
+/// full-tree comparison.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn record_exact_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+    commit_id: &str,
+    repo: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO workspace_git_import_checks \
+             (tenant_id, workspace_id, revision, commit_id, repo, whole, differs) \
+         VALUES ($1, $2::uuid, $3, $4, $5, true, '{}') \
+         ON CONFLICT (workspace_id, revision, commit_id) DO UPDATE SET differs = EXCLUDED.differs",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .bind(commit_id)
+    .bind(repo)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 fn verdict(imports: &[Import], recorded: Vec<String>) -> Option<ImportCheck> {
     let commits = |wanted: fn(&Import) -> bool| -> Vec<String> {
         let ids: BTreeSet<&String> = imports
@@ -429,6 +461,7 @@ mod tests {
                 let leaf = ListedLeaf {
                     mode: (*mode).to_owned(),
                     sha: (*sha).to_owned(),
+                    size: None,
                 };
                 ((*path).to_owned(), leaf)
             })

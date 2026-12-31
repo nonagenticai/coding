@@ -365,9 +365,9 @@ pub async fn files_at(
         .map_err(|error| invalid_id(error, id));
     };
     let files: Vec<FileMeta> = sqlx::query_as(
-        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_files
-           WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3
-             AND path = ANY($4)"#,
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary"
+           FROM workspace_revision_tree($1, $2::uuid, $3)
+           WHERE path = ANY($4)"#,
     )
     .bind(tenant)
     .bind(id)

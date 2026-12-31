@@ -28,6 +28,13 @@ use serde_json::{Value, json};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use sha1::{Digest, Sha1};
+use tokio::sync::Semaphore;
+
+/// A hold on tarball responses: the handler signals `entered` and waits for `release`.
+pub struct DownloadHold {
+    pub entered: Arc<Semaphore>,
+    pub release: Arc<Semaphore>,
+}
 
 /// Canonical git object SHA-1 for `kind` and raw payload.
 #[must_use]
@@ -523,6 +530,8 @@ struct PushRemoteState {
     default_branch: Arc<Mutex<String>>,
     race: Race,
     compare_down: Arc<Mutex<bool>>,
+    compare_truncated: Arc<Mutex<bool>>,
+    hold_download: Arc<Mutex<Option<Arc<DownloadHold>>>>,
     download_down: Arc<Mutex<bool>>,
 }
 
@@ -546,6 +555,9 @@ pub struct PushRemote {
     default_branch: Arc<Mutex<String>>,
     race: Race,
     compare_down: Arc<Mutex<bool>>,
+    /// When set, compare answers without a usable `files` list (a diff GitHub cannot list).
+    pub compare_truncated: Arc<Mutex<bool>>,
+    hold_download: Arc<Mutex<Option<Arc<DownloadHold>>>>,
     download_down: Arc<Mutex<bool>>,
 }
 
@@ -580,6 +592,8 @@ impl PushRemote {
         let default_branch = Arc::new(Mutex::new("main".to_owned()));
         let race = Race::default();
         let compare_down = Arc::new(Mutex::new(false));
+        let compare_truncated = Arc::new(Mutex::new(false));
+        let hold_download = Arc::new(Mutex::new(None));
         let download_down = Arc::new(Mutex::new(false));
         let state = PushRemoteState {
             repo: repo.to_owned(),
@@ -592,6 +606,8 @@ impl PushRemote {
             default_branch: Arc::clone(&default_branch),
             race: Arc::clone(&race),
             compare_down: Arc::clone(&compare_down),
+            compare_truncated: Arc::clone(&compare_truncated),
+            hold_download: Arc::clone(&hold_download),
             download_down: Arc::clone(&download_down),
         };
         let router = Router::new().fallback(push_remote_api).with_state(state);
@@ -612,6 +628,8 @@ impl PushRemote {
                 default_branch,
                 race,
                 compare_down,
+                compare_truncated,
+                hold_download,
                 download_down,
             },
             format!("http://{address}"),
@@ -646,6 +664,21 @@ impl PushRemote {
         sha
     }
 
+    /// Add a commit of owned text files to the repository's history and return its canonical
+    /// SHA; for trees too large for `&str` slices handed in by the caller.
+    pub fn seed_files(
+        &self,
+        message: &str,
+        files: &[(String, String)],
+        parents: &[&str],
+    ) -> String {
+        let entries: Vec<SeedFile<'_>> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), "100644", text.as_bytes()))
+            .collect();
+        self.seed_entries(message, &entries, parents)
+    }
+
     /// Point a remote branch at a commit.
     pub fn set_ref(&self, branch: &str, sha: &str) {
         self.refs
@@ -672,6 +705,26 @@ impl PushRemote {
     /// Let GitHub fail every compare request, or answer again.
     pub fn set_compare_down(&self, down: bool) {
         *self.compare_down.lock().expect("compare") = down;
+    }
+
+    /// Make compare answer without a usable `files` list (a diff too large for GitHub).
+    pub fn set_compare_truncated(&self, truncated: bool) {
+        *self.compare_truncated.lock().expect("compare truncated") = truncated;
+    }
+
+    /// Hold the next tarball response: the handler signals `entered` and waits for `release`.
+    pub fn hold_downloads(&self) -> Arc<DownloadHold> {
+        let hold = Arc::new(DownloadHold {
+            entered: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        });
+        *self.hold_download.lock().expect("hold download") = Some(Arc::clone(&hold));
+        hold
+    }
+
+    /// Stop holding tarball responses.
+    pub fn clear_download_hold(&self) {
+        *self.hold_download.lock().expect("hold download") = None;
     }
 
     /// Let GitHub fail every download of a commit's files, or answer again.
@@ -802,18 +855,26 @@ async fn push_remote_api(
         if *state.download_down.lock().expect("download") {
             return refusal(StatusCode::BAD_GATEWAY, "Server Error");
         }
-        let objects = state.objects.lock().expect("objects");
-        let Some(entries) = objects
-            .commits
-            .get(sha)
-            .and_then(|tree| objects.trees.get(tree))
-        else {
-            return refusal(StatusCode::NOT_FOUND, "Not Found");
+        let bytes = {
+            let objects = state.objects.lock().expect("objects");
+            let Some(entries) = objects
+                .commits
+                .get(sha)
+                .and_then(|tree| objects.trees.get(tree))
+            else {
+                return refusal(StatusCode::NOT_FOUND, "Not Found");
+            };
+            tarball(sha, entries, &objects.blobs)
         };
+        let hold = state.hold_download.lock().expect("hold download").clone();
+        if let Some(hold) = hold {
+            hold.entered.add_permits(1);
+            let _ = hold.release.acquire().await;
+        }
         return (
             StatusCode::OK,
             [("content-type", "application/gzip")],
-            tarball(sha, entries, &objects.blobs),
+            bytes,
         )
             .into_response();
     }
@@ -841,7 +902,91 @@ async fn push_remote_api(
             .into_iter()
             .find(|sha| below_right.contains(sha));
         return match base {
-            Some(sha) => Json(json!({"merge_base_commit": {"sha": sha}})).into_response(),
+            Some(sha) => {
+                let mut files: Vec<Value> = Vec::new();
+                if let (Some(left_tree), Some(right_tree)) =
+                    (objects.commits.get(left), objects.commits.get(right))
+                {
+                    let old = objects.trees.get(left_tree).cloned().unwrap_or_default();
+                    let new = objects.trees.get(right_tree).cloned().unwrap_or_default();
+                    let mut added: Vec<(String, String, String)> = Vec::new();
+                    let mut modified: Vec<(String, String, String)> = Vec::new();
+                    let mut removed: Vec<(String, String, String)> = Vec::new();
+                    for (path, (mode, _kind, blob)) in &new {
+                        match old.get(path) {
+                            None => added.push((path.clone(), mode.clone(), blob.clone())),
+                            Some((old_mode, _, old_blob))
+                                if old_mode != mode || old_blob != blob =>
+                            {
+                                modified.push((path.clone(), mode.clone(), blob.clone()));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    for (path, (mode, _kind, blob)) in &old {
+                        if !new.contains_key(path) {
+                            removed.push((path.clone(), mode.clone(), blob.clone()));
+                        }
+                    }
+                    let mut paired_added: Vec<String> = Vec::new();
+                    let mut paired_removed: Vec<String> = Vec::new();
+                    for (new_path, mode, blob) in &added {
+                        if let Some((old_path, _, _)) =
+                            removed.iter().find(|(old_path, old_mode, old_blob)| {
+                                old_mode == mode
+                                    && old_blob == blob
+                                    && !paired_removed.contains(old_path)
+                            })
+                        {
+                            paired_removed.push(old_path.clone());
+                            paired_added.push(new_path.clone());
+                            files.push(json!({
+                                "filename": new_path,
+                                "previous_filename": old_path,
+                                "status": "renamed",
+                                "sha": blob,
+                            }));
+                        }
+                    }
+                    for (path, _mode, blob) in &added {
+                        if !paired_added.contains(path) {
+                            files.push(json!({
+                                "filename": path,
+                                "status": "added",
+                                "sha": blob,
+                            }));
+                        }
+                    }
+                    for (path, _mode, blob) in &modified {
+                        files.push(json!({
+                            "filename": path,
+                            "status": "modified",
+                            "sha": blob,
+                        }));
+                    }
+                    for (path, _mode, blob) in &removed {
+                        if !paired_removed.contains(path) {
+                            files.push(json!({
+                                "filename": path,
+                                "status": "removed",
+                                "sha": blob,
+                            }));
+                        }
+                    }
+                    files.sort_by(|left, right| {
+                        left["filename"].as_str().cmp(&right["filename"].as_str())
+                    });
+                }
+                let truncated = *state.compare_truncated.lock().expect("compare truncated");
+                let mut body = json!({
+                    "merge_base_commit": {"sha": sha},
+                    "status": "ahead",
+                });
+                if !truncated {
+                    body["files"] = json!(files);
+                }
+                Json(body).into_response()
+            }
             None => refusal(StatusCode::NOT_FOUND, "No common ancestor"),
         };
     }
@@ -870,6 +1015,22 @@ async fn push_remote_api(
                     .collect();
                 Json(json!({"sha": sha, "tree": {"sha": tree}, "parents": parents})).into_response()
             }
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
+        };
+    }
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix(&format!("{repo_prefix}/git/blobs/"))
+    {
+        let sha = rest.split('?').next().unwrap_or(rest);
+        let objects = state.objects.lock().expect("objects");
+        return match objects.blobs.get(sha) {
+            Some(data) => Json(json!({
+                "sha": sha,
+                "size": data.len(),
+                "encoding": "base64",
+                "content": coding::workspace::base64_encode(data),
+            }))
+            .into_response(),
             None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
         };
     }
