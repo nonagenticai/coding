@@ -26,6 +26,12 @@ use crate::runner::result::{FamilyFinding, TestsMetrics};
 const MAX_EVIDENCE_CHARS: usize = 160;
 /// How many levels of helper-calls-helper are followed.
 const MAX_HELPER_DEPTH: usize = 12;
+/// Nested expressions deeper than this are not looked into: the classifiers recurse.
+const MAX_EXPRESSION_DEPTH: usize = 100;
+/// Most support files read beside the one file of [`check_one`].
+const MAX_HELPER_FILES: usize = 200;
+/// Most bytes of support files read beside the one file of [`check_one`].
+const MAX_HELPER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A language whose tests are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +60,11 @@ impl TestLang {
             Self::Java => "Java",
             Self::CSharp => "C#",
         }
+    }
+
+    /// Whether a file sees what the other files in its directory define, without an import.
+    fn sees_its_package(self) -> bool {
+        matches!(self, Self::Go | Self::Java | Self::CSharp)
     }
 
     /// Whether `self_referential_source` is implemented for this language.
@@ -129,47 +140,109 @@ fn is_support_path(path: &str) -> bool {
         || name.contains("helper")
 }
 
-/// The support files worth reading beside `path` when only that file is checked: same language
-/// family, not themselves test files, nearest directory first.
-pub(crate) fn helper_paths<'a>(
+/// The files to read beside one file whose tests are judged.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HelperPlan {
+    pub(crate) paths: BTreeSet<String>,
+    /// Whether a cap left out a file that may define a helper.
+    pub(crate) cut: bool,
+}
+
+/// Plan the files that may define what the tests in `path` call: the files it imports first, then
+/// the support files that are not test files themselves, nearest directory first. `files` lists the
+/// tree's paths and sizes.
+pub(crate) fn plan_helpers<'a>(
     path: &str,
+    text: &str,
     files: impl Iterator<Item = (&'a str, u64)>,
-    max_files: usize,
-    max_bytes: u64,
-) -> BTreeSet<String> {
-    let Some(family) = source_lang(path).map(TestLang::family) else {
-        return BTreeSet::new();
+) -> HelperPlan {
+    let Some(lang) = source_lang(path) else {
+        return HelperPlan::default();
     };
+    let imports = scan_file(path, lang, text).imports;
     let near = |candidate: &str| {
         path.split('/')
             .zip(candidate.split('/'))
             .take_while(|(left, right)| left == right)
             .count()
     };
-    let mut candidates: Vec<(usize, &str, u64)> = files
+    let mut candidates: Vec<(bool, usize, &str, u64)> = files
         .filter(|(candidate, _)| {
-            let name = candidate.rsplit('/').next().unwrap_or(candidate);
             *candidate != path
-                && source_lang(candidate).map(TestLang::family) == Some(family)
-                && is_support_path(candidate)
+                && source_lang(candidate).map(TestLang::family) == Some(lang.family())
+        })
+        .filter_map(|(candidate, size)| {
+            let imported = lang.sees_its_package() && directory(candidate) == directory(path)
+                || imports.iter().any(|import| import.is_file(candidate));
+            let name = candidate.rsplit('/').next().unwrap_or(candidate);
+            let support = is_support_path(candidate)
                 && !name.starts_with("test_")
                 && !name.contains("_test.")
                 && !name.contains(".test.")
-                && !name.contains(".spec.")
+                && !name.contains(".spec.");
+            (imported || support).then(|| (!imported, near(candidate), candidate, size))
         })
-        .map(|(candidate, size)| (near(candidate), candidate, size))
         .collect();
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+    candidates.sort_by(|left, right| (left.0, right.1, left.2).cmp(&(right.0, left.1, right.2)));
+    let mut plan = HelperPlan::default();
     let mut total = 0_u64;
-    candidates
-        .into_iter()
-        .take(max_files)
-        .take_while(|(_, _, size)| {
-            total = total.saturating_add(*size);
-            total <= max_bytes
-        })
-        .map(|(_, candidate, _)| candidate.to_owned())
-        .collect()
+    for (_, _, candidate, size) in candidates {
+        let with = total.saturating_add(size);
+        if plan.paths.len() >= MAX_HELPER_FILES || with > MAX_HELPER_BYTES {
+            plan.cut = true;
+            continue;
+        }
+        total = with;
+        plan.paths.insert(candidate.to_owned());
+    }
+    plan
+}
+
+/// A file of this repository that a source file imports.
+#[derive(Debug)]
+struct Import {
+    /// Its path without extension, or the end of that path.
+    stem: String,
+    /// Whether `stem` is the whole path.
+    whole: bool,
+    /// The import statement, which names what it brings into scope.
+    clause: String,
+}
+
+impl Import {
+    fn is_file(&self, path: &str) -> bool {
+        let stem = path_stem(path);
+        stem == self.stem
+            || !self.whole
+                && stem
+                    .strip_suffix(self.stem.as_str())
+                    .is_some_and(|before| before.ends_with('/'))
+    }
+
+    /// Whether the statement brings `name` into scope.
+    fn brings(&self, name: &str) -> bool {
+        self.clause.contains('*')
+            || self
+                .clause
+                .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$')
+                .any(|word| word == name)
+    }
+}
+
+fn directory(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+/// A path without its extension; a file that stands for its directory gives the directory.
+fn path_stem(path: &str) -> &str {
+    let stem = match path.rsplit_once('.') {
+        Some((stem, extension)) if !extension.contains('/') => stem,
+        _ => path,
+    };
+    ["/index", "/mod", "/__init__"]
+        .iter()
+        .find_map(|name| stem.strip_suffix(name))
+        .unwrap_or(stem)
 }
 
 /// What one check in a test is worth.
@@ -203,6 +276,9 @@ struct Call {
     pos: usize,
     /// Whether the call counts as a check when no scanned file defines it.
     asserts_if_unknown: bool,
+    /// A method of a value whose type is not known, so that a function of the same name in an
+    /// unrelated file says nothing about it.
+    member: bool,
 }
 
 /// Everything in a test or helper body that bears on whether it can fail.
@@ -246,6 +322,16 @@ impl Checks {
             name: name.to_owned(),
             pos,
             asserts_if_unknown,
+            member: false,
+        });
+    }
+
+    fn member(&mut self, name: &str, pos: usize, asserts_if_unknown: bool) {
+        self.calls.push(Call {
+            name: name.to_owned(),
+            pos,
+            asserts_if_unknown,
+            member: true,
         });
     }
 }
@@ -266,10 +352,43 @@ struct Helper {
     checks: Checks,
 }
 
+/// A function that is not a test. One that does nothing but fail is a stub or a fake, not a check.
+fn helper_from(name: &str, body: Node<'_>, source: &str, checks: Checks) -> Helper {
+    let statements = children(body);
+    let only_fails = matches!(statements[..], [only] if fails_outright(node_text(only, source)));
+    Helper {
+        name: name.to_owned(),
+        checks: if only_fails {
+            Checks::default()
+        } else {
+            checks
+        },
+    }
+}
+
+/// Whether a statement or macro fails without comparing anything.
+fn fails_outright(text: &str) -> bool {
+    [
+        "throw",
+        "raise",
+        "panic!",
+        "unreachable!",
+        "todo!",
+        "unimplemented!",
+    ]
+    .iter()
+    .any(|word| {
+        text.strip_prefix(word)
+            .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_alphanumeric()))
+    })
+}
+
 #[derive(Debug)]
 struct SkippedMarker {
     line: u32,
     snippet: String,
+    /// The test still runs when the condition does not hold, so it is judged as well.
+    conditional: bool,
 }
 
 /// What one language file reports about one source file.
@@ -279,16 +398,33 @@ struct FileScan {
     helpers: Vec<Helper>,
     skipped: Vec<SkippedMarker>,
     skip_ranges: Vec<(u32, u32)>,
+    imports: Vec<Import>,
 }
 
 impl FileScan {
+    fn import(&mut self, stem: String, whole: bool, clause: &str) {
+        self.imports.push(Import {
+            stem,
+            whole,
+            clause: clause.to_owned(),
+        });
+    }
+
     fn marker(&mut self, line: u32, source: &str) {
+        self.skip(line, source, false);
+    }
+
+    fn skip(&mut self, line: u32, source: &str, conditional: bool) {
         if self.skipped.iter().all(|existing| existing.line != line) {
             let snippet = usize::try_from(line.saturating_sub(1))
                 .ok()
                 .and_then(|index| source.lines().nth(index))
                 .map_or_else(String::new, |text| text.trim().to_owned());
-            self.skipped.push(SkippedMarker { line, snippet });
+            self.skipped.push(SkippedMarker {
+                line,
+                snippet,
+                conditional,
+            });
         }
     }
 
@@ -299,10 +435,11 @@ impl FileScan {
 
     fn is_skipped(&self, test: &TestCase) -> bool {
         test.skipped
-            || self
-                .skipped
-                .iter()
-                .any(|marker| marker.line >= test.start_line && marker.line <= test.end_line)
+            || self.skipped.iter().any(|marker| {
+                !marker.conditional
+                    && marker.line >= test.start_line
+                    && marker.line <= test.end_line
+            })
             || self
                 .skip_ranges
                 .iter()
@@ -319,6 +456,8 @@ enum Own {
     Path,
     Handle,
     Source,
+    /// What a component test's `render(...)` returned; its queries throw.
+    Rendered,
 }
 
 impl OwnNames {
@@ -369,13 +508,27 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
-/// Visit `node` and its named descendants; `enter` says whether to go below a node.
+/// Visit `node` and its named descendants in source order; `enter` says whether to go below a
+/// node. It keeps its own stack, because generated code can nest thousands of levels.
 fn visit<'t>(node: Node<'t>, enter: &mut dyn FnMut(Node<'t>) -> bool) {
-    if enter(node) {
-        for child in children(node) {
-            visit(child, enter);
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if enter(node) {
+            pending.extend(children(node).into_iter().rev());
         }
     }
+}
+
+/// Whether an expression nests deeper than the recursive classifiers may follow.
+fn too_deep(node: Node<'_>) -> bool {
+    let mut pending = vec![(node, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > MAX_EXPRESSION_DEPTH {
+            return true;
+        }
+        pending.extend(children(node).into_iter().map(|child| (child, depth + 1)));
+    }
+    false
 }
 
 /// Whether the nearest enclosing function of `node` is `owner`.
@@ -498,54 +651,72 @@ struct ScannedFile<'a> {
     scan: FileScan,
 }
 
+/// What is known about a function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Verdict {
+    /// It makes a check that can fail, directly or through another function.
+    asserts: bool,
+    /// It calls something that may be a check but whose definition was not read.
+    open: bool,
+}
+
+impl Verdict {
+    fn or(self, other: Self) -> Self {
+        Self {
+            asserts: self.asserts || other.asserts,
+            open: self.open || other.open,
+        }
+    }
+}
+
 /// Which functions of the scanned files make a check that can fail, directly or through another
 /// helper.
 struct HelperIndex<'a> {
-    /// Per file: does the function of this name assert?
-    local: Vec<HashMap<&'a str, bool>>,
+    /// Per file: what the function of this name does.
+    local: Vec<HashMap<&'a str, Verdict>>,
+    /// Per file: the scanned files it imports.
+    imported: Vec<Vec<usize>>,
+    /// Per file: its imports of files that exist but were not read.
+    unread: Vec<Vec<&'a Import>>,
+    /// Per directory, for languages where files of a package see each other.
+    package: HashMap<(&'a str, &'a str), Verdict>,
     /// Per language family: support-code functions any test of that family may import.
-    shared: HashMap<(&'static str, &'a str), bool>,
+    shared: HashMap<(&'static str, &'a str), Verdict>,
+    /// Whether a cap left out files that may define a helper.
+    cut: bool,
 }
 
 impl<'a> HelperIndex<'a> {
-    fn build(files: &'a [ScannedFile<'a>]) -> Self {
+    fn build(files: &'a [ScannedFile<'a>], unread: &[&str], cut: bool) -> Self {
         let mut index = Self {
             local: vec![HashMap::new(); files.len()],
+            imported: imported_files(files),
+            unread: unread_imports(files, unread),
+            package: HashMap::new(),
             shared: HashMap::new(),
+            cut,
         };
         // Every name is known before any call is resolved, so the file order does not matter.
         for (file_index, file) in files.iter().enumerate() {
             for helper in &file.scan.helpers {
-                let name = helper.name.as_str();
-                index.local[file_index].insert(name, false);
-                if is_shared(file.path, name) {
-                    index.shared.insert((file.lang.family(), name), false);
-                }
+                index.record(file_index, file, &helper.name, Verdict::default());
             }
         }
         for _ in 0..MAX_HELPER_DEPTH {
             let mut changed = false;
             for (file_index, file) in files.iter().enumerate() {
                 for helper in &file.scan.helpers {
-                    let asserts = helper
+                    let own = Verdict {
+                        asserts: asserts_itself(file, helper),
+                        open: false,
+                    };
+                    let verdict = helper
                         .checks
-                        .assertions
+                        .calls
                         .iter()
-                        .any(|assertion| assertion.kind == Kind::Real)
-                        || helper
-                            .checks
-                            .calls
-                            .iter()
-                            .any(|call| index.asserts(file_index, file.lang, call));
-                    let name = helper.name.as_str();
-                    if !asserts {
-                        continue;
-                    }
-                    changed |= index.local[file_index].insert(name, true) == Some(false);
-                    if is_shared(file.path, name) {
-                        let key = (file.lang.family(), name);
-                        changed |= index.shared.insert(key, true) == Some(false);
-                    }
+                        .map(|call| index.verdict(file_index, file, call))
+                        .fold(own, Verdict::or);
+                    changed |= index.record(file_index, file, &helper.name, verdict);
                 }
             }
             if !changed {
@@ -555,14 +726,152 @@ impl<'a> HelperIndex<'a> {
         index
     }
 
-    fn asserts(&self, file: usize, lang: TestLang, call: &Call) -> bool {
-        let name = call.name.as_str();
-        self.local[file]
-            .get(name)
-            .or_else(|| self.shared.get(&(lang.family(), name)))
-            .copied()
-            .unwrap_or(call.asserts_if_unknown)
+    /// Add what is known about a function; whether that is news.
+    fn record(
+        &mut self,
+        file_index: usize,
+        file: &ScannedFile<'a>,
+        name: &'a str,
+        verdict: Verdict,
+    ) -> bool {
+        let mut changed = false;
+        let mut merge = |known: &mut Verdict| {
+            let merged = known.or(verdict);
+            changed |= merged != *known;
+            *known = merged;
+        };
+        merge(self.local[file_index].entry(name).or_default());
+        if file.lang.sees_its_package() {
+            let key = (directory(file.path), name);
+            merge(self.package.entry(key).or_default());
+        }
+        if is_shared(file.path, name) {
+            let key = (file.lang.family(), name);
+            merge(self.shared.entry(key).or_default());
+        }
+        changed
     }
+
+    /// The definition a call most likely reaches: in the same file, in an imported one or in the
+    /// same package. A plain call, or a method whose name says that it checks, may also reach any
+    /// support file.
+    fn verdict(&self, file_index: usize, file: &ScannedFile<'_>, call: &Call) -> Verdict {
+        let name = call.name.as_str();
+        let imported = || {
+            self.imported[file_index]
+                .iter()
+                .filter_map(|index| self.local[*index].get(name).copied())
+                .reduce(Verdict::or)
+        };
+        let package = || {
+            self.package
+                .get(&(directory(file.path), name))
+                .filter(|_| file.lang.sees_its_package())
+                .copied()
+        };
+        let shared = || {
+            self.shared
+                .get(&(file.lang.family(), name))
+                .filter(|_| !call.member || names_a_check(name))
+                .copied()
+        };
+        self.local[file_index]
+            .get(name)
+            .copied()
+            .or_else(imported)
+            .or_else(package)
+            .or_else(shared)
+            .unwrap_or_else(|| Verdict {
+                asserts: call.asserts_if_unknown,
+                open: self.cut
+                    || names_a_check(name)
+                    || !call.member
+                        && self.unread[file_index]
+                            .iter()
+                            .any(|import| import.brings(name)),
+            })
+    }
+}
+
+/// Whether a function checks something itself. In production code a plain failure is an error
+/// path, not a check, unless the name says otherwise.
+fn asserts_itself(file: &ScannedFile<'_>, helper: &Helper) -> bool {
+    let failure_counts = !file.scan.tests.is_empty() || is_shared(file.path, &helper.name);
+    helper.checks.assertions.iter().any(|assertion| {
+        assertion.kind == Kind::Real && (failure_counts || !fails_outright(&assertion.text))
+    })
+}
+
+/// The position of each path in `paths`, by the last part of its stem.
+fn by_name<'p>(paths: impl Iterator<Item = &'p str>) -> HashMap<&'p str, Vec<usize>> {
+    let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, path) in paths.enumerate() {
+        let stem = path_stem(path);
+        let name = stem.rsplit('/').next().unwrap_or(stem);
+        names.entry(name).or_default().push(index);
+    }
+    names
+}
+
+fn named<'n>(names: &'n HashMap<&str, Vec<usize>>, import: &Import) -> &'n [usize] {
+    let name = import.stem.rsplit('/').next().unwrap_or("");
+    names.get(name).map_or(&[], Vec::as_slice)
+}
+
+/// For each file the files it imports, with those that imported support files import in turn.
+fn imported_files(files: &[ScannedFile<'_>]) -> Vec<Vec<usize>> {
+    let names = by_name(files.iter().map(|file| file.path));
+    let direct: Vec<Vec<usize>> = files
+        .iter()
+        .enumerate()
+        .map(|(own, file)| {
+            let found: BTreeSet<usize> = file
+                .scan
+                .imports
+                .iter()
+                .flat_map(|import| {
+                    named(&names, import)
+                        .iter()
+                        .copied()
+                        .filter(move |index| import.is_file(files[*index].path))
+                })
+                .filter(|index| *index != own && files[*index].lang.family() == file.lang.family())
+                .collect();
+            found.into_iter().collect()
+        })
+        .collect();
+    direct
+        .iter()
+        .enumerate()
+        .map(|(own, first)| {
+            let mut reached: BTreeSet<usize> = first.iter().copied().collect();
+            let mut pending = first.clone();
+            while let Some(index) = pending.pop() {
+                if is_support_path(files[index].path) {
+                    let next = direct[index].iter().copied();
+                    pending.extend(next.filter(|index| *index != own && reached.insert(*index)));
+                }
+            }
+            reached.into_iter().collect()
+        })
+        .collect()
+}
+
+fn unread_imports<'a>(files: &'a [ScannedFile<'a>], unread: &[&str]) -> Vec<Vec<&'a Import>> {
+    let names = by_name(unread.iter().copied());
+    files
+        .iter()
+        .map(|file| {
+            let imports = file.scan.imports.iter();
+            imports
+                .filter(|import| {
+                    named(&names, import)
+                        .iter()
+                        .any(|index| import.is_file(unread[*index]))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Whether tests in other files may import this function as a helper.
@@ -585,45 +894,114 @@ pub(crate) struct Quality {
     pub(crate) own_source_unchecked: BTreeSet<&'static str>,
 }
 
-/// Apply every rule to the tests in `files` (path and text). With `only`, the other files are
-/// read for their helpers but not reported.
-pub(crate) fn check<'a>(
-    files: impl Iterator<Item = (&'a str, &'a str)>,
-    only: Option<&str>,
-) -> Quality {
-    let scanned: Vec<ScannedFile<'a>> = files
-        .filter_map(|(path, text)| {
-            let lang = source_lang(path)?;
-            let mut scan = scan_file(path, lang, text);
-            if scan.tests.is_empty() && !is_support_path(path) {
-                scan.helpers.retain(|helper| names_a_check(&helper.name));
-            }
-            Some(ScannedFile { path, lang, scan })
-        })
-        .collect();
-    let index = HelperIndex::build(&scanned);
+/// Apply every rule to the tests in `files` (path and text).
+pub(crate) fn check<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Quality {
+    let scanned = scan_files(files);
+    let index = HelperIndex::build(&scanned, &[], false);
     let mut quality = Quality::default();
     for (file_index, file) in scanned.iter().enumerate() {
-        if only.is_some_and(|path| path != file.path) {
-            continue;
-        }
-        if !file.scan.tests.is_empty() && !file.lang.checks_own_source() {
-            quality.own_source_unchecked.insert(file.lang.family());
-        }
-        for marker in &file.scan.skipped {
-            quality.findings.push(skipped_finding(file.path, marker));
-        }
-        for test in &file.scan.tests {
-            quality.metrics.tests_found += 1;
-            if file.scan.is_skipped(test) {
-                continue;
-            }
-            let asserts = |call: &Call| index.asserts(file_index, file.lang, call);
-            quality.findings.extend(judge(file.path, test, &asserts));
-        }
+        judge_file(file_index, file, &index, &mut quality);
     }
     count_rules(&quality.findings, &mut quality.metrics);
     quality
+}
+
+/// The verdict on the tests of one file.
+#[derive(Debug, Default)]
+pub(crate) struct FileQuality {
+    pub(crate) findings: Vec<FamilyFinding>,
+    /// Tests in which no assertion was found, but which call something that may be one and whose
+    /// definition was not read.
+    pub(crate) undecided: Vec<FamilyFinding>,
+    pub(crate) tests_found: u64,
+}
+
+/// Apply every rule to the tests of the file at `path`. `files` lists the whole tree with the text
+/// of each file that was read; of those, only the ones [`plan_helpers`] names are looked into.
+pub(crate) fn check_one(path: &str, files: &BTreeMap<&str, Option<&str>>) -> FileQuality {
+    let text = files.get(path).copied().flatten().unwrap_or("");
+    let sizes = files.iter().map(|(path, text)| {
+        let size = text.map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX));
+        (*path, size)
+    });
+    let plan = plan_helpers(path, text, sizes);
+    let planned = |candidate: &str| candidate == path || plan.paths.contains(candidate);
+    let read = files
+        .iter()
+        .filter(|(path, _)| planned(path))
+        .filter_map(|(path, text)| Some((*path, (*text)?)));
+    let scanned = scan_files(read);
+    let unread: Vec<&str> = files
+        .iter()
+        .filter(|(path, text)| source_lang(path).is_some() && !(planned(path) && text.is_some()))
+        .map(|(path, _)| *path)
+        .collect();
+    let cut = plan.cut || plan.paths.iter().any(|path| files[path.as_str()].is_none());
+    let index = HelperIndex::build(&scanned, &unread, cut);
+    let mut result = FileQuality::default();
+    let Some((file_index, file)) = scanned
+        .iter()
+        .enumerate()
+        .find(|(_, file)| file.path == path)
+    else {
+        return result;
+    };
+    let mut quality = Quality::default();
+    judge_file(file_index, file, &index, &mut quality);
+    result.tests_found = quality.metrics.tests_found;
+    let is_open = |finding: &FamilyFinding| {
+        finding.rule == "assertion_free"
+            && file.scan.tests.iter().any(|test| {
+                test.start_line == finding.start_line
+                    && test
+                        .checks
+                        .calls
+                        .iter()
+                        .any(|call| index.verdict(file_index, file, call).open)
+            })
+    };
+    (result.undecided, result.findings) = quality.findings.into_iter().partition(is_open);
+    result
+}
+
+fn scan_files<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<ScannedFile<'a>> {
+    files
+        .filter_map(|(path, text)| {
+            let lang = source_lang(path)?;
+            let mut scan = scan_file(path, lang, text);
+            // Only how a check fails matters for a helper, not its text.
+            for helper in &mut scan.helpers {
+                for assertion in &mut helper.checks.assertions {
+                    assertion
+                        .text
+                        .truncate(assertion.text.floor_char_boundary(16));
+                    assertion.text.shrink_to_fit();
+                }
+            }
+            Some(ScannedFile { path, lang, scan })
+        })
+        .collect()
+}
+
+fn judge_file(
+    file_index: usize,
+    file: &ScannedFile<'_>,
+    index: &HelperIndex<'_>,
+    quality: &mut Quality,
+) {
+    if !file.scan.tests.is_empty() && !file.lang.checks_own_source() {
+        quality.own_source_unchecked.insert(file.lang.family());
+    }
+    for marker in &file.scan.skipped {
+        quality.findings.push(skipped_finding(file.path, marker));
+    }
+    let asserts = |call: &Call| index.verdict(file_index, file, call).asserts;
+    for test in &file.scan.tests {
+        quality.metrics.tests_found += 1;
+        if !file.scan.is_skipped(test) {
+            quality.findings.extend(judge(file.path, test, &asserts));
+        }
+    }
 }
 
 fn count_rules(findings: &[FamilyFinding], metrics: &mut TestsMetrics) {
@@ -767,4 +1145,60 @@ fn vacuous_finding(path: &str, name: &str, assertion: &Assertion, can_fail: bool
 /// Bound the evidence text of one finding.
 pub(crate) fn clamp_evidence(text: &str) -> String {
     text.chars().take(MAX_EVIDENCE_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(text: &str, files: &[(&str, u64)]) -> HelperPlan {
+        plan_helpers("tests/shop/test_cart.py", text, files.iter().copied())
+    }
+
+    #[test]
+    fn imported_files_are_planned_before_the_nearest_support_files() {
+        let text = "from .steps import pay\nfrom shop.money import total\n";
+        let files = [
+            ("tests/shop/test_cart.py", 10),
+            ("tests/shop/steps.py", 10),
+            ("src/shop/money.py", 10),
+            ("src/shop/other.py", 10),
+            ("tests/helpers.py", 10),
+            ("tests/helpers.ts", 10),
+            ("tests/test_other.py", 10),
+        ];
+        let found = plan(text, &files);
+        assert!(!found.cut);
+        assert_eq!(
+            found.paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "src/shop/money.py",
+                "tests/helpers.py",
+                "tests/shop/steps.py"
+            ]
+        );
+        // The byte cap leaves out the support file, not the imported ones.
+        let mut large = files;
+        large[4].1 = MAX_HELPER_BYTES;
+        let found = plan(text, &large);
+        assert!(found.cut);
+        assert!(!found.paths.contains("tests/helpers.py"));
+        assert_eq!(found.paths.len(), 2);
+    }
+
+    #[test]
+    fn at_most_the_capped_number_of_files_is_planned() {
+        let names: Vec<String> = (0..MAX_HELPER_FILES + 1)
+            .map(|index| format!("tests/helpers/h{index:04}.py"))
+            .collect();
+        let files: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+        let found = plan("", &files);
+        assert!(found.cut);
+        assert_eq!(found.paths.len(), MAX_HELPER_FILES);
+        assert!(!plan("", &files[1..]).cut);
+        assert_eq!(
+            plan_helpers("README.md", "", files.iter().copied()),
+            HelperPlan::default()
+        );
+    }
 }

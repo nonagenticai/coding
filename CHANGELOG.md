@@ -16,7 +16,11 @@ All notable changes to this project are documented here. The format follows
   `tautological_tests`, `self_referential_tests`, `unawaited_tests` and `silent_return_tests`.
   The contract stays `coding.tests/1`; the engine is 1.1.0.
 - `POST /api/validation/code` (`validation.code`) accepts `validation_type: "tests"` and judges the
-  tests of one workspace file without a job, following helpers in nearby test support files.
+  tests of one workspace file without a job, following helpers in the files it imports and in
+  nearby test support files. A test that may assert through a function that was not read is
+  reported as `not_computed`, not as `invalid`.
+- `assertion_free` also judges tests that are only skipped on a condition, and no longer takes any
+  function of the same name in the repository for an assertion (#331).
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on

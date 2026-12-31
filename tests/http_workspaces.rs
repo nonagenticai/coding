@@ -432,6 +432,67 @@ async fn lifecycle_apply_read_tree_search_diff_and_conflicts() {
     db.finish().await;
 }
 
+/// The route reads the files a test imports, also outside the test support directories, and
+/// answers without a job.
+///
+/// @verify=VT-05
+#[tokio::test]
+async fn validation_code_judges_the_tests_of_a_workspace_file() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let imports = "from shop.checks import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n";
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "tests/test_total.py", "text": imports},
+                {"op": "write", "path": "src/shop/checks.py",
+                 "text": "def equals(left, right):\n    assert left == right\n"},
+                {"op": "write", "path": "tests/test_empty.py", "text": "def test_empty():\n    pass\n"},
+                {"op": "write", "path": "tests/empty.test.ts", "text": "test('empty', () => {});\n"},
+                {"op": "write", "path": "tests/empty.rs", "text": "#[test]\nfn empty() {}\n"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for (path, expected) in [
+        ("tests/test_total.py", "valid"),
+        ("tests/test_empty.py", "invalid"),
+        ("tests/empty.test.ts", "invalid"),
+        ("tests/empty.rs", "invalid"),
+    ] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/validation/code",
+            json!({"id": id, "file_path": path, "validation_type": "tests"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["status"], expected, "{path}: {report}");
+        assert_eq!(report["results"]["tests"]["note"], "tests found: 1");
+        if expected == "invalid" {
+            let issue = report["results"]["tests"]["issues"][0].as_str();
+            assert!(
+                issue.is_some_and(|issue| issue.starts_with("warning empty_test: ")),
+                "{report}"
+            );
+        }
+    }
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count jobs");
+    assert_eq!(jobs, 0);
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn upload_workspace_preserves_binary_and_batches_reads() {
     let db = TestDb::new().await;

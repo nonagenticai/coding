@@ -271,8 +271,14 @@ function makeCanonicalSummary(): Record<string, unknown> {
 					coverage_functions_bp: 7800,
 					coverage_branches_bp: 6100,
 					files_analyzed: 12,
+					tests_found: 40,
 					skipped_tests: 2,
 					assertion_free_tests: 1,
+					empty_tests: 3,
+					tautological_tests: 4,
+					self_referential_tests: 5,
+					unawaited_tests: 6,
+					silent_return_tests: 7,
 					flaky_tests: 0,
 					patch_covered_lines: 10,
 					patch_total_lines: 12,
@@ -555,6 +561,17 @@ describe('clean-code console rendering', () => {
 
 		const tests = screen.getByTestId('clean-code-aspect-tests');
 		expect(tests.textContent).toContain('line coverage · 82.5%');
+		for (const label of [
+			'tests found · 40',
+			'assertion-free tests · 1',
+			'empty tests · 3',
+			'always-true tests · 4',
+			'tests of their own source · 5',
+			'un-awaited assertions · 6',
+			'silent returns · 7',
+		]) {
+			expect(tests.textContent).toContain(label);
+		}
 		expect(tests.textContent).toContain('gate · indeterminate');
 		expect(tests.textContent).toContain('low · 1');
 		expect(tests.getAttribute('data-status')).toBe('degraded');

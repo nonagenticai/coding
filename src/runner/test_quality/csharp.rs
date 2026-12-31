@@ -1,11 +1,25 @@
 //! C# tests: `xUnit`, `NUnit`, `MSTest`, `FluentAssertions`, Shouldly and Moq.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Helper, Kind, TestCase, belongs_to, children, field_text, looks_asserting,
-    node_end_line, node_start_line, node_text, same_operand, visit,
+    Checks, FileScan, Kind, TestCase, belongs_to, children, field_text, helper_from,
+    looks_asserting, node_end_line, node_start_line, node_text, same_operand, starts_with_word,
+    visit,
 };
+
+/// A named attribute argument that skips the test: `[Fact(Skip = "reason")]`.
+static SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:Skip|Ignore|IgnoreReason)\s*=").expect("csharp skip argument")
+});
+/// xUnit 3 arguments that make the skip depend on a condition.
+static SKIP_CONDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bSkip(?:Unless|When)\s*=").expect("csharp skip condition"));
+static EXPECTED_RESULT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bExpectedResult\s*=").expect("csharp expected result"));
 
 const FUNCTIONS: &[&str] = &[
     "lambda_expression",
@@ -57,13 +71,13 @@ fn method(node: Node<'_>, source: &str, scan: &mut FileScan) {
             .find(|child| child.kind() == "attribute_argument_list")
             .map_or("", |list| node_text(list, source));
         is_test |= TEST_ATTRIBUTES.contains(&attribute_name);
-        if attribute_name == "ExpectedException" || arguments.contains("ExpectedResult") {
+        if attribute_name == "ExpectedException" || EXPECTED_RESULT.is_match(arguments) {
             checks.declared(line);
         }
-        if attribute_name == "Ignore" || arguments.contains("Skip") || arguments.contains("Ignore")
-        {
-            skipped = true;
-            scan.marker(line, source);
+        if attribute_name == "Ignore" || SKIP.is_match(arguments) {
+            let conditional = SKIP_CONDITION.is_match(arguments);
+            skipped |= !conditional;
+            scan.skip(line, source, conditional);
         }
     }
     if is_test {
@@ -78,7 +92,7 @@ fn method(node: Node<'_>, source: &str, scan: &mut FileScan) {
             checks,
         });
     } else {
-        scan.helpers.push(Helper { name, checks });
+        scan.helpers.push(helper_from(&name, body, source, checks));
     }
 }
 
@@ -131,7 +145,11 @@ fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
         let kind = if always { Kind::AlwaysTrue } else { Kind::Real };
         checks.push(kind, node, source);
     };
-    if function.kind() != "member_access_expression" {
+    // `value?.Should()` has a binding where `value.Should()` has a member access.
+    if !matches!(
+        function.kind(),
+        "member_access_expression" | "member_binding_expression"
+    ) {
         let name = node_text(function, source);
         let name = name.split('<').next().unwrap_or(name);
         if name == "Expect" {
@@ -171,10 +189,21 @@ fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
                 },
             );
         }
-    } else if looks_asserting(name) || name.starts_with("Received") || name == "DidNotReceive" {
+    } else if looks_asserting(name)
+        // Shouldly's `Should.Throw(...)`, NSubstitute, FakeItEasy's `MustHaveHappened`, bUnit.
+        || matches!(object, "Should" | "Received")
+        || name.starts_with("Received")
+        || name.starts_with("DidNotReceive")
+        || starts_with_word(name, &["must"])
+        || name == "MarkupMatches"
+    {
         push(checks, false);
-    } else if object == "this" || object.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+    } else if name == "EnsureSuccessStatusCode" {
+        checks.push(Kind::Implicit, node, source);
+    } else if matches!(object, "this" | "base") {
         checks.call(name, node.start_byte(), false);
+    } else {
+        checks.member(name, node.start_byte(), false);
     }
 }
 

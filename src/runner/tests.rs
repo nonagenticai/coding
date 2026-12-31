@@ -713,7 +713,6 @@ pub(crate) fn analyze(
         files
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str())),
-        None,
     );
     let mut findings: Vec<FamilyFinding> = quality.findings;
     let mut metrics = TestsMetrics {

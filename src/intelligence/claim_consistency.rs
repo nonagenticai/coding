@@ -1465,7 +1465,8 @@ fn lint_type_result(path: &str, code: &str, syntax_status: &str) -> TypeResult {
 }
 
 /// Judge the tests in one file. Other files in `tree` are read only for the helpers they define.
-/// A test that cannot fail makes the file `invalid`; a `low` finding is listed only.
+/// A test that cannot fail makes the file `invalid`; a `low` finding is listed only. A test that
+/// may assert through a function that was not read makes it `not_computed`.
 fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult {
     let not_computed = |reason: &str| TypeResult {
         status: "not_computed".to_owned(),
@@ -1487,20 +1488,38 @@ fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult
     if syntax_status == "invalid" {
         return not_computed("syntax error: tests are not judged in a file that does not parse");
     }
-    let quality = test_quality::check(
-        tree.iter()
-            .filter(|(_, file)| !file.symlink)
-            .filter_map(|(path, file)| {
-                Some((path.as_str(), std::str::from_utf8(&file.data).ok()?))
-            }),
-        Some(path),
-    );
+    let files: BTreeMap<&str, Option<&str>> = tree
+        .iter()
+        .map(|(path, file)| {
+            let text = std::str::from_utf8(&file.data).ok();
+            (path.as_str(), text.filter(|_| !file.symlink))
+        })
+        .collect();
+    let quality = test_quality::check_one(path, &files);
     let cannot_fail = quality
         .findings
         .iter()
         .any(|finding| finding.severity != "low");
+    let names: Vec<String> = quality
+        .undecided
+        .iter()
+        .map(|finding| format!("line {}", finding.start_line))
+        .collect();
+    let undecided = (!names.is_empty()).then(|| {
+        format!(
+            "no assertion was found in the tests at {}, but they call functions that may assert \
+             and whose definition was not read; run the `tests` analysis for a verdict",
+            names.join(", ")
+        )
+    });
+    let status = match (cannot_fail, &undecided) {
+        (true, _) => "invalid",
+        (false, Some(_)) => "not_computed",
+        (false, None) => "valid",
+    };
     TypeResult {
-        status: if cannot_fail { "invalid" } else { "valid" }.to_owned(),
+        status: status.to_owned(),
+        reason: undecided,
         tool: Some("in-process-test-quality".to_owned()),
         issues: quality
             .findings
@@ -1516,11 +1535,10 @@ fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult
                 )
             })
             .collect(),
-        note: Some(match quality.metrics.tests_found {
+        note: Some(match quality.tests_found {
             0 => "no tests were found in this file".to_owned(),
             found => format!("tests found: {found}"),
         }),
-        reason: None,
         ..not_computed("")
     }
 }
