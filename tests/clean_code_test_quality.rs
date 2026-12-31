@@ -190,7 +190,7 @@ class CartTest(unittest.TestCase):
             add("x", 1)
 "#;
 
-const REAL_TYPESCRIPT: &str = r#"import assert from 'node:assert';
+const REAL_TYPESCRIPT: &str = r"import assert from 'node:assert';
 import { checkTotal } from './helpers/checks';
 
 test('matcher', () => {
@@ -228,7 +228,7 @@ test('supertest', async () => {
 test('cast callback', (async () => {
   expect(add(1, 2)).toBe(3);
 }) as TestFunction);
-"#;
+";
 
 const REAL_RUST: &str = r#"fn check_total(total: u32) {
     assert_eq!(total, 3);
@@ -347,7 +347,7 @@ const REAL_JAVA: &str = r#"class RealTest {
 }
 "#;
 
-const REAL_CSHARP: &str = r#"class RealTests {
+const REAL_CSHARP: &str = r"class RealTests {
     [Fact]
     public void Equal() => Assert.Equal(3, App.Add(1, 2));
 
@@ -376,7 +376,7 @@ const REAL_CSHARP: &str = r#"class RealTests {
         Assert.Equal(3, total);
     }
 }
-"#;
+";
 
 const REAL_CPP: &str = r#"static void check_total(int total) {
   EXPECT_EQ(3, total);
@@ -399,12 +399,12 @@ BOOST_AUTO_TEST_CASE(total) {
 }
 "#;
 
-const REAL_CHECK_C: &str = r#"START_TEST(total)
+const REAL_CHECK_C: &str = r"START_TEST(total)
 {
   ck_assert_int_eq(add(1, 2), 3);
 }
 END_TEST
-"#;
+";
 
 /// @verify=VT-02
 #[tokio::test]
