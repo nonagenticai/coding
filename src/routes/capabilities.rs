@@ -924,7 +924,10 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
                       empty_test, tautological_assertion, silent_return for Rust, Python, \
                       JavaScript, TypeScript, Go, Java, C#, C and C++; self_referential_source \
                       for Rust, Python, JavaScript and TypeScript; unawaited_assertion for \
-                      JavaScript and TypeScript).",
+                      JavaScript and TypeScript). Gherkin feature files: \
+                      scenario_without_check, step_without_check, absence_only, unbound_step \
+                      (step definitions of playwright-bdd, cucumber-js, pytest-bdd, behave and \
+                      Rust cucumber, or a .coding-bdd.json step list) and unverified_scenario.",
         result_key: "tests",
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],

@@ -17,6 +17,16 @@ All notable changes to this project are documented here. The format follows
   The contract stays `coding.tests/1`; the engine is 1.1.0.
 - `POST /api/validation/code` (`validation.code`) accepts `validation_type: "tests"` and judges the
   tests of one workspace file without a job, following helpers in nearby test support files.
+- The `tests` family reads Gherkin feature files (#331): `scenario_without_check`,
+  `step_without_check` (once per step definition), `absence_only` and `unbound_step` are
+  `warning`, `unverified_scenario` (a `@verify` id no test carries) is `low`, and `empty_test` and
+  `skipped_test` also cover scenarios. Step definitions of `playwright-bdd`, `cucumber-js`,
+  `pytest-bdd`, `behave` and Rust `cucumber` are followed; an executor with a fixed step list is
+  described in `.coding-bdd.json`. Without either, the step checks are `not_computed`. A finding
+  about a test or scenario with a `@verify` id names it in the message and in `verify_ids`. New
+  metrics `scenarios_found`, `scenarios_without_check`, `steps_without_check`,
+  `absence_only_scenarios`, `unbound_steps` and `unverified_scenarios`. `validation.code` with
+  `validation_type: "tests"` accepts a `.feature` file.
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on

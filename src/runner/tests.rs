@@ -4,7 +4,8 @@
 //! patch coverage on the shared `changed.changed_lines` ranges over the bounded per-file
 //! line-hit maps the coverage parsers retain, a read-time coverage delta against a base report,
 //! and test-quality rules: tests that are skipped or cannot fail (see [`super::test_quality`]),
-//! changed source files with no mapped test and caller-supplied flaky test names. Missing inputs are
+//! BDD scenarios whose steps check nothing (see [`super::test_quality::bdd`]), changed source files
+//! with no mapped test and caller-supplied flaky test names. Missing inputs are
 //! `indeterminate`/`not_computed` with a reason — the runner Pod has no service database.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,9 @@ use crate::runner::result::{
     ReportArtifact, TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta,
     TestsEngine, TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
-use crate::runner::test_quality::{self, TestLang, clamp_evidence, is_test_path, source_lang};
+use crate::runner::test_quality::{
+    self, TestLang, bdd, bdd_config, clamp_evidence, is_test_path, source_lang,
+};
 use crate::workspace::Tree;
 
 /// Maximum eligible files the tests family reads from one tree.
@@ -60,6 +63,7 @@ fn finding(
         evidence: evidence.map(|text| clamp_evidence(&text)),
         heuristic: false,
         hint,
+        verify_ids: Vec::new(),
     }
 }
 
@@ -642,6 +646,7 @@ pub(crate) fn analyze(
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut features: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes_read: u64 = 0;
     let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
     for relative in paths {
@@ -651,7 +656,8 @@ pub(crate) fn analyze(
             continue;
         }
         partition.files_eligible = partition.files_eligible.saturating_add(1);
-        if source_lang(&relative).is_none() {
+        let is_feature = bdd::is_feature(&relative);
+        if source_lang(&relative).is_none() && !is_feature {
             partition.files_skipped.unsupported_language = partition
                 .files_skipped
                 .unsupported_language
@@ -683,7 +689,11 @@ pub(crate) fn analyze(
         };
         bytes_read = bytes_read.saturating_add(metadata.len());
         partition.files_analyzed = partition.files_analyzed.saturating_add(1);
-        files.insert(relative, text);
+        if is_feature {
+            features.insert(relative, text);
+        } else {
+            files.insert(relative, text);
+        }
     }
     debug_assert!(
         partition.partition_valid(),
@@ -715,11 +725,32 @@ pub(crate) fn analyze(
             .map(|(path, text)| (path.as_str(), text.as_str())),
         None,
     );
+    let scenarios = bdd::check(&bdd::Input {
+        features: features
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect(),
+        sources: files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect(),
+        step_list: bdd_config::read(dir),
+        unread: scan_reason.clone().or_else(|| {
+            (partition.files_outside_scope > 0).then(|| {
+                format!(
+                    "{} files outside the requested scope were not read",
+                    partition.files_outside_scope
+                )
+            })
+        }),
+    });
     let mut findings: Vec<FamilyFinding> = quality.findings;
     let mut metrics = TestsMetrics {
         files_analyzed: partition.files_analyzed,
         ..quality.metrics
     };
+    scenarios.add_to(&mut metrics);
+    findings.extend(scenarios.findings);
 
     // Coverage gate, patch coverage and delta.
     let eval = match &options.coverage {
@@ -987,6 +1018,7 @@ pub(crate) fn analyze(
         status: scan_status,
         reason: scan_reason.or_else(|| own_source_gap(&quality.own_source_unchecked)),
     });
+    checks.extend(scenarios.checks);
     checks.extend([flaky_check, untested_check]);
 
     Ok((

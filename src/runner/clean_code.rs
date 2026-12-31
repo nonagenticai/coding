@@ -1329,6 +1329,24 @@ fn merge_tests_metrics(existing: &mut TestsMetrics, incoming: &TestsMetrics) {
     existing.silent_return_tests = existing
         .silent_return_tests
         .saturating_add(incoming.silent_return_tests);
+    existing.scenarios_found = existing
+        .scenarios_found
+        .saturating_add(incoming.scenarios_found);
+    existing.scenarios_without_check = existing
+        .scenarios_without_check
+        .saturating_add(incoming.scenarios_without_check);
+    existing.steps_without_check = existing
+        .steps_without_check
+        .saturating_add(incoming.steps_without_check);
+    existing.absence_only_scenarios = existing
+        .absence_only_scenarios
+        .saturating_add(incoming.absence_only_scenarios);
+    existing.unbound_steps = existing
+        .unbound_steps
+        .saturating_add(incoming.unbound_steps);
+    existing.unverified_scenarios = existing
+        .unverified_scenarios
+        .saturating_add(incoming.unverified_scenarios);
     existing.flaky_tests = existing.flaky_tests.saturating_add(incoming.flaky_tests);
     existing.patch_covered_lines = existing
         .patch_covered_lines

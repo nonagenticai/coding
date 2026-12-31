@@ -39,7 +39,8 @@ use crate::workspace::{Tree, validate_path};
 use super::snippet_binding::{self, ImportAnalysis, ImportCheck};
 use super::validation::{self, MAX_SYNTAX_ISSUES};
 use super::{MAX_INTELLIGENCE_BYTES, digest_value};
-use crate::runner::test_quality;
+use crate::runner::result::FamilyFinding;
+use crate::runner::test_quality::{self, bdd, bdd_config};
 
 /// Schema identifier of a consistency-check report.
 pub const CLAIM_CONSISTENCY_SCHEMA: &str = "coding.claim_consistency/1";
@@ -1464,24 +1465,112 @@ fn lint_type_result(path: &str, code: &str, syntax_status: &str) -> TypeResult {
     }
 }
 
-/// Judge the tests in one file. Other files in `tree` are read only for the helpers they define.
-/// A test that cannot fail makes the file `invalid`; a `low` finding is listed only.
-fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult {
-    let not_computed = |reason: &str| TypeResult {
-        status: "not_computed".to_owned(),
-        reason: Some(reason.to_owned()),
+/// The `tests` result for the findings about the file at `path`. A test that cannot fail makes the file
+/// `invalid`; a `low` finding is listed only. With `not_judged` a file without such a test is
+/// `not_computed`.
+fn tests_verdict(
+    path: &str,
+    findings: &[FamilyFinding],
+    not_judged: Option<String>,
+    note: Option<String>,
+) -> TypeResult {
+    let status = if findings.iter().any(|finding| finding.severity != "low") {
+        "invalid"
+    } else if not_judged.is_some() {
+        "not_computed"
+    } else {
+        "valid"
+    };
+    TypeResult {
+        status: status.to_owned(),
+        reason: not_judged,
         errors: Vec::new(),
         syntax_errors: Vec::new(),
         imports: Vec::new(),
         unresolved_imports: Vec::new(),
         import_resolution: None,
-        tool: None,
-        issues: Vec::new(),
-        note: None,
+        tool: note.is_some().then(|| "in-process-test-quality".to_owned()),
+        issues: findings
+            .iter()
+            .map(|finding| {
+                // A step definition is in another file than the feature that is judged.
+                let elsewhere = if finding.path == path {
+                    String::new()
+                } else {
+                    format!("{} ", finding.path)
+                };
+                format!(
+                    "{} {}: {} ({elsewhere}line {}). {}",
+                    finding.severity,
+                    finding.rule,
+                    finding.message,
+                    finding.start_line,
+                    finding.hint
+                )
+            })
+            .collect(),
+        note,
+    }
+}
+
+/// Judge the scenarios of one feature file with the step definitions and the step list in
+/// `tree`.
+fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
+    let text = |path: &str| {
+        let file = tree.get(path).filter(|file| !file.symlink)?;
+        std::str::from_utf8(&file.data).ok()
     };
+    let mut sources = BTreeMap::new();
+    let mut unread = 0_usize;
+    for (path, _) in tree
+        .iter()
+        .filter(|(path, file)| !file.symlink && bdd::may_define_steps(path))
+    {
+        if let Some(text) = text(path) {
+            sources.insert(path.as_str(), text);
+        } else {
+            unread += 1;
+        }
+    }
+    let unread = (unread > 0).then(|| {
+        format!("{unread} source files that may define steps were not read, so no step is called unbound")
+    });
+    let report = bdd::check(&bdd::Input {
+        features: text(path).map(|text| (path, text)).into_iter().collect(),
+        sources,
+        step_list: tree
+            .get(bdd_config::CONFIG_NAME)
+            .map(|file| {
+                if file.symlink {
+                    Err(format!("{} is not a regular file", bdd_config::CONFIG_NAME))
+                } else {
+                    bdd_config::parse(&file.data)
+                }
+            })
+            .transpose(),
+        unread: unread.clone(),
+    });
+    let mut note = match report.scenarios_found {
+        0 => "no scenarios were found in this file".to_owned(),
+        found => format!("scenarios found: {found}"),
+    };
+    if let Some(unread) = unread {
+        note = format!("{note}; {unread}");
+    }
+    tests_verdict(path, &report.findings, report.not_judged, Some(note))
+}
+
+/// Judge the tests in one file. Other files in `tree` are read only for the helpers and step
+/// definitions they hold.
+fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult {
+    if bdd::is_feature(path) {
+        return feature_type_result(tree, path);
+    }
+    let not_computed = |reason: &str| tests_verdict(path, &[], Some(reason.to_owned()), None);
     if test_quality::source_lang(path).is_none() {
         return not_computed(
-            "tests are read in Rust, Python, JavaScript, TypeScript, Go, Java, C#, C and C++ only",
+            "tests are read in Rust, Python, JavaScript, TypeScript, Go, Java, C#, C, C++ and Gherkin \
+             feature files only",
         );
     }
     if syntax_status == "invalid" {
@@ -1495,34 +1584,11 @@ fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult
             }),
         Some(path),
     );
-    let cannot_fail = quality
-        .findings
-        .iter()
-        .any(|finding| finding.severity != "low");
-    TypeResult {
-        status: if cannot_fail { "invalid" } else { "valid" }.to_owned(),
-        tool: Some("in-process-test-quality".to_owned()),
-        issues: quality
-            .findings
-            .iter()
-            .map(|finding| {
-                format!(
-                    "{} {}: {} (line {}). {}",
-                    finding.severity,
-                    finding.rule,
-                    finding.message,
-                    finding.start_line,
-                    finding.hint
-                )
-            })
-            .collect(),
-        note: Some(match quality.metrics.tests_found {
-            0 => "no tests were found in this file".to_owned(),
-            found => format!("tests found: {found}"),
-        }),
-        reason: None,
-        ..not_computed("")
-    }
+    let note = match quality.metrics.tests_found {
+        0 => "no tests were found in this file".to_owned(),
+        found => format!("tests found: {found}"),
+    };
+    tests_verdict(path, &quality.findings, None, Some(note))
 }
 
 /// Run the composite `/api/validation/code` check over a workspace file.

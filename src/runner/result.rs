@@ -1636,6 +1636,9 @@ pub struct FamilyFinding {
     pub heuristic: bool,
     /// Deterministic fix hint; never a generated patch.
     pub hint: String,
+    /// The `@verify` ids of the acceptance criteria this finding is about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_ids: Vec<String>,
 }
 
 /// Coverage skip counts over eligible family files (mutually exclusive).
@@ -1943,6 +1946,18 @@ pub struct TestsMetrics {
     pub unawaited_tests: u64,
     /// Tests that can return before their first assertion.
     pub silent_return_tests: u64,
+    /// Scenarios read from feature files, counting an outline once.
+    pub scenarios_found: u64,
+    /// Scenarios without a Then step that checks anything.
+    pub scenarios_without_check: u64,
+    /// Then steps that check nothing, counted once per definition.
+    pub steps_without_check: u64,
+    /// Scenarios that only check that something is absent.
+    pub absence_only_scenarios: u64,
+    /// Steps no step definition matches.
+    pub unbound_steps: u64,
+    /// `@verify` ids of scenarios that no test carries.
+    pub unverified_scenarios: u64,
     pub flaky_tests: u64,
     pub patch_covered_lines: u64,
     pub patch_total_lines: u64,

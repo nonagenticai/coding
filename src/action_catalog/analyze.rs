@@ -1611,7 +1611,8 @@ pub fn entries() -> Vec<ActionEntry> {
             "Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta \
              against a base report and test-quality rules (untested change, flaky, skipped, and \
              tests that cannot fail: no assertion, empty, always true, searching their own \
-             source, not awaited, returning early).",
+             source, not awaited, returning early; BDD scenarios whose steps check nothing, \
+             only check absence or have no step definition).",
             build_tests,
         ),
         entry(
@@ -1933,7 +1934,7 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "validation.code",
             "Composite code validation",
-            "Validate a workspace file's syntax, imports, lint and tests (tests that cannot fail), each tri-state; read-incomplete files are not_computed.",
+            "Validate a workspace file's syntax, imports, lint and tests (tests and .feature scenarios that cannot fail), each tri-state; read-incomplete files are not_computed.",
             "/api/validation/code",
             vec![
                 id_field(),

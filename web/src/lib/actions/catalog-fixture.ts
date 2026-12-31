@@ -3419,7 +3419,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Tests and coverage analysis',
 			description:
-				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (untested change, flaky, skipped, and tests that cannot fail: no assertion, empty, always true, searching their own source, not awaited, returning early).',
+				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (untested change, flaky, skipped, and tests that cannot fail: no assertion, empty, always true, searching their own source, not awaited, returning early; BDD scenarios whose steps check nothing, only check absence or have no step definition).',
 			target: 'job',
 			binding: {
 				surface: 'analyze',
@@ -5020,7 +5020,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Composite code validation',
 			description:
-				"Validate a workspace file's syntax, imports, lint and tests (tests that cannot fail), each tri-state; read-incomplete files are not_computed.",
+				"Validate a workspace file's syntax, imports, lint and tests (tests and .feature scenarios that cannot fail), each tri-state; read-incomplete files are not_computed.",
 			target: 'workspace',
 			binding: {
 				surface: 'route',

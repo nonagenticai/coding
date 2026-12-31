@@ -665,6 +665,46 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
   `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
 
+### BDD step lists (`.coding-bdd.json`)
+
+The `tests` family judges Gherkin scenarios by what their steps check. It reads the step
+definitions of `playwright-bdd`, `cucumber-js`, `pytest-bdd`, `behave` and Rust `cucumber`. An
+executor with a fixed step list has none, so the repository describes its steps in
+`.coding-bdd.json` in the tree root:
+
+```json
+{
+  "act": ["I open {string}", "I click {string}"],
+  "check": ["I expect to see {string}"],
+  "checkAbsence": ["I expect not to see {string}"],
+  "checkStatus": ["the response status is {int}"]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `act` | steps that do something and check nothing |
+| `check` | steps that fail when something expected is missing |
+| `checkAbsence` | steps that only say something is not there |
+| `checkStatus` | steps that check a response status, which rules out an error page |
+
+- Every key is optional and holds a list of strings; `$comment` and `$schema` are ignored. A
+  pattern is the whole step without its keyword. `{string}` stands for a quoted text, `{int}` and
+  `{float}` for a number, `{word}` for text without spaces and any other `{name}` for any text. A
+  pattern that starts with `^` is a regular expression.
+- Bounds: 64 KiB, 1,000 patterns, 512 bytes per pattern. The file is parsed, never executed. An
+  unknown key, a bad value or a file over a bound makes the step checks `not_computed` with the
+  reason.
+- When the tree also has step definitions, both apply: a step has a check when either says so.
+- Without step definitions and without this file, `scenario_without_check`, `step_without_check`,
+  `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
+  still reported. A scenario with a step nothing is known about is counted in the check's reason
+  and not judged.
+- `unbound_step` is reported only when the tree has step definitions, every pattern was read and
+  no file was left out by a scope or a bound.
+- `unverified_scenario` is not reported for a scenario whose every step is known: its executor
+  runs it, so the scenario is its own test.
+
 ### Runner tools
 
 The runner image pins every scanner: betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6,
@@ -820,7 +860,7 @@ the JSON body):
   references are tri-state (`valid: true|false|null`) with explicit abstention reasons for
   parse errors, unresolved bases, macros, headers and dynamic assignments; consistency reports
   structural parameter presence plus documentation completeness and always carries
-  `semantic: not_computed`; `/code` reports `syntax`, `imports`, `lint` and `tests` (tests that cannot fail) each tri-state;
+  `semantic: not_computed`; `/code` reports `syntax`, `imports`, `lint` and `tests` (tests that cannot fail; for a `.feature` file its scenarios) each tri-state;
   Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
   `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
   workspace tree is supplied, and never execute code (execution is Pod-only). A scope-aware
@@ -1383,6 +1423,8 @@ storage.
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts; scoped walker and coverage |
 | `runner/duplication_config.rs` | bounded `.jscpd.json` subset reader and per-family exclusion rules |
+| `runner/test_quality/` | tests that cannot fail, one file per language; `bdd.rs` judges Gherkin scenarios by what their step definitions check |
+| `runner/test_quality/bdd_config.rs` | bounded `.coding-bdd.json` reader (see "BDD step lists") |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |

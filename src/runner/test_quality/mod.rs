@@ -6,7 +6,11 @@
 //!
 //! A test gets at most one finding besides skips. It is a `warning` when nothing in the test can
 //! fail and `low` when it also makes a real check.
+//!
+//! [`bdd`] judges the scenarios of Gherkin feature files.
 
+pub(crate) mod bdd;
+pub(crate) mod bdd_config;
 mod c_family;
 mod csharp;
 mod go;
@@ -15,13 +19,13 @@ mod javascript;
 mod lexer;
 mod python;
 mod rust;
-#[allow(dead_code, reason = "used by the BDD rules")]
 mod steps;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tree_sitter::{Language, Node, Parser, Tree};
 
+use crate::intelligence::gherkin::{self, VerifyTag};
 use crate::runner::result::{FamilyFinding, TestsMetrics};
 
 /// Maximum evidence characters kept on one finding.
@@ -142,12 +146,6 @@ pub(crate) fn helper_paths<'a>(
     let Some(family) = source_lang(path).map(TestLang::family) else {
         return BTreeSet::new();
     };
-    let near = |candidate: &str| {
-        path.split('/')
-            .zip(candidate.split('/'))
-            .take_while(|(left, right)| left == right)
-            .count()
-    };
     let mut candidates: Vec<(usize, &str, u64)> = files
         .filter(|(candidate, _)| {
             let name = candidate.rsplit('/').next().unwrap_or(candidate);
@@ -159,7 +157,7 @@ pub(crate) fn helper_paths<'a>(
                 && !name.contains(".test.")
                 && !name.contains(".spec.")
         })
-        .map(|(candidate, size)| (near(candidate), candidate, size))
+        .map(|(candidate, size)| (common_segments(path, candidate), candidate, size))
         .collect();
     candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
     let mut total = 0_u64;
@@ -172,6 +170,14 @@ pub(crate) fn helper_paths<'a>(
         })
         .map(|(_, candidate, _)| candidate.to_owned())
         .collect()
+}
+
+/// How many leading path segments two paths share.
+fn common_segments(left: &str, right: &str) -> usize {
+    left.split('/')
+        .zip(right.split('/'))
+        .take_while(|(left, right)| left == right)
+        .count()
 }
 
 /// What one check in a test is worth.
@@ -496,6 +502,7 @@ fn scan_file(path: &str, lang: TestLang, text: &str) -> FileScan {
 
 struct ScannedFile<'a> {
     path: &'a str,
+    text: &'a str,
     lang: TestLang,
     scan: FileScan,
 }
@@ -600,7 +607,12 @@ pub(crate) fn check<'a>(
             if scan.tests.is_empty() && !is_support_path(path) {
                 scan.helpers.retain(|helper| names_a_check(&helper.name));
             }
-            Some(ScannedFile { path, lang, scan })
+            Some(ScannedFile {
+                path,
+                text,
+                lang,
+                scan,
+            })
         })
         .collect();
     let index = HelperIndex::build(&scanned);
@@ -612,8 +624,11 @@ pub(crate) fn check<'a>(
         if !file.scan.tests.is_empty() && !file.lang.checks_own_source() {
             quality.own_source_unchecked.insert(file.lang.family());
         }
+        let criteria = Criteria::read(file);
         for marker in &file.scan.skipped {
-            quality.findings.push(skipped_finding(file.path, marker));
+            let mut finding = skipped_finding(file.path, marker);
+            name_ids(&mut finding, criteria.at_line(marker.line));
+            quality.findings.push(finding);
         }
         for test in &file.scan.tests {
             quality.metrics.tests_found += 1;
@@ -621,11 +636,100 @@ pub(crate) fn check<'a>(
                 continue;
             }
             let asserts = |call: &Call| index.asserts(file_index, file.lang, call);
-            quality.findings.extend(judge(file.path, test, &asserts));
+            if let Some(mut finding) = judge(file.path, test, &asserts) {
+                name_ids(&mut finding, criteria.at_line(test.start_line));
+                quality.findings.push(finding);
+            }
         }
     }
     count_rules(&quality.findings, &mut quality.metrics);
     quality
+}
+
+/// How many tests before a line are searched for the one that holds it.
+const MAX_OWNER_SEARCH: usize = 64;
+
+/// The acceptance criteria (`@verify` ids) that the tests of one file prove.
+struct Criteria {
+    /// Start and end line of each test, sorted.
+    tests: Vec<(u32, u32)>,
+    /// Lines without any text, sorted.
+    blank: Vec<u32>,
+    /// Test, as an index into `tests`, to its ids.
+    ids: BTreeMap<usize, Vec<String>>,
+}
+
+impl Criteria {
+    fn read(file: &ScannedFile<'_>) -> Self {
+        let mut criteria = Self {
+            tests: Vec::new(),
+            blank: Vec::new(),
+            ids: BTreeMap::new(),
+        };
+        if file.scan.tests.is_empty() {
+            return criteria;
+        }
+        let tags = gherkin::verify_tags(file.path, file.text);
+        if tags.is_empty() {
+            return criteria;
+        }
+        criteria.tests = file
+            .scan
+            .tests
+            .iter()
+            .map(|test| (test.start_line, test.end_line))
+            .collect();
+        criteria.tests.sort_unstable();
+        criteria.blank = file
+            .text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.trim().is_empty())
+            .map(|(row, _)| row_line(row))
+            .collect();
+        for VerifyTag { id, line } in tags {
+            if let Some(test) = criteria.owner(line) {
+                let ids = criteria.ids.entry(test).or_default();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        criteria
+    }
+
+    /// The test a line belongs to: the innermost one around it, or the one whose comments and
+    /// attributes it is in, which are the lines directly above a test up to a blank one.
+    fn owner(&self, line: u32) -> Option<usize> {
+        let next = self.tests.partition_point(|(start, _)| *start <= line);
+        let around = (0..next)
+            .rev()
+            .take(MAX_OWNER_SEARCH)
+            .find(|index| self.tests[*index].1 >= line);
+        around.or_else(|| {
+            let (start, _) = self.tests.get(next)?;
+            let blank = self.blank.partition_point(|blank| *blank <= line);
+            self.blank
+                .get(blank)
+                .is_none_or(|blank| blank > start)
+                .then_some(next)
+        })
+    }
+
+    fn at_line(&self, line: u32) -> &[String] {
+        self.owner(line)
+            .and_then(|test| self.ids.get(&test))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Say in a finding which acceptance criteria it leaves without proof.
+fn name_ids(finding: &mut FamilyFinding, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    finding.message = format!("{} (@verify: {})", finding.message, ids.join(", "));
+    finding.verify_ids = ids.to_vec();
 }
 
 fn count_rules(findings: &[FamilyFinding], metrics: &mut TestsMetrics) {
@@ -657,6 +761,7 @@ fn skipped_finding(path: &str, marker: &SkippedMarker) -> FamilyFinding {
         evidence: Some(clamp_evidence(&marker.snippet)),
         heuristic: false,
         hint: "Enable the test or delete it with a reason instead of skipping.".to_owned(),
+        verify_ids: Vec::new(),
     }
 }
 
@@ -676,6 +781,7 @@ fn judge(path: &str, test: &TestCase, asserts: &dyn Fn(&Call) -> bool) -> Option
         ))),
         heuristic: false,
         hint,
+        verify_ids: Vec::new(),
     };
     let checks = &test.checks;
     let of_kind = |kind: Kind| {
@@ -732,6 +838,7 @@ fn judge(path: &str, test: &TestCase, asserts: &dyn Fn(&Call) -> bool) -> Option
         evidence: None,
         heuristic: true,
         hint: "Fail or mark the test as skipped when its precondition is missing.".to_owned(),
+        verify_ids: Vec::new(),
     })
 }
 
@@ -763,6 +870,7 @@ fn vacuous_finding(path: &str, name: &str, assertion: &Assertion, can_fail: bool
         evidence: Some(clamp_evidence(&assertion.text)),
         heuristic: assertion.kind == Kind::Unawaited,
         hint: hint.to_owned(),
+        verify_ids: Vec::new(),
     }
 }
 

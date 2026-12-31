@@ -25,15 +25,16 @@ use crate::intelligence::snippet_binding;
 use crate::intelligence::stats;
 use crate::intelligence::validation::{self, SnippetItem, SnippetMode};
 use crate::intelligence::{Scope, build_graph};
-use crate::runner::test_quality;
+use crate::runner::test_quality::{self, bdd};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{Tree, validate_path};
 use crate::workspace_store::FileMeta;
 use crate::workspace_view::{self, NotText};
 
-/// Most support files read beside a file whose tests are judged (`validation_type: "tests"`).
+/// Most support files or step definition files read beside a file whose tests are judged
+/// (`validation_type: "tests"`).
 const MAX_TEST_HELPER_FILES: usize = 200;
-/// Most bytes of support files read beside a file whose tests are judged.
+/// Most bytes of those files read beside a file whose tests are judged.
 const MAX_TEST_HELPER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Parse a JSON body, turning rejection details into the service's error envelope.
@@ -800,8 +801,8 @@ pub async fn validation_module_consistency(
     Ok(Json(report))
 }
 
-/// Composite code validation: `syntax`, `imports` and `lint`, each tri-state. A read-incomplete
-/// file makes every requested type `not_computed`.
+/// Composite code validation: `syntax`, `imports`, `lint` and `tests`, each tri-state. A
+/// read-incomplete file makes every requested type `not_computed`.
 ///
 /// # Errors
 ///
@@ -840,15 +841,20 @@ pub async fn validation_code(
             path == req.file_path || (python && snippet_binding::may_read_for_python_imports(path))
         });
         if judges_tests {
-            planned.extend(test_quality::helper_paths(
-                &req.file_path,
-                files.iter().map(|file| {
-                    let size = u64::try_from(file.size).unwrap_or(u64::MAX);
-                    (file.path.as_str(), size)
-                }),
+            let sizes = files.iter().map(|file| {
+                let size = u64::try_from(file.size).unwrap_or(u64::MAX);
+                (file.path.as_str(), size)
+            });
+            let (path, most, bytes) = (
+                req.file_path.as_str(),
                 MAX_TEST_HELPER_FILES,
                 MAX_TEST_HELPER_BYTES,
-            ));
+            );
+            planned.extend(if bdd::is_feature(path) {
+                bdd::definition_paths(path, sizes, most, bytes)
+            } else {
+                test_quality::helper_paths(path, sizes, most, bytes)
+            });
         }
         planned
     })

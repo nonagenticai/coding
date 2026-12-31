@@ -45,6 +45,7 @@ fn family_finding(
         evidence: Some(format!("evidence for {rule}")),
         heuristic: false,
         hint: hint.to_owned(),
+        verify_ids: Vec::new(),
     }
 }
 
