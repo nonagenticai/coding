@@ -3,8 +3,8 @@
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Kind, TestCase, belongs_to, children, field_text, helper_from,
-    looks_asserting, node_end_line, node_start_line, node_text, same_operand, too_deep, visit,
+    Checks, FileScan, Kind, TestCase, children, field_text, helper_from, looks_asserting,
+    node_end_line, node_start_line, node_text, same_operand, too_deep, visit, visit_own,
 };
 
 const FUNCTIONS: &[&str] = &[
@@ -87,7 +87,7 @@ fn method(node: Node<'_>, source: &str, scan: &mut FileScan) {
         return;
     };
     let name = field_text(node, source, "name").to_owned();
-    let mut checks = checks(node, body, source);
+    let mut checks = checks(body, source);
     let mut is_test = false;
     let mut skipped = false;
     for annotation in annotations(node) {
@@ -120,9 +120,9 @@ fn method(node: Node<'_>, source: &str, scan: &mut FileScan) {
     }
 }
 
-fn checks(owner: Node<'_>, body: Node<'_>, source: &str) -> Checks {
+fn checks(body: Node<'_>, source: &str) -> Checks {
     let mut checks = Checks::default();
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         match node.kind() {
             "method_invocation" => call(node, source, &mut checks),
             "assert_statement" => {
@@ -131,12 +131,10 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str) -> Checks {
                     .is_some_and(|condition| is_true(*condition, source));
                 checks.push(kind(always), node, source);
             }
-            "throw_statement" if belongs_to(node, owner, FUNCTIONS) => {
+            "throw_statement" if own => {
                 checks.push(Kind::Real, node, source);
             }
-            "return_statement"
-                if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
-            {
+            "return_statement" if own && children(node).is_empty() => {
                 checks.plain_return(node);
             }
             _ => {}

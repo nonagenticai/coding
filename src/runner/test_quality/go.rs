@@ -7,8 +7,8 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Kind, TestCase, belongs_to, children, field_text, helper_from,
-    looks_asserting, node_end_line, node_start_line, node_text, same_operand, visit,
+    Checks, FileScan, Kind, TestCase, children, field_text, helper_from, looks_asserting,
+    node_end_line, node_start_line, node_text, same_operand, visit, visit_own,
 };
 
 static HANDLE: LazyLock<Regex> =
@@ -130,12 +130,10 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Check
         receiver,
     };
     let mut checks = Checks::default();
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         match node.kind() {
             "call_expression" => call(node, source, &names, &mut checks),
-            "return_statement"
-                if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
-            {
+            "return_statement" if own && children(node).is_empty() => {
                 checks.plain_return(node);
             }
             _ => {}

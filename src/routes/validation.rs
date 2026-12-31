@@ -863,7 +863,15 @@ pub async fn validation_code(
             format!("{} is not in workspace {}", req.file_path, req.id),
         ));
     }
-    match validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type) {
+    // Parsing the support files can take a while on a large tree.
+    let checked = tokio::task::spawn_blocking(move || {
+        validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type)
+    })
+    .await
+    .map_err(|error| {
+        AppError::Unavailable(format!("the validation stopped unexpectedly: {error}"))
+    })?;
+    match checked {
         Ok(report) => Ok(Json(report)),
         Err(validation::CodeValidationError::UnsupportedTypes(message)) => Err(AppError::coded(
             StatusCode::NOT_IMPLEMENTED,
