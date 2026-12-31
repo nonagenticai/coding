@@ -29,6 +29,7 @@ pub mod snippet_references;
 pub mod stats;
 pub mod traceability;
 pub mod validation;
+mod verify_tags;
 
 use std::collections::{BTreeMap, BTreeSet};
 

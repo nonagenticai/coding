@@ -17,6 +17,7 @@ use super::imports::{ImportOutcome, ImportResolutionIssue, Resolver};
 use super::{
     Confidence, EdgeKind, GRAPH_SCHEMA, Graph, GraphEdge, GraphNode, MAX_CALL_CANDIDATES,
     MAX_CALLS_PER_SYMBOL, MAX_GRAPH_EDGES, NodeKind, normalize_id, seal, traceability, truncate,
+    verify_tags,
 };
 
 /// The most import-resolution issues one graph keeps before marking it truncated.
@@ -95,6 +96,9 @@ static CLASS_EXTENDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\)|extends\s+([A-Za-z_][A-Za-z0-9_]*)|\s*:\s*([A-Za-z_][A-Za-z0-9_,\s]*))")
         .expect("class extends regex")
 });
+
+/// The most tests one scenario links to by their tags.
+const MAX_TAGGED_TESTS: usize = 100;
 
 const KEYWORDS: &[&str] = &[
     "if",
@@ -728,8 +732,17 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
         }
     }
 
-    // Gherkin scenario nodes and scenario → test verification edges.
-    for feature in traceability::parse_features(selected) {
+    // Gherkin scenario nodes and scenario → test verification edges, by the `@verify` tags the
+    // tests carry and by the id in a test's name or path.
+    let features = traceability::parse_features(selected);
+    let wanted: BTreeSet<&str> = features
+        .iter()
+        .flat_map(|feature| &feature.scenarios)
+        .flat_map(|scenario| verify_ids(&scenario.tags))
+        .collect();
+    let carriers = verify_tags::carriers(&wanted, selected, builder.nodes.values());
+    let mut tagged_calls: Vec<GraphNode> = Vec::new();
+    for feature in &features {
         for scenario in &feature.scenarios {
             let slug = scenario
                 .verify
@@ -757,6 +770,7 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
                 signature: None,
                 attrs,
             });
+            let mut linked: BTreeSet<String> = BTreeSet::new();
             if let Some(verify) = &scenario.verify {
                 let needle = normalize_id(verify);
                 if !needle.is_empty() {
@@ -785,10 +799,43 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
                             Some(&scenario.path),
                             Some(scenario.line),
                         );
+                        linked.insert(target);
                     }
                 }
             }
+            for carrier in verify_ids(&scenario.tags)
+                .filter_map(|id| carriers.get(id))
+                .flatten()
+                .take(MAX_TAGGED_TESTS)
+            {
+                if !linked.insert(carrier.node_id.clone()) {
+                    continue;
+                }
+                builder.edge(
+                    &id,
+                    &carrier.node_id,
+                    EdgeKind::Verifies,
+                    carrier.confidence,
+                    Some(&scenario.path),
+                    Some(scenario.line),
+                );
+                tagged_calls.extend(carrier.node.clone());
+            }
         }
+    }
+    // Added last, so their titles take no part in the matching by name.
+    for call in tagged_calls {
+        if let Some(path) = call.path.as_deref() {
+            builder.edge(
+                &format!("file:{path}"),
+                &call.id,
+                EdgeKind::Contains,
+                Confidence::Resolved,
+                Some(path),
+                call.start_line,
+            );
+        }
+        builder.insert_node(call);
     }
 
     let nodes: Vec<GraphNode> = builder.nodes.into_values().collect();
@@ -815,6 +862,11 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
         import_issues,
         digest: String::new(),
     })
+}
+
+/// The ids of the `@verify` tags among `tags`.
+fn verify_ids(tags: &[String]) -> impl Iterator<Item = &str> {
+    tags.iter().filter_map(|tag| tag.strip_prefix("@verify="))
 }
 
 fn build_name_index(builder: &Builder) -> BTreeMap<String, Vec<String>> {
