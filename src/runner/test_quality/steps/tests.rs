@@ -83,7 +83,7 @@ fn a_tree_without_step_definitions_is_empty() {
         ("src/a.rs", "fn given() {}\nfn a() { given(); }"),
     ]);
     assert!(index.is_empty());
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     assert!(index.matching(Given, "a comment").is_empty());
 }
 
@@ -120,7 +120,7 @@ fn playwright_bdd_definitions_are_found_in_every_form() {
              }\n",
         ),
     ]);
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     let visitor = only(&index, Given, "a visitor");
     assert_eq!((visitor.role, visitor.line), (Some(Given), 2));
     assert_eq!(visitor.path, "e2e/steps/a.ts");
@@ -152,7 +152,7 @@ fn cucumber_js_definitions_are_found_with_their_parameter_types() {
              defineStep(new RegExp('^wait (\\\\d+)s$'), function () {});\n",
         ),
     ]);
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     assert_eq!(only(&index, Given, "a red door").role, Some(Given));
     assert!(index.matching(Given, "a pink door").is_empty());
     assert_eq!(only(&index, Then, "the door is open").checks, ASSERTS);
@@ -213,7 +213,7 @@ def anywhere():
     pass
 "#,
     )]);
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     assert_eq!(only(&index, Given, "a {literal} user").role, Some(Given));
     assert!(index.matching(Given, "a new user").is_empty());
     assert_eq!(only(&index, Given, "a named step").line, 7);
@@ -320,7 +320,7 @@ def anything(context, thing):
 "#,
         ),
     ]);
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     assert_eq!(only(&index, Given, "two users").role, Some(Given));
     assert!(index.matching(When, "two users").is_empty());
     assert_eq!(only(&index, Then, "the total is 5").checks, ASSERTS);
@@ -360,7 +360,7 @@ fn sign(world: &mut World, text: String) {
 }
 "##,
     )]);
-    assert!(!index.unread_pattern().is_some());
+    assert!(index.unread_pattern().is_none());
     assert_eq!(only(&index, Given, "a door (closed)").line, 12);
     assert_eq!(only(&index, Given, "a red small door").line, 13);
     assert!(index.matching(Given, "a pink small door").is_empty());
