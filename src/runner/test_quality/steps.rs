@@ -133,7 +133,7 @@ pub(crate) struct StepDefinition {
     /// keyword also limits what it matches depends on the framework, see
     /// [`StepIndex::matching`].
     pub(crate) role: Option<StepRole>,
-    /// The pattern as written in the source.
+    /// The pattern without its quotes, or its source text when it cannot be read.
     pub(crate) pattern: String,
     pub(crate) checks: StepChecks,
 }
@@ -274,6 +274,23 @@ struct FileSteps {
     found: Vec<Found>,
     /// Custom parameter types with their regular expressions.
     parameters: Vec<(String, Vec<Option<String>>)>,
+}
+
+/// What a step function's name says about the definitions it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    Role(StepRole),
+    /// `Step`, `@step` and similar.
+    Any,
+}
+
+impl Keyword {
+    fn role(self) -> Option<StepRole> {
+        match self {
+            Self::Role(role) => Some(role),
+            Self::Any => None,
+        }
+    }
 }
 
 /// A step definition before its helpers are looked up.

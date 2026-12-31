@@ -11,7 +11,7 @@ use super::absence::{
     about_address, called_name, equality_says_absent, guard_says_absent, says_absent,
 };
 use super::pattern::{Bounds, Written};
-use super::{Body, FileSteps, Found, MAX_LITERAL_PARTS, unescape};
+use super::{Body, FileSteps, Found, Keyword, MAX_LITERAL_PARTS, unescape};
 use crate::intelligence::gherkin::StepRole;
 
 static DEFAULT_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
@@ -28,7 +28,7 @@ enum Framework {
 
 #[derive(Debug, Clone, Copy)]
 struct Binding {
-    role: Option<StepRole>,
+    keyword: Keyword,
     framework: Framework,
 }
 
@@ -50,14 +50,13 @@ pub(super) fn default_matcher(environment: &str) -> Option<&str> {
         .map(|name| name.as_str())
 }
 
-/// The role a decorator gives its definitions; the outer `None` for any other name.
-#[allow(clippy::option_option)] // reason: no step keyword, or one that fits every role.
-fn keyword(name: &str) -> Option<Option<StepRole>> {
+/// The keyword a decorator stands for; `None` for any other name.
+fn keyword(name: &str) -> Option<Keyword> {
     match name {
-        "given" | "Given" => Some(Some(StepRole::Given)),
-        "when" | "When" => Some(Some(StepRole::When)),
-        "then" | "Then" => Some(Some(StepRole::Then)),
-        "step" | "Step" => Some(None),
+        "given" | "Given" => Some(Keyword::Role(StepRole::Given)),
+        "when" | "When" => Some(Keyword::Role(StepRole::When)),
+        "then" | "Then" => Some(Keyword::Role(StepRole::Then)),
+        "step" | "Step" => Some(Keyword::Any),
         _ => None,
     }
 }
@@ -146,8 +145,10 @@ fn import<'t>(node: Node<'t>, context: &mut Context<'t>) {
         return;
     };
     for (name, local) in imported(node, source) {
-        if let Some(role) = keyword(name) {
-            context.functions.insert(local, Binding { role, framework });
+        if let Some(keyword) = keyword(name) {
+            context
+                .functions
+                .insert(local, Binding { keyword, framework });
         }
     }
     if children(node)
@@ -158,8 +159,10 @@ fn import<'t>(node: Node<'t>, context: &mut Context<'t>) {
         for name in [
             "given", "when", "then", "step", "Given", "When", "Then", "Step",
         ] {
-            if let Some(role) = keyword(name) {
-                context.functions.insert(name, Binding { role, framework });
+            if let Some(keyword) = keyword(name) {
+                context
+                    .functions
+                    .insert(name, Binding { keyword, framework });
             }
         }
     }
@@ -214,7 +217,7 @@ fn definition(
         let framework = framework(field_text(called, source, "object"))
             .filter(|framework| *framework != Framework::Unknown)?;
         Binding {
-            role: keyword(field_text(called, source, "attribute"))?,
+            keyword: keyword(field_text(called, source, "attribute"))?,
             framework,
         }
     } else {
@@ -223,7 +226,7 @@ fn definition(
             Some(binding) => *binding,
             None if context.constants.contains_key(name) => return None,
             None => Binding {
-                role: keyword(name)?,
+                keyword: keyword(name)?,
                 framework: Framework::Unknown,
             },
         }
@@ -238,9 +241,12 @@ fn definition(
     });
     Some(Found {
         line: node_start_line(call),
-        role: binding.role,
+        role: binding.keyword.role(),
         by_keyword: true,
-        text: node_text(pattern, source).to_owned(),
+        text: written
+            .text()
+            .unwrap_or_else(|| node_text(pattern, source))
+            .to_owned(),
         written,
         body,
     })
