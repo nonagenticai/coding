@@ -779,13 +779,8 @@ async fn own_source_has_no_test_that_cannot_fail() {
     .await;
     let _ = std::fs::remove_dir_all(&copy);
     assert!(report.metrics.tests_found > 1_000, "{:?}", report.metrics);
-    // One generated fixture is too large to read; no test may be left undecided because of it.
-    let (_, reason) = check_result(&report, "assertion_free");
-    assert!(!reason.contains("the first is"), "{reason}");
-    assert!(
-        report.coverage.partition.files_skipped.total() <= 1,
-        "{reason}"
-    );
+    // Every source file was read, so no test was left without a verdict.
+    assert!(report.coverage.complete, "{:?}", report.coverage);
     let unexplained: Vec<String> = report
         .findings
         .iter()
@@ -1240,45 +1235,44 @@ async fn deeply_nested_code_does_not_overflow_the_stack() {
     assert_eq!(report.metrics.tests_found, 8);
 }
 
-/// Past the file limit the tests are still read, and what depends on a file that was not read has
-/// no definite verdict.
+/// Tests that come late in path order are read on a tree of thousands of source files, also when
+/// a test file is larger than other families read.
 ///
-/// @verify=VT-01
+/// @verify=VT-11
 #[tokio::test]
-async fn a_tree_over_the_limit_is_reported_as_incomplete() {
-    let names: Vec<String> = (0..5_000).map(|index| format!("src/f{index}.py")).collect();
+async fn every_test_of_a_large_tree_is_read() {
+    let names: Vec<String> = (0..5_100).map(|index| format!("src/f{index}.py")).collect();
     let mut files: Vec<(&str, &str)> = names
         .iter()
         .map(|name| (name.as_str(), "A = 1\n"))
         .collect();
+    let large = format!(
+        "{}\ndef test_empty():\n    pass\n",
+        "# padding\n".repeat(60_000)
+    );
     files.extend([
         (
             "src/shop/checks.py",
             "def equals(left, right):\n    assert left == right\n",
         ),
         (
-            "tests/test_app.py",
-            "from shop.checks import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n\ndef test_empty():\n    pass\n",
+            "zz/tests/test_app.py",
+            "from shop.checks import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n\ndef test_nothing():\n    add(1, 2)\n",
         ),
+        ("zz/tests/test_large.py", large.as_str()),
     ]);
-    let report = analyze_files("over-the-limit", &files).await;
+    let report = analyze_files("large-tree", &files).await;
     assert_eq!(
         verdicts(&report),
-        ["tests/test_app.py: empty_test warning 6"]
+        [
+            "zz/tests/test_app.py: assertion_free warning 6",
+            "zz/tests/test_large.py: empty_test warning 60002",
+        ]
     );
-    assert!(!report.coverage.complete);
-    assert_eq!(report.coverage.partition.files_analyzed, 5_000);
-    assert_eq!(report.coverage.partition.files_skipped.cap, 2);
-    for name in ["assertion_free", "empty_test", "skipped_tests"] {
-        let (status, reason) = check_result(&report, name);
-        assert_eq!(status, FamilyCheckStatus::Unverified, "{name}");
-        assert!(
-            reason.contains("5000 of 5002 source files were read"),
-            "{reason}"
-        );
-        let named = reason.contains("the first is tests/test_app.py:3");
-        assert_eq!(named, name == "assertion_free", "{reason}");
-    }
+    assert!(report.coverage.complete, "{:?}", report.coverage);
+    assert_eq!(report.coverage.partition.files_analyzed, 5_103);
+    let (status, _) = check_result(&report, "assertion_free");
+    assert_eq!(status, FamilyCheckStatus::Computed);
 }
 
 /// @verify=VT-01
@@ -1286,7 +1280,7 @@ async fn a_tree_over_the_limit_is_reported_as_incomplete() {
 async fn a_helper_in_a_file_that_is_too_large_leaves_the_test_undecided() {
     let large = format!(
         "def equals(left, right):\n    assert left == right\n{}",
-        "# padding\n".repeat(60_000)
+        "# padding\n".repeat(110_000)
     );
     let files = [
         ("tests/checks.py", large.as_str()),
@@ -1299,7 +1293,7 @@ async fn a_helper_in_a_file_that_is_too_large_leaves_the_test_undecided() {
     assert_eq!(verdicts(&report), [] as [String; 0]);
     let (status, reason) = check_result(&report, "assertion_free");
     assert_eq!(status, FamilyCheckStatus::Unverified);
-    assert!(reason.contains("1 larger than 512 KiB"), "{reason}");
+    assert!(reason.contains("1 larger than 1024 KiB"), "{reason}");
 }
 
 /// @verify=VT-09

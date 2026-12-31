@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   reported as `not_computed`, not as `invalid`.
 - `assertion_free` also judges tests that are only skipped on a condition, and no longer takes any
   function of the same name in the repository for an assertion (#331).
+- The `tests` family reads files with tests first, then test support files, then other source, and
+  up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
+  still reached the checks say how many files of each group were not read (#331).
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
