@@ -654,9 +654,9 @@ Feature: Orders
             ]
         );
         assert!(file.scenarios[1].outline);
-        assert!(file.scenarios[1].examples.is_empty());
+        assert_eq!(file.scenarios[1].examples, Vec::new());
         assert!(!file.scenarios[2].outline);
-        assert!(file.scenarios[2].tags.is_empty());
+        assert_eq!(file.scenarios[2].tags, Vec::<String>::new());
     }
 
     #[test]
@@ -724,7 +724,7 @@ Functionaliteit: Bestellen
         assert_eq!(file.scenarios[1].name, "Weiger");
 
         let without = parse("a.feature", text.split_once('\n').expect("two lines").1);
-        assert!(without.scenarios.is_empty());
+        assert_eq!(without.scenarios, Vec::new());
         assert!(reads_language("nl") && reads_language("en") && !reads_language("de"));
     }
 
@@ -747,7 +747,7 @@ Functionaliteit: Bestellen
         let mut text = format!("@{long}\nFeature: a\n");
         text.push_str(&"Scenario: b\n".repeat(2_000));
         let file = parse("a.feature", &text);
-        assert!(!file.scenarios.is_empty());
+        assert_ne!(file.scenarios.len(), 0);
         assert!(file.scenarios.len() <= MAX_INHERITED_BYTES / long.len() + 1);
 
         let row = "| 1 | 2 |\n";

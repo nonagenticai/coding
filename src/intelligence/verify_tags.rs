@@ -148,7 +148,7 @@ fn first_code(root: Node<'_>, family: Family) -> usize {
     let mut children = root.named_children(&mut cursor);
     children
         .find(|child| {
-            !is_comment(*child) && !(family == Family::Python && docstring(*child).is_some())
+            !(is_comment(*child) || (family == Family::Python && docstring(*child).is_some()))
         })
         .map_or(usize::MAX, |child| child.start_byte())
 }
@@ -261,7 +261,7 @@ impl<'s> Walker<'s> {
         let Some((head, name)) = function.rsplit_once('.') else {
             return;
         };
-        if !(head == "mark" || head.ends_with(".mark"))
+        if head.rsplit('.').next() != Some("mark")
             || matches!(
                 name,
                 "parametrize" | "skip" | "skipif" | "usefixtures" | "filterwarnings"
@@ -539,7 +539,7 @@ pub(super) fn carriers<'n>(
             continue;
         }
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let known = by_path.get(path).map(Vec::as_slice).unwrap_or_default();
+        let known = by_path.get(path).map_or_default(Vec::as_slice);
         let spans = spans(path, &lines, known, &scan.calls);
         for placed in &scan.tags {
             let linked = found.entry(placed.tag.id.clone()).or_default();
@@ -772,7 +772,7 @@ fn a() {
                 ("A.5", 12),
             ])
         );
-        assert!(tags("notes.txt", "// @verify=A.1").is_empty());
+        assert_eq!(tags("notes.txt", "// @verify=A.1"), Vec::new());
     }
 
     #[test]
@@ -940,7 +940,7 @@ test.describe(`@verify=J.4 suite`, () => {
                 ),
             ]
         );
-        assert!(verified_by(&graph, "only in data").is_empty());
+        assert_eq!(verified_by(&graph, "only in data"), Vec::new());
         assert_eq!(
             verified_by(&graph, "by name"),
             direct("test:tests/check_orders.py#test_zq7:function")
