@@ -26,10 +26,10 @@ use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
-    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
-    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES,
-    MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult, SOURCE_UNAVAILABLE, SourceInfo, Status,
-    failed_output_tail,
+    BuildScope, CacheStats, Check, CheckStatus, DuplicationArtifactManifest,
+    DuplicationTruncationReason, FamilyReport, FamilyStatus, FindingsArtifactManifest,
+    MAX_CHECK_OUTPUT_BYTES, MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult,
+    SOURCE_UNAVAILABLE, SourceInfo, Status, failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -208,7 +208,23 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
         result.summary = format!("partition {partition} only: {}", result.summary);
         result.partition = Some(partition.clone());
     }
+    if let Some(scope) = BuildScope::of(spec.kind, &spec.input) {
+        result.summary = format!("{}: {}", scope.label(), result.summary);
+        result.build_scope = Some(scope);
+    }
     result
+}
+
+/// Whether the doctest step failed only because no selected package has a library. That says
+/// nothing about the code: cargo refuses `--doc` for a package with only binaries.
+fn doctests_have_no_library(
+    step: &crate::runner::Planned,
+    tail: &str,
+    first_error: Option<&str>,
+) -> bool {
+    const REFUSAL: &str = "error: no library targets found in package";
+    step.name == crate::runner::RUST_DOCTEST.name
+        && (tail.contains(REFUSAL) || first_error.is_some_and(|text| text.contains(REFUSAL)))
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -430,7 +446,9 @@ async fn run_test_discovery(
                 env
             };
             let started = TokioInstant::now();
-            let argv_refs: Vec<&str> = step.args.to_vec();
+            let mut argv = crate::runner::step_argv(step, None);
+            crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let outcome = run_child(
                 Mode::StreamCapture,
                 tools.program(step.program),
@@ -1620,6 +1638,7 @@ pub async fn run_in_with(
                     spec.input.options.race,
                 );
                 crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
+                crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a
@@ -2046,7 +2065,22 @@ pub async fn run_in_with(
                                 result.tests.push(report);
                             }
                         }
-                        let status = test_step_status(failed, saw_test_report, executed_tests);
+                        let no_library = failed
+                            && doctests_have_no_library(
+                                step,
+                                &outcome.tail,
+                                outcome.first_error.as_deref(),
+                            );
+                        let status = if no_library {
+                            test_reason = Some(
+                                "no selected package has a library, so there are no doctests to \
+                                 run"
+                                .to_owned(),
+                            );
+                            CheckStatus::Unavailable
+                        } else {
+                            test_step_status(failed, saw_test_report, executed_tests)
+                        };
                         if !failed && saw_test_report && executed_tests == 0 {
                             test_reason = Some(
                                 "the test step executed zero tests; a run that executed nothing is not a pass"
@@ -2060,7 +2094,7 @@ pub async fn run_in_with(
                             exit_code: code,
                             signal,
                             duration_ms,
-                            output_tail: if failed {
+                            output_tail: if failed && !no_library {
                                 failed_output_tail(
                                     &outcome.tail,
                                     outcome.tail_truncated,

@@ -540,9 +540,9 @@ pub(crate) fn check_revision_pin(
     }
 }
 
-/// The revision an earlier attempt of this job ran on, if there was one. Every attempt uses that
-/// revision: a Pod of the earlier attempt may be adopted, and its verdict must not be reported for
-/// content it never saw.
+/// The revision this job was submitted with, or that an earlier attempt ran on, if one is
+/// recorded. Every attempt uses that revision: a Pod of the earlier attempt may be adopted, and
+/// its verdict must not be reported for content it never saw.
 async fn first_attempt_revision(
     pool: &PgPool,
     claim: &JobClaim,
@@ -551,6 +551,23 @@ async fn first_attempt_revision(
     store::job_workspace_revision(pool, &claim.id, workspace_id)
         .await
         .map_err(app_to_job)
+}
+
+/// The number and tree of the workspace revision a worker-side job reads: the one it was submitted
+/// with, or the current one for a job without a recorded revision.
+pub(crate) async fn load_job_workspace(
+    pool: &PgPool,
+    claim: &JobClaim,
+    workspace_id: &str,
+    pinned: Option<i64>,
+) -> Result<(i64, Tree), JobError> {
+    let recorded = first_attempt_revision(pool, claim, workspace_id).await?;
+    let (revision, tree) = Transfer::new(None, None)
+        .load_tree(pool, &claim.tenant_id, workspace_id, recorded)
+        .await
+        .map_err(app_to_job)?;
+    check_revision_pin(workspace_id, revision, pinned)?;
+    Ok((revision, tree))
 }
 
 /// Record the revision this job runs on, before a Pod can exist for it. The probe for an existing
@@ -2729,6 +2746,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::TestRunOptionsNotEnabled
+        | SandboxError::BuildSelectionNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
@@ -3401,6 +3419,13 @@ async fn reap_loop(pool: PgPool, sandbox: Option<Sandbox>, period: Duration) {
     loop {
         ticker.tick().await;
         reap_leases(&pool, sandbox.as_ref()).await;
+        match store::fail_moved_pins(&pool).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: queued jobs failed on a moved workspace");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: pinned job sweep failed"),
+        }
         // Uploads are large rows: sweep them on the same tick, behind the lease sweeps so a
         // recovered job never loses the archive its retry still needs.
         match store::reap_sources(&pool, SOURCE_RETENTION_SECONDS).await {

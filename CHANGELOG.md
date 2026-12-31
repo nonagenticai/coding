@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Rust `test`, `lint`, `check` and `build` jobs take `options.packages` and `options.features`, and
+  `test` jobs `options.test_targets`, so only those are built: on MCP, the generated actions and
+  `coding check` (`--package`, `--features`, `--test-target`). `result.build_scope` and the summary
+  name what was built and say that dependent crates were not. Off until the worker sets
+  `CODING_RUNNER_BUILD_SELECTION=1` together with a runner image that has them (#337).
+- A gate on a workspace, inline or uploaded tree without the profile's marker file is refused at
+  submission with `400 profile_marker_missing`, naming the file, the profiles that match and the
+  directories that can be used as `root`, instead of ending `unsupported` after the queue (#337).
+- A revision pin that is already stale is refused at submission with `409 revision_conflict` (#337).
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
@@ -322,6 +331,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A job that only reads a workspace runs on the revision it was submitted with, also when the
+  workspace is edited while it waits. Jobs whose result goes back to the workspace keep the
+  conflict, and a pinned one now fails while still queued instead of after the wait (#337).
 - `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
   512 KiB); `truncated` and `next_offset` say how to continue.
 - Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must

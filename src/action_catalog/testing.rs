@@ -125,6 +125,7 @@ fn test_job_fields(force: Option<&str>) -> Vec<FieldDescriptor> {
                 "Extra allowlisted build-tool arguments.",
             ));
             fields.extend(build::test_run_fields(false));
+            fields.extend(build::build_selection_fields(true));
         }
         Some("list_tests") => {
             fields.push(FieldDescriptor::boolean(
@@ -133,6 +134,7 @@ fn test_job_fields(force: Option<&str>) -> Vec<FieldDescriptor> {
                 "Forced on by this route: list test names into result.list_tests instead of running them.",
             )
             .default_value(json!(true)));
+            fields.extend(build::build_selection_fields(true));
         }
         _ => {
             fields.push(FieldDescriptor::string(
@@ -167,6 +169,7 @@ fn test_job_fields(force: Option<&str>) -> Vec<FieldDescriptor> {
                 "Extra allowlisted build-tool arguments for java/csharp/go.",
             ));
             fields.extend(build::test_run_fields(true));
+            fields.extend(build::build_selection_fields(true));
         }
     }
     fields

@@ -783,3 +783,44 @@ fn analyze_clean_code_action_serves_summary_contract() {
     assert_eq!(job["clean_code"]["contract"], "coding.clean_code/1");
     assert_eq!(job["clean_code"]["aspects"], value["aspects"]);
 }
+
+/// Every Rust gate offers the build selection, and it arrives as typed job options.
+#[test]
+fn ps5_the_gates_offer_packages_features_and_test_targets() {
+    for (id, targets) in [
+        ("job.test", true),
+        ("job.lint", false),
+        ("job.check", false),
+        ("job.build", false),
+        ("testing.run", true),
+        ("testing.coverage", true),
+        ("testing.list_tests", true),
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        assert!(
+            field(&entry, "packages")
+                .description
+                .contains("depend on them are not tested"),
+            "{id}"
+        );
+        assert_eq!(
+            field_names(&entry).contains(&"test_targets"),
+            targets,
+            "{id}"
+        );
+        let mut payload = json!({
+            "source": {"kind": "workspace", "id": "ws"},
+            "packages": ["alpha"],
+            "features": ["alpha/tls"]
+        });
+        if targets {
+            payload["test_targets"] = json!(["smoke"]);
+        }
+        let request = entry.build_request(&object(payload)).expect(id);
+        let options = &request.body["input"]["options"];
+        assert_eq!(options["packages"], json!(["alpha"]), "{id}: {options}");
+        assert_eq!(options["features"], json!(["alpha/tls"]), "{id}: {options}");
+        let typed: CreateJobRequest = serde_json::from_value(request.body).expect("a job request");
+        assert!(typed.input.validate(typed.kind).is_ok(), "{id}");
+    }
+}

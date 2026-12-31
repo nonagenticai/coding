@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::domain::{JobKind, JobStatus, Profile};
+use crate::domain::{JobKind, JobOptions, JobStatus, Profile};
 
 /// The `--profile` the caller asked for. `auto` is resolved from the packed tree; the explicit
 /// values exist for the one layout auto cannot decide (a repository that carries several
@@ -113,6 +113,10 @@ pub struct CheckArgs {
     pub timeout_seconds: u32,
     /// `--skip-doc-tests`: the lightweight Rust check plan.
     pub skip_doc_tests: bool,
+    /// `--package`, `--features` and `--test-target`: what a Rust gate builds.
+    pub packages: Vec<String>,
+    pub features: Vec<String>,
+    pub test_targets: Vec<String>,
     /// Print the job JSON instead of the human verdict.
     pub json: bool,
     /// Pack and print the manifest; upload nothing.
@@ -159,6 +163,12 @@ pub async fn check(args: CheckArgs) -> u8 {
 // reason: one linear upload -> poll -> verdict flow reads better kept together.
 #[allow(clippy::too_many_lines)]
 async fn run_check(args: CheckArgs) -> Result<u8, ClientError> {
+    if !args.test_targets.is_empty() && args.gates.iter().any(|gate| *gate != JobKind::Test) {
+        // The service refuses this too, but only when it gets to that gate, after the ones before.
+        return Err(ClientError::Usage(
+            "--test-target only applies to the test gate; use --kind test".to_owned(),
+        ));
+    }
     // The URL is resolved only after the dry-run exit below: what a dry run shows is the tree it
     // would send, and that is true with no app reachable at all.
     let tenant = args
@@ -252,10 +262,17 @@ async fn run_check(args: CheckArgs) -> Result<u8, ClientError> {
     // 2. Ask for one job per gate, all against the SAME uploaded source. The snapshot is packed
     //    and uploaded once; a retried POST carries this gate's idempotency key.
     let mut input = json!({"source": {"kind": "upload", "id": source_id}});
-    if args.skip_doc_tests {
-        // Omitted when false for the same mixed-rollout reason as `profile`: an older runner
-        // image denies unknown fields.
-        input["options"] = json!({"skip_doc_tests": true});
+    let options = JobOptions {
+        skip_doc_tests: args.skip_doc_tests,
+        packages: args.packages,
+        features: args.features,
+        test_targets: args.test_targets,
+        ..JobOptions::default()
+    };
+    if !options.is_default() {
+        // Unset options are omitted for the same mixed-rollout reason as `profile`: an older
+        // runner image denies unknown fields.
+        input["options"] = json!(options);
     }
     if profile != Profile::Rust {
         // Omitted for rust on purpose: rust is the server's default, and a runner image built
@@ -768,7 +785,11 @@ fn print_verdict(job: &Value) {
                         std::time::Duration::from_millis(ms).as_secs_f64()
                     )
                 });
-            let marker = if status == "passed" { "PASS" } else { "FAIL" };
+            let marker = match status {
+                "passed" => "PASS",
+                "unavailable" => "N/A ",
+                _ => "FAIL",
+            };
             println!("  {marker}  {name}{exit}{duration}");
         }
     }

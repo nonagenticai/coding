@@ -14,7 +14,7 @@ use std::io::Write;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::domain::DuplicationMode;
+use crate::domain::{DuplicationMode, JobInput, JobKind};
 use crate::runner::coverage::CoverageReport;
 use crate::runner::discovery::TestListReport;
 
@@ -2292,6 +2292,102 @@ pub struct TestReport {
 /// the code: the worker turns it into a retryable job error.
 pub const SOURCE_UNAVAILABLE: &str = "source_unavailable";
 
+/// How many names a summary spells out before it counts the rest.
+const MAX_SCOPE_NAMES_IN_SUMMARY: usize = 5;
+
+/// What a Rust job built, when that is not simply the whole source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildScope {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub test_targets: Vec<String>,
+    /// The directories cargo ran in, when a source named one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
+    /// Whether packages of the workspace may have been left out. Such a result is not a verdict
+    /// about the whole workspace.
+    pub partial: bool,
+    /// What a partial run did not look at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+impl BuildScope {
+    /// The scope of one job, or `None` when it is not limited or does not run cargo.
+    #[must_use]
+    pub fn of(kind: JobKind, input: &JobInput) -> Option<Self> {
+        if !matches!(
+            kind,
+            JobKind::Test | JobKind::Lint | JobKind::Check | JobKind::Build
+        ) {
+            return None;
+        }
+        let options = &input.options;
+        let roots: Vec<String> = input
+            .sources
+            .iter()
+            .filter(|named| named.profile.is_rust())
+            .filter_map(|named| named.root.clone())
+            .collect();
+        if !options.selects_build() && roots.is_empty() {
+            return None;
+        }
+        let partial =
+            !(options.packages.is_empty() && options.test_targets.is_empty() && roots.is_empty());
+        Some(Self {
+            packages: options.packages.clone(),
+            features: options.features.clone(),
+            test_targets: options.test_targets.clone(),
+            roots,
+            partial,
+            note: partial.then_some(
+                "only this selection and its dependencies were built; packages that depend on it \
+                 were not built, linted or tested",
+            ),
+        })
+    }
+
+    /// The selection in a few words, for the summary.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let named = |what: &str, names: &[String]| -> Option<String> {
+            if names.is_empty() {
+                return None;
+            }
+            let shown = names
+                .iter()
+                .take(MAX_SCOPE_NAMES_IN_SUMMARY)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rest = names.len().saturating_sub(MAX_SCOPE_NAMES_IN_SUMMARY);
+            Some(if rest == 0 {
+                format!("{what} {shown}")
+            } else {
+                format!("{what} {shown} and {rest} more")
+            })
+        };
+        let text = [
+            named("package", &self.packages),
+            named("test target", &self.test_targets),
+            named("root", &self.roots),
+            named("feature", &self.features),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
+        if self.partial {
+            format!("{text} only")
+        } else {
+            format!("with {text}")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerResult {
     /// The verdict.
@@ -2302,6 +2398,10 @@ pub struct RunnerResult {
     /// the whole suite.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
+    /// What a Rust `test`, `lint`, `check` or `build` job was limited to. Absent when the job
+    /// named no packages, features, test targets or root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_scope: Option<BuildScope>,
     /// Every step that ran, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<Check>,
@@ -2416,6 +2516,7 @@ impl RunnerResult {
             status,
             summary: summary.into(),
             partition: None,
+            build_scope: None,
             checks: Vec::new(),
             source: None,
             sources: Vec::new(),
@@ -2972,6 +3073,66 @@ mod tests {
         assert!(value["checks"][0].get("source").is_none());
         assert!(value["checks"][0].get("signal").is_none());
         assert!(value.get("error").is_none());
+    }
+
+    fn rust_job(options: &serde_json::Value, root: Option<&str>) -> JobInput {
+        let source = serde_json::json!({"kind": "upload", "id": "u"});
+        let input = match root {
+            Some(root) => serde_json::json!({
+                "sources": [{"name": "target", "profile": "rust", "source": source, "root": root}],
+                "options": options
+            }),
+            None => serde_json::json!({"source": source, "options": options}),
+        };
+        serde_json::from_value(input).expect("a job input")
+    }
+
+    #[test]
+    fn ps3_a_limited_build_says_what_it_left_out() {
+        let input = rust_job(&serde_json::json!({"packages": ["alpha", "beta"]}), None);
+        let scope = BuildScope::of(JobKind::Test, &input).expect("a scope");
+        assert_eq!(scope.label(), "package alpha, beta only");
+        let value = serde_json::to_value(&scope).expect("json");
+        assert_eq!(value["packages"], serde_json::json!(["alpha", "beta"]));
+        assert_eq!(value["partial"], true);
+        assert!(
+            value["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("not built, linted or tested")),
+            "{value}"
+        );
+        assert!(value.get("features").is_none(), "{value}");
+
+        let input = rust_job(&serde_json::json!({}), Some("crates/alpha"));
+        let scope = BuildScope::of(JobKind::Lint, &input).expect("a scope");
+        assert_eq!(scope.label(), "root crates/alpha only");
+        assert!(scope.partial);
+    }
+
+    #[test]
+    fn ps3_features_alone_leave_nothing_out() {
+        let input = rust_job(&serde_json::json!({"features": ["tls"]}), None);
+        let scope = BuildScope::of(JobKind::Build, &input).expect("a scope");
+        assert_eq!(scope.label(), "with feature tls");
+        assert!(!scope.partial);
+        assert_eq!(scope.note, None);
+    }
+
+    #[test]
+    fn ps3_a_whole_build_has_no_scope() {
+        let input = rust_job(&serde_json::json!({"test_filter": "test(x)"}), None);
+        assert_eq!(BuildScope::of(JobKind::Test, &input), None);
+        let value = serde_json::to_value(RunnerResult::new(Status::Succeeded, "ok")).expect("json");
+        assert!(value.get("build_scope").is_none(), "{value}");
+    }
+
+    #[test]
+    fn ps3_a_long_selection_is_counted_in_the_summary() {
+        let packages: Vec<String> = (0..32).map(|n| format!("p{n}")).collect();
+        let input = rust_job(&serde_json::json!({ "packages": packages }), None);
+        let scope = BuildScope::of(JobKind::Check, &input).expect("a scope");
+        assert_eq!(scope.label(), "package p0, p1, p2, p3, p4 and 27 more only");
+        assert_eq!(scope.packages.len(), 32);
     }
 
     #[test]

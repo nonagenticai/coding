@@ -47,6 +47,7 @@ pub mod sandbox_listener;
 pub mod source_archive;
 pub mod source_relay;
 pub mod store;
+pub mod submission;
 pub mod symbols;
 pub mod telemetry;
 pub mod tenant;

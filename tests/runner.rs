@@ -2307,6 +2307,140 @@ async fn lite_check_skips_doctests() {
     assert!(names.contains(&"cargo nextest"), "{names:?}");
 }
 
+/// A workspace of a library `alpha` (feature `loud`), a program `beta` that uses it, and `gamma`,
+/// which does not compile.
+fn workspace_with_a_broken_member() -> Source {
+    inline_source(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\", \"beta\", \"gamma\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"beta\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n]\n\n[[package]]\nname = \"gamma\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nloud = []\n",
+        ),
+        (
+            "alpha/src/lib.rs",
+            "pub fn one() -> i32 {\n    1\n}\n\n#[cfg(all(test, feature = \"loud\"))]\nmod tests {\n    #[test]\n    fn loud() {\n        assert_eq!(crate::one(), 1);\n    }\n}\n",
+        ),
+        (
+            "alpha/tests/smoke.rs",
+            "#[test]\nfn smoke() {\n    assert_eq!(alpha::one(), 1);\n}\n",
+        ),
+        (
+            "beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+        ),
+        (
+            "beta/src/main.rs",
+            "fn main() {\n    println!(\"{}\", alpha::one());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_alpha() {\n        assert_eq!(alpha::one(), 1);\n    }\n}\n",
+        ),
+        (
+            "gamma/Cargo.toml",
+            "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("gamma/src/lib.rs", "pub fn broken( -> i32 {}\n"),
+    ])
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn ps1_a_package_check_builds_only_that_package() {
+    let work = WorkDir::new("package-check");
+    let mut request = spec(JobKind::Check, Some(workspace_with_a_broken_member()));
+    request.input.options.packages = names(&["alpha"]);
+    request.input.options.features = names(&["alpha/loud"]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&request, &mut cancel, work.source()).await;
+    assert_eq!(
+        result.status,
+        Status::Succeeded,
+        "gamma does not compile and must not be built: {result:?}"
+    );
+    assert_eq!(result.checks.len(), 4, "{result:?}");
+    let ran: usize = result.tests.iter().map(|report| report.total).sum();
+    assert_eq!(ran, 2, "the feature's test and the smoke test: {result:?}");
+}
+
+#[tokio::test]
+async fn ps1_a_named_test_target_is_the_only_one_that_runs() {
+    let work = WorkDir::new("test-target");
+    let mut request = spec(JobKind::Test, Some(workspace_with_a_broken_member()));
+    request.input.options.packages = names(&["alpha"]);
+    request.input.options.features = names(&["loud"]);
+    request.input.options.test_targets = names(&["smoke"]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let ran: usize = result.tests.iter().map(|report| report.total).sum();
+    assert_eq!(ran, 1, "{result:?}");
+}
+
+#[tokio::test]
+async fn ps1_listing_tests_is_limited_to_the_selection() {
+    let work = WorkDir::new("list-selection");
+    let dir = work.source().join(".tools");
+    let body = log_script(work.source(), "printf 'alpha::smoke smoke\\n'\nexit 0");
+    let tools = coding::runner::security::Tools {
+        cargo_nextest: fake_tool(&dir, "cargo-nextest", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(JobKind::Test, Some(workspace_with_a_broken_member()));
+    request.input.options.list_tests = true;
+    request.input.options.packages = names(&["alpha"]);
+    request.input.options.test_targets = names(&["smoke"]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        [
+            "nextest list --message-format oneline --color never --locked --package=alpha \
+             --test=smoke"
+        ]
+    );
+    assert!(result.summary.contains("alpha"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn ps3_and_ps4_a_program_package_passes_on_its_suite_and_names_its_scope() {
+    let work = WorkDir::new("package-program");
+    let mut request = spec(JobKind::Test, Some(workspace_with_a_broken_member()));
+    request.input.options.packages = names(&["beta"]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let doctest = &result.checks[0];
+    assert_eq!(doctest.name, "cargo test --doc");
+    assert_eq!(
+        doctest.status,
+        coding::runner::result::CheckStatus::Unavailable
+    );
+    assert!(
+        doctest
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("library")),
+        "{doctest:?}"
+    );
+    assert!(
+        result.summary.starts_with("package beta only: "),
+        "{}",
+        result.summary
+    );
+    let scope = result.build_scope.expect("a build scope");
+    assert_eq!(scope.packages, ["beta"]);
+    assert!(scope.partial);
+    assert!(scope.note.is_some_and(|note| note.contains("depend on it")));
+}
+
 // ── crate_map / dependency_upgrade ────────────────────────────────────────────────────────
 
 /// A `uv.lock` with an editable root, two normal dependencies and one dev-group dependency.

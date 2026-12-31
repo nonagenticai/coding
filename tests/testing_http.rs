@@ -402,7 +402,14 @@ async fn discovery_execution_batch_and_parsers() {
 async fn suite_dag_execute_advance_and_failure_paths() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     let suite = post_ok(
         &state,
@@ -1089,7 +1096,14 @@ async fn quality_check_combines_signals_and_persists_trends() {
 async fn testing_execution_job_context_round_trips_and_invalid_context_is_refused() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     let routes = [
         ("/api/testing/tests/run", "testing.run"),
@@ -1259,7 +1273,14 @@ async fn recorded_run_rejects_duplicate_job_and_workspace_mismatch() {
 async fn test_history_never_treats_zero_executed_tests_as_passed() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     // An explicitly recorded run whose only case is skipped executed nothing: it is not_run.
     let recorded = post_ok(

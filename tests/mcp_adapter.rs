@@ -1281,8 +1281,11 @@ async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
         "no_fail_fast",
         "partition",
         "test_threads",
+        "features",
+        "test_targets",
     ] {
         let value = match key {
+            "features" | "test_targets" => json!(["name"]),
             "test_filter" => json!("name"),
             "partition" => json!("count:1/2"),
             "test_threads" => json!(2),
@@ -1311,6 +1314,65 @@ async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
         mock.requests("/api/jobs").is_empty(),
         "a refused option must not submit a job"
     );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn ps5_a_build_selection_reaches_the_job_and_no_report_takes_it() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push("/api/jobs", 202, job("run-job", "test", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "run-job",
+            "test",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    let journal = temp_journal("build-selection");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    for (tool, targets) in [
+        ("run_test", true),
+        ("run_lint", false),
+        ("run_check", false),
+        ("run_build", false),
+    ] {
+        let mut args = json!({
+            "workspace": "w",
+            "packages": ["alpha", "beta"],
+            "features": ["alpha/tls"]
+        });
+        if targets {
+            args["test_targets"] = json!(["smoke"]);
+        }
+        client.ok(tool, args).await;
+    }
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 4);
+    for (index, submit) in submits.iter().enumerate() {
+        let options = &submit.body["input"]["options"];
+        assert_eq!(options["packages"], json!(["alpha", "beta"]), "{options}");
+        assert_eq!(options["features"], json!(["alpha/tls"]), "{options}");
+        assert_eq!(options.get("test_targets").is_some(), index == 0);
+    }
+    let error = client
+        .err(
+            "run_report",
+            json!({"workspace": "w", "report": "sbom", "packages": ["alpha"]}),
+        )
+        .await;
+    assert_eq!(error["class"], "invalid_argument", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("packages")),
+        "{error}"
+    );
+    assert_eq!(mock.requests("/api/jobs").len(), 4);
     let _ = std::fs::remove_file(&journal);
 }
 

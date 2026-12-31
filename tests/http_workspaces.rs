@@ -1436,6 +1436,14 @@ async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
     let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "Cargo.toml", "text": "[package]\n"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // A workspace-below job is accepted, and the workspace id mirrors into jobs.workspace_id.
     let resp = post_json(
@@ -2652,6 +2660,14 @@ async fn workspace_list_restore_delete_and_static_job_control() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     // A job created with the static cancel/events routes is tenant-scoped and readable.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": second, "ops": [{"op": "write", "path": "Cargo.toml", "text": "[package]\n"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
     let resp = post_json(
         &state,
         TENANT,

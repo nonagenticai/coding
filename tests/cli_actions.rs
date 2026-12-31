@@ -1185,3 +1185,22 @@ async fn degraded_state_response_prints_state_and_reason_without_waiting() {
     assert_eq!(upgrades[0].body["workspace_id"], "ws-1");
     assert_eq!(upgrades[0].body["expected_revision"], json!(1));
 }
+
+/// `coding check` refuses a selection that cannot work before it packs or sends anything.
+#[tokio::test]
+async fn ps5_check_takes_a_build_selection_and_refuses_test_targets_for_other_gates() {
+    let out = run_cli(&[
+        "check",
+        "--gates",
+        "test,build",
+        "--package",
+        "alpha",
+        "--features",
+        "tls,alpha/x",
+        "--test-target",
+        "smoke",
+    ])
+    .await;
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert!(out.stderr.contains("--test-target"), "{}", out.stderr);
+}

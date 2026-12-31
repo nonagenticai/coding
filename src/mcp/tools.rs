@@ -796,19 +796,19 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         }),
         run_tool_definition(
             "run_check",
-            "Run the repository check gate on a workspace and wait up to 45 seconds.",
+            "Run the repository check gate (format, lint and tests) on a workspace and wait up to 45 seconds. On a large Rust workspace, name the crates you changed in packages: only those and their dependencies are built. Crates that depend on them are not linted or tested; result.build_scope says what was built.",
         ),
         run_tool_definition(
             "run_test",
-            "Run the test gate on a workspace and wait up to 45 seconds.",
+            "Run the test gate on a workspace and wait up to 45 seconds. On a large Rust workspace, name the crates you changed in packages (or one directory in root): only those and their dependencies are built. test_filter alone still builds everything. Crates that depend on them are not tested; result.build_scope says what was built.",
         ),
         run_tool_definition(
             "run_lint",
-            "Run the lint gate on a workspace and wait up to 45 seconds.",
+            "Run the lint gate on a workspace and wait up to 45 seconds. On a large Rust workspace, name the crates you changed in packages (or one directory in root) to lint only those; crates that depend on them are not linted.",
         ),
         run_tool_definition(
             "run_build",
-            "Run the build gate on a workspace and wait up to 45 seconds.",
+            "Run the build gate on a workspace and wait up to 45 seconds. On a large Rust workspace, name the crates you changed in packages (or one directory in root) to build only those; crates that depend on them are not built.",
         ),
         run_tool_definition(
             "run_format",
@@ -998,16 +998,19 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "workspace": {"type": "string", "description": "Workspace id or alias; defaults to the current workspace"},
                 "source": {"type": "object"},
                 "sources": {"type": "array", "items": {"type": "object"}},
-                "root": {"type": "string"},
+                "root": {"type": "string", "description": "Directory of the workspace to run in, such as crates/<name>. It must hold the profile's marker file (Cargo.toml for rust). The whole tree is still there, but only that member is built and tested, and no dependency cache is used: prefer packages when the package name is known"},
                 "options": {"type": "object"},
                 "skip_doc_tests": {"type": "boolean"},
-                "test_filter": {"type": "string"},
+                "test_filter": {"type": "string", "description": "Run only matching tests. It does not limit what is compiled: combine it with packages or root"},
                 "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
                 "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
                 "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
                 "no_fail_fast": {"type": "boolean", "description": "Rust test/check only: run every test even after one failed"},
                 "partition": {"type": "string", "description": "Rust test only: one shard, count:M/N or hash:M/N (N <= 64); doctests run in shard 1"},
                 "test_threads": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Rust test/check only: concurrent test processes"},
+                "packages": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Rust test/lint/check/build only: exact names of the packages to build, lint and test (cargo -p). Packages that depend on them are not tested"},
+                "features": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Rust test/lint/check/build only: features to enable, <feature> or <package>/<feature>"},
+                "test_targets": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Rust test only: exact names of the integration test targets to build and run (cargo --test); unit tests and doctests are left out"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -3453,6 +3456,8 @@ const RUN_KEYS: &[&str] = &[
     "no_fail_fast",
     "partition",
     "test_threads",
+    "features",
+    "test_targets",
     "profile",
     "changes",
     "expected_revision",
@@ -3488,6 +3493,8 @@ const RUN_UPGRADE_KEYS: &[&str] = &[
     "no_fail_fast",
     "partition",
     "test_threads",
+    "features",
+    "test_targets",
     "profile",
     "changes",
     "expected_revision",
@@ -3583,6 +3590,13 @@ fn apply_options(
     }
     if let Some(threads) = opt_u64(map, "test_threads")? {
         options.insert("test_threads".to_owned(), json!(threads));
+    }
+    for key in ["packages", "features", "test_targets"] {
+        if let Some(names) = opt_str_array(map, key)?
+            && !names.is_empty()
+        {
+            options.insert(key.to_owned(), json!(names));
+        }
     }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));
@@ -3680,6 +3694,8 @@ const GATE_ONLY_KEYS: &[&str] = &[
     "no_fail_fast",
     "partition",
     "test_threads",
+    "features",
+    "test_targets",
 ];
 
 fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {
@@ -3781,6 +3797,12 @@ async fn prepare_run_report(
 ) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     reject_gate_only_keys("run_report", map)?;
+    if map.contains_key("packages") {
+        return Err(AdapterError::invalid_argument(
+            "run_report covers the whole source, so packages is not valid here; it belongs on \
+             run_check/run_test/run_lint/run_build/run_evaluate, or on run_upgrade",
+        ));
+    }
     let report = opt_str(map, "report")?
         .or(opt_str(map, "kind")?)
         .ok_or_else(|| AdapterError::invalid_argument("run_report requires report or kind"))?;
@@ -4586,6 +4608,42 @@ mod tests {
         assert!(workspace_state_pending(Some("creating")));
         for state in [None, Some("ready"), Some("failed"), Some("queued")] {
             assert!(!workspace_state_pending(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn ps5_the_gate_tools_lead_to_packages_and_root() {
+        let tools = definitions(&ToolFilter::all());
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is defined"))
+        };
+        for (name, consequence) in [
+            ("run_test", "are not tested"),
+            ("run_check", "are not linted or tested"),
+            ("run_lint", "are not linted"),
+            ("run_build", "are not built"),
+        ] {
+            let tool = tool(name);
+            let description = tool["description"].as_str().unwrap();
+            for part in [
+                "packages",
+                "large Rust workspace",
+                "depend on them",
+                consequence,
+            ] {
+                assert!(description.contains(part), "{name} lacks {part:?}");
+            }
+            let fields = &tool["inputSchema"]["properties"];
+            for field in ["packages", "features", "test_targets"] {
+                assert_eq!(fields[field]["type"], "array", "{name}.{field}");
+            }
+            for field in ["root", "test_filter"] {
+                let text = fields[field]["description"].as_str().unwrap();
+                assert!(text.contains("packages"), "{name}.{field}: {text}");
+            }
         }
     }
 
