@@ -31,6 +31,9 @@ All notable changes to this project are documented here. The format follows
   metrics `scenarios_found`, `scenarios_without_check`, `steps_without_check`,
   `absence_only_scenarios`, `unbound_steps` and `unverified_scenarios`. `validation.code` with
   `validation_type: "tests"` accepts a `.feature` file.
+- The `tests` family reads files with tests first, then test support files, then other source, and
+  up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
+  still reached the checks say how many files of each group were not read (#331).
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
