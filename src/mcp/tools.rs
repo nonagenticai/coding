@@ -20,7 +20,8 @@ use super::tasks::{TaskRecord, TaskSnapshot, now_timestamp};
 /// Maximum seconds `job_wait` and the run helpers may poll in one call.
 const MAX_WAIT_SECONDS: u64 = 45;
 /// Maximum seconds `workspace_open` and `workspace_import` may poll for readiness in one call.
-const MAX_WORKSPACE_WAIT_SECONDS: u64 = 120;
+/// Kept below the ~100 s HTTP edge timeout; the other bounded waits cap at 45 s.
+const MAX_WORKSPACE_WAIT_SECONDS: u64 = 90;
 /// Upper bound on status polls in one `job_wait` call, even with a tiny interval.
 const MAX_POLLS: u32 = 1_000;
 /// Every job kind the coding service accepts at create time.
@@ -234,7 +235,9 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         "type": "integer",
         "minimum": 1,
         "maximum": MAX_WORKSPACE_WAIT_SECONDS,
-        "description": "Optional bounded wait (1..=120 seconds, clamped) for a creating workspace to reach ready or failed; returns the final status with state, ingest progress, skipped and revision. Omitted returns the immediate response."
+        "description": format!(
+            "Optional bounded wait (1..={MAX_WORKSPACE_WAIT_SECONDS} seconds, clamped) when the create/import response state is creating: polls until ready or failed and returns the final status with state, ingest progress, skipped and revision. Omitted, 0, or a synchronous or terminal response returns the immediate response unchanged."
+        )
     });
     let mut tools = vec![
         json!({
@@ -2214,12 +2217,23 @@ fn merge_workspace_status(initial: &Value, status: &Value) -> Value {
     Value::Object(merged)
 }
 
+/// Whether a create/import response has a background ingest worth waiting for.
+///
+/// Only the async git create/import answers `state: "creating"`. A synchronous open/import has
+/// no `state` (or is already `ready`/`failed`); it must be returned unchanged so polling does
+/// not merge the workspace's earlier ingest (for example a git create's stale
+/// `ingest.skipped`) over the route's own `skipped` array.
+fn workspace_state_pending(state: Option<&str>) -> bool {
+    state == Some("creating")
+}
+
 /// Poll a creating workspace until it reaches `ready` or `failed` or the bounded deadline.
 ///
-/// `wait_seconds` omitted or `0` returns the initial response unchanged. Otherwise the deadline
-/// is clamped to [`MAX_WORKSPACE_WAIT_SECONDS`]; a workspace still `creating` when the deadline
-/// expires is returned with its last observed status and `wait_timed_out: true`, not as an
-/// error.
+/// Only a response with `state: "creating"` is polled; any other response (such as a
+/// synchronous open/import with no `state`) is returned unchanged. `wait_seconds` omitted or `0`
+/// returns the initial response unchanged. Otherwise the deadline is clamped to
+/// [`MAX_WORKSPACE_WAIT_SECONDS`]; a workspace still `creating` when the deadline expires is
+/// returned with its last observed status and `wait_timed_out: true`, not as an error.
 async fn await_workspace_ready(
     ctx: &Context,
     workspace_id: &str,
@@ -2229,7 +2243,7 @@ async fn await_workspace_ready(
     let Some(seconds) = wait_seconds.filter(|seconds| *seconds > 0) else {
         return Ok(initial);
     };
-    if workspace_state_terminal(initial.get("state").and_then(Value::as_str)) {
+    if !workspace_state_pending(initial.get("state").and_then(Value::as_str)) {
         return Ok(initial);
     }
     let deadline = Instant::now() + Duration::from_secs(seconds.min(MAX_WORKSPACE_WAIT_SECONDS));
@@ -4517,6 +4531,19 @@ mod tests {
                 json!(MAX_WORKSPACE_WAIT_SECONDS),
                 "{name}"
             );
+            const {
+                assert!(
+                    MAX_WORKSPACE_WAIT_SECONDS <= 90,
+                    "the workspace wait cap must stay safely under the ~100 s HTTP edge timeout"
+                );
+            }
+            let advertised_range = format!("1..={MAX_WORKSPACE_WAIT_SECONDS}");
+            assert!(
+                schema["properties"]["wait_seconds"]["description"]
+                    .as_str()
+                    .is_some_and(|description| description.contains(advertised_range.as_str())),
+                "{name}: description must advertise {advertised_range}"
+            );
         }
     }
 
@@ -4552,6 +4579,14 @@ mod tests {
         assert_eq!(merged["files"], json!(12));
         assert_eq!(merged["ingest"]["state"], json!("done"));
         assert_eq!(merged["skipped"][0]["path"], json!("big.bin"));
+    }
+
+    #[test]
+    fn only_a_creating_workspace_response_is_polled() {
+        assert!(workspace_state_pending(Some("creating")));
+        for state in [None, Some("ready"), Some("failed"), Some("queued")] {
+            assert!(!workspace_state_pending(state), "{state:?}");
+        }
     }
 
     #[test]

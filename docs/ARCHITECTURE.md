@@ -1084,9 +1084,10 @@ ingest.
   `Retry-After`: wait and send the same request again to get its answer.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
-  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the
-  configured GitHub credential can access (the credential is then the access boundary).
-  `CODING_CREATE_ORGS` accepts `*` for any organisation.
+  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` (or `*`) for any
+  repository the configured GitHub credential can access (the credential is then the access
+  boundary). `CODING_CREATE_ORGS` accepts `*` for any organisation or an exact organisation
+  login.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
@@ -1325,8 +1326,9 @@ storage.
   report git enabled), inline files (48 KiB cap) and workspace id. Only repositories on the
   server's git allowlist clone through the GitHub App; the allowlists are deployment
   environment variables (`CODING_SOURCE_REPOS` for reads, `CODING_OUTPUT_REPOS` for deliveries,
-  `CODING_GITHUB_ADMIN_REPOS` for elevated writes, `CODING_CREATE_ORGS` for `repo_create`), each
-  accepting `owner/name`, `owner/*` or `*/*`. A repository the deployment's allowlist does not
+  `CODING_GITHUB_ADMIN_REPOS` for elevated writes, `CODING_CREATE_ORGS` for `repo_create`); the
+  repository lists accept `owner/name`, `owner/*`, `*/*` or `*`, while `CODING_CREATE_ORGS`
+  accepts `*` or an exact organisation login. A repository the deployment's allowlist does not
   include is scanned by packing the local folder or uploading an archive. A live
   **What will be scanned** panel shows the task/families, source summary, analyzer languages,
   fixed duplication exclusions, fixed thresholds and caps, scan checks, source limits and

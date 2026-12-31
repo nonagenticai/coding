@@ -2238,6 +2238,71 @@ async fn workspace_open_and_import_wait_for_ready_ingest() {
     let _ = std::fs::remove_file(&journal);
 }
 
+#[tokio::test]
+async fn workspace_wait_returns_a_synchronous_import_unchanged() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("wait-sync-import");
+    let mut client = Harness::spawn(&url, &journal, None);
+
+    // The workspace was created from git and its ingest skipped big.bin; if the adapter polled
+    // `/api/workspaces/status`, it would merge that stale `ingest.skipped` over the import.
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        json!({
+            "id": WS,
+            "base_kind": "git",
+            "revision": 2,
+            "files": 3,
+            "bytes": 30,
+            "state": "ready",
+            "ingest": {
+                "kind": "create",
+                "state": "done",
+                "files_done": 3,
+                "bytes_done": 30,
+                "skipped": [{"path": "big.bin", "reason": "too_large", "size": 40_000_000}]
+            },
+            "created_at": "2026-12-31T00:00:00Z",
+            "updated_at": "2026-12-31T00:00:01Z"
+        }),
+    );
+    // A synchronous upload import answers without `state` and with its own `skipped: []`.
+    mock.push(
+        "/api/workspaces/import",
+        200,
+        json!({
+            "id": WS,
+            "revision": 3,
+            "imported": 2,
+            "replaced": 0,
+            "existing_skipped": 0,
+            "skipped": [],
+            "files": 5,
+            "bytes": 50
+        }),
+    );
+    let response = client
+        .ok(
+            "workspace_import",
+            json!({
+                "workspace": WS,
+                "from": {"kind": "upload", "id": "upload-1"},
+                "expected_revision": 2,
+                "wait_seconds": 5
+            }),
+        )
+        .await;
+    assert_eq!(response["state"], json!(null), "{response}");
+    assert_eq!(response["revision"], json!(3));
+    assert_eq!(response["imported"], json!(2));
+    assert_eq!(response["skipped"], json!([]), "{response}");
+    assert!(response.get("wait_timed_out").is_none(), "{response}");
+    assert!(response.get("ingest").is_none(), "{response}");
+    assert!(mock.requests("/api/workspaces/status").is_empty());
+    let _ = std::fs::remove_file(&journal);
+}
+
 fn a_retryable_check(expected_class: &str, error: &Value) {
     let expected = expected_class == "infra_transient";
     assert_eq!(

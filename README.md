@@ -89,8 +89,9 @@ browser folder packing (deterministic sorted tar, gzip, default exclusions `.git
 `target`, `dist`, `build`, `.venv`, `vendor`, `caches` — visible and editable, all upload limits
 enforced before upload), an allowlisted git repo (`owner/repo` + ref, depth 1, shown only when
 capabilities allow git), inline files (48 KiB cap) or a workspace id. Repository allowlists are
-deployment environment variables (`CODING_SOURCE_REPOS`, `CODING_OUTPUT_REPOS`,
-`CODING_GITHUB_ADMIN_REPOS`, `CODING_CREATE_ORGS`) accepting `owner/name`, `owner/*` or `*/*`;
+deployment environment variables: `CODING_SOURCE_REPOS`, `CODING_OUTPUT_REPOS` and
+`CODING_GITHUB_ADMIN_REPOS` accept `owner/name`, `owner/*`, `*/*` or `*`, while
+`CODING_CREATE_ORGS` (`repo_create`) accepts `*` or an exact organisation login;
 a repository the deployment's allowlist does not include is scanned by packing the local folder
 or uploading an archive. A live **What will be scanned** panel shows the languages,
 fixed duplication exclusions, fixed thresholds, caps and upload limits from capabilities; the

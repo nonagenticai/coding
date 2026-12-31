@@ -1,9 +1,9 @@
 //! MCP tool-surface filter (`CODING_MCP_TOOLS`, HTTP header `X-Coding-Mcp-Tools`).
 //!
 //! The full surface is the 52 fixed tools plus one generated `coding_action_*` tool per catalog
-//! action — 303 definitions, ~324 KB of JSON (about 80k tokens) a client loads into its context
-//! before it can call anything. A filter narrows what `tools/list` advertises and what
-//! `tools/call` accepts:
+//! action — 377 definitions (52 fixed + 325 generated), ~395 KB of JSON (about 99k tokens) a
+//! client loads into its context before it can call anything. A filter narrows what `tools/list`
+//! advertises and what `tools/call` accepts:
 //!
 //! * unset, empty or `all` — the full surface (the default, unchanged);
 //! * `fixed` — only the fixed tools from `tools::definitions()`;

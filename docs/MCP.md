@@ -346,13 +346,17 @@ mid-document. Resources read no local filesystem.
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
 a protected root fails with class `path_protected` (see error classes below).
 
-`workspace_open` and `workspace_import` also accept an optional `wait_seconds` (1..=120,
-clamped; omitted or `0` keeps the immediate response). When set and the response state is
-`creating`, the tool polls `/api/workspaces/status` until `ready` or `failed` or the deadline
-and returns the final status — `state`, `error_code`/`error_message`, `ingest` (progress and
-`skipped`), `revision`, with `skipped` mirrored at top level and the route's own fields kept.
-If the deadline expires while still `creating`, the last observed status is returned with
-`wait_timed_out: true`; that is a normal result, not a `workspace_not_ready` error.
+`workspace_open` and `workspace_import` also accept an optional `wait_seconds` (1..=90,
+clamped to stay under the ~100 s HTTP edge timeout; omitted or `0` keeps the immediate
+response). Only a response whose state is `creating` is polled; a synchronous open/import
+response (no `state`, e.g. an upload import carrying its own `skipped`) or a `ready`/`failed`
+response is returned unchanged, so its `skipped` is never replaced by a stale
+`ingest.skipped`. When polling, the tool polls `/api/workspaces/status` until `ready` or
+`failed` or the deadline and returns the final status — `state`, `error_code`/`error_message`,
+`ingest` (progress and `skipped`), `revision`, with `skipped` mirrored at top level and the
+route's own fields kept. If the deadline expires while still `creating`, the last observed
+status is returned with `wait_timed_out: true`; that is a normal result, not a
+`workspace_not_ready` error.
 
 Git-sourced `workspace_open` and `workspace_import` answer immediately with `state: "creating"`
 (the initial response's `skipped` is `[]`); `workspace_status` reports `state`, `error_code`,
