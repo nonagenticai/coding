@@ -604,10 +604,9 @@ pub(crate) async fn load_revision_tree(
     let rows: Vec<(String, i32, Option<Vec<u8>>)> = sqlx::query_as(
         r"
         SELECT f.path, f.mode, b.bytes
-        FROM workspace_revision_files f
+        FROM workspace_revision_tree($1, $2::uuid, $3) f
         LEFT JOIN workspace_blobs b
-          ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
-        WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+          ON b.tenant_id = $1 AND b.sha256 = f.sha256
         ORDER BY f.path
         ",
     )

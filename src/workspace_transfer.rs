@@ -361,7 +361,7 @@ impl PinnedRevision {
         let revision = revision.unwrap_or(current);
         let pinned = sqlx::query(
             r"
-            SELECT 1 FROM workspace_revision_files
+            SELECT 1 FROM workspace_revisions
             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3
             LIMIT 1
             FOR KEY SHARE
@@ -378,8 +378,8 @@ impl PinnedRevision {
         }
         let mut files: Vec<FileMeta> = sqlx::query_as(
             r#"
-            SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_files
-            WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3
+            SELECT path, sha256, size, mode, is_binary AS "binary"
+            FROM workspace_revision_tree($1, $2::uuid, $3)
             "#,
         )
         .bind(tenant)

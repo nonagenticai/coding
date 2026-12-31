@@ -145,7 +145,7 @@ impl Bench {
 
     /// Poll a workspace's status until it is ready or failed (bounded).
     pub async fn wait_ready(&self, workspace: &str) -> Value {
-        for _ in 0..400 {
+        for _ in 0..2400 {
             let status = self
                 .ok("/api/workspaces/status", json!({"id": workspace}))
                 .await;

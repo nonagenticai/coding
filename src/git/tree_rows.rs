@@ -157,8 +157,7 @@ pub(crate) async fn load_rows(
                 return Err(revision_not_found(workspace_id, revision));
             }
             sqlx::query_as(
-                "SELECT path, sha256, size, mode, is_binary FROM workspace_revision_files \
-                 WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
+                "SELECT path, sha256, size, mode, is_binary FROM workspace_revision_tree($1, $2::uuid, $3)",
             )
             .bind(tenant)
             .bind(workspace_id)
@@ -498,6 +497,172 @@ async fn record_working_tx(
     .bind(revision)
     .execute(&mut **tx)
     .await?;
+    sqlx::query(
+        "UPDATE workspaces SET revision = $3, updated_at = now() \
+         WHERE id = $2::uuid AND tenant_id = $1",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Write only the changed paths of a tree into the working files: `removed` leave, `written`
+/// are inserted or updated. Nothing outside those paths is read or written, so a bounded delta
+/// costs work proportional to the change and not to the tree.
+///
+/// # Errors
+///
+/// `workspace_invalid`, a read-only root that the change would write to, a path cap, or a
+/// database error.
+pub(crate) async fn write_working_delta_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    written: &RowTree,
+    removed: &[String],
+) -> Result<(), AppError> {
+    let roots: Vec<WorkspaceRoot> = sqlx::query_as(
+        "SELECT root, origin_kind, origin_repo, origin_ref, origin_commit, read_only \
+         FROM workspace_roots \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY root",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let rows = columns(written.iter());
+    for path in removed
+        .iter()
+        .map(String::as_str)
+        .chain(rows.paths.iter().copied())
+    {
+        workspace_store::check_writable(&roots, path).map_err(|error| ws_error(&error))?;
+    }
+    for path in &rows.paths {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    if !removed.is_empty() {
+        sqlx::query(
+            "DELETE FROM workspace_files \
+             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = ANY($3)",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(removed)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !rows.paths.is_empty() {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_files
+                (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            ON CONFLICT (workspace_id, path) DO UPDATE SET
+                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+                is_binary = EXCLUDED.is_binary, updated_at = now()
+            ",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(&rows.paths)
+        .bind(&rows.shas)
+        .bind(&rows.sizes)
+        .bind(&rows.modes)
+        .bind(&rows.binaries)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Record one immutable revision as a sparse delta: its changed paths in
+/// `workspace_revision_files`, its removed paths in `workspace_revision_removed`, and its
+/// `base_revision` when it is a delta over an earlier revision (NULL = a full manifest). An
+/// empty `rows` and `removed` is a zero-row alias of its base revision.
+///
+/// # Errors
+///
+/// A database error.
+#[allow(clippy::too_many_arguments)] // reason: one revision manifest write carries its identity, base and rows.
+pub(crate) async fn insert_sparse_revision_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+    cause: &str,
+    base_revision: Option<i64>,
+    rows: &RowTree,
+    removed: &[String],
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO workspace_revisions \
+             (tenant_id, workspace_id, revision, cause, base_revision) \
+         VALUES ($1, $2::uuid, $3, $4, $5)",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .bind(cause)
+    .bind(base_revision)
+    .execute(&mut **tx)
+    .await?;
+    let cols = columns(rows.iter());
+    if !cols.paths.is_empty() {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_revision_files
+                (tenant_id, workspace_id, revision, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, $3::bigint, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($4::text[], $5::text[], $6::bigint[], $7::integer[], $8::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            ",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(revision)
+        .bind(&cols.paths)
+        .bind(&cols.shas)
+        .bind(&cols.sizes)
+        .bind(&cols.modes)
+        .bind(&cols.binaries)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !removed.is_empty() {
+        sqlx::query(
+            "INSERT INTO workspace_revision_removed \
+                 (tenant_id, workspace_id, revision, path) \
+             SELECT $1, $2::uuid, $3::bigint, p \
+             FROM unnest($4::text[]) AS p \
+             ON CONFLICT (workspace_id, revision, path) DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(revision)
+        .bind(removed)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Make `revision` the workspace's current revision.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn set_workspace_revision_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    revision: i64,
+) -> Result<(), AppError> {
     sqlx::query(
         "UPDATE workspaces SET revision = $3, updated_at = now() \
          WHERE id = $2::uuid AND tenant_id = $1",
