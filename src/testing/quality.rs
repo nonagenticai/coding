@@ -624,6 +624,48 @@ async fn with_skipped_partial(
     Ok(signal)
 }
 
+/// Say in the evidence that a lint job newer than `used` ended before any check, so an older pass
+/// is not read as the outcome of the latest run.
+async fn with_skipped_unchecked(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    used: &str,
+    mut signal: QualitySignal,
+) -> Result<QualitySignal, AppError> {
+    let skipped: Option<(String, String)> = sqlx::query_as(
+        r"
+        SELECT p.id::text, p.status
+        FROM jobs used
+        JOIN jobs p ON p.tenant_id = used.tenant_id AND p.kind = used.kind
+                   AND p.finished_at > used.finished_at
+        WHERE used.tenant_id = $1 AND used.id = $3::uuid AND p.workspace_id = $2::uuid
+          AND p.status IN ('succeeded', 'failed', 'timed_out', 'unsupported')
+          AND p.result->'checks'->0 IS NULL
+        ORDER BY p.finished_at DESC, p.id DESC
+        LIMIT 1
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(used)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((job_id, status)) = skipped
+        && let Some(evidence) = signal.evidence.as_object_mut()
+    {
+        evidence.insert(
+            "skipped_unchecked".to_owned(),
+            json!({
+                "job_id": job_id,
+                "status": status,
+                "reason": "newer, but ended before any check ran",
+            }),
+        );
+    }
+    Ok(signal)
+}
+
 async fn resolve_lint_signal(
     pool: &PgPool,
     tenant: &str,
@@ -667,7 +709,8 @@ async fn resolve_lint_signal(
     }
     if let Some((job_id, result)) = latest_lint_result(pool, tenant, workspace_id).await? {
         let signal = with_scope(lint_signal_from_checks(base, &result, &job_id), &result);
-        return with_skipped_partial(pool, tenant, workspace_id, &job_id, signal).await;
+        let signal = with_skipped_partial(pool, tenant, workspace_id, &job_id, signal).await?;
+        return with_skipped_unchecked(pool, tenant, workspace_id, &job_id, signal).await;
     }
     Ok(unavailable(
         base,

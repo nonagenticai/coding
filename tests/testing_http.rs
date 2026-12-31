@@ -1538,8 +1538,8 @@ async fn ps3_history_and_quality_do_not_take_a_package_run_for_a_full_one() {
     )
     .await;
     let newer_lint = partial(JobKind::Lint).await;
-    // A refused job ran no check: it is no lint result at all.
-    insert_finished_job(
+    // A refused job ran no check: it gives no score, but the evidence names it.
+    let unchecked_lint = insert_finished_job(
         &db.pool,
         TENANT,
         JobKind::Lint,
@@ -1561,6 +1561,11 @@ async fn ps3_history_and_quality_do_not_take_a_package_run_for_a_full_one() {
         assert_eq!(evidence["job_id"], *used, "{check}");
         assert_eq!(evidence["skipped_partial"]["job_id"], *skipped, "{check}");
     }
+    assert_eq!(
+        signal(&check, "lint")["evidence"]["skipped_unchecked"]["job_id"],
+        unchecked_lint,
+        "{check}"
+    );
     let metrics = post_ok(
         &state,
         "/api/testing/metrics",

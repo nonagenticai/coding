@@ -257,7 +257,8 @@ cancellation within one 200 ms cancel poll.
   - *Stored numbers:* a test run in the history carries `partial` and `build_scope`. Coverage of a
     job limited to packages or test targets is left out of the coverage metrics, and `quality/check`
     uses such a lint or test job only when the request names it; the evidence then says so. When it
-    passes over a newer one, the evidence names that job as `skipped_partial`.
+    passes over a newer one, the evidence names that job as `skipped_partial`. A newer lint job
+    that ended before any check is named the same way as `skipped_unchecked`.
   - Gated on `CODING_RUNNER_BUILD_SELECTION`, set on the API and on the worker. While the API's is
     off, `runner_capabilities.build_selection` is `false` and such a job is refused at submission
     with `400 sandbox_not_configured`.
