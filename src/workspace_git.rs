@@ -820,6 +820,8 @@ pub(crate) fn is_commit_sha(value: &str) -> bool {
 pub(crate) struct ListedLeaf {
     pub(crate) mode: String,
     pub(crate) sha: String,
+    /// The declared blob size when GitHub reports one (a symlink's target length for a link).
+    pub(crate) size: Option<u64>,
 }
 
 /// One path that differs between two commits, as GitHub's compare API reports it.
@@ -995,6 +997,7 @@ impl UpstreamRepo {
                 ListedLeaf {
                     mode: mode.to_owned(),
                     sha: sha.to_owned(),
+                    size: item.get("size").and_then(Value::as_u64),
                 },
             );
         }

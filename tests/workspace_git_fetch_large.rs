@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -133,6 +133,128 @@ async fn base_revision_of(bench: &Bench, workspace: &str, revision: i64) -> Opti
 
 fn head_commit(status: &Value) -> Option<String> {
     status["branch"]["head_commit"].as_str().map(str::to_owned)
+}
+
+fn owned(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+/// The recorded base commit and its sorted deletion-candidate paths.
+async fn base_state(bench: &Bench, workspace: &str) -> (String, Vec<String>) {
+    let commit: String = sqlx::query_scalar(
+        "SELECT commit FROM workspace_bases \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = ''",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .bind(REPO)
+    .fetch_one(&bench.state.pool)
+    .await
+    .expect("workspace base commit");
+    let entries: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM workspace_base_entries \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = '' \
+         ORDER BY path",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .bind(REPO)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("workspace base entries");
+    (commit, entries)
+}
+
+/// One revision's effective tree, path to file text, resolved through `workspace_revision_tree`.
+async fn revision_tree(bench: &Bench, workspace: &str, revision: i64) -> BTreeMap<String, String> {
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT t.path, b.bytes FROM workspace_revision_tree($1, $2::uuid, $3) t \
+         JOIN workspace_blobs b ON b.tenant_id = $1 AND b.sha256 = t.sha256",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .bind(revision)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("revision tree");
+    rows.into_iter()
+        .map(|(path, bytes)| (path, String::from_utf8(bytes).expect("utf-8")))
+        .collect()
+}
+
+fn tree_paths(tree: &BTreeMap<String, String>) -> Vec<&str> {
+    tree.keys().map(String::as_str).collect()
+}
+
+/// Every piece of git and workspace state a fetch could mutate, read through SQL only so no
+/// status call creates state first.
+#[derive(Debug, PartialEq, Eq)]
+struct GitTables {
+    revision: i64,
+    state: Vec<String>,
+    branches: Vec<(String, Option<String>, Option<String>)>,
+    remotes: Vec<(String, String, String)>,
+    ancestry: Vec<(String, String)>,
+    commits: Vec<String>,
+    revisions: i64,
+    working: BTreeMap<String, (String, i64, i32)>,
+}
+
+async fn git_tables(bench: &Bench, workspace: &str) -> GitTables {
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT revision FROM workspaces WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .fetch_one(&bench.state.pool)
+    .await
+    .expect("workspace revision");
+    let state: Vec<String> = sqlx::query_scalar(
+        "SELECT current_branch FROM workspace_git_state \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY current_branch",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("git state rows");
+    let branches: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT name, head_commit, base_commit FROM workspace_git_branches \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY name",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("git branch rows");
+    let remotes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT repo, branch, commit_id FROM workspace_git_remotes \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY repo, branch",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("git remote rows");
+    let ancestry: Vec<(String, String)> = sqlx::query_as(
+        "SELECT descendant, ancestor FROM workspace_git_ancestry \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY descendant, ancestor",
+    )
+    .bind(TENANT)
+    .bind(workspace)
+    .fetch_all(&bench.state.pool)
+    .await
+    .expect("git ancestry rows");
+    GitTables {
+        revision,
+        state,
+        branches,
+        remotes,
+        ancestry,
+        commits: commit_ids(bench, workspace).await,
+        revisions: revision_count(bench, workspace).await,
+        working: working_rows(bench, workspace).await,
+    }
 }
 
 /// Install a trigger that fails any insert into `workspace_git_commits`, so the recording
@@ -284,7 +406,7 @@ async fn gf_2_fetching_a_moved_ref_writes_only_changed_rows() {
         ["added\n", "modified 0\n"]
     );
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < Duration::from_secs(20),
         "the delta fetch took {elapsed:?}"
     );
 
@@ -638,8 +760,9 @@ async fn gf_3_a_failed_diverged_fetch_leaves_no_merge_base_snapshot() {
 }
 
 /// @verify=GF-3
-/// Aborting a fetch while it waits on GitHub writes nothing: branches, head, revision, working
-/// files and commit rows are unchanged.
+/// Aborting a fetch while it waits on GitHub writes nothing — no branch, head, state,
+/// remote-head, ancestry, commit, revision or working row — even when no git read ran before
+/// the fetch.
 #[tokio::test]
 async fn gf_3_a_cancelled_fetch_leaves_no_partial_state() {
     let bench = Bench::new().await;
@@ -654,13 +777,12 @@ async fn gf_3_a_cancelled_fetch_leaves_no_partial_state() {
         .seed_commit("one", &[("a.txt", "a2\n"), ("b.txt", "b\n")], &[&c0]);
     bench.remote.set_ref("main", &c1);
 
-    let before = bench.status(&workspace).await;
-    let before_revision = before["revision"].as_i64().expect("revision");
-    let before_head = head_commit(&before);
-    let before_branches = before["branches"].clone();
-    let before_revisions = revision_count(&bench, &workspace).await;
-    let before_commits = commit_ids(&bench, &workspace).await;
-    let before_working = working_rows(&bench, &workspace).await;
+    // Snapshot through SQL only: no /api/git/status call has created any git state yet.
+    let before = git_tables(&bench, &workspace).await;
+    assert!(
+        before.remotes.is_empty() && before.ancestry.is_empty(),
+        "no git read ran before the cancelled fetch: {before:?}"
+    );
 
     // The moved ref is fetched through the tarball path, held open while the request is cancelled.
     bench.remote.set_compare_truncated(true);
@@ -692,13 +814,15 @@ async fn gf_3_a_cancelled_fetch_leaves_no_partial_state() {
     bench.remote.set_compare_truncated(false);
     tokio::task::yield_now().await;
 
-    let after = bench.status(&workspace).await;
-    assert_eq!(after["revision"], before_revision, "{after}");
-    assert_eq!(head_commit(&after), before_head, "{after}");
-    assert_eq!(after["branches"], before_branches, "{after}");
-    assert_eq!(revision_count(&bench, &workspace).await, before_revisions);
-    assert_eq!(commit_ids(&bench, &workspace).await, before_commits);
-    assert_eq!(working_rows(&bench, &workspace).await, before_working);
+    let after = git_tables(&bench, &workspace).await;
+    assert_eq!(
+        after, before,
+        "a cancelled fetch must write no partial branch, head, remote, ancestry, revision or working row"
+    );
+    let status = bench.status(&workspace).await;
+    assert_eq!(status["revision"], before.revision, "{status}");
+    assert!(head_commit(&status).is_none(), "{status}");
+    assert_eq!(status["current_branch"], "main", "{status}");
     bench.finish().await;
 }
 
@@ -1084,5 +1208,537 @@ async fn sparse_revisions_resolve_across_readers() {
     );
     assert_eq!(bench.read(&workspace, "src/removed.txt").await, None);
     assert_eq!(bench.status(&workspace).await["dirty"], false);
+    bench.finish().await;
+}
+
+/// @verify=GF-2
+/// A delta whose base commit is not the recorded base (another branch was switched in between)
+/// rebuilds `workspace_base_entries` from the fetched tree instead of patching a stale set, and
+/// a prune delivery from the workspace still matches the remote tree.
+#[tokio::test]
+async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit(
+        "base",
+        &[("a.txt", "a\n"), ("b.txt", "b\n"), ("keep.txt", "keep\n")],
+        &[],
+    );
+    bench.remote.set_ref("main", &base);
+    bench.remote.set_ref("other", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+
+    // main: C -> D (a modified, d_only.txt added) as a delta.
+    let d = bench.remote.seed_commit(
+        "d",
+        &[
+            ("a.txt", "a2\n"),
+            ("b.txt", "b\n"),
+            ("keep.txt", "keep\n"),
+            ("d_only.txt", "d\n"),
+        ],
+        &[&base],
+    );
+    bench.remote.set_ref("main", &d);
+    bench.remote.requests.lock().expect("requests").clear();
+    let first = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(first["relation"], "fast_forward", "{first}");
+    let first_requests = bench.remote.requests.lock().expect("requests").clone();
+    assert!(
+        first_requests
+            .iter()
+            .all(|request| !request.contains("/tarball/")),
+        "the first fetch must use the delta: {first_requests:?}"
+    );
+    assert_eq!(
+        base_state(&bench, &workspace).await,
+        (
+            d.clone(),
+            owned(&["a.txt", "b.txt", "keep.txt", "d_only.txt"])
+        )
+    );
+
+    // Record branch `other` at C, then switch to it: the working tree becomes C's tree while
+    // `workspace_bases` still records D.
+    let created = bench.fetch(&workspace, "other", Some("other")).await;
+    assert_eq!(created["relation"], "created", "{created}");
+    bench
+        .ok(
+            "/api/git/branch",
+            json!({"workspace_id": workspace, "operation": "switch", "name": "other"}),
+        )
+        .await;
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a\n")
+    );
+    assert_eq!(bench.read(&workspace, "d_only.txt").await, None);
+    assert_eq!(bench.status(&workspace).await["current_branch"], "other");
+
+    // main: D -> E (b modified, d_only removed, e_new added).
+    let e = bench.remote.seed_commit(
+        "e",
+        &[
+            ("a.txt", "a2\n"),
+            ("b.txt", "b2\n"),
+            ("keep.txt", "keep\n"),
+            ("e_new.txt", "e\n"),
+        ],
+        &[&d],
+    );
+    bench.remote.set_ref("main", &e);
+
+    // Fetch main into the checked-out `other` branch: a delta from C while the recorded base is D.
+    bench.remote.requests.lock().expect("requests").clear();
+    let second = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(second["relation"], "fast_forward", "{second}");
+    assert_eq!(second["fetched_commit"], e.as_str(), "{second}");
+    let second_requests = bench.remote.requests.lock().expect("requests").clone();
+    assert!(
+        second_requests
+            .iter()
+            .all(|request| !request.contains("/tarball/")),
+        "the second fetch must use the delta: {second_requests:?}"
+    );
+    assert_eq!(
+        base_state(&bench, &workspace).await,
+        (
+            e.clone(),
+            owned(&["a.txt", "b.txt", "keep.txt", "e_new.txt"])
+        ),
+        "the base entries must be the fetched tree, not the stale base patched by a C-based delta"
+    );
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a2\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "b.txt").await.as_deref(),
+        Some("b2\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "e_new.txt").await.as_deref(),
+        Some("e\n")
+    );
+    assert_eq!(bench.read(&workspace, "d_only.txt").await, None);
+
+    // A prune delivery from the workspace succeeds and pushes E's tree.
+    let delivered = bench
+        .deliver(
+            json!({"kind": "workspace", "id": workspace}),
+            "lane/out",
+            json!({"prune": true}),
+        )
+        .await
+        .expect("prune delivery");
+    assert!(delivered["head_sha"].as_str().is_some(), "{delivered}");
+    let head = bench.remote.head("lane/out").expect("delivered branch");
+    let tree = bench.remote.commit_tree(&head).expect("delivered tree");
+    let entries = bench.remote.tree(&tree).expect("delivered tree entries");
+    let mut paths: Vec<&str> = entries.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["a.txt", "b.txt", "e_new.txt", "keep.txt"]);
+    assert_eq!(
+        entries.get("a.txt").map(|(_, _, sha)| sha.as_str()),
+        Some(blob_sha(b"a2\n").as_str())
+    );
+    bench.finish().await;
+}
+
+/// @verify=GF-2
+/// A changed file over the 32 MiB per-file cap is refused before any blob download: the fetch
+/// falls back to the tarball path, which skips it as `too_large`, and the workspace stays within
+/// its caps.
+#[tokio::test]
+async fn gf_2_a_file_over_the_per_file_cap_falls_back_to_the_tarball() {
+    let bench = Bench::new().await;
+    let base = bench
+        .remote
+        .seed_commit("base", &[("small.txt", "base\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+
+    let big = vec![0u8; usize::try_from(coding::limits::MAX_FILE_BYTES).expect("fits") + 1];
+    let tip = bench.remote.seed_entries(
+        "big",
+        &[
+            ("small.txt", "100644", &b"changed\n"[..]),
+            ("big.bin", "100644", big.as_slice()),
+        ],
+        &[&base],
+    );
+    bench.remote.set_ref("main", &tip);
+
+    bench.remote.requests.lock().expect("requests").clear();
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(fetched["relation"], "fast_forward", "{fetched}");
+    assert_eq!(fetched["fetched_commit"], tip.as_str(), "{fetched}");
+    let requests = bench.remote.requests.lock().expect("requests").clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("GET /repos/acme/app/tarball/")),
+        "the fallback did not use the tarball: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("/git/blobs/")),
+        "a blob over the per-file cap was downloaded: {requests:?}"
+    );
+    let skipped = fetched["skipped"].as_array().expect("skipped entries");
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["path"] == "big.bin" && entry["reason"] == "too_large"),
+        "{fetched}"
+    );
+    assert_eq!(
+        bench.read(&workspace, "small.txt").await.as_deref(),
+        Some("changed\n")
+    );
+    assert_eq!(bench.read(&workspace, "big.bin").await, None);
+    let rows = working_rows(&bench, &workspace).await;
+    assert_eq!(rows.len(), 1);
+    let total: i64 = rows.values().map(|(_, size, _)| *size).sum();
+    assert!(total <= i64::try_from(coding::limits::MAX_WORKSPACE_BYTES).expect("fits"));
+    bench.finish().await;
+}
+
+/// @verify=GF-2
+/// An unsafe symlink target makes the delta fall back to the tarball path, which classifies the
+/// link as `unsafe_symlink`, stores no link and records no exact import.
+#[tokio::test]
+async fn gf_2_an_unsafe_symlink_falls_back_to_the_tarball() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+
+    let tip = bench.remote.seed_entries(
+        "link",
+        &[
+            ("a.txt", "100644", &b"a2\n"[..]),
+            ("link", "120000", &b"../outside"[..]),
+        ],
+        &[&base],
+    );
+    bench.remote.set_ref("main", &tip);
+
+    bench.remote.requests.lock().expect("requests").clear();
+    let fetched = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(fetched["relation"], "fast_forward", "{fetched}");
+    let requests = bench.remote.requests.lock().expect("requests").clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("GET /repos/acme/app/tarball/")),
+        "the unsafe symlink must fall back to the tarball: {requests:?}"
+    );
+    let skipped = fetched["skipped"].as_array().expect("skipped entries");
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["path"] == "link" && entry["reason"] == "unsafe_symlink"),
+        "{fetched}"
+    );
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a2\n")
+    );
+    assert_eq!(bench.read(&workspace, "link").await, None);
+    let link_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_files \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = 'link'",
+    )
+    .bind(TENANT)
+    .bind(&workspace)
+    .fetch_one(&bench.state.pool)
+    .await
+    .expect("link rows");
+    assert_eq!(link_rows, 0);
+    let exact: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_git_import_checks \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND commit_id = $3 \
+           AND whole AND cardinality(differs) = 0",
+    )
+    .bind(TENANT)
+    .bind(&workspace)
+    .bind(&tip)
+    .fetch_one(&bench.state.pool)
+    .await
+    .expect("exact import checks");
+    assert_eq!(
+        exact, 0,
+        "a skipped unsafe symlink cannot be an exact import"
+    );
+    bench.finish().await;
+}
+
+/// @verify=GF-3
+/// An invalid path in the compare list never enters the delta: it falls back to the tarball path,
+/// which rejects it, and the failed fetch leaves the branch, head, revision and working rows as
+/// they were.
+#[tokio::test]
+async fn gf_2_an_invalid_path_falls_back_and_fails_cleanly() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+    let before = bench.status(&workspace).await;
+    let before_revision = before["revision"].as_i64().expect("revision");
+    let before_head = head_commit(&before);
+    let before_branches = before["branches"].clone();
+    let before_working = working_rows(&bench, &workspace).await;
+    let before_commits = commit_ids(&bench, &workspace).await;
+
+    let bad_path = "bad\\name.txt";
+    let tip = bench.remote.seed_entries(
+        "bad",
+        &[
+            ("a.txt", "100644", &b"a2\n"[..]),
+            (bad_path, "100644", &b"x\n"[..]),
+        ],
+        &[&base],
+    );
+    bench.remote.set_ref("main", &tip);
+
+    bench.remote.requests.lock().expect("requests").clear();
+    let (status, failed) = bench
+        .post(
+            "/api/git/fetch",
+            json!({"workspace_id": workspace, "repo": REPO, "ref": "main"}),
+        )
+        .await;
+    assert!(
+        !status.is_success(),
+        "an invalid path must not land: {failed}"
+    );
+    let requests = bench.remote.requests.lock().expect("requests").clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("GET /repos/acme/app/tarball/")),
+        "the invalid path must fall back to the tarball: {requests:?}"
+    );
+    let after = bench.status(&workspace).await;
+    assert_eq!(after["revision"], before_revision, "{after}");
+    assert_eq!(head_commit(&after), before_head, "{after}");
+    assert_eq!(after["branches"], before_branches, "{after}");
+    assert_eq!(commit_ids(&bench, &workspace).await, before_commits);
+    assert_eq!(working_rows(&bench, &workspace).await, before_working);
+    bench.finish().await;
+}
+
+/// A sparse revision chain resolves every revision exactly: a delta over a delta, including a
+/// removal followed by a re-add, through `workspace_revision_tree` and the readers that use it.
+#[tokio::test]
+async fn sparse_revisions_chain_across_deltas_with_a_removed_then_readded_path() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit(
+        "base",
+        &[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c0\n")],
+        &[],
+    );
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+    let rev0 = bench.status(&workspace).await["revision"]
+        .as_i64()
+        .expect("revision");
+
+    // C0 -> C1: modify a, remove c, add d.
+    let c1 = bench.remote.seed_commit(
+        "one",
+        &[("a.txt", "a1\n"), ("b.txt", "b\n"), ("d.txt", "d1\n")],
+        &[&base],
+    );
+    bench.remote.set_ref("main", &c1);
+    bench.remote.requests.lock().expect("requests").clear();
+    let first = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(first["relation"], "fast_forward", "{first}");
+    assert!(
+        bench
+            .remote
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|request| !request.contains("/tarball/")),
+        "the first fetch must use the delta"
+    );
+    let rev1 = bench.status(&workspace).await["revision"]
+        .as_i64()
+        .expect("revision");
+    assert_eq!(rev1, rev0 + 1);
+    assert_eq!(base_revision_of(&bench, &workspace, rev1).await, Some(rev0));
+
+    // C1 -> C2: modify a again, remove d, re-add c.
+    let c2 = bench.remote.seed_commit(
+        "two",
+        &[("a.txt", "a2\n"), ("b.txt", "b\n"), ("c.txt", "c2\n")],
+        &[&c1],
+    );
+    bench.remote.set_ref("main", &c2);
+    bench.remote.requests.lock().expect("requests").clear();
+    let second = bench.fetch(&workspace, "main", None).await;
+    assert_eq!(second["relation"], "fast_forward", "{second}");
+    assert!(
+        bench
+            .remote
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|request| !request.contains("/tarball/")),
+        "the second fetch must use the delta over the sparse revision"
+    );
+    let rev2 = bench.status(&workspace).await["revision"]
+        .as_i64()
+        .expect("revision");
+    assert_eq!(rev2, rev1 + 1);
+    assert_eq!(base_revision_of(&bench, &workspace, rev2).await, Some(rev1));
+    assert_eq!(
+        physical_rows(&bench, &workspace, rev2).await,
+        owned(&["a.txt", "c.txt"])
+    );
+    assert_eq!(
+        removed_rows(&bench, &workspace, rev2).await,
+        owned(&["d.txt"])
+    );
+
+    // Each revision resolves to its exact tree through the recursive resolver.
+    let tree0 = revision_tree(&bench, &workspace, rev0).await;
+    assert_eq!(tree_paths(&tree0), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(tree0.get("c.txt").map(String::as_str), Some("c0\n"));
+    let tree1 = revision_tree(&bench, &workspace, rev1).await;
+    assert_eq!(tree_paths(&tree1), ["a.txt", "b.txt", "d.txt"]);
+    assert_eq!(tree1.get("a.txt").map(String::as_str), Some("a1\n"));
+    let tree2 = revision_tree(&bench, &workspace, rev2).await;
+    assert_eq!(tree_paths(&tree2), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(tree2.get("a.txt").map(String::as_str), Some("a2\n"));
+    assert_eq!(tree2.get("c.txt").map(String::as_str), Some("c2\n"));
+    assert!(!tree2.contains_key("d.txt"));
+
+    // The working files and the sparse revision resolve alike, and the status is clean.
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("a2\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "b.txt").await.as_deref(),
+        Some("b\n")
+    );
+    assert_eq!(
+        bench.read(&workspace, "c.txt").await.as_deref(),
+        Some("c2\n")
+    );
+    assert_eq!(bench.read(&workspace, "d.txt").await, None);
+    let status = bench.status(&workspace).await;
+    assert_eq!(status["dirty"], false, "{status}");
+    assert_eq!(status["working_tree"]["files_changed"], 0, "{status}");
+
+    // list_revision_files resolves the chained sparse revision.
+    let listed = workspace_store::list_revision_files(&bench.state.pool, TENANT, &workspace, rev2)
+        .await
+        .expect("list rev2");
+    let listed_paths: Vec<&str> = listed.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(listed_paths, ["a.txt", "b.txt", "c.txt"]);
+    bench.finish().await;
+}
+
+/// @verify=GF-2
+/// A sparse chain at the depth bound falls back to the tarball path and still fetches the moved
+/// commit.
+#[tokio::test]
+async fn gf_2_a_chain_at_the_sparse_bound_falls_back_to_the_tarball() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit("base", &[("a.txt", "v0\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+    let mut parent = base;
+    let mut saw_tarball = false;
+    for index in 1..=16 {
+        let content = format!("v{index}\n");
+        let child = bench
+            .remote
+            .seed_commit("step", &[("a.txt", content.as_str())], &[&parent]);
+        bench.remote.set_ref("main", &child);
+        bench.remote.requests.lock().expect("requests").clear();
+        let fetched = bench.fetch(&workspace, "main", None).await;
+        assert_eq!(fetched["relation"], "fast_forward", "{fetched}");
+        assert_eq!(fetched["fetched_commit"], child.as_str(), "{fetched}");
+        let requests = bench.remote.requests.lock().expect("requests").clone();
+        let tarball = requests
+            .iter()
+            .any(|request| request.starts_with("GET /repos/acme/app/tarball/"));
+        if index < 16 {
+            assert!(
+                !tarball,
+                "fetch {index} must stay on the delta path: {requests:?}"
+            );
+        } else {
+            saw_tarball = tarball;
+        }
+        parent = child;
+    }
+    assert!(
+        saw_tarball,
+        "the fetch at the chain bound must use the tarball"
+    );
+    assert_eq!(
+        bench.read(&workspace, "a.txt").await.as_deref(),
+        Some("v16\n")
+    );
+    assert_eq!(
+        head_commit(&bench.status(&workspace).await).as_deref(),
+        Some(parent.as_str())
+    );
+    bench.finish().await;
+}
+
+/// A status comparison against a branch head whose revision does not exist is
+/// `revision_not_found`, not a fabricated empty tree.
+#[tokio::test]
+async fn a_branch_head_without_a_revision_is_revision_not_found() {
+    let bench = Bench::new().await;
+    let base = bench.remote.seed_commit("base", &[("a.txt", "a\n")], &[]);
+    bench.remote.set_ref("main", &base);
+    let workspace = bench.open("main").await;
+    wait_exact(&bench, &workspace).await;
+    bench.status(&workspace).await;
+
+    let missing = "1234567890abcdef1234567890abcdef12345678";
+    sqlx::query(
+        "INSERT INTO workspace_git_commits \
+             (tenant_id, workspace_id, commit_id, branch, parent_commit, revision, message) \
+         VALUES ($1, $2::uuid, $3, 'main', NULL, 9999, 'missing revision')",
+    )
+    .bind(TENANT)
+    .bind(&workspace)
+    .bind(missing)
+    .execute(&bench.state.pool)
+    .await
+    .expect("insert commit with missing revision");
+    sqlx::query(
+        "UPDATE workspace_git_branches SET head_commit = $3 \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND name = 'main'",
+    )
+    .bind(TENANT)
+    .bind(&workspace)
+    .bind(missing)
+    .execute(&bench.state.pool)
+    .await
+    .expect("point main at the missing revision");
+
+    let (status, body) = bench
+        .post("/api/git/status", json!({"workspace_id": workspace}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "revision_not_found", "{body}");
     bench.finish().await;
 }

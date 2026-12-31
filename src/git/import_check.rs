@@ -461,6 +461,7 @@ mod tests {
                 let leaf = ListedLeaf {
                     mode: (*mode).to_owned(),
                     sha: (*sha).to_owned(),
+                    size: None,
                 };
                 ((*path).to_owned(), leaf)
             })

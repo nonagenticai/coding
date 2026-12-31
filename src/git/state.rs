@@ -1851,8 +1851,11 @@ pub(crate) async fn advance_base_tx(
     Ok(())
 }
 
-/// [`advance_base_tx`] for a bounded delta: the recorded deletion-candidate paths change only by
-/// the added and removed paths, so they are updated in place instead of re-inserting the tree.
+/// [`advance_base_tx`] for a bounded delta: when the recorded base is the commit the delta was
+/// computed over, the recorded deletion-candidate paths change only by the added and removed
+/// paths, so they are updated in place instead of re-inserting the tree. When the recorded base
+/// is another commit (a branch switch or restore moved the working tree without advancing the
+/// base), patching the recorded paths would corrupt them, so the full tree is re-inserted.
 ///
 /// # Errors
 ///
@@ -1864,10 +1867,33 @@ pub(crate) async fn advance_base_delta_tx(
     workspace_id: &str,
     repo: &str,
     git_ref: &str,
+    base_commit: &str,
     commit: &str,
     added: &[String],
     removed: &[String],
 ) -> Result<(), AppError> {
+    let current: Option<String> = sqlx::query_scalar(
+        r"
+        SELECT commit FROM workspace_bases
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = ''
+          AND (git_ref IS NULL OR git_ref = $4)
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(repo)
+    .bind(git_ref)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if current.as_deref() != Some(base_commit) {
+        tracing::info!(
+            workspace_id,
+            %base_commit,
+            recorded = ?current,
+            "the recorded base is not the delta base commit; re-inserting the base tree"
+        );
+        return advance_base_tx(tx, tenant, workspace_id, repo, git_ref, commit).await;
+    }
     let recorded = sqlx::query(
         r"
         INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit, revision)
@@ -2044,73 +2070,109 @@ fn meta_delta(reference: &[FileMetaRow], current: &[FileMetaRow]) -> MetaDelta {
 /// capped at [`MAX_LISTED_PATHS`]; `total` counts every changed path.
 ///
 /// A full-manifest revision (`base_revision IS NULL`) is read straight from
-/// `workspace_revision_files`; only a sparse revision walks `workspace_revision_tree`. The
-/// comparison is a FULL OUTER JOIN so the planner hashes both sides: a LEFT JOIN with an `OR`
-/// filter over materialized CTEs degraded to a nested loop over both 30k-row sides whenever the
-/// table statistics were not analysed yet.
+/// `workspace_revision_files`; only a sparse revision calls `workspace_revision_tree`. The two
+/// cases are separate queries so a full manifest never evaluates the recursive resolver at all,
+/// and an unknown revision is `revision_not_found`. The comparison is a FULL OUTER JOIN so the
+/// planner hashes both sides: a LEFT JOIN with an `OR` filter over materialized CTEs degraded to
+/// a nested loop over both 30k-row sides whenever the table statistics were not analysed yet.
+#[allow(clippy::too_many_lines)] // reason: two explicit query texts keep the resolver off full manifests.
 async fn working_delta(
     pool: &sqlx::PgPool,
     tenant: &str,
     workspace_id: &str,
     reference: i64,
 ) -> Result<MetaDelta, AppError> {
+    let base_revision: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT base_revision FROM workspace_revisions \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(reference)
+    .fetch_optional(pool)
+    .await?;
+    let Some(base_revision) = base_revision else {
+        return Err(revision_not_found(workspace_id, reference));
+    };
     type Row = (i64, i64, i64, Vec<String>, Vec<String>, Vec<String>);
-    let (added, modified, removed, added_paths, modified_paths, removed_paths): Row =
-        sqlx::query_as(
-            r"
-            WITH rev AS MATERIALIZED (
-                SELECT f.path, f.sha256, f.mode
-                FROM workspace_revisions r
-                JOIN workspace_revision_files f
-                  ON f.tenant_id = r.tenant_id
-                 AND f.workspace_id = r.workspace_id
-                 AND f.revision = r.revision
-                WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
-                  AND r.revision = $3 AND r.base_revision IS NULL
-                UNION ALL
-                SELECT t.path, t.sha256, t.mode
-                FROM workspace_revision_tree($1, $2::uuid, $3) t
-                WHERE EXISTS (
-                    SELECT 1 FROM workspace_revisions r
-                    WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
-                      AND r.revision = $3 AND r.base_revision IS NOT NULL
-                )
-            ),
-            working AS MATERIALIZED (
-                SELECT path, sha256, mode FROM workspace_files
-                WHERE tenant_id = $1 AND workspace_id = $2::uuid
-            ),
-            diff AS MATERIALIZED (
-                SELECT COALESCE(w.path, r.path) AS path,
-                       CASE
-                           WHEN w.path IS NULL THEN 'removed'
-                           WHEN r.path IS NULL THEN 'added'
-                           ELSE 'modified'
-                       END AS kind
-                FROM working w
-                FULL OUTER JOIN rev r ON r.path = w.path
-                WHERE w.path IS NULL OR r.path IS NULL
-                   OR w.sha256 IS DISTINCT FROM r.sha256
-                   OR w.mode IS DISTINCT FROM r.mode
-            )
-            SELECT
-                (SELECT count(*) FROM diff WHERE kind = 'added'),
-                (SELECT count(*) FROM diff WHERE kind = 'modified'),
-                (SELECT count(*) FROM diff WHERE kind = 'removed'),
-                COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM diff WHERE kind = 'added' ORDER BY path LIMIT $4) a), '{}'::text[]),
-                COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM diff WHERE kind = 'modified' ORDER BY path LIMIT $4) m), '{}'::text[]),
-                COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM diff WHERE kind = 'removed' ORDER BY path LIMIT $4) r), '{}'::text[])
-            ",
+    let sql = if base_revision.is_some() {
+        r"
+        WITH rev AS MATERIALIZED (
+            SELECT t.path, t.sha256, t.mode
+            FROM workspace_revision_tree($1, $2::uuid, $3) t
+        ),
+        working AS MATERIALIZED (
+            SELECT path, sha256, mode FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ),
+        diff AS MATERIALIZED (
+            SELECT COALESCE(w.path, r.path) AS path,
+                   CASE
+                       WHEN w.path IS NULL THEN 'removed'
+                       WHEN r.path IS NULL THEN 'added'
+                       ELSE 'modified'
+                   END AS kind
+            FROM working w
+            FULL OUTER JOIN rev r ON r.path = w.path
+            WHERE w.path IS NULL OR r.path IS NULL
+               OR w.sha256 IS DISTINCT FROM r.sha256
+               OR w.mode IS DISTINCT FROM r.mode
         )
-        .bind(tenant)
-        .bind(workspace_id)
-        .bind(reference)
-        .bind(i64::try_from(MAX_LISTED_PATHS).unwrap_or(i64::MAX))
-        .fetch_one(pool)
-        .await?;
+        SELECT
+            (SELECT count(*) FROM diff WHERE kind = 'added'),
+            (SELECT count(*) FROM diff WHERE kind = 'modified'),
+            (SELECT count(*) FROM diff WHERE kind = 'removed'),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'added' ORDER BY path LIMIT $4) a), '{}'::text[]),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'modified' ORDER BY path LIMIT $4) m), '{}'::text[]),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'removed' ORDER BY path LIMIT $4) r), '{}'::text[])
+        "
+    } else {
+        r"
+        WITH rev AS MATERIALIZED (
+            SELECT f.path, f.sha256, f.mode
+            FROM workspace_revision_files f
+            WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+        ),
+        working AS MATERIALIZED (
+            SELECT path, sha256, mode FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ),
+        diff AS MATERIALIZED (
+            SELECT COALESCE(w.path, r.path) AS path,
+                   CASE
+                       WHEN w.path IS NULL THEN 'removed'
+                       WHEN r.path IS NULL THEN 'added'
+                       ELSE 'modified'
+                   END AS kind
+            FROM working w
+            FULL OUTER JOIN rev r ON r.path = w.path
+            WHERE w.path IS NULL OR r.path IS NULL
+               OR w.sha256 IS DISTINCT FROM r.sha256
+               OR w.mode IS DISTINCT FROM r.mode
+        )
+        SELECT
+            (SELECT count(*) FROM diff WHERE kind = 'added'),
+            (SELECT count(*) FROM diff WHERE kind = 'modified'),
+            (SELECT count(*) FROM diff WHERE kind = 'removed'),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'added' ORDER BY path LIMIT $4) a), '{}'::text[]),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'modified' ORDER BY path LIMIT $4) m), '{}'::text[]),
+            COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                (SELECT path FROM diff WHERE kind = 'removed' ORDER BY path LIMIT $4) r), '{}'::text[])
+        "
+    };
+    let (added, modified, removed, added_paths, modified_paths, removed_paths): Row =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .bind(workspace_id)
+            .bind(reference)
+            .bind(i64::try_from(MAX_LISTED_PATHS).unwrap_or(i64::MAX))
+            .fetch_one(pool)
+            .await?;
     let total = usize::try_from(added + modified + removed).unwrap_or(usize::MAX);
     let truncated = added_paths.len() + modified_paths.len() + removed_paths.len() < total;
     Ok(MetaDelta {

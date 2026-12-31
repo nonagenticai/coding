@@ -11,7 +11,10 @@
 //! commit's tree leaves (for modes) and only the changed blobs, applied to the changed rows and
 //! recorded as one sparse revision. Every fallback is the full tarball path. Everything that
 //! mutates the workspace, its branches, commits and remote-head facts commits in one transaction,
-//! so a failed or cancelled fetch leaves the workspace exactly as it was.
+//! so a failed or cancelled fetch leaves the workspace exactly as it was. The delta path reads
+//! and downloads everything from GitHub before its transaction opens; the full-tarball fallback
+//! and the merge-base snapshots stream their archive inside the recording transaction (as
+//! before), and a stream failure rolls that transaction back.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::limits;
 use crate::source_archive::SkippedEntry;
-use crate::workspace::{SYMLINK_MODE, is_binary, sha256_hex};
+use crate::workspace::{SYMLINK_MODE, is_binary, safe_symlink_target, sha256_hex, validate_path};
 use crate::workspace_git::{TarballStream, UpstreamCommit, UpstreamRepo, is_commit_sha};
 use crate::workspace_store::{self, WorkspaceMeta};
 
@@ -30,7 +34,8 @@ use super::state::{
     self, BranchRow, CommitRow, DEFAULT_BRANCH, GitFetchRequest, MAX_AUTHOR_BYTES,
     MAX_COMMIT_MESSAGE_BYTES, TreeSource, check_expected, clip_chars, commit_not_found,
     commit_parents, creation_base, current_branch_or_default, ensure_no_operation, get_branch,
-    load_commits, validate_branch_name, validate_ref_name, validate_repo, workspace_git_dirty,
+    load_commits, revision_not_found, validate_branch_name, validate_ref_name, validate_repo,
+    workspace_git_dirty,
 };
 use super::tree_rows::{self, RowFile, RowTree, TreeChange};
 use super::{import_check, lineage, remote_heads};
@@ -324,11 +329,14 @@ async fn insert_upstream_tx(
 /// Whether the workspace's current files differ from the tree of `tip`'s revision. Computed
 /// inside Postgres, so no tree rows travel to the service.
 ///
-/// A full-manifest revision (`base_revision IS NULL`) is read straight from
-/// `workspace_revision_files`; only a sparse revision walks `workspace_revision_tree`. The
+/// A full-manifest revision (`base_revision IS NULL`) is compared with
+/// `workspace_revision_files` directly; only a sparse revision calls
+/// `workspace_revision_tree`. The two cases are separate queries so a full manifest never
+/// evaluates the resolver; an unknown revision other than 0 is `revision_not_found`. The
 /// comparison is a FULL OUTER JOIN so the planner hashes both sides: a LEFT JOIN with an `OR`
 /// filter over materialized CTEs degraded to a nested loop over both 30k-row sides whenever the
 /// table statistics were not analysed yet.
+#[allow(clippy::too_many_lines)] // reason: two explicit query texts keep the resolver off full manifests.
 pub(super) async fn working_is_dirty(
     conn: &mut sqlx::PgConnection,
     tenant: &str,
@@ -336,25 +344,34 @@ pub(super) async fn working_is_dirty(
     tip: Option<&Tip>,
 ) -> Result<bool, AppError> {
     let revision = tip.map_or(0, |tip| tip.revision);
-    let dirty: bool = sqlx::query_scalar(
+    let base_revision: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT base_revision FROM workspace_revisions \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(revision)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(base_revision) = base_revision else {
+        if revision == 0 {
+            let dirty: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace_files \
+                 WHERE tenant_id = $1 AND workspace_id = $2::uuid)",
+            )
+            .bind(tenant)
+            .bind(workspace_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            return Ok(dirty);
+        }
+        return Err(revision_not_found(workspace_id, revision));
+    };
+    let sql = if base_revision.is_some() {
         r"
         WITH rev AS MATERIALIZED (
-            SELECT f.path, f.sha256, f.mode
-            FROM workspace_revisions r
-            JOIN workspace_revision_files f
-              ON f.tenant_id = r.tenant_id
-             AND f.workspace_id = r.workspace_id
-             AND f.revision = r.revision
-            WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
-              AND r.revision = $3 AND r.base_revision IS NULL
-            UNION ALL
             SELECT t.path, t.sha256, t.mode
             FROM workspace_revision_tree($1, $2::uuid, $3) t
-            WHERE EXISTS (
-                SELECT 1 FROM workspace_revisions r
-                WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
-                  AND r.revision = $3 AND r.base_revision IS NOT NULL
-            )
         ),
         working AS MATERIALIZED (
             SELECT path, sha256, mode FROM workspace_files
@@ -367,13 +384,33 @@ pub(super) async fn working_is_dirty(
                OR w.sha256 IS DISTINCT FROM r.sha256
                OR w.mode IS DISTINCT FROM r.mode
         )
-        ",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(revision)
-    .fetch_one(&mut *conn)
-    .await?;
+        "
+    } else {
+        r"
+        WITH rev AS MATERIALIZED (
+            SELECT f.path, f.sha256, f.mode
+            FROM workspace_revision_files f
+            WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+        ),
+        working AS MATERIALIZED (
+            SELECT path, sha256, mode FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM working w
+            FULL OUTER JOIN rev r ON r.path = w.path
+            WHERE w.path IS NULL OR r.path IS NULL
+               OR w.sha256 IS DISTINCT FROM r.sha256
+               OR w.mode IS DISTINCT FROM r.mode
+        )
+        "
+    };
+    let dirty: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(revision)
+        .fetch_one(&mut *conn)
+        .await?;
     Ok(dirty)
 }
 
@@ -440,6 +477,8 @@ async fn move_branch_tx(
 /// A bounded delta from one exact base revision to a fetched commit, ready to apply inside the
 /// recording transaction. All GitHub reads already happened.
 struct DeltaPlan {
+    /// The commit the delta was computed over (the tree of `base_revision`).
+    base_commit: String,
     /// The revision that holds the tree of the compare base commit.
     base_revision: i64,
     /// Changed paths and their new rows; only paths whose row really changes.
@@ -605,6 +644,26 @@ async fn try_delta(
         );
         return Ok(None);
     };
+    for (path, kind) in &changes {
+        if validate_path(path).is_err() {
+            tracing::info!(
+                workspace_id,
+                path,
+                "an invalid path in the compare list; fetching the tree"
+            );
+            return Ok(None);
+        }
+        if let ChangeKind::Renamed { from } = kind
+            && validate_path(from).is_err()
+        {
+            tracing::info!(
+                workspace_id,
+                path = from.as_str(),
+                "an invalid previous path in the compare list; fetching the tree"
+            );
+            return Ok(None);
+        }
+    }
     let tree_sha = match upstream.tree_of(fetched).await {
         Ok(sha) => sha,
         Err(error) => {
@@ -626,6 +685,30 @@ async fn try_delta(
         );
         return Ok(None);
     }
+    // The delta writes the fetched commit's whole tree: refuse it here when that tree is over a
+    // workspace cap or an entry has no declared size to check, so the tarball path classifies
+    // the same tree (and its skipped entries) before anything is written.
+    let mut total_bytes: u64 = 0;
+    for (path, leaf) in &leaves {
+        let Some(size) = leaf.size else {
+            tracing::info!(
+                workspace_id,
+                path,
+                "a tree entry carries no size; fetching the tree"
+            );
+            return Ok(None);
+        };
+        total_bytes = total_bytes.saturating_add(size);
+    }
+    if leaves.len() > limits::MAX_ENTRIES || total_bytes > limits::MAX_WORKSPACE_BYTES {
+        tracing::info!(
+            workspace_id,
+            files = leaves.len(),
+            bytes = total_bytes,
+            "the fetched tree is over a workspace cap; fetching the tree"
+        );
+        return Ok(None);
+    }
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut rename_source: BTreeMap<String, String> = BTreeMap::new();
     for (path, kind) in &changes {
@@ -637,6 +720,7 @@ async fn try_delta(
     }
     if touched.is_empty() {
         return Ok(Some(DeltaPlan {
+            base_commit: base_commit.to_owned(),
             base_revision,
             rows: RowTree::new(),
             removed: Vec::new(),
@@ -715,6 +799,26 @@ async fn try_delta(
                 ..known.clone()
             }
         } else {
+            if let Some(size) = leaf.size {
+                if !limits::file_fits(size) {
+                    tracing::info!(
+                        workspace_id,
+                        path,
+                        size,
+                        "a changed file is over the per-file cap; fetching the tree"
+                    );
+                    return Ok(None);
+                }
+                if downloaded_bytes.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+                    > MAX_DELTA_BYTES
+                {
+                    tracing::info!(
+                        workspace_id,
+                        "the delta would be over the byte cap; fetching the tree"
+                    );
+                    return Ok(None);
+                }
+            }
             let data = match upstream.blob(&leaf.sha).await {
                 Ok(data) => data,
                 Err(error) => {
@@ -722,6 +826,15 @@ async fn try_delta(
                     return Ok(None);
                 }
             };
+            if data.len() > limits::MAX_FILE_BYTES_USIZE {
+                tracing::info!(
+                    workspace_id,
+                    path,
+                    bytes = data.len(),
+                    "a delta blob is over the per-file cap; fetching the tree"
+                );
+                return Ok(None);
+            }
             if crate::dev_container::git_checkout::object_sha_hex("blob", &data) != leaf.sha {
                 tracing::warn!(
                     workspace_id,
@@ -750,6 +863,24 @@ async fn try_delta(
             fetched_by_git.insert(leaf.sha.clone(), row.clone());
             row
         };
+        // A symlink's blob is its target text, and its safety depends on the link's own path.
+        // Re-check it here (the tarball path does the same after stripping the archive root);
+        // when the target bytes are not in hand the delta refuses the path and the tarball path
+        // classifies it.
+        if row.mode == SYMLINK_MODE {
+            let target = blobs
+                .get(&row.sha256)
+                .map(Vec::as_slice)
+                .and_then(|data| std::str::from_utf8(data).ok());
+            if !target.is_some_and(|target| safe_symlink_target(path, target)) {
+                tracing::info!(
+                    workspace_id,
+                    path,
+                    "a symlink target is unsafe or unavailable; fetching the tree"
+                );
+                return Ok(None);
+            }
+        }
         if base.is_some() {
             change.modified += 1;
         } else {
@@ -761,6 +892,7 @@ async fn try_delta(
     removed.sort();
     base_added.sort();
     Ok(Some(DeltaPlan {
+        base_commit: base_commit.to_owned(),
         base_revision,
         rows,
         removed,
@@ -782,8 +914,11 @@ struct Recorded {
     bytes: i64,
 }
 
-/// Everything [`record`] needs that was decided before the transaction. Every GitHub read and
-/// download happened before the transaction opens; the transaction writes and commits at once.
+/// Everything [`record`] needs that was decided before the transaction. The delta path's GitHub
+/// reads and blob downloads all happened before the transaction opens; the fallback tarball
+/// stream and the merge-base streams are opened before it but their bodies are consumed inside
+/// the transaction (a `TarballStream` is a bounded channel over the download), so a stream
+/// failure rolls the whole transaction back.
 struct Prepared {
     fetched_stream: Option<TarballStream>,
     merge_bases: Vec<(UpstreamCommit, TarballStream)>,
@@ -849,9 +984,10 @@ async fn record(
         insert_upstream_tx(&mut tx, tenant, id, &commit, plan.origin, tree_revision).await?;
         revision = tree_revision + 1;
     }
-    let mut base_entry_delta: Option<(Vec<String>, Vec<String>)> = None;
+    let mut base_entry_delta: Option<(String, Vec<String>, Vec<String>)> = None;
     if let Some(delta) = delta {
         let DeltaPlan {
+            base_commit,
             base_revision,
             rows,
             removed,
@@ -888,7 +1024,7 @@ async fn record(
             out.revision = Some(new_revision);
             out.checked_out = Some(change);
             lineage::took_in(&mut tx, tenant, id, new_revision, &plan.commit.sha).await?;
-            base_entry_delta = Some((base_added, removed));
+            base_entry_delta = Some((base_commit, base_added, removed));
         } else {
             // A fast-forward of another branch: its commit takes a sparse revision over the
             // branch tip's tree, and the workspace revision advances by a zero-row alias of its
@@ -1039,13 +1175,14 @@ async fn record(
         .await?;
     }
     if plan.checkout {
-        if let Some((added, removed)) = &base_entry_delta {
+        if let Some((base_commit, added, removed)) = &base_entry_delta {
             state::advance_base_delta_tx(
                 &mut tx,
                 tenant,
                 id,
                 plan.origin.repo,
                 plan.origin.git_ref,
+                base_commit,
                 &plan.commit.sha,
                 added,
                 removed,
