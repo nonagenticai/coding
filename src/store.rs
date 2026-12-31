@@ -7,8 +7,9 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::domain::{Job, JobContext, JobError, JobKind, JobStatus, Timings};
+use crate::domain::{Job, JobContext, JobError, JobInput, JobKind, JobStatus, Timings};
 use crate::error::AppError;
+use crate::submission::Admission;
 
 /// One row of `jobs` in wire shape. Timestamps arrive as RFC 3339 text from Postgres.
 #[derive(Debug, sqlx::FromRow)]
@@ -125,39 +126,62 @@ pub async fn create_job(
     timeout_seconds: u32,
     request_hash: &str,
 ) -> Result<Job, AppError> {
-    create_job_with_context(
-        pool,
-        tenant,
+    let request = NewJob {
         kind,
         workspace_id,
         input,
-        &JobContext::default(),
+        context: &JobContext::default(),
         idempotency_key,
         timeout_seconds,
         request_hash,
-    )
-    .await
+    };
+    insert_job(pool, tenant, &request, None).await
 }
 
-/// Create a job carrying bounded display-only [`JobContext`]; stored as a `jsonb` object and
-/// echoed on every job read. Context never participates in idempotency conflict checks: a replay
-/// with the same key returns the original job and its original context.
+/// One job to store. `context` is bounded and display-only: it is echoed on every job read and never
+/// takes part in idempotency checks, so a replay returns the original job with its own context.
+#[derive(Debug, Clone, Copy)]
+pub struct NewJob<'a> {
+    pub kind: JobKind,
+    pub workspace_id: Option<&'a str>,
+    pub input: &'a Value,
+    pub context: &'a JobContext,
+    pub idempotency_key: Option<&'a str>,
+    pub timeout_seconds: u32,
+    pub request_hash: &'a str,
+}
+
+/// Create a job a caller submits: [`create_job`], and in the same transaction the checks of
+/// [`crate::submission::admit`] on `typed`, the parsed form of `request.input`. A replay of an
+/// idempotency key returns the original job without them: what they look at may have changed since.
 ///
 /// # Errors
 ///
-/// The same errors as [`create_job`].
-#[allow(clippy::too_many_arguments)] // reason: one insert contract; callers pass the job fields.
-pub async fn create_job_with_context(
+/// The errors of [`create_job`] and of [`crate::submission::admit`]; no job exists then.
+pub async fn submit_job(
     pool: &PgPool,
     tenant: &str,
-    kind: JobKind,
-    workspace_id: Option<&str>,
-    input: &Value,
-    context: &JobContext,
-    idempotency_key: Option<&str>,
-    timeout_seconds: u32,
-    request_hash: &str,
+    request: &NewJob<'_>,
+    typed: &JobInput,
 ) -> Result<Job, AppError> {
+    insert_job(pool, tenant, request, Some(typed)).await
+}
+
+async fn insert_job(
+    pool: &PgPool,
+    tenant: &str,
+    request: &NewJob<'_>,
+    admit: Option<&JobInput>,
+) -> Result<Job, AppError> {
+    let NewJob {
+        kind,
+        workspace_id,
+        input,
+        context,
+        idempotency_key,
+        timeout_seconds,
+        request_hash,
+    } = *request;
     if let Some(ws) = workspace_id {
         let owned: Option<(String,)> = sqlx::query_as(
             "SELECT id::text FROM workspaces WHERE id = $1::uuid AND tenant_id = $2",
@@ -213,14 +237,18 @@ pub async fn create_job_with_context(
         }
     }
 
+    let admission = match admit {
+        Some(typed) => crate::submission::admit(&mut tx, tenant, kind, typed).await?,
+        None => Admission::default(),
+    };
     let context = serde_json::to_value(context)
         .map_err(|e| AppError::Unavailable(format!("cannot serialize job context: {e}")))?;
     let sql = format!(
         r"
         INSERT INTO jobs
             (tenant_id, kind, workspace_id, input, context, idempotency_key, request_hash,
-             timeout_seconds)
-        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8)
+             timeout_seconds, workspace_revisions, workspace_ref)
+        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10)
         RETURNING {JOB_COLUMNS}
         "
     );
@@ -233,6 +261,8 @@ pub async fn create_job_with_context(
         .bind(idempotency_key)
         .bind(request_hash)
         .bind(i64::from(timeout_seconds))
+        .bind(Value::Object(admission.revisions))
+        .bind(admission.workspace_ref)
         .fetch_one(&mut *tx)
         .await?;
     append_event_on(&mut tx, &row.id, "queued", &json!({})).await?;
@@ -1023,6 +1053,71 @@ pub async fn reap_cancelled(pool: &PgPool, pod_gone: Option<&[String]>) -> Resul
     Ok(u64::try_from(cancelled_ids.len()).unwrap_or(u64::MAX))
 }
 
+/// Fail the queued jobs that return changes for a workspace which has moved past the revision they
+/// pin. Such a job can only end in `revision_conflict`; it need not wait for its turn to say so.
+/// A job an earlier attempt already ran on that revision is left alone. Returns how many ended.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn fail_moved_pins(pool: &PgPool) -> Result<u64, AppError> {
+    let mut tx = pool.begin().await?;
+    let failed_ids: Vec<String> = sqlx::query_scalar(
+        r#"
+        WITH pinned AS (
+            SELECT j.id, j.tenant_id, s.source ->> 'id' AS workspace_id,
+                   (s.source ->> 'revision')::bigint AS revision
+            FROM jobs j
+            CROSS JOIN LATERAL (
+                SELECT j.input -> 'source' AS source
+                UNION ALL
+                SELECT named -> 'source'
+                FROM jsonb_array_elements(COALESCE(j.input -> 'sources', '[]'::jsonb)) named
+            ) s
+            WHERE j.status = 'queued' AND j.cancel_requested = false
+              AND j.workspace_revisions = '{}'::jsonb
+              AND (j.kind IN ('format', 'lock', 'github_op')
+                   OR (j.kind = 'command' AND j.input @> '{"command": {"mutates": true}}')
+                   OR (j.kind = 'dependency_upgrade'
+                       AND j.input @> '{"upgrade": {"apply": true}}'))
+              AND s.source ->> 'kind' = 'workspace'
+              AND s.source ->> 'revision' IS NOT NULL
+        ), moved AS (
+            SELECT DISTINCT ON (p.id) p.id, p.workspace_id, p.revision,
+                   w.revision AS current_revision
+            FROM pinned p
+            JOIN workspaces w ON w.tenant_id = p.tenant_id AND w.id = p.workspace_id::uuid
+            WHERE w.revision <> p.revision
+            ORDER BY p.id, p.workspace_id
+        )
+        UPDATE jobs j
+        SET status = 'failed', finished_at = now(),
+            error = jsonb_build_object(
+                'code', 'revision_conflict',
+                'message', format('workspace %s is at revision %s, not the expected %s',
+                                  m.workspace_id, m.current_revision, m.revision),
+                'details', jsonb_build_object('current_revision', m.current_revision),
+                'retryable', false)
+        FROM moved m
+        WHERE j.id = m.id AND j.status = 'queued'
+        RETURNING j.id::text
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &failed_ids {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind("failed"),
+            &terminal_payload("failed"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(u64::try_from(failed_ids.len()).unwrap_or(u64::MAX))
+}
+
 /// The lifecycle event kind written when a job reaches a terminal status.
 ///
 /// `succeeded` ends as `finished`; `failed`, `unsupported` and `timed_out` are all non-passes
@@ -1186,18 +1281,50 @@ pub async fn create_source(
     files: i32,
     blob: &[u8],
 ) -> Result<String, AppError> {
+    let source = UploadedSource {
+        sha256,
+        bytes,
+        files,
+        landmarks: None,
+    };
+    create_uploaded_source(pool, tenant, &source, blob).await
+}
+
+/// What is known about an archive when it is stored.
+#[derive(Debug, Clone)]
+pub struct UploadedSource<'a> {
+    pub sha256: &'a str,
+    pub bytes: i64,
+    pub files: i32,
+    /// The archive's marker files and symlinks (`source_archive::validate_with_landmarks`), or
+    /// `None` when they are not known. A job is then not checked against them.
+    pub landmarks: Option<Vec<String>>,
+}
+
+/// Store one source archive with what is known about its tree. Returns its id.
+///
+/// # Errors
+///
+/// `AppError::Database` when the insert fails.
+pub async fn create_uploaded_source(
+    pool: &PgPool,
+    tenant: &str,
+    source: &UploadedSource<'_>,
+    blob: &[u8],
+) -> Result<String, AppError> {
     let (id,): (String,) = sqlx::query_as(
         r"
-        INSERT INTO sources (tenant_id, sha256, bytes, files, blob)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO sources (tenant_id, sha256, bytes, files, blob, landmarks)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id::text
         ",
     )
     .bind(tenant)
-    .bind(sha256)
-    .bind(bytes)
-    .bind(files)
+    .bind(source.sha256)
+    .bind(source.bytes)
+    .bind(source.files)
     .bind(blob)
+    .bind(&source.landmarks)
     .fetch_one(pool)
     .await?;
     Ok(id)

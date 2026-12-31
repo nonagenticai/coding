@@ -230,6 +230,38 @@ cancellation within one 200 ms cancel poll.
   `partition` and in the summary. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
   test processes. Without them the argv is unchanged. Gated on the runner image's
   `CODING_RUNNER_TEST_RUN_OPTIONS` flag.
+- `input.options.packages`, `features` and `test_targets` (`rust` profile only, one source; each at
+  most 32 plain names of at most 128 bytes): limit what is **built**. `test_filter` limits only
+  what runs, so on a large workspace a filtered run still compiles everything; a package run does
+  not. `packages` and `features` apply to `test`, `lint`, `check` and `build` (and to an `evaluate`
+  of those kinds); `test_targets` (files in `tests/`, by name) to `test` alone. They reach cargo as
+  one `--package=<name>`, `--features=<a,b>` or `--test=<name>` argument each; a flag, path, glob,
+  version or package URL is refused, as is a selection for any other kind or profile.
+  - *Combination:* `test_filter`, `partition`, `coverage` and `list_tests` apply inside the
+    selection. With a named source's `root`, cargo runs in that directory and `packages` selects
+    from its workspace. Prefer `packages` at the workspace root over `root`: it keeps the
+    dependency cache, which a `root` job does not have.
+  - *Steps:* the formatter takes only the packages. `test_targets` leaves the doctests out, because
+    cargo cannot combine them. A selection without any library has no doctests: that check is
+    `unavailable` with the reason, and the suite decides the verdict.
+  - *Result:* `result.build_scope {packages?, features?, test_targets?, roots?, partial, note?}` and
+    the start of `summary` name what was built. **Crates that depend on the selected ones are not
+    built or tested**, so a package run is never a pass for the workspace: finish with a run
+    without a selection, or CI. A run limited by `root` reports its scope the same way.
+  - *Names:* every package must be a member of the workspace, and every feature must belong to a
+    selected package. The runner asks `cargo metadata` before the plan starts and otherwise ends
+    `invalid_spec`, naming the unknown names and close matches: cargo itself would build a
+    dependency by name and pass without compiling any of the workspace. A package that no
+    `Cargo.toml` of a workspace or inline source defines is already refused at submission
+    (`400 unknown_package`).
+  - *Stored numbers:* a test run in the history carries `partial` and `build_scope`. Coverage of a
+    job limited to packages or test targets is left out of the coverage metrics, and `quality/check`
+    uses such a lint or test job only when the request names it; the evidence then says so. When it
+    passes over a newer one, the evidence names that job as `skipped_partial`. A newer lint job
+    that ended before any check is named the same way as `skipped_unchecked`.
+  - Gated on `CODING_RUNNER_BUILD_SELECTION`, set on the API and on the worker. While the API's is
+    off, `runner_capabilities.build_selection` is `false` and such a job is refused at submission
+    with `400 sandbox_not_configured`.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
   with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B
@@ -1171,8 +1203,10 @@ engine cannot template a path and sends no body on a GET.
 
 ### Jobs on a workspace
 
-A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace at **claim time**:
-the worker pins the current revision, packs it as a gzip tar, and fills the fetch URL/token/hash
+A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace when it is
+**submitted**: a job that only reads (every kind except those below) records the current revision
+and runs on exactly that one, however long it waits and whatever is edited meanwhile. Revisions are
+immutable and are not pruned, so it is still there. The worker pins that revision, packs it as a gzip tar, and fills the fetch URL/token/hash
 exactly like a client upload. The pin (`src/workspace_transfer.rs`) is a row lock on the immutable
 revision manifest: a workspace delete waits for it, edits and the blob GC do not. Blob contents come
 from a size-bounded disk cache on the worker (`src/blob_cache.rs`, per tenant, hash verified on every
@@ -1190,6 +1224,24 @@ source, on every `input.sources[]` slice of `evaluate`, and on `github_op` works
 worker checks the pin at claim time **before** creating the upload snapshot or Pod and refuses a
 moved workspace with `revision_conflict` (`details.current_revision`), so checks, format,
 tests, evaluation and delivery validate the exact revision the caller inspected.
+
+What submission settles (`src/submission.rs`), before a job row exists:
+
+- **A stale pin** (`revision`, or `evaluate.expected_revision`) is refused with
+  `409 revision_conflict` and `details.current_revision`. A repeated idempotency key still returns
+  the job it created earlier.
+- **Kinds whose result goes back to the workspace** — `format`, `lock`, `dependency_upgrade` with
+  `apply`, a `command` with `mutates`, and `github_op` — do not record a revision, because changes
+  computed from an old tree must not be applied to a newer one. Unpinned, they run on the workspace
+  as it is when they start. Pinned, they fail with `revision_conflict` as soon as the workspace
+  moves: the worker's reaper checks the queue on every tick (`store::fail_moved_pins`), so the
+  caller does not wait for a turn that cannot succeed.
+- **A missing profile marker** (`Cargo.toml` for `rust`, and so on) is refused with
+  `400 profile_marker_missing` for `test`, `lint`, `check`, `build` and `evaluate` on a workspace,
+  inline or uploaded source. `details` names the `expected_files`, the `matching_profiles` of the
+  tree and up to ten `candidate_roots`. A git source, an upload stored before its marker files were
+  recorded (`sources.landmarks`), a root behind a symlink and an `evaluate` without a profile are
+  not judged at submission; the runner answers `unsupported` for them as before.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,

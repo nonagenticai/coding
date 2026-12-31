@@ -66,6 +66,10 @@ pub struct RunnerCapabilities {
     /// Whether the runner understands `no_fail_fast`, `partition` and `test_threads`.
     /// Deployment gate: worker env `CODING_RUNNER_TEST_RUN_OPTIONS`.
     pub test_run_options: bool,
+    /// Whether the runner understands `packages`, `features` and `test_targets`.
+    /// Deployment gate: env `CODING_RUNNER_BUILD_SELECTION`, set on both the API and the worker.
+    /// This is the API's value; while it is `false` such a job is refused at submission.
+    pub build_selection: bool,
     pub options: bool,
     pub roots: bool,
     pub js: bool,
@@ -465,6 +469,8 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     command: true,
     test_filter: true,
     test_run_options: true,
+    // The document carries the API's own setting: see `capabilities`.
+    build_selection: false,
     options: true,
     roots: true,
     js: true,
@@ -1103,7 +1109,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
     }
 }
 
-/// Static service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds
+/// Service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds
 /// with their execution side, refused kinds, analyze families, scan checks, source limits and
 /// task presets, and code-intelligence schema versions.
 #[utoipa::path(
@@ -1113,7 +1119,9 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
     responses((status = 200, description = "Service capability document"))
 )]
 pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
-    Json(capabilities_doc(&state.source_repos))
+    let mut document = capabilities_doc(&state.source_repos);
+    document.runner_capabilities.build_selection = crate::sandbox::build_selection_enabled();
+    Json(document)
 }
 
 #[cfg(test)]
