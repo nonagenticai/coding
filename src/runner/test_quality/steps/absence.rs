@@ -76,15 +76,15 @@ fn absent(node: Node<'_>, source: &str, negated: bool, depth: usize) -> bool {
                     equal_absent(left, right, source, !negated, depth)
                 }
                 ">" | ">=" | "<" | "<=" if is_count(left, source) => {
-                    let some = matches!(
+                    let any = matches!(
                         (operator, node_text(right, source)),
                         (">", "0") | (">=", "1")
                     );
-                    let none = matches!(
+                    let empty = matches!(
                         (operator, node_text(right, source)),
                         ("<", "1") | ("<=", "0")
                     );
-                    some && negated || none && !negated
+                    any && negated || empty && !negated
                 }
                 _ => false,
             }

@@ -9,7 +9,7 @@ use super::absence::{
     about_address, called_name, equality_says_absent, guard_says_absent, says_absent,
 };
 use super::pattern::{Bounds, Written};
-use super::{Body, FileSteps, Found, MAX_LITERAL_PARTS, unescape};
+use super::{Body, FileSteps, Found, Keyword, MAX_LITERAL_PARTS, unescape};
 use crate::intelligence::gherkin::StepRole;
 
 /// Matchers that, negated, only say that something is not there.
@@ -32,11 +32,11 @@ const PRESENCE_MATCHERS: &[&str] = &[
 ];
 
 /// Exported step functions by the name they were given: `const { Given: Gegeven } = createBdd()`.
-pub(super) type Renamed = HashMap<String, Option<StepRole>>;
+pub(super) type Renamed = HashMap<String, Keyword>;
 
 #[derive(Debug, Clone, Copy)]
 struct Binding {
-    role: Option<StepRole>,
+    keyword: Keyword,
     /// Imported or destructured in this file, so a step function whatever its arguments are.
     known: bool,
 }
@@ -50,13 +50,13 @@ struct Names<'a> {
     declared: BTreeSet<&'a str>,
 }
 
-/// The role a step function gives its definitions; the outer `None` for any other name.
-fn keyword(name: &str) -> Option<Option<StepRole>> {
+/// The keyword a step function stands for; `None` for any other name.
+fn keyword(name: &str) -> Option<Keyword> {
     match name {
-        "Given" => Some(Some(StepRole::Given)),
-        "When" => Some(Some(StepRole::When)),
-        "Then" => Some(Some(StepRole::Then)),
-        "And" | "But" | "Step" | "defineStep" => Some(None),
+        "Given" => Some(Keyword::Role(StepRole::Given)),
+        "When" => Some(Keyword::Role(StepRole::When)),
+        "Then" => Some(Keyword::Role(StepRole::Then)),
+        "And" | "But" | "Step" | "defineStep" => Some(Keyword::Any),
         _ => None,
     }
 }
@@ -66,7 +66,7 @@ pub(super) fn renamed(source: &str, root: Node<'_>, renamed: &mut Renamed) {
     let names = names(source, root, &Renamed::new());
     for (name, binding) in names.functions {
         if binding.known && keyword(name).is_none() {
-            renamed.insert(name.to_owned(), binding.role);
+            renamed.insert(name.to_owned(), binding.keyword);
         }
     }
 }
@@ -82,7 +82,7 @@ pub(super) fn read(path: &str, source: &str, root: Node<'_>, renamed: &Renamed) 
         }
         file.found.push(Found {
             line: node_start_line(call),
-            role: binding.role,
+            role: binding.keyword.role(),
             by_keyword: false,
             text: node_text(pattern, source).to_owned(),
             written,
@@ -179,10 +179,16 @@ fn import<'a>(node: Node<'_>, source: &'a str, renamed: &Renamed, names: &mut Na
                 let name = field_text(part, source, "name");
                 let alias = field_text(part, source, "alias");
                 let local = if alias.is_empty() { name } else { alias };
-                let role =
+                let found =
                     keyword(name).or_else(|| renamed.get(name).copied().filter(|_| !framework));
-                if let Some(role) = role {
-                    names.functions.insert(local, Binding { role, known: true });
+                if let Some(keyword) = found {
+                    names.functions.insert(
+                        local,
+                        Binding {
+                            keyword,
+                            known: true,
+                        },
+                    );
                 }
             }
             "namespace_import" if framework => {
@@ -211,9 +217,15 @@ fn declaration<'a>(node: Node<'_>, source: &'a str, names: &mut Names<'a>) {
         if creates {
             names.objects.insert(local);
         } else if value.kind() == "member_expression"
-            && let Some(role) = keyword(field_text(value, source, "property"))
+            && let Some(keyword) = keyword(field_text(value, source, "property"))
         {
-            names.functions.insert(local, Binding { role, known: true });
+            names.functions.insert(
+                local,
+                Binding {
+                    keyword,
+                    known: true,
+                },
+            );
         } else {
             names.declared.insert(local);
         }
@@ -233,8 +245,14 @@ fn declaration<'a>(node: Node<'_>, source: &'a str, names: &mut Names<'a>) {
             ),
             _ => continue,
         };
-        if let Some(role) = keyword(key) {
-            names.functions.insert(local, Binding { role, known: true });
+        if let Some(keyword) = keyword(key) {
+            names.functions.insert(
+                local,
+                Binding {
+                    keyword,
+                    known: true,
+                },
+            );
         }
     }
 }
@@ -249,17 +267,18 @@ fn step_function(call: Node<'_>, source: &str, names: &Names<'_>) -> Option<Bind
                 return Some(*binding);
             }
             // Some runners provide the three keywords as globals or as callback parameters.
-            let role = keyword(name)?.filter(|_| !names.declared.contains(name))?;
+            let keyword = keyword(name)
+                .filter(|found| *found != Keyword::Any && !names.declared.contains(name))?;
             Some(Binding {
-                role: Some(role),
+                keyword,
                 known: false,
             })
         }
         "member_expression" => {
             let object = field_text(function, source, "object");
-            let role = keyword(field_text(function, source, "property"))?;
+            let keyword = keyword(field_text(function, source, "property"))?;
             (names.objects.contains(object) || object == "this").then_some(Binding {
-                role,
+                keyword,
                 known: object != "this",
             })
         }

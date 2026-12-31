@@ -16,9 +16,8 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, children, compact,
-    is_support_path, names_a_check, node_text, parse, scan_file, source_lang, starts_with_word,
-    visit,
+    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
+    names_a_check, node_text, parse, scan_file, source_lang, starts_with_word, visit,
 };
 use crate::intelligence::gherkin::StepRole;
 use absence::called_name;
@@ -256,6 +255,23 @@ struct FileSteps {
     found: Vec<Found>,
     /// Custom parameter types with their regular expressions.
     parameters: Vec<(String, Vec<Option<String>>)>,
+}
+
+/// What a step function's name says about the definitions it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    Role(StepRole),
+    /// `Step`, `@step` and similar.
+    Any,
+}
+
+impl Keyword {
+    fn role(self) -> Option<StepRole> {
+        match self {
+            Self::Role(role) => Some(role),
+            Self::Any => None,
+        }
+    }
 }
 
 /// A step definition before its helpers are looked up.
