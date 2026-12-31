@@ -3,8 +3,8 @@
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Helper, Kind, TestCase, belongs_to, children, field_text, looks_asserting,
-    node_end_line, node_start_line, node_text, same_operand, visit,
+    Checks, FileScan, Kind, TestCase, belongs_to, children, field_text, helper_from,
+    looks_asserting, node_end_line, node_start_line, node_text, same_operand, too_deep, visit,
 };
 
 const FUNCTIONS: &[&str] = &[
@@ -25,6 +25,20 @@ const EQUALITY_CHECKS: &[&str] = &[
     "assertSame",
     "assertArrayEquals",
     "assertIterableEquals",
+];
+
+/// REST Assured checks, which follow `.then()`.
+const RESPONSE_CHECKS: &[&str] = &[
+    "statusCode",
+    "statusLine",
+    "body",
+    "header",
+    "headers",
+    "contentType",
+    "cookie",
+    "cookies",
+    "time",
+    "spec",
 ];
 
 pub(super) fn scan(source: &str, root: Node<'_>, scan: &mut FileScan) {
@@ -102,7 +116,7 @@ fn method(node: Node<'_>, source: &str, scan: &mut FileScan) {
             checks,
         });
     } else {
-        scan.helpers.push(Helper { name, checks });
+        scan.helpers.push(helper_from(&name, body, source, checks));
     }
 }
 
@@ -162,15 +176,27 @@ fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
     let object = field_text(node, source, "object");
     if always {
         checks.push(Kind::AlwaysTrue, node, source);
-    } else if matches!(name, "fail" | "statusCode" | "untilAsserted" | "until") {
+    } else if matches!(name, "fail" | "untilAsserted" | "until") || checks_fluently(name, object) {
         checks.push(Kind::Real, node, source);
     } else if object.is_empty() || object == "this" {
         checks.call(name, node.start_byte(), looks_asserting(name));
     } else if looks_asserting(name) {
         checks.push(Kind::Real, node, source);
-    } else if object.starts_with(|ch: char| ch.is_ascii_uppercase()) {
-        checks.call(name, node.start_byte(), false);
+    } else {
+        checks.member(name, node.start_byte(), false);
     }
+}
+
+/// Whether `object.name(...)` is a check of a fluent library: `MockMvc`'s `andExpect`, REST
+/// Assured after `then()`, `BDDAssertions`' `then(value).isEqualTo(...)` or `ArchUnit`'s `check`.
+fn checks_fluently(name: &str, object: &str) -> bool {
+    name.starts_with("andExpect")
+        || RESPONSE_CHECKS.contains(&name) && object.contains(".then()")
+        || object.starts_with("then(")
+            && ["is", "has", "contains", "starts", "ends", "does"]
+                .iter()
+                .any(|word| name.starts_with(word))
+        || name == "check" && (object.contains("should") || object.contains("rule"))
 }
 
 /// `assertThat(...)`: `None` when nothing is checked, else whether the check is always true.
@@ -206,6 +232,7 @@ fn fluent(node: Node<'_>, args: &[Node<'_>], source: &str) -> Option<bool> {
 
 fn is_true(node: Node<'_>, source: &str) -> bool {
     match node.kind() {
+        "parenthesized_expression" if too_deep(node) => false,
         "true" => true,
         "parenthesized_expression" => children(node)
             .first()

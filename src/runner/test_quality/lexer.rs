@@ -102,7 +102,7 @@ fn string_bounds(bytes: &[u8], quote: usize, syntax: Syntax) -> (Range<usize>, u
                 closing
             })
         }
-        Syntax::C => (quote > 0 && bytes[quote - 1] == b'R')
+        Syntax::C => is_raw_prefix(&bytes[..quote])
             .then(|| find_from(bytes, quote, b"("))
             .flatten()
             .map(|open| {
@@ -123,6 +123,16 @@ fn string_bounds(bytes: &[u8], quote: usize, syntax: Syntax) -> (Range<usize>, u
     }
     let content_end = at.min(bytes.len());
     (quote + 1..content_end, (content_end + 1).min(bytes.len()))
+}
+
+/// Whether the word right before a C++ quote makes it a raw string. `PRIxPTR"\n"` is a macro
+/// beside a plain string.
+fn is_raw_prefix(before: &[u8]) -> bool {
+    let word = before
+        .iter()
+        .rposition(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+        .map_or(0, |index| index + 1);
+    matches!(&before[word..], b"R" | b"LR" | b"uR" | b"UR" | b"u8R")
 }
 
 /// The end of the character literal at `quote`, or `None` for a Rust lifetime or a C++ digit
@@ -234,6 +244,8 @@ mod tests {
         assert!(raw.ends_with("\"# + c") && !raw.contains('b'), "{raw}");
         let cpp = blank("R\"x(a)\" b)x\" + 1'000 + 'c'", Syntax::C);
         assert!(cpp.ends_with("+ 1'000 + ' '"), "{cpp}");
+        let format = blank("printf(\"%\" PRIxPTR\"(x\", p); REQUIRE(p);", Syntax::C);
+        assert!(format.ends_with(", p); REQUIRE(p);"), "{format}");
     }
 
     #[test]

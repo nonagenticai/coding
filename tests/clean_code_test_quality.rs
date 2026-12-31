@@ -627,6 +627,64 @@ fn validation_code_follows_helpers_and_never_guesses() {
     assert_eq!(status("schema.sql").0, "not_computed");
 }
 
+/// A missing assertion is only a definite verdict when every function that may assert was read.
+///
+/// @verify=VT-05
+#[test]
+fn validation_code_does_not_judge_what_it_could_not_read() {
+    let test = "from tests.harness import compare\n\ndef test_total():\n    compare(add(1, 2))\n";
+    let empty = "\ndef test_empty():\n    pass\n";
+    let status = |tree: &Tree, path: &str| {
+        let report = validate_code(tree, "ws", path, "tests").expect("report");
+        (report.status.clone(), report.results["tests"].clone())
+    };
+
+    let helper = "from src.totals import equals\n\ndef compare(total):\n    equals(total, 3)\n";
+    let totals = "def equals(left, right):\n    assert left == right\n";
+    let mut tree = tree_of(&[
+        ("tests/test_app.py", test),
+        ("tests/harness.py", helper),
+        ("src/totals.py", totals),
+    ]);
+    // The helper of the helper is outside the support files, so it is not read.
+    let (verdict, result) = status(&tree, "tests/test_app.py");
+    assert_eq!(verdict, "not_computed", "{result:?}");
+    assert!(result.reason.expect("reason").contains("line 3"));
+    assert_eq!(result.issues, [] as [String; 0]);
+
+    // An imported file is read wherever it is.
+    let direct = "from src.totals import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n";
+    tree.extend(tree_of(&[("tests/test_direct.py", direct)]));
+    assert_eq!(status(&tree, "tests/test_direct.py").0, "valid");
+
+    // A file whose content was not loaded.
+    tree.insert(
+        "tests/harness.py".to_owned(),
+        TreeFile::regular(coding::workspace_view::UNLOADED.to_vec(), false),
+    );
+    assert_eq!(status(&tree, "tests/test_app.py").0, "not_computed");
+
+    // More support files than are read.
+    let mut large = tree_of(&[(
+        "tests/test_app.py",
+        "def test_total():\n    compare(add(1, 2))\n",
+    )]);
+    assert_eq!(status(&large, "tests/test_app.py").0, "invalid");
+    for index in 0..250 {
+        let path = format!("tests/helpers/part_{index}.py");
+        large.extend(tree_of(&[(path.as_str(), "def other():\n    pass\n")]));
+    }
+    assert_eq!(status(&large, "tests/test_app.py").0, "not_computed");
+
+    // A finding that needs no helper stays definite.
+    large.extend(tree_of(&[("tests/test_app.py", empty)]));
+    assert_eq!(status(&large, "tests/test_app.py").0, "invalid");
+
+    let unknown = "def test_total():\n    ensure_total(add(1, 2))\n";
+    let named = tree_of(&[("tests/test_app.py", unknown)]);
+    assert_eq!(status(&named, "tests/test_app.py").0, "not_computed");
+}
+
 /// @verify=VT-06
 #[tokio::test]
 async fn skipped_tests_do_not_push_out_a_more_serious_finding() {
@@ -757,6 +815,7 @@ async fn test_forms_that_were_missed_are_scanned() {
     assert_eq!(
         verdicts(&report),
         [
+            "tests/props.rs: assertion_free warning 21",
             "tests/props.rs: assertion_free warning 3",
             "tests/props.rs: tautological_assertion warning 15",
             "tests/table.test.ts: assertion_free warning 1",
@@ -766,17 +825,391 @@ async fn test_forms_that_were_missed_are_scanned() {
     assert_eq!(report.metrics.skipped_tests, 2);
 }
 
+const IDIOMS_RUST: &str = r#"mod support;
+
+struct Harness;
+
+impl Harness {
+    fn new() -> Self {
+        Self
+    }
+
+    fn roundtrip(&self, value: u32) {
+        assert_eq!(add(value, 0), value);
+    }
+}
+
+#[test]
+fn returned_error() -> Result<(), String> {
+    if add(1, 2) != 3 {
+        return Err("wrong".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn ensured() -> anyhow::Result<()> {
+    ensure!(add(1, 2) == 3, "wrong");
+    Ok(())
+}
+
+#[test]
+fn bailed() -> anyhow::Result<()> {
+    if add(1, 2) != 3 {
+        bail!("wrong");
+    }
+    Ok(())
+}
+
+#[test]
+fn tail_match() -> Result<(), String> {
+    match add(1, 2) {
+        3 => Ok(()),
+        other => Err(other.to_string()),
+    }
+}
+
+#[test]
+fn tail_if() -> Result<(), String> {
+    if add(1, 2) == 3 {
+        Ok(())
+    } else {
+        Err("wrong".to_owned())
+    }
+}
+
+#[test]
+fn method_of_this_file() {
+    let harness = Harness::new();
+    harness.roundtrip(3);
+}
+
+#[test]
+fn method_of_an_imported_file() {
+    let server = support::start();
+    server.compare(3);
+}
+"#;
+
+const IDIOMS_TYPESCRIPT: &str = r"import { screen, render } from '@testing-library/svelte';
+import { Cart } from './cart';
+
+test('browser mode', async () => {
+  await expect.element(page.getByText('Total')).toBeVisible();
+});
+test('poll', async () => {
+  await expect.poll(() => load()).toBe(3);
+});
+test('soft', () => {
+  expect.soft(add(1, 2)).toBe(3);
+});
+test('sinon property', () => {
+  expect(spy).to.have.been.calledTwice;
+});
+test('destructured query', () => {
+  const { getByText } = render(App);
+  getByText('Total');
+});
+test('query on the result', () => {
+  const view = render(App);
+  view.getByRole('button');
+});
+test('screen', () => {
+  render(App);
+  screen.getAllByText('Total');
+});
+test('method of an imported class', () => {
+  new Cart().compare(3);
+});
+";
+
+const IDIOMS_PYTHON: &str = r"import pytest
+from pytest_check import check
+from .harness import Harness
+
+def test_soft():
+    check.equal(add(1, 2), 3)
+
+def test_soft_context():
+    with check:
+        assert add(1, 2) == 3
+
+def test_method_of_an_imported_class():
+    harness = Harness()
+    harness.compare(3)
+";
+
+const IDIOMS_GO: &str = r#"package app
+
+func TestRequire(t *testing.T) {
+	r := require.New(t)
+	r.NoError(Run())
+}
+
+func TestAssert(t *testing.T) {
+	check := assert.New(t)
+	check.Equal(3, Add(1, 2))
+}
+
+func TestHandedOn(t *testing.T) {
+	r := require.New(t)
+	compare(r, Add(1, 2))
+}
+
+func TestSamePackage(t *testing.T) {
+	total(t.Context(), Add(1, 2))
+}
+"#;
+
+const IDIOMS_JAVA: &str = r#"class IdiomTest {
+    @Test
+    void mockMvc() throws Exception {
+        mockMvc.perform(get("/total")).andExpect(status().isOk());
+    }
+
+    @Test
+    void mockMvcAll() throws Exception {
+        mockMvc.perform(get("/total")).andExpectAll(status().isOk(), content().string("3"));
+    }
+
+    @Test
+    void webTestClient() {
+        client.get().uri("/total").exchange().expectStatus().isOk();
+    }
+
+    @Test
+    void restAssured() {
+        given().when().get("/total").then().body("total", equalTo(3));
+    }
+
+    @Test
+    void bdd() {
+        then(App.add(1, 2)).isEqualTo(3);
+    }
+}
+"#;
+
+const IDIOMS_CSHARP: &str = r#"class IdiomTests {
+    [Fact]
+    public void ShouldlyThrow() {
+        Should.Throw<ArgumentException>(() => App.Add(null, 1));
+    }
+
+    [Fact]
+    public void ShouldlyValue() {
+        App.Add(1, 2).ShouldBe(3);
+    }
+
+    [Fact]
+    public void FakeItEasy() {
+        App.Run(client);
+        A.CallTo(() => client.Send(3)).MustHaveHappened();
+    }
+
+    [Fact]
+    public void NSubstitute() {
+        App.Run(client);
+        client.DidNotReceiveWithAnyArgs().Send(3);
+    }
+
+    [Fact]
+    public void Moq() {
+        App.Run(client.Object);
+        client.Verify(c => c.Send(3), Times.Once);
+    }
+
+    [Fact]
+    public void Conditional() {
+        App.Find(3)?.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task Status() {
+        var response = await client.GetAsync("/total");
+        response.EnsureSuccessStatusCode();
+    }
+
+    [Test]
+    public void Constraint() {
+        Assert.That(App.Add(1, 2), Is.EqualTo(3));
+    }
+}
+"#;
+
+const IDIOMS_CPP: &str = r#"class CartTest : public ::testing::Test {
+ protected:
+  void Compare(int total) {
+    EXPECT_EQ(3, total);
+  }
+};
+
+TEST_F(CartTest, FixtureMethod) {
+  Compare(add(1, 2));
+}
+
+TEST_F(CartTest, UnknownCheck) {
+  ExpectTotal(add(1, 2));
+}
+
+TEST_F(CartTest, PrintedFormat) {
+  printf("%" PRIxPTR"(x\n", address);
+  EXPECT_EQ(3, add(1, 2));
+}
+"#;
+
+/// Normal tests that an independent review showed to be reported wrongly.
+///
+/// @verify=VT-02
+#[tokio::test]
+async fn idiomatic_tests_are_not_flagged() {
+    let files = [
+        ("tests/idioms.rs", IDIOMS_RUST),
+        (
+            "tests/support/mod.rs",
+            "pub fn start() -> Server {\n    Server\n}\n\nimpl Server {\n    pub fn compare(&self, total: u32) {\n        assert_eq!(total, 3);\n    }\n}\n",
+        ),
+        ("tests/idioms.test.ts", IDIOMS_TYPESCRIPT),
+        (
+            "tests/cart.ts",
+            "export class Cart {\n  compare(total: number) {\n    expect(total).toBe(3);\n  }\n}\n",
+        ),
+        ("tests/test_idioms.py", IDIOMS_PYTHON),
+        (
+            "tests/harness.py",
+            "class Harness:\n    def compare(self, total):\n        assert total == 3\n",
+        ),
+        ("idioms_test.go", IDIOMS_GO),
+        (
+            "total_test.go",
+            "package app\n\nfunc total(ctx context.Context, got int) {\n\tif got != 3 {\n\t\tpanic(got)\n\t}\n}\n",
+        ),
+        ("src/IdiomTest.java", IDIOMS_JAVA),
+        ("tests/IdiomTests.cs", IDIOMS_CSHARP),
+        ("tests/idioms_test.cc", IDIOMS_CPP),
+    ];
+    let report = analyze_files("idioms", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    // 7 Rust, 8 TypeScript, 3 Python, 4 Go, 5 Java, 8 C# and 3 C++ tests.
+    assert_eq!(report.metrics.tests_found, 38);
+}
+
+/// A method is only taken for a helper when its definition can be the one that is called.
+///
+/// @verify=VT-01
+#[tokio::test]
+async fn a_function_of_the_same_name_elsewhere_is_not_an_assertion() {
+    let files = [
+        (
+            "tests/fakes.ts",
+            "export const cache = {\n  get: vi.fn(() => {\n    throw new Error('offline');\n  }),\n  put: () => {\n    throw new Error('offline');\n  },\n};\n",
+        ),
+        (
+            "tests/other.ts",
+            "export class Other {\n  load(total: number) {\n    expect(total).toBe(3);\n  }\n}\n",
+        ),
+        (
+            "tests/cache.test.ts",
+            "import { cache } from './fakes';\n\ntest('get', () => {\n  cache.get('total');\n});\ntest('put', () => {\n  cache.put('total', 3);\n});\ntest('load', () => {\n  client.load(3);\n});\n",
+        ),
+        (
+            "src/app.py",
+            "def add(left, right):\n    if left is None:\n        raise ValueError(left)\n    return left + right\n",
+        ),
+        (
+            "tests/test_app.py",
+            "from src.app import add\n\ndef test_add():\n    add(1, 2)\n",
+        ),
+    ];
+    let report = analyze_files("same-name", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        [
+            "tests/cache.test.ts: assertion_free warning 3",
+            "tests/cache.test.ts: assertion_free warning 6",
+            "tests/cache.test.ts: assertion_free warning 9",
+            "tests/test_app.py: assertion_free warning 3",
+        ]
+    );
+}
+
+/// @verify=VT-08
+#[tokio::test]
+async fn a_conditional_skip_does_not_hide_a_test_that_cannot_fail() {
+    let files = [
+        (
+            "tests/test_skips.py",
+            "import pytest\n\n@pytest.mark.skipif(WINDOWS, reason='paths')\ndef test_marked():\n    run()\n\ndef test_inside():\n    if WINDOWS:\n        pytest.skip('paths')\n    run()\n\n@pytest.mark.skip\ndef test_always():\n    run()\n\ndef test_always_inside():\n    pytest.skip('later')\n    run()\n",
+        ),
+        (
+            "tests/skips.test.ts",
+            "test('conditional', () => {\n  test.skip(windows, 'paths');\n  run();\n});\ntest('always', () => {\n  test.skip();\n  run();\n});\ntest.skip('declared', () => {\n  run();\n});\n",
+        ),
+        (
+            "skips_test.go",
+            "package app\n\nfunc TestConditional(t *testing.T) {\n\tif testing.Short() {\n\t\tt.Skip()\n\t}\n\tRun()\n}\n\nfunc TestAlways(t *testing.T) {\n\tt.Skip()\n\tRun()\n}\n",
+        ),
+    ];
+    let report = analyze_files("skips", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        [
+            "skips_test.go: assertion_free warning 3",
+            "tests/skips.test.ts: assertion_free warning 1",
+            "tests/test_skips.py: assertion_free warning 4",
+            "tests/test_skips.py: assertion_free warning 7",
+        ]
+    );
+    assert_eq!(report.metrics.skipped_tests, 9);
+}
+
+/// Generated code can nest thousands of levels, and the check also runs inside the API process.
+#[tokio::test]
+async fn deeply_nested_code_does_not_overflow_the_stack() {
+    const TERMS: usize = 5_000;
+    let sum = format!("total{}", " + 1".repeat(TERMS));
+    let nested = format!("{}total{}", "(".repeat(TERMS), ")".repeat(TERMS));
+    let chained = format!("total{}", ".next".repeat(TERMS));
+    let python = format!(
+        "def test_sum():\n    assert {sum}\n\ndef test_not():\n    assert {}total\n\ndef test_empty():\n    pass\n",
+        "not ".repeat(TERMS)
+    );
+    let typescript = format!(
+        "test('sum', () => {{\n  expect({sum}).toBe({nested});\n}});\ntest('chain', () => {{\n  expect({chained}).toBe(true);\n}});\n"
+    );
+    let rust = format!(
+        "#[test]\nfn sum() {{\n    let value = {nested};\n    assert_eq!({sum}, value);\n}}\n"
+    );
+    let java = format!(
+        "class DeepTest {{\n    @Test\n    void nested() {{\n        assertTrue({nested});\n    }}\n}}\n"
+    );
+    let files = [
+        ("tests/test_deep.py", python.as_str()),
+        ("tests/deep.test.ts", typescript.as_str()),
+        ("tests/deep.rs", rust.as_str()),
+        ("src/DeepTest.java", java.as_str()),
+    ];
+    let report = analyze_files("deep", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        ["tests/test_deep.py: empty_test warning 7"]
+    );
+    assert_eq!(report.metrics.tests_found, 7);
+}
+
 /// @verify=VT-09
 #[tokio::test]
 async fn an_unawaited_promise_assertion_is_reported() {
     let files = [(
         "tests/promise.test.ts",
-        "test('dropped', async () => {\n  expect(load()).resolves.toBe(3);\n});\ntest('awaited', async () => {\n  await expect(load()).resolves.toBe(3);\n});\n",
+        "test('element', async () => {\n  expect.element(total).toBeVisible();\n});\ntest('dropped', async () => {\n  expect(load()).resolves.toBe(3);\n});\ntest('awaited', async () => {\n  await expect(load()).resolves.toBe(3);\n});\n",
     )];
     let report = analyze_files("promise", &files).await;
     assert_eq!(
         verdicts(&report),
-        ["tests/promise.test.ts: unawaited_assertion warning 2"]
+        [
+            "tests/promise.test.ts: unawaited_assertion warning 2",
+            "tests/promise.test.ts: unawaited_assertion warning 5",
+        ]
     );
     assert!(report.findings[0].heuristic);
 }

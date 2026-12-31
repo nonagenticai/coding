@@ -7,12 +7,18 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Helper, Kind, TestCase, belongs_to, children, field_text, looks_asserting,
-    node_end_line, node_start_line, node_text, same_operand, visit,
+    Checks, FileScan, Kind, TestCase, belongs_to, children, field_text, helper_from,
+    looks_asserting, node_end_line, node_start_line, node_text, same_operand, visit,
 };
 
 static HANDLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\w+)\s+\*?testing\.(?:T|F|TB)\b").expect("go test handle"));
+
+/// `r := require.New(t)`: a checker that holds the test handle.
+static CHECKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\w+)\s*:?=\s*(?:assert|require|is|qt|quicktest|check)\.New\(")
+        .expect("go checker")
+});
 
 const FUNCTIONS: &[&str] = &["func_literal"];
 const FAILURES: &[&str] = &["Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow"];
@@ -32,7 +38,20 @@ pub(super) fn scan(source: &str, root: Node<'_>, scan: &mut FileScan) {
                         )
                     });
                 if skips {
-                    scan.marker(node_start_line(node), source);
+                    // `if testing.Short() { t.Skip() }` still runs the test otherwise.
+                    let mut above = node.parent();
+                    while let Some(parent) = above.filter(|parent| {
+                        matches!(
+                            parent.kind(),
+                            "expression_statement" | "statement_list" | "block"
+                        )
+                    }) {
+                        above = parent.parent();
+                    }
+                    let conditional = !above.is_some_and(|owner| {
+                        matches!(owner.kind(), "function_declaration" | "method_declaration")
+                    });
+                    scan.skip(node_start_line(node), source, conditional);
                 }
             }
             _ => {}
@@ -69,7 +88,7 @@ fn function(node: Node<'_>, source: &str, scan: &mut FileScan) {
             checks,
         });
     } else {
-        scan.helpers.push(Helper { name, checks });
+        scan.helpers.push(helper_from(&name, body, source, checks));
     }
 }
 
@@ -85,11 +104,18 @@ fn is_empty(body: Node<'_>) -> bool {
         .all(|child| child.kind() == "statement_list" && children(*child).is_empty())
 }
 
-fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Checks {
-    let mut handles: BTreeSet<&str> = HANDLE
-        .captures_iter(node_text(owner, source))
+/// The first group of every match.
+fn names_in<'a>(pattern: &Regex, text: &'a str) -> BTreeSet<&'a str> {
+    pattern
+        .captures_iter(text)
         .filter_map(|found| found.get(1).map(|name| name.as_str()))
-        .collect();
+        .collect()
+}
+
+fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Checks {
+    let checkers = names_in(&CHECKER, node_text(owner, source));
+    let mut handles = names_in(&HANDLE, node_text(owner, source));
+    handles.extend(&checkers);
     // A suite method checks through its receiver: `s.Equal(...)`, `s.T().Fatal(...)`.
     let receiver = field_text(owner, source, "receiver")
         .trim_start_matches('(')
@@ -98,10 +124,15 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Check
         .filter(|_| is_test)
         .unwrap_or("");
     handles.insert("t");
+    let names = Names {
+        handles,
+        checkers,
+        receiver,
+    };
     let mut checks = Checks::default();
     visit(body, &mut |node| {
         match node.kind() {
-            "call_expression" => call(node, source, &handles, receiver, &mut checks),
+            "call_expression" => call(node, source, &names, &mut checks),
             "return_statement"
                 if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
             {
@@ -114,13 +145,19 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Check
     checks
 }
 
-fn call(
-    node: Node<'_>,
-    source: &str,
-    handles: &BTreeSet<&str>,
-    receiver: &str,
-    checks: &mut Checks,
-) {
+/// The names in a test that can fail it.
+struct Names<'a> {
+    handles: BTreeSet<&'a str>,
+    checkers: BTreeSet<&'a str>,
+    receiver: &'a str,
+}
+
+fn call(node: Node<'_>, source: &str, names: &Names<'_>, checks: &mut Checks) {
+    let Names {
+        handles,
+        checkers,
+        receiver,
+    } = names;
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
@@ -155,19 +192,22 @@ fn call(
     let field = field_text(function, source, "field");
     let operand = field_text(function, source, "operand");
     let on_suite = !receiver.is_empty()
-        && (operand == receiver || operand.starts_with(&format!("{receiver}.")));
+        && (operand == *receiver || operand.starts_with(&format!("{receiver}.")));
     if FAILURES.contains(&field) && (handles.contains(operand) || operand.ends_with(".T()")) {
         checks.push(Kind::Real, node, source);
     } else if field == "New" || field == "Run" && handles.contains(operand) {
         // `require.New(t)` builds a checker; a subtest's own checks are read from its body.
-    } else if matches!(operand, "assert" | "require" | "is") || on_suite {
+    } else if matches!(operand, "assert" | "require" | "is")
+        || checkers.contains(operand)
+        || on_suite
+    {
         let rest = usize::from(takes_handle);
         let operands = args.get(rest..).unwrap_or_default();
         checks.push(testify_kind(field, operands, source), node, source);
     } else if matches!(field, "Assert" | "Check") {
         checks.push(Kind::Real, node, source);
     } else {
-        checks.call(field, position, takes_handle || looks_asserting(field));
+        checks.member(field, position, takes_handle || looks_asserting(field));
     }
 }
 

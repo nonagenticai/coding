@@ -8,8 +8,8 @@ use tree_sitter::Node;
 use super::lexer::{Syntax, blank, equality_sides, matching, split_args};
 use super::{
     Assertion, Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, TestLang, belongs_to,
-    children, compact, field_text, looks_asserting, node_end_line, node_start_line, node_text,
-    parse, resolve_beside, row_line, same_operand, visit,
+    children, compact, directory, field_text, helper_from, looks_asserting, node_end_line,
+    node_start_line, node_text, parse, path_stem, resolve_beside, row_line, same_operand, visit,
 };
 
 static NESTED_CHECK: LazyLock<Regex> =
@@ -54,9 +54,15 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
     };
     visit(root, &mut |node| {
         match node.kind() {
-            "attribute_item" if ignores(attribute(node, source)) => {
-                scan.marker(node_start_line(node), source);
+            "attribute_item" => {
+                if let Some(conditional) = ignores(attribute(node, source)) {
+                    scan.skip(node_start_line(node), source, conditional);
+                }
             }
+            "mod_item" if node.child_by_field_name("body").is_none() => {
+                module(node, &context, scan);
+            }
+            "use_declaration" => used(node, &context, scan),
             "function_item" => function(node, &context, scan),
             "macro_definition" => {
                 scan.helpers.push(Helper {
@@ -71,6 +77,54 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
         }
         true
     });
+}
+
+/// `mod name;`: the file beside this one or in this module's own directory, or the one that
+/// `#[path = "..."]` names.
+fn module(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
+    let clause = node_text(node, context.source);
+    let name = field_text(node, context.source, "name");
+    let named = node
+        .prev_named_sibling()
+        .filter(|previous| previous.kind() == "attribute_item")
+        .map(|previous| attribute(previous, context.source))
+        .filter(|inner| attribute_name(inner) == "path")
+        .and_then(|inner| inner.split('"').nth(1))
+        .and_then(|literal| resolve_beside(context.path, literal));
+    if let Some(file) = named {
+        scan.import(path_stem(&file).to_owned(), true, "*");
+        return;
+    }
+    for parent in [directory(context.path), path_stem(context.path)] {
+        let stem = format!("{parent}/{name}");
+        scan.import(stem.trim_start_matches('/').to_owned(), true, clause);
+    }
+}
+
+/// `use a::b::c`: any leading part of the path may be a file of this repository.
+fn used(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
+    let clause = node_text(node, context.source);
+    let argument = compact(field_text(node, context.source, "argument"));
+    let head = argument.split('{').next().unwrap_or("");
+    let mut segments: Vec<&str> = head
+        .split("::")
+        .filter(|segment| !segment.is_empty() && *segment != "*")
+        .collect();
+    match segments.first() {
+        None | Some(&("std" | "core" | "alloc")) => return,
+        Some(&"super") => {
+            scan.import(directory(context.path).to_owned(), true, clause);
+            segments.retain(|segment| *segment != "super");
+        }
+        // The name of a crate is not part of a path in it.
+        Some(_) if segments.len() > 1 => {
+            segments.remove(0);
+        }
+        Some(_) => {}
+    }
+    for end in 1..=segments.len() {
+        scan.import(segments[..end].join("/"), false, clause);
+    }
 }
 
 /// The text between the brackets of `#[...]`.
@@ -88,22 +142,22 @@ fn attribute_name(inner: &str) -> &str {
     head.rsplit("::").next().unwrap_or(head).trim()
 }
 
-/// `ignore`, also behind `cfg_attr(condition, ignore)`.
-fn ignores(inner: &str) -> bool {
+/// Whether an attribute ignores the test: `Some(false)` always, `Some(true)` only on a condition,
+/// as in `cfg_attr(condition, ignore)`.
+fn ignores(inner: &str) -> Option<bool> {
     match attribute_name(inner) {
-        "ignore" => true,
+        "ignore" => Some(false),
         "cfg_attr" => {
             let blanked = blank(inner, Syntax::Rust);
-            let Some(open) = blanked.find('(') else {
-                return false;
-            };
+            let open = blanked.find('(')?;
             let end = matching(&blanked, open).unwrap_or(blanked.len());
             split_args(&inner[open + 1..end], &blanked[open + 1..end])
                 .iter()
                 .skip(1)
                 .any(|argument| attribute_name(argument) == "ignore")
+                .then_some(true)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -122,7 +176,7 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
             "attribute_item" => {
                 let inner = attribute(previous, source);
                 is_test |= TEST_ATTRIBUTES.contains(&attribute_name(inner));
-                skipped |= ignores(inner);
+                skipped |= ignores(inner) == Some(false);
                 if attribute_name(inner) == "should_panic" {
                     checks.declared(node_start_line(previous));
                 }
@@ -133,7 +187,7 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
         sibling = previous.prev_named_sibling();
     }
     if !is_test {
-        scan.helpers.push(Helper { name, checks });
+        scan.helpers.push(helper_from(&name, body, source, checks));
         return;
     }
     if node.child_by_field_name("return_type").is_some() {
@@ -149,16 +203,30 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
     });
 }
 
-/// In a test that returns `Result`, `?` and a final expression other than `Ok(...)` can fail it.
+/// In a test that returns `Result`, `?`, a returned error and a final expression other than
+/// `Ok(...)` can fail it.
 fn result_checks(owner: Node<'_>, body: Node<'_>, source: &str, checks: &mut Checks) {
     visit(body, &mut |node| {
-        if node.kind() == "try_expression" && belongs_to(node, owner, FUNCTIONS) {
-            checks.push(Kind::Implicit, node, source);
+        match node.kind() {
+            "try_expression" if belongs_to(node, owner, FUNCTIONS) => {
+                checks.push(Kind::Implicit, node, source);
+            }
+            "return_expression"
+                if belongs_to(node, owner, FUNCTIONS)
+                    && children(node)
+                        .first()
+                        .is_some_and(|value| !node_text(*value, source).starts_with("Ok(")) =>
+            {
+                checks.push(Kind::Real, node, source);
+            }
+            _ => {}
         }
         true
     });
+    // The parser wraps a final `match` or `if` in a statement; only a semicolon makes it one.
     if let Some(last) = children(body).last()
-        && !matches!(last.kind(), "expression_statement" | "let_declaration")
+        && last.kind() != "let_declaration"
+        && !node_text(*last, source).ends_with(';')
         && !node_text(*last, source).starts_with("Ok(")
     {
         checks.push(Kind::Implicit, *last, source);
@@ -227,13 +295,18 @@ fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
                 checks.push(Kind::Real, node, source);
             } else if receiver == "self" {
                 checks.call(name, position, false);
+            } else {
+                checks.member(name, position, false);
             }
         }
         "identifier" | "scoped_identifier" => {
-            let name = node_text(function, source);
-            let name = name.rsplit("::").next().unwrap_or(name);
+            let path = node_text(function, source);
+            let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
+            let owner = owner.rsplit("::").next().unwrap_or(owner);
             if generic && arguments.is_empty() && BOUND_CHECK.is_match(name) {
                 checks.push(Kind::Implicit, node, source);
+            } else if owner != "Self" && owner.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                checks.member(name, position, looks_asserting(name));
             } else {
                 checks.call(name, position, looks_asserting(name));
             }
@@ -265,7 +338,8 @@ fn macro_check(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: 
         return;
     };
     match name {
-        "panic" | "unreachable" | "todo" | "unimplemented" | "check" | "require" => {
+        "panic" | "unreachable" | "todo" | "unimplemented" | "check" | "require" | "ensure"
+        | "bail" => {
             checks.push(Kind::Real, node, source);
         }
         "assert" | "prop_assert" | "debug_assert" => {

@@ -8,7 +8,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::lexer::{Syntax, blank, equality_sides, matching, split_args};
-use super::{Assertion, Checks, FileScan, Helper, Kind, TestCase, compact, row_line, same_operand};
+use super::{
+    Assertion, Checks, FileScan, Helper, Kind, TestCase, compact, looks_asserting, path_stem,
+    row_line, same_operand, starts_with_word,
+};
 
 static TEST_MACRO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -28,14 +31,18 @@ static THROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bthrow\b").expect
 static RETURN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\breturn\s*;").expect("c return"));
 static CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z_]\w*)\s*\(").expect("c call"));
-/// A function definition: a line that starts a declaration and opens a body.
+static INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)^\s*#\s*include\s*"([^"]+)""#).expect("c include"));
+/// A function definition, also inside a class: a line that starts a declaration and opens a body.
 static FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[A-Za-z_][\w \t:<>*&,]*?[ \t*&]([A-Za-z_]\w*)\s*\([^;{}]*\)[^;{}()]*\{")
+    Regex::new(r"(?m)^[ \t]*[A-Za-z_][\w \t:<>*&,]*?[ \t*&]([A-Za-z_]\w*)\s*\([^;{}]*\)[^;{}()]*\{")
         .expect("c function")
 });
 static TRUE_LITERAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:true|TRUE|0*[1-9]\d*)$").expect("c true"));
 
+/// Words that stand where a function's name would.
+const KEYWORDS: &[&str] = &["if", "for", "while", "switch", "catch", "return", "sizeof"];
 const EQUALITY_CHECKS: &[&str] = &[
     "EXPECT_EQ",
     "ASSERT_EQ",
@@ -90,6 +97,12 @@ pub(super) fn scan(source: &str, scan: &mut FileScan) {
             .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
             .collect(),
     };
+    for found in INCLUDE.captures_iter(source) {
+        if let Some(file) = found.get(1) {
+            let stem = path_stem(file.as_str()).trim_start_matches("../");
+            scan.import(stem.to_owned(), false, "*");
+        }
+    }
     let mut at = 0;
     while let Some(found) = TEST_MACRO.captures_at(&text.blanked, at) {
         let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
@@ -116,6 +129,9 @@ pub(super) fn scan(source: &str, scan: &mut FileScan) {
         let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
             continue;
         };
+        if KEYWORDS.contains(&name.as_str()) {
+            continue;
+        }
         let open = whole.end() - 1;
         if let Some(close) = matching(&text.blanked, open) {
             scan.helpers.push(Helper {
@@ -163,7 +179,8 @@ fn test(
     }
     let body = &text.blanked[body_start..body_end];
     for skip in SKIP.find_iter(body) {
-        scan.marker(text.line(body_start + skip.start()), text.source);
+        let line = text.line(body_start + skip.start());
+        scan.skip(line, text.source, !is_top_level(&body[..skip.start()]));
     }
     scan.tests.push(TestCase {
         name,
@@ -173,6 +190,14 @@ fn test(
         empty: body.trim().is_empty(),
         checks: checks(text, body_start, body_end),
     });
+}
+
+/// Whether a statement runs whenever the body does, by the text before it.
+fn is_top_level(before: &str) -> bool {
+    let before = before.trim_end();
+    before.matches('{').count() == before.matches('}').count()
+        && !before.ends_with(')')
+        && !before.ends_with("else")
 }
 
 fn checks(text: &Text<'_>, start: usize, end: usize) -> Checks {
@@ -210,8 +235,11 @@ fn checks(text: &Text<'_>, start: usize, end: usize) -> Checks {
     for found in CALL.captures_iter(body) {
         if let Some(name) = found.get(1)
             && !CHECK.is_match(&format!("{}(", name.as_str()))
+            && !KEYWORDS.contains(&name.as_str())
         {
-            checks.call(name.as_str(), start + name.start(), false);
+            let name_says_so =
+                looks_asserting(name.as_str()) || starts_with_word(name.as_str(), &["check"]);
+            checks.call(name.as_str(), start + name.start(), name_says_so);
         }
     }
     checks

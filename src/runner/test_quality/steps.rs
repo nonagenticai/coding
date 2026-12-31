@@ -16,7 +16,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
+    Assertion, Call, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
     names_a_check, node_text, parse, scan_file, source_lang, starts_with_word, visit,
 };
 use crate::intelligence::gherkin::StepRole;
@@ -591,6 +591,8 @@ fn is_discarded(call: Node<'_>) -> bool {
 /// The helpers steps can call, and what they check.
 struct Helpers<'a> {
     index: HelperIndex<'a>,
+    /// The files of the index, in the same order.
+    scanned: &'a [ScannedFile<'a>],
     /// Position of each file in the index.
     files: HashMap<&'a str, usize>,
     /// Files that may hold page objects, which steps often receive as a fixture instead of
@@ -623,7 +625,8 @@ impl<'a> Helpers<'a> {
             .map(|(position, file)| (position, file.lang))
             .collect();
         Self {
-            index: HelperIndex::build(scanned),
+            index: HelperIndex::build(scanned, &[], false),
+            scanned,
             files: scanned
                 .iter()
                 .enumerate()
@@ -640,12 +643,12 @@ impl<'a> Helpers<'a> {
             || self.files.get(path).is_none_or(|file| {
                 body.handler
                     .as_deref()
-                    .is_some_and(|name| self.asserts(*file, lang, name, true))
+                    .is_some_and(|name| self.asserts(*file, name, true))
                     || body
                         .checks
                         .calls
                         .iter()
-                        .any(|call| self.index.asserts(*file, lang, call))
+                        .any(|call| self.call_asserts(*file, call))
                     || body
                         .called
                         .iter()
@@ -670,26 +673,29 @@ impl<'a> Helpers<'a> {
             return false;
         }
         let name = called.name.as_str();
-        if self.asserts(file, lang, name, false) {
+        if self.asserts(file, name, false) {
             return true;
         }
         // The answer only depends on the default when no scanned function has this name.
-        let unknown = self.asserts(file, lang, name, true);
+        let unknown = self.asserts(file, name, true);
         unknown && could_check(called)
             || called.method
                 && self.page_objects.iter().any(|(other, other_lang)| {
-                    other_lang.family() == lang.family()
-                        && self.asserts(*other, *other_lang, name, false)
+                    other_lang.family() == lang.family() && self.asserts(*other, name, false)
                 })
     }
 
-    fn asserts(&self, file: usize, lang: TestLang, name: &str, if_unknown: bool) -> bool {
+    fn call_asserts(&self, file: usize, call: &Call) -> bool {
+        self.index.verdict(file, &self.scanned[file], call).asserts
+    }
+
+    fn asserts(&self, file: usize, name: &str, if_unknown: bool) -> bool {
         let mut checks = Checks::default();
         checks.call(name, 0, if_unknown);
         checks
             .calls
             .iter()
-            .any(|call| self.index.asserts(file, lang, call))
+            .any(|call| self.call_asserts(file, call))
     }
 }
 

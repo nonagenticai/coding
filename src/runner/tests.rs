@@ -733,7 +733,6 @@ pub(crate) fn analyze(
         files
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str())),
-        None,
     );
     let mut left_out = if features.is_empty() && !left_out.iter().any(|path| bdd::is_feature(path))
     {
