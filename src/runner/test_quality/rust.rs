@@ -326,7 +326,6 @@ fn proptest(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
         let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
             break;
         };
-        at = whole.end();
         let body = matching(&blanked, whole.end() - 1)
             .and_then(|close| blanked[close..].find('{').map(|open| close + open))
             .and_then(|open| matching(&blanked, open).map(|close| open..close + 1));

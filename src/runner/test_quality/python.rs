@@ -135,7 +135,7 @@ fn walk(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
     }
 }
 
-fn field_kind(node: Node<'_>, field: &str) -> &'static str {
+fn field_kind<'t>(node: Node<'t>, field: &str) -> &'t str {
     node.child_by_field_name(field)
         .map_or("", |child| child.kind())
 }
@@ -319,7 +319,7 @@ fn same(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
 }
 
 /// The operator tokens of a comparison.
-fn operators(comparison: Node<'_>) -> Vec<&'static str> {
+fn operators(comparison: Node<'_>) -> Vec<&str> {
     let mut cursor = comparison.walk();
     comparison
         .children_by_field_name("operators", &mut cursor)
