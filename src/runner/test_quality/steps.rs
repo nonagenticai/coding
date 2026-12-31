@@ -175,7 +175,12 @@ impl StepIndex {
                 for helper in &mut scan.helpers {
                     count_waits(&mut helper.checks);
                 }
-                Some(ScannedFile { path, lang, scan })
+                Some(ScannedFile {
+                    path,
+                    text,
+                    lang,
+                    scan,
+                })
             })
             .collect();
         let helpers = Helpers::build(&scanned, files, &read);
