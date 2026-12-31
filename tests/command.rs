@@ -6,6 +6,7 @@
 //! need no Python/Node toolchain on the test host. The Postgres test requires `TEST_DATABASE_URL`
 //! in the environment (CI and the estate test harness provide a fresh Postgres 19 database).
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -1330,7 +1331,6 @@ fn fake_sccache(bin_dir: &Path, log_path: &Path) -> String {
     );
     let path = bin_dir.join("sccache");
     std::fs::write(&path, script).expect("write fake sccache");
-    use std::os::unix::fs::PermissionsExt as _;
     let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&path, permissions).expect("chmod fake sccache");
