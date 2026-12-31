@@ -30,8 +30,9 @@ All notable changes to this project are documented here. The format follows
   about a test or scenario with a `@verify` id names it in the message and in `verify_ids`. New
   metrics `scenarios_found`, `scenarios_without_check`, `steps_without_check`,
   `absence_only_scenarios`, `unbound_steps` and `unverified_scenarios`. `validation.code` with
-  `validation_type: "tests"` accepts a `.feature` file. Each feature file is judged on its own: one
-  of which no step is known belongs to a runner that is not read, and its steps are not judged.
+  `validation_type: "tests"` accepts a `.feature` file. What cannot be
+  judged, for example next to a runner that is not read, is undecided with a reason. A feature file
+  of which no step has a definition is one `low` finding.
 - The `tests` family reads files with tests first, then test support files, then other source, and
   up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
   still reached the checks say how many files of each group were not read (#331).

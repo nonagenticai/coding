@@ -5,7 +5,7 @@
 //! and reads no database. Parse failures and unsupported languages are returned as typed
 //! non-valid reports, never as passes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::Json;
@@ -37,7 +37,7 @@ use crate::workspace_view::{self, NotText};
 const MAX_STEP_FILES: usize = 200;
 /// Most bytes of those files.
 const MAX_STEP_BYTES: u64 = 4 * 1024 * 1024;
-/// How long the workspace is searched for the files that define steps, for each language.
+/// How long the workspace is searched for the files that define steps.
 const STEP_SEARCH_TIME: Duration = Duration::from_secs(4);
 
 /// Parse a JSON body, turning rejection details into the service's error envelope.
@@ -91,34 +91,19 @@ async fn step_files(
     id: &str,
 ) -> Result<(Option<BTreeSet<String>>, i64), AppError> {
     let manifest = workspace_view::load_manifest(&state.pool, tenant.as_str(), id).await?;
-    let mut found = BTreeSet::new();
-    for (extensions, marks) in bdd::STEP_MARKS {
-        let files: Vec<&FileMeta> = manifest
-            .files
-            .iter()
-            .filter(|file| {
-                !file.binary
-                    && !file.is_symlink()
-                    && bdd::may_define_steps(&file.path)
-                    && file.path.rsplit_once('.').is_some_and(|(_, extension)| {
-                        extensions.contains(&extension.to_ascii_lowercase().as_str())
-                    })
-            })
-            .collect();
-        let holding = workspace_search::files_holding(
-            &state.pool,
-            tenant.as_str(),
-            &files,
-            marks,
-            STEP_SEARCH_TIME,
-        )
-        .await?;
-        let Some(holding) = holding else {
-            return Ok((None, manifest.revision));
-        };
-        found.extend(holding);
+    let mut groups: BTreeMap<&[&str], Vec<&FileMeta>> = BTreeMap::new();
+    for file in &manifest.files {
+        if !file.binary
+            && !file.is_symlink()
+            && let Some(marks) = bdd::step_marks(&file.path)
+        {
+            groups.entry(marks).or_default().push(file);
+        }
     }
-    Ok((Some(found), manifest.revision))
+    let found =
+        workspace_search::files_holding(&state.pool, tenant.as_str(), &groups, STEP_SEARCH_TIME)
+            .await?;
+    Ok((found, manifest.revision))
 }
 
 /// The workspace tree to judge one feature file: the file itself, the files that define steps and

@@ -55,10 +55,19 @@ fn python(body: &str) -> StepChecks {
 
 /// What a `then` step with this Rust body checks.
 fn rust(body: &str) -> StepChecks {
+    let (checks, assumed) = rust_step(body);
+    assert!(!assumed, "{body}");
+    checks
+}
+
+/// What a `then` step with this Rust body checks, and whether that is only assumed.
+fn rust_step(body: &str) -> (StepChecks, bool) {
     let text = format!(
         "use cucumber::then;\n\n#[then(\"it is so\")]\nasync fn so(world: &mut World) {{\n{body}\n}}\n"
     );
-    only(&index(&[("tests/steps.rs", &text)]), Then, "it is so").checks
+    let index = index(&[("tests/steps.rs", &text)]);
+    let step = only(&index, Then, "it is so");
+    (step.checks, step.assumed)
 }
 
 // ── Finding definitions ─────────────────────────────────────────────────────────────────────
@@ -224,11 +233,25 @@ fn python_step_decorators_come_from_a_bdd_framework() {
     for text in [
         "from zenml import step\n\n@step(\"load\")\ndef load():\n    pass\n",
         "from hypothesis import given\n\n@given(\"load\")\ndef load():\n    pass\n",
-        "from .decorators import step\n\n@step(\"load\")\ndef load():\n    pass\n",
+        "import allure\n\n@allure.step(\"load\")\ndef load():\n    pass\n",
         "def step(name):\n    return name\n\n@step(\"load\")\ndef load():\n    pass\n",
         "@step(\"load\")\ndef load():\n    pass\n",
     ] {
         assert!(other(text), "{text}");
+    }
+
+    // These may be step decorators, so a step nothing matches may have a definition.
+    for text in [
+        "from acme.testing import then\n\n@then(\"it loads\")\ndef load():\n    pass\n",
+        "from .decorators import step\n\n@step(\"it loads\")\ndef load():\n    pass\n",
+        "import acme\n\n@acme.when(\"it loads\")\ndef load():\n    pass\n",
+        "import pytest_bdd\n\ndef then(text):\n    return pytest_bdd.then(text + \"!\")\n\n\
+         @then(\"it loads\")\ndef load():\n    pass\n",
+    ] {
+        let index = index(&[("tests/test_load.py", text)]);
+        assert!(index.has_unread_patterns(), "{text}");
+        let reason = index.unread_pattern().expect("reason");
+        assert!(reason.contains("tests/test_load.py:"), "{reason}");
     }
 
     let index = index(&[
@@ -372,6 +395,11 @@ fn acting_and_waiting_for_time_check_nothing() {
         "world.client.goto(\"/cart\").await.unwrap();",
         "world.client.click(\"#total (all)\").await.context(\"click\").expect(\"a click\");",
         "world.client.wait_for_timeout(500).await.unwrap();",
+        "world.last.unwrap();",
+        "world.page.as_mut().unwrap().scroll();",
+        "world.page.get_or_insert(page).title();",
+        // The result of the lookup is dropped.
+        "let client = world.client.as_ref().unwrap();\nlet _ = client.find(Css(\"#total\")).await;",
     ] {
         assert_eq!(rust(body), NOTHING, "{body}");
     }
@@ -403,12 +431,40 @@ fn explicit_checks_and_waits_for_a_state_are_checks() {
         "world.client.find(Css(\"#total\")).await.expect(\"the total\");",
         "world.client.wait().for_element(Css(\"#total\")).await.unwrap();",
         "world.client.find(css).await.unwrap().click().await.unwrap();",
-        // What the failure of another call means is not known.
-        "world.last.take().unwrap();",
-        "world.last.unwrap();",
     ] {
         assert_eq!(rust(body), ASSERTS, "{body}");
     }
+}
+
+/// What the failure of another call means is not known.
+#[test]
+fn a_rust_step_that_may_fail_otherwise_is_undecided() {
+    for body in [
+        "world.last.take().unwrap();",
+        "let total: u32 = world.text.parse().expect(\"a number\");",
+        // It may hold the result of a lookup.
+        "let found = world.client.find(css).await;\nfound.unwrap();",
+        "let found = world.client.lookup(css).await;\nfound.as_ref().unwrap();",
+    ] {
+        assert_eq!(rust_step(body), (ASSERTS, true), "{body}");
+    }
+    let index = index(&[
+        (
+            "tests/steps.rs",
+            "mod support;\nuse cucumber::then;\nuse support::{load, open};\n\n\
+             #[then(\"it loads\")]\nfn a(world: &mut World) { load(world); }\n\n\
+             #[then(\"it opens\")]\nfn b(world: &mut World) { open(world); }\n",
+        ),
+        (
+            "tests/support.rs",
+            "pub fn load(world: &World) { world.text.parse::<u32>().unwrap(); }\n\
+             pub fn open(world: &World) { world.page.as_ref().unwrap().open(); }\n",
+        ),
+    ]);
+    let load = only(&index, Then, "it loads");
+    assert_eq!((load.checks, load.assumed), (ASSERTS, true));
+    let open = only(&index, Then, "it opens");
+    assert_eq!((open.checks, open.assumed), (NOTHING, false));
 }
 
 #[test]

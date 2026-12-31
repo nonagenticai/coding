@@ -17,7 +17,9 @@ use crate::domain::{
     AnalyzeScope, ChangedLineRange, ChangedSpec, CoverageFormat, CoverageInput, TestsOptions,
 };
 use crate::intelligence::{EdgeKind, NodeKind, graph};
-use crate::runner::analysis::{MAX_ANALYSIS_WALK_FILES, ScopeFilter, collect_source_files};
+use crate::runner::analysis::{
+    MAX_ANALYSIS_WALK_FILES, ScopeFilter, collect_build_files, collect_source_files,
+};
 use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::coverage::{
     self, CoverageMetric, CoverageReport, CoverageTotals, LineHitCapability, MAX_COVERAGE_FILES,
@@ -660,6 +662,7 @@ fn read_tree(
     let mut partition = FamilyCoveragePartition::default();
     let mut selected: Vec<(ReadGroup, String)> = Vec::new();
     let mut outside: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
     let size_of = |path: &str| std::fs::metadata(dir.join(path)).map(|metadata| metadata.len());
     for path in paths {
         partition.files_walked = partition.files_walked.saturating_add(1);
@@ -681,6 +684,7 @@ fn read_tree(
         } else {
             let count = &mut partition.files_skipped.unsupported_language;
             *count = count.saturating_add(1);
+            unsupported.push(path);
         }
     }
     selected.sort_by_cached_key(|(group, path)| (*group, !bdd::is_feature(path), path.clone()));
@@ -692,7 +696,6 @@ fn read_tree(
         .map(String::as_str)
         .filter(|path| source_lang(path).is_some())
         .collect();
-    let outside = unread_paths.clone();
     let mut scanner = test_quality::Scanner::default();
     let mut scenarios = bdd::Collector::new(selected.iter().any(|(_, path)| bdd::is_feature(path)));
     let mut bytes_read: u64 = 0;
@@ -734,13 +737,41 @@ fn read_tree(
         }
     }
     let quality = scanner.finish(&unread_paths, listed);
+    for path in &unsupported {
+        scenarios.add_left_out(dir, path);
+    }
     SourceTree {
         partition,
         files,
-        scenarios: scenarios.finish(dir, &outside, listed, &quality.scenario_functions),
+        scenarios: judge_scenarios(dir, scenarios, outside, filter, listed, &quality),
         quality,
         unread,
     }
+}
+
+/// Judge the feature files, also with the step definitions in build directories, which the other
+/// rules do not read. `outside` lists the files outside the scope.
+fn judge_scenarios(
+    dir: &Path,
+    mut scenarios: bdd::Collector,
+    mut outside: Vec<String>,
+    filter: &ScopeFilter,
+    mut listed: bool,
+    quality: &test_quality::Quality,
+) -> bdd::Report {
+    if scenarios.is_active() {
+        let (paths, truncated) = collect_build_files(dir, MAX_ANALYSIS_WALK_FILES);
+        listed &= !truncated;
+        for path in paths.into_iter().filter(|path| !bdd::is_feature(path)) {
+            if filter.in_scope(&path) {
+                scenarios.add_left_out(dir, &path);
+            } else {
+                outside.push(path);
+            }
+        }
+    }
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+    scenarios.finish(dir, &outside, listed, &quality.scenario_functions)
 }
 
 fn status_of(complete: bool) -> FamilyCheckStatus {
@@ -1301,7 +1332,9 @@ mod limit_tests {
             "{found:?}"
         );
 
-        // A file outside the scope may define the same step with a check.
+        // A file outside the scope that defines steps may define the same one with a check.
+        steps[4].1 = "/// @verify=CART-1\n#[then(expr = \"it is right\")]\nfn total() {\n    \
+                      assert_eq!(sum(), 1);\n}\n";
         let scope = AnalyzeScope {
             exclude: vec!["src/total.rs".to_owned()],
             ..AnalyzeScope::default()
@@ -1312,6 +1345,7 @@ mod limit_tests {
             let (status, reason) = check(&report, rule);
             assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
             assert!(reason.contains("scope"), "{rule}: {reason}");
+            assert!(reason.contains("src/total.rs"), "{rule}: {reason}");
         }
     }
 

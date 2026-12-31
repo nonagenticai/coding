@@ -1520,36 +1520,25 @@ fn feature_type_result(tree: &Tree, path: &str, defining: Option<&BTreeSet<Strin
         let file = tree.get(path).filter(|file| !file.symlink)?;
         std::str::from_utf8(&file.data).ok()
     };
-    let mut sources = BTreeMap::new();
-    let mut helpers: Vec<&str> = Vec::new();
-    for (path, _) in tree
+    let files: Vec<(&str, Option<&str>)> = tree
         .iter()
-        .filter(|(path, file)| !file.symlink && bdd::may_define_steps(path))
-    {
-        if let Some(text) = text(path) {
-            sources.insert(path.as_str(), text);
-        } else {
-            helpers.push(path);
-        }
-    }
+        .filter(|(path, file)| !file.symlink && bdd::is_wanted(path))
+        .map(|(path, _)| (path.as_str(), text(path)))
+        .collect();
+    let sources: BTreeMap<&str, &str> = files
+        .iter()
+        .filter(|(path, _)| bdd::may_define_steps(path))
+        .filter_map(|(path, text)| Some((*path, (*text)?)))
+        .collect();
     // Under a name of their own, step functions are not found by looking for the usual ones.
     let defining = defining.filter(|_| !bdd::renames_steps(&sources));
-    let mut missing = bdd::Unread::default();
-    let undefined: Vec<&str> = helpers
+    let count = files
         .iter()
-        .copied()
-        .filter(|path| defining.is_none_or(|defining| defining.contains(*path)))
-        .collect();
-    let count = undefined.len();
+        .filter(|(path, text)| text.is_none() && bdd::may_define_steps(path))
+        .filter(|(path, _)| defining.is_none_or(|defining| defining.contains(*path)))
+        .count();
     let unread =
         (count > 0).then(|| format!("{count} source files that may define steps were not read"));
-    missing.add_sources("source files that may define steps, not read", undefined);
-    if !helpers.is_empty() {
-        missing
-            .tags
-            .get_or_insert_with(|| format!("source files not read: {}", helpers.len()));
-    }
-    missing.helpers = helpers;
     let report = bdd::check(&bdd::Input {
         features: text(path).map(|text| (path, text)).into_iter().collect(),
         sources,
@@ -1564,7 +1553,7 @@ fn feature_type_result(tree: &Tree, path: &str, defining: Option<&BTreeSet<Strin
             })
             .transpose(),
         verified: BTreeSet::new(),
-        unread: missing,
+        unread: bdd::Unread::of_tree(&files, defining),
     });
     let mut note = match report.scenarios_found {
         0 => "no scenarios were found in this file".to_owned(),

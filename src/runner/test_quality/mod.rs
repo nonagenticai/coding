@@ -11,6 +11,7 @@
 
 pub(crate) mod bdd;
 pub(crate) mod bdd_config;
+mod bdd_unread;
 mod c_family;
 mod csharp;
 mod go;
@@ -309,6 +310,8 @@ struct Checks {
     returns: Vec<(usize, u32)>,
     /// How much text `assertions` holds.
     kept: usize,
+    /// It can also fail in a way of which it is not known whether that is a check.
+    undecided: bool,
 }
 
 impl Checks {
@@ -729,7 +732,8 @@ impl<'a> ScannedFile<'a> {
 struct Verdict {
     /// It makes a check that can fail, directly or through another function.
     asserts: bool,
-    /// It calls something that may be a check but whose definition was not read.
+    /// It may make a check: it calls something whose definition was not read, or see
+    /// [`Checks::undecided`].
     open: bool,
 }
 
@@ -798,7 +802,7 @@ impl<'a> HelperIndex<'a> {
                 for (name, checks) in functions.chain(file.callable_tests()) {
                     let own = Verdict {
                         asserts: asserts_itself(file, name, checks),
-                        open: false,
+                        open: checks.undecided,
                     };
                     let verdict = checks
                         .calls

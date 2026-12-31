@@ -52,6 +52,15 @@ const ADAPTERS: &[&str] = &[
     "unwrap",
     "with_context",
 ];
+/// Calls that look into an option of a field.
+const ACCESSORS: &[&str] = &[
+    "as_deref",
+    "as_deref_mut",
+    "as_mut",
+    "as_ref",
+    "get_or_insert",
+    "get_or_insert_with",
+];
 /// The longest expression whose failure is looked into, in bytes.
 const MAX_FAILURE_BYTES: usize = 8 * 1024;
 
@@ -196,6 +205,8 @@ enum Failure {
     Check,
     /// An action could not be done.
     Act,
+    /// The step was not prepared: a field holds nothing.
+    Access,
     Unknown,
 }
 
@@ -205,8 +216,16 @@ fn failure(text: &str) -> Failure {
     }
     let blanked = blank(text, Syntax::Rust);
     let called = called(&blanked);
-    let Some(name) = called.iter().rev().find(|name| !ADAPTERS.contains(name)) else {
-        return Failure::Unknown;
+    let name = called
+        .iter()
+        .rev()
+        .find(|name| !ADAPTERS.contains(name) && !ACCESSORS.contains(name));
+    let Some(name) = name else {
+        return if is_field(&blanked) {
+            Failure::Access
+        } else {
+            Failure::Unknown
+        };
     };
     if ACTIONS.contains(name) || BARE_WAITS.contains(name) {
         Failure::Act
@@ -217,6 +236,17 @@ fn failure(text: &str) -> Failure {
     } else {
         Failure::Unknown
     }
+}
+
+/// Whether the value an expression starts with is a field, as in `world.client.as_ref()`. A local
+/// variable may hold the result of a lookup.
+fn is_field(blanked: &str) -> bool {
+    let value = match blanked.split_once('(') {
+        Some((before, _)) => before.rsplit_once('.').map_or("", |(value, _)| value),
+        None => blanked.trim_end_matches('?'),
+    };
+    let value = value.trim();
+    value.contains('.') && !value.ends_with(".await")
 }
 
 /// The names an expression calls one after the other, without those in arguments. A call without
@@ -242,11 +272,15 @@ fn called(blanked: &str) -> Vec<&str> {
     names
 }
 
-/// Count a failure in a helper as a check, unless it is one of an action.
+/// Count the failure of a lookup or wait as a check, and note one that is not known to be one.
 pub(super) fn count_failures(checks: &mut Checks) {
     for assertion in &mut checks.assertions {
-        if assertion.kind == Kind::Implicit && failure(&assertion.text) != Failure::Act {
-            assertion.kind = Kind::Real;
+        if assertion.kind == Kind::Implicit {
+            match failure(&assertion.text) {
+                Failure::Check => assertion.kind = Kind::Real,
+                Failure::Act | Failure::Access => {}
+                Failure::Unknown => checks.undecided = true,
+            }
         }
     }
 }
@@ -255,19 +289,12 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
     let Some(mut checks) = rust::step_checks(path, source, function) else {
         return Body::unknown();
     };
-    let mut unknown = false;
-    for assertion in &mut checks.assertions {
-        if assertion.kind == Kind::Implicit {
-            match failure(&assertion.text) {
-                Failure::Check => assertion.kind = Kind::Real,
-                Failure::Act => {}
-                Failure::Unknown => unknown = true,
-            }
-        }
-    }
-    let block = function.child_by_field_name("body");
-    let returns_result = field_text(function, source, "return_type").contains("Result");
-    if returns_result && let Some(block) = block {
+    count_failures(&mut checks);
+    let mut unknown = checks.undecided;
+    let block = function
+        .child_by_field_name("body")
+        .filter(|_| field_text(function, source, "return_type").contains("Result"));
+    if let Some(block) = block {
         visit(block, &mut |node| {
             if node.kind() == "call_expression" && called_name(node, source) == "Err" {
                 checks.push(Kind::Real, node, source);
@@ -275,7 +302,7 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
             if node.kind() == "try_expression" {
                 match failure(node_text(node, source)) {
                     Failure::Check => checks.push(Kind::Real, node, source),
-                    Failure::Act => {}
+                    Failure::Act | Failure::Access => {}
                     Failure::Unknown => unknown = true,
                 }
             }
@@ -284,22 +311,29 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
     }
     // Next to a check of its own it does not matter what else can fail.
     unknown &= !checks.assertions.iter().any(is_explicit);
-    let mut body = Body::read(checks, function, root, source, is_absence);
     // The result of another call decides whether the step fails.
-    body.unknown = unknown
-        || returns_result
-            && block
-                .and_then(|block| children(block).last().copied())
-                .is_some_and(|last| {
-                    let text = node_text(last, source);
-                    // The parser wraps a final `match` or `if` in a statement.
-                    last.kind() != "let_declaration"
-                        && !text.ends_with(';')
-                        && !text.starts_with("Ok(")
-                        && !text.starts_with("Err(")
-                        && failure(text) != Failure::Act
-                });
+    let last = block.and_then(|block| children(block).last().copied());
+    if let Some(last) = last.filter(|last| hands_result_on(*last, source)) {
+        // The parser wraps a final `match` or `if` in a statement.
+        let is_call = matches!(last.kind(), "call_expression" | "await_expression");
+        match failure(node_text(last, source)) {
+            Failure::Act => {}
+            Failure::Check if is_call => checks.push(Kind::Real, last, source),
+            _ => unknown = true,
+        }
+    }
+    let mut body = Body::read(checks, function, root, source, is_absence);
+    body.unknown = unknown;
     body
+}
+
+/// Whether the last expression of a function gives the result of something else.
+fn hands_result_on(last: Node<'_>, source: &str) -> bool {
+    let text = node_text(last, source);
+    last.kind() != "let_declaration"
+        && !text.ends_with(';')
+        && !text.starts_with("Ok(")
+        && !text.starts_with("Err(")
 }
 
 /// Whether a check only says that something is not there.

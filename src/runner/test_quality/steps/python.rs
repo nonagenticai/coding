@@ -47,19 +47,38 @@ pub(super) struct Shared {
     modules: BTreeMap<String, HashMap<String, Binding>>,
     /// The keys of `modules` by their last part.
     by_name: HashMap<String, Vec<String>>,
+    /// Every module by its path without extension, and whether it may wrap a framework: it uses
+    /// one or was not read.
+    wrappers: BTreeMap<String, bool>,
 }
 
 impl Shared {
     /// Read the modules that import the decorators from a framework, then those that import them
-    /// from such a module.
-    pub(super) fn read<'a>(files: impl Iterator<Item = (&'a str, TestLang, &'a str)>) -> Self {
+    /// from such a module. `unread` lists files that were not read.
+    pub(super) fn read<'a>(
+        files: impl Iterator<Item = (&'a str, TestLang, &'a str)>,
+        unread: &[&str],
+    ) -> Self {
         let files: Vec<_> = files.collect();
-        let mut shared = Self::default();
+        let read = files
+            .iter()
+            .map(|(path, _, text)| (*path, uses_framework(text)));
+        let unread = unread
+            .iter()
+            .filter(|path| path.ends_with(".py"))
+            .map(|path| (*path, true));
+        let mut shared = Self {
+            wrappers: read
+                .chain(unread)
+                .map(|(path, wraps)| (path_stem(path).to_owned(), wraps))
+                .collect(),
+            ..Self::default()
+        };
         for round in 0..MAX_HANDED_ON {
             let mut found = Vec::new();
             for (path, lang, text) in &files {
                 let imports = if round == 0 {
-                    text.contains("pytest_bdd") || text.contains("behave")
+                    uses_framework(text)
                 } else {
                     !shared.modules.contains_key(path_stem(path)) && shared.is_used(path, text)
                 };
@@ -91,18 +110,8 @@ impl Shared {
     fn module(&self, path: &str, module: &str) -> Option<&HashMap<String, Binding>> {
         let name = module.trim_start_matches('.');
         let file = name.replace('.', "/");
-        let dots = module.len() - name.len();
-        if dots > 0 {
-            let mut base = directory(path);
-            for _ in 1..dots {
-                base = directory(base);
-            }
-            let stem = [base, &file]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
-            return self.modules.get(&stem);
+        if name.len() < module.len() {
+            return self.modules.get(&relative(path, module));
         }
         let stem = self
             .by_name
@@ -114,6 +123,25 @@ impl Shared {
             })
             .max_by_key(|stem| common_segments(stem, path))?;
         self.modules.get(stem)
+    }
+
+    /// Whether `step` of `module`, which the file at `path` imports, may be a step decorator. That
+    /// of another package is not, unless the package is named after BDD.
+    fn may_wrap(&self, path: &str, module: &str) -> bool {
+        let name = module.trim_start_matches('.');
+        if name.len() < module.len() {
+            let file = relative(path, module);
+            return self.wrappers.get(&file).copied().unwrap_or(true);
+        }
+        let file = name.replace('.', "/");
+        let suffix = format!("/{file}");
+        ["bdd", "behave", "cucumber", "gherkin"]
+            .iter()
+            .any(|word| name.contains(word))
+            || self
+                .wrappers
+                .iter()
+                .any(|(stem, wraps)| *wraps && (*stem == file || stem.ends_with(&suffix)))
     }
 
     /// Whether a module gives a step decorator a name of its own.
@@ -136,6 +164,25 @@ impl Shared {
                 })
             })
     }
+}
+
+fn uses_framework(text: &str) -> bool {
+    text.contains("pytest_bdd") || text.contains("behave")
+}
+
+/// The path without extension of a module such as `..common.steps`, imported by `path`.
+fn relative(path: &str, module: &str) -> String {
+    let name = module.trim_start_matches('.');
+    let mut base = directory(path);
+    for _ in 1..module.len() - name.len() {
+        base = directory(base);
+    }
+    let file = name.replace('.', "/");
+    [base, &file]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 struct Context<'t> {
@@ -344,6 +391,49 @@ fn argument<'t>(call: Node<'t>, source: &str, position: usize, name: &str) -> Op
     })
 }
 
+/// The keyword and framework of a decorator; `None` when it does not define a step. There is no
+/// framework when it may define one in a way that cannot be read.
+fn decorator(called: Node<'_>, context: &Context<'_>) -> Option<(Keyword, Option<Framework>)> {
+    let source = context.source;
+    if called.kind() == "attribute" {
+        let keyword = keyword(field_text(called, source, "attribute"))?;
+        let object = field_text(called, source, "object");
+        let framework = framework(object);
+        // Of an object, `step` is a common name: `allure.step`, `trace.step`.
+        let known = framework.is_some()
+            || !is_unrelated(object) && (keyword != Keyword::Any || object.contains("bdd"));
+        return known.then_some((keyword, framework));
+    }
+    let name = node_text(called, source);
+    if let Some(binding) = context.functions.get(name) {
+        return Some((binding.keyword, Some(binding.framework)));
+    }
+    let keyword = keyword(name)?;
+    let origin = context.constants.get(name);
+    let steps = directory(context.path)
+        .split('/')
+        .any(|part| part == "steps");
+    if origin.is_none() && steps {
+        // behave gives the files in `steps` its decorators without an import.
+        return Some((keyword, Some(Framework::Behave)));
+    }
+    let module = origin
+        .filter(|origin| origin.kind() == "import_from_statement")
+        .map(|origin| field_text(*origin, source, "module_name"));
+    let may_define = match module {
+        Some(module) if is_unrelated(module) => false,
+        _ if keyword != Keyword::Any => true,
+        Some(module) => context.shared.may_wrap(context.path, module),
+        None => uses_framework(source),
+    };
+    may_define.then_some((keyword, None))
+}
+
+/// Whether a module has a `given` that is known to be something else.
+fn is_unrelated(module: &str) -> bool {
+    module.split('.').next() == Some("hypothesis")
+}
+
 fn definition(
     call: Node<'_>,
     function: Node<'_>,
@@ -352,37 +442,18 @@ fn definition(
 ) -> Option<Found> {
     let source = context.source;
     let called = call.child_by_field_name("function")?;
-    let binding = if called.kind() == "attribute" {
-        Binding {
-            keyword: keyword(field_text(called, source, "attribute"))?,
-            framework: framework(field_text(called, source, "object"))?,
-        }
-    } else {
-        let name = node_text(called, source);
-        match context.functions.get(name) {
-            Some(binding) => *binding,
-            // behave gives the files in `steps` its decorators without an import.
-            None if !context.constants.contains_key(name)
-                && directory(context.path)
-                    .split('/')
-                    .any(|part| part == "steps") =>
-            {
-                Binding {
-                    keyword: keyword(name)?,
-                    framework: Framework::Behave,
-                }
-            }
-            None => return None,
-        }
-    };
+    let (keyword, framework) = decorator(called, context)?;
     let pattern = argument(call, source, 0, "name")?;
-    let written = written(pattern, binding.framework, call.start_byte(), context);
+    let written = match framework {
+        Some(framework) => written(pattern, framework, call.start_byte(), context),
+        None => Written::Unread,
+    };
     let body = python::step_checks(source, function).map_or_else(Body::unknown, |checks| {
         Body::read(checks, function, root, source, is_absence)
     });
     Some(Found {
         line: node_start_line(call),
-        role: binding.keyword.role(),
+        role: keyword.role(),
         by_keyword: true,
         text: written
             .text()

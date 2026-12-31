@@ -634,74 +634,283 @@ async fn an_unbound_step_is_reported_only_when_all_definitions_were_read() {
     assert!(reason.contains("e2e/steps/cart.ts:7"), "{reason}");
 }
 
-/// A tree with the suites of three runners. The Java one is not read, so nothing is said about
-/// the steps of its feature.
+const PYTHON_ORDERS: [(&str, &str); 3] = [
+    (
+        "api/tests/orders.feature",
+        "Feature: orders\n  Scenario: open\n    When I open the orders\n    \
+         Then I get 2 orders\n",
+    ),
+    (
+        "api/tests/steps/test_orders.py",
+        "from pytest_bdd import parsers, then, when\n\n\n\
+         @when('I open the orders', target_fixture='orders')\n\
+         def orders(client):\n    return client.orders()\n\n\n\
+         @then(parsers.parse('I get {count:d} orders'))\n\
+         def count(orders, count):\n    assert len(orders) == count\n",
+    ),
+    (
+        "jobs/pipeline.py",
+        "from zenml import step\n\n\n@step(name='load')\ndef load():\n    pass\n",
+    ),
+];
+/// Its first step is one of another suite in the tree as well.
+const INVOICE_FEATURE: &str = "Feature: invoice
+  Scenario: send
+    Given an empty cart
+    When the invoice is sent
+    Then the customer owes 3
+";
+const INVOICE_STEPS: &str = "import io.cucumber.java.en.Then;
+
+class InvoiceSteps {
+  @Then(\"the customer owes {int}\")
+  void owes(int total) { assertEquals(total, customer.debt()); }
+}
+";
+
+/// The Java suite is not read, so a step without a definition may be one of its steps.
 ///
 /// @verify=VB-06
 #[tokio::test]
-async fn suites_of_several_runners_do_not_disturb_each_other() {
+async fn no_step_is_called_unbound_next_to_a_runner_that_is_not_read() {
     let cart = PLAYWRIGHT_ACTS.replace("page.click('#total')", "expect(page).toHaveText(total)");
-    let files = [
+    let steps = "billing/src/main/java/InvoiceSteps.java";
+    let feature = "billing/features/invoice.feature";
+    let mut files = PYTHON_ORDERS.to_vec();
+    files.extend([
         ("web/features/cart.feature", CART_FEATURE),
         ("web/e2e/steps/cart.ts", cart.as_str()),
+        (feature, INVOICE_FEATURE),
+        (steps, INVOICE_STEPS),
         (
-            "api/tests/orders.feature",
-            "Feature: orders\n  Scenario: open\n    When I open the orders\n    \
-             Then I get 2 orders\n",
+            "billing/features/new.feature",
+            "Feature: new\n  Scenario: a\n    Then it is new\n",
         ),
-        (
-            "api/tests/steps/test_orders.py",
-            "from pytest_bdd import parsers, then, when\n\n\n\
-             @when('I open the orders', target_fixture='orders')\n\
-             def orders(client):\n    return client.orders()\n\n\n\
-             @then(parsers.parse('I get {count:d} orders'))\n\
-             def count(orders, count):\n    assert len(orders) == count\n",
-        ),
-        (
-            "billing/src/test/resources/invoice.feature",
-            "Feature: invoice\n  Scenario: send\n    Given a customer\n    \
-             When the invoice is sent\n    Then the customer owes 3\n",
-        ),
-        (
-            "billing/src/test/java/InvoiceSteps.java",
-            "class InvoiceSteps {\n  @Then(\"the customer owes {int}\")\n  \
-             void owes(int total) { assertEquals(total, customer.debt()); }\n}\n",
-        ),
-        (
-            "jobs/pipeline.py",
-            "from zenml import step\n\n\n@step(name='load')\ndef load():\n    pass\n",
-        ),
-    ];
-    let report = analyze("runners", &files).await;
+    ]);
+    let report = analyze("java", &files).await;
     assert_eq!(verdicts(&report), [] as [String; 0]);
-    assert_eq!(report.metrics.scenarios_found, 3);
-    for rule in STEP_CHECKS.into_iter().chain(["unbound_step"]) {
+    assert_eq!(report.metrics.scenarios_found, 4);
+    let (status, reason) = check(&report, "unbound_step");
+    assert_eq!(status, FamilyCheckStatus::NotComputed);
+    assert!(reason.contains(steps), "{reason}");
+    let (status, reason) = check(&report, "scenario_without_check");
+    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert!(reason.contains("new.feature"), "{reason}");
+
+    // Kotlin is a language the family does not read at all, and a scope reads no other file.
+    for (name, path, exclude) in [
+        ("kotlin", "billing/InvoiceSteps.kt", None),
+        ("java-scope", steps, Some(steps.to_owned())),
+    ] {
+        let files = [
+            ("web/e2e/steps/cart.ts", cart.as_str()),
+            (feature, INVOICE_FEATURE),
+            (path, INVOICE_STEPS),
+        ];
+        let scope = AnalyzeScope {
+            exclude: exclude.into_iter().collect(),
+            ..AnalyzeScope::default()
+        };
+        let report = analyze_scoped(name, &files, scope).await;
+        assert_eq!(verdicts(&report), [] as [String; 0], "{name}");
+        let (status, reason) = check(&report, "unbound_step");
+        assert_eq!(status, FamilyCheckStatus::NotComputed, "{name}");
+        assert!(reason.contains(path), "{name}: {reason}");
+    }
+
+    // One feature file on its own says why it is not judged.
+    let tree = tree_of(&[
+        (feature, INVOICE_FEATURE.as_bytes()),
+        ("web/e2e/steps/cart.ts", cart.as_bytes()),
+        (steps, INVOICE_STEPS.as_bytes()),
+    ]);
+    let report = validate_code(&tree, "ws", feature, "tests").expect("report");
+    let result = &report.results["tests"];
+    assert_eq!(
+        (result.status.as_str(), result.issues.len()),
+        ("not_computed", 0)
+    );
+    let reason = result.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains(steps), "{reason}");
+}
+
+/// @verify=VB-06
+#[tokio::test]
+async fn a_feature_without_any_definition_is_one_low_finding() {
+    let cart = PLAYWRIGHT_ACTS.replace("page.click('#total')", "expect(page).toHaveText(total)");
+    let typo = CART_FEATURE.replace("an apple", "a pear");
+    let mut files = PYTHON_ORDERS.to_vec();
+    files.extend([
+        ("web/features/cart.feature", typo.as_str()),
+        ("web/e2e/steps/cart.ts", cart.as_str()),
+        (
+            "web/features/new.feature",
+            "Feature: new\n  Scenario: a\n    Given a thing\n    Then it is new\n\n  \
+             Scenario: b\n    Then it is old\n",
+        ),
+    ]);
+    let report = analyze("unmatched", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        [
+            "web/features/cart.feature: unbound_step warning 4",
+            "web/features/new.feature: unbound_step low 2",
+        ]
+    );
+    let low = report
+        .findings
+        .iter()
+        .find(|finding| finding.severity == "low");
+    let message = &low.expect("finding").message;
+    assert!(
+        message.contains("something else runs the feature"),
+        "{message}"
+    );
+    assert_eq!(
+        check(&report, "unbound_step"),
+        (FamilyCheckStatus::Computed, "")
+    );
+    for rule in STEP_CHECKS {
         let (status, reason) = check(&report, rule);
         assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
         assert!(
-            reason.ends_with("1; the first is billing/src/test/resources/invoice.feature"),
+            reason.contains("web/features/new.feature"),
             "{rule}: {reason}"
         );
     }
 
-    // Next to another suite, an unknown step is reported only where other steps are known.
-    let typo = CART_FEATURE.replace("an apple", "a pear");
-    let mut files = files.to_vec();
-    files[0].1 = typo.as_str();
-    let report = analyze("runners-typo", &files).await;
+    let alone = analyze("unmatched-alone", &files[4..]).await;
     assert_eq!(
-        verdicts(&report),
-        ["web/features/cart.feature: unbound_step warning 4"]
+        verdicts(&alone),
+        ["web/features/new.feature: unbound_step low 2"]
     );
-
-    // With only the feature of the unread runner, no step check is computed.
-    let alone = analyze("runners-alone", &[files[1], files[4], files[6]]).await;
-    assert_eq!(verdicts(&alone), [] as [String; 0]);
-    for rule in STEP_CHECKS.into_iter().chain(["unbound_step"]) {
+    for rule in STEP_CHECKS {
         let (status, reason) = check(&alone, rule);
         assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
-        assert!(reason.contains("invoice.feature"), "{rule}: {reason}");
+        assert!(reason.contains("new.feature"), "{rule}: {reason}");
     }
+}
+
+/// @verify=VB-06
+#[tokio::test]
+async fn step_definitions_in_a_build_directory_are_read() {
+    let feature = "Feature: job
+  Scenario: run
+    Given I am logged in
+    When I start the job
+    Then the job is done
+";
+    let common = "import { createBdd } from 'playwright-bdd';
+const { Given } = createBdd();
+Given('I am logged in', async ({ page }) => { await page.goto('/login'); });
+";
+    let job = "import { createBdd } from 'playwright-bdd';
+const { When, Then } = createBdd();
+When('I start the job', async ({ page }) => { await page.click('#start'); });
+Then('the job is done', async ({ page }) => { await expect(page).toHaveTitle('Done'); });
+";
+    for directory in ["build", "dist", "generated", "vendor", "third_party"] {
+        let path = format!("steps/{directory}/job.ts");
+        let files = [
+            ("features/job.feature", feature),
+            ("steps/common.ts", common),
+            (path.as_str(), job),
+        ];
+        let report = analyze(directory, &files).await;
+        assert_eq!(verdicts(&report), [] as [String; 0], "{directory}");
+        for rule in STEP_CHECKS.into_iter().chain(["unbound_step"]) {
+            let expected = (FamilyCheckStatus::Computed, "");
+            assert_eq!(check(&report, rule), expected, "{directory} {rule}");
+        }
+    }
+}
+
+/// @verify=VB-01
+#[tokio::test]
+async fn a_rust_step_that_may_fail_in_an_unknown_way_is_undecided() {
+    let steps = |body: &str| {
+        CUCUMBER_ACTS.replace(
+            "async fn see_total(world: &mut World, total: u32) {",
+            &format!("async fn see_total(world: &mut World, total: u32) {{\n    {body}"),
+        )
+    };
+    let run = async |name: &str, body: &str| {
+        let steps = steps(body);
+        let files = [
+            ("features/cart.feature", CART_FEATURE),
+            ("tests/steps/cart.rs", steps.as_str()),
+        ];
+        analyze(name, &files).await
+    };
+    let dropped =
+        "let client = world.client.as_ref().unwrap();\n    let _ = client.find(css).await;";
+    let report = run("dropped", dropped).await;
+    assert_eq!(report.metrics.steps_without_check, 1);
+    assert_eq!(report.metrics.scenarios_without_check, 1);
+
+    let report = run("unknown", "world.text.parse::<u32>().unwrap();").await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    for rule in STEP_CHECKS {
+        let (status, reason) = check(&report, rule);
+        assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
+        assert!(
+            reason.ends_with(": 1; the first is features/cart.feature:5"),
+            "{rule}: {reason}"
+        );
+    }
+}
+
+/// An unresolved `then` may define any step.
+///
+/// @verify=VB-06
+#[tokio::test]
+async fn a_step_decorator_that_cannot_be_resolved_leaves_unbound_steps_undecided() {
+    let mut files = PYTHON_ORDERS.to_vec();
+    let feature = files[0].1.replace("I get 2 orders", "I see 2 orders");
+    files[0].1 = feature.as_str();
+    let report = analyze("resolved", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        ["api/tests/orders.feature: unbound_step warning 4"]
+    );
+    files.push((
+        "api/tests/steps/test_more.py",
+        "from acme.testing import then\n\n\n@then('I see 2 orders')\ndef see():\n    pass\n",
+    ));
+    let report = analyze("unresolved", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    let (status, reason) = check(&report, "unbound_step");
+    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert!(
+        reason.contains("api/tests/steps/test_more.py:4"),
+        "{reason}"
+    );
+}
+
+/// @verify=VB-04
+#[tokio::test]
+async fn an_id_that_a_test_in_an_unread_language_may_carry_is_not_missing() {
+    let feature = "Feature: cart\n  @verify=CART-1\n  Scenario: total\n    Then it is right\n";
+    let files = [
+        ("proof/cart.feature", feature),
+        ("src/Cart.java", "class Cart {}\n"),
+        (
+            "src/test/java/CartTest.java",
+            "class CartTest {\n  /** @verify=CART-1 */\n  @Test\n  \
+             void total() { assertEquals(1, sum()); }\n}\n",
+        ),
+    ];
+    let report = analyze("java-ids", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    let (status, reason) = check(&report, "unverified_scenario");
+    assert_eq!(status, FamilyCheckStatus::NotComputed);
+    assert!(reason.contains("src/test/java/CartTest.java"), "{reason}");
+
+    let report = analyze("no-java-tests", &files[..2]).await;
+    assert_eq!(
+        verdicts(&report),
+        ["proof/cart.feature: unverified_scenario low 3"]
+    );
 }
 
 /// @verify=VB-06

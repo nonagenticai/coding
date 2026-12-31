@@ -700,34 +700,31 @@ executor with a fixed step list has none, so the repository describes its steps 
   `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
   still reported. A scenario with a step nothing is known about is counted in the check's reason
   and not judged.
-- Each feature file is judged on its own, because a tree can hold the suites of several runners.
-  When no step of a file is known, it belongs to a runner that is not read: nothing is reported
-  about its steps, and the step checks are `unverified`, or `not_computed` when that holds for
-  every feature file, and name the first such file. `unbound_step` is reported only in a file of
-  which another step is known, and only when every step pattern was read.
-- `given`, `when`, `then` and `step` count in Python only when they come from `pytest_bdd` or
-  `behave`, directly or through a module of the tree. In a `steps` directory they need no import,
-  as in `behave`.
-- Feature files are read with the first group of the family. Source files a limit leaves out are
-  still searched, one at a time, for `@verify` ids and step definitions. Generated and copied files
-  (`node_modules`, `vendor`, `third_party`, `dist`, `build`, `generated`, minified files) define no
-  steps.
-- A file that defines steps, or may define them, can still be unread (a scope, an oversized file).
-  That matters only for the feature files whose steps are defined in the same language, or of
-  which no step definition was found. For those only scenarios without a `Then` step are reported,
-  and the checks give the reason: `not_computed` when it holds for every feature file, else
-  `unverified`; `scenario_without_check` is always `unverified`. When only a possible helper is
-  unread, a step that may check through it counts as checking, and the checks are `unverified` and
-  name the first such step. Steps known only from `.coding-bdd.json` do not depend on source files.
-- `validation.code` on a `.feature` file searches the whole workspace for the files that define
-  steps, reads those first, then what they import, up to 200 files and 4 MiB. The other files are
-  not needed for a verdict. When the search takes too long, or more files define steps than are
-  read, the result is `not_computed`; an `analyze` job with the `tests` family reads them all.
+- `unbound_step` is a `warning` for a step without a definition in a feature file of which another
+  step has one. When no step of a feature file has a definition, that is one `low` finding for the
+  file, and its steps are not judged.
+- `unbound_step` is not computed when the tree defines steps for a runner that is not read, such as
+  Cucumber in Java, Kotlin, Go, C# or Ruby. It is undecided when a step pattern cannot be read, or
+  when a Python `given`, `when` or `then` comes from a module that is neither `pytest_bdd` nor
+  `behave` and is not resolved.
+- Source files that a limit leaves out, and files in `build`, `dist`, `vendor` and similar
+  directories, are searched for `@verify` ids and step definitions as well. Only `node_modules` and
+  minified files are not. A generated file that is too large is left out and named in the reason.
+- A file that defines steps can still be unread: it is outside the scope, too large or cannot be
+  read. The steps of the feature files that use the same language, or no known definition, are then
+  not judged, and the checks name the file. When only a possible helper is unread, a step that may
+  check through it is undecided.
+- An undecided step is not reported. The checks are then `unverified`, with the number of such steps
+  and the place of the first.
+- `validation.code` on a `.feature` file searches the whole workspace once for files that define
+  steps, then reads those and what they import, up to 200 files and 4 MiB. When the search takes
+  more than 4 seconds or the search slots are in use, or when more files define steps than are read,
+  the result is `not_computed`. An `analyze` job with the `tests` family has no such limit.
 - In a step definition, a wait that names a condition counts as a check, because it fails without
   it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
   `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
-  `expect` and `?` count on a lookup or such a wait and not on an action; on anything else the step
-  is not reported.
+  `expect` and `?` count on a lookup or such a wait, and not on an action or a plain field such as
+  `world.client.as_ref()`. On anything else the step is undecided.
 - `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
   `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
 - A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
@@ -736,7 +733,8 @@ executor with a fixed step list has none, so the repository describes its steps 
   checks say so, `empty_test` and `skipped_tests` too.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor
   runs it, so the scenario is its own test. `@verify` ids of tests are read in Rust, Python,
-  JavaScript and TypeScript files, not in Go, Java, C#, C, C++ or Svelte. A tag on a whole file
+  JavaScript and TypeScript files. When the tree has tests or step definitions in another language
+  the rule is not computed. A tag on a whole file
   counts as proof but is not named in the findings of its single tests.
 - Tags on an `Examples` block are not read, so `@skip` there is not seen. An outline is reported
   as without a check only when that holds for every row.

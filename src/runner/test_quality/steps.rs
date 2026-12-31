@@ -5,8 +5,8 @@
 //!
 //! A wait that names a condition (`waitForURL`, `waitForSelector`, `locator.waitFor()`, `until`,
 //! `getBy...`, `findBy...`) fails without it, so it is a check. A timeout, a wait for a load state
-//! and a click are not. In Rust, `expect(..)` or `?` on a lookup or such a wait is a check, on an
-//! action it is not, and on anything else the step is not reported.
+//! and a click are not. In Rust, `expect(..)` or `?` on a lookup or such a wait is a check. On an
+//! action or a plain field it is not, and on anything else the step is undecided.
 
 mod absence;
 mod javascript;
@@ -143,7 +143,8 @@ pub(crate) struct StepDefinition {
     /// The pattern without its quotes, or its source text when it cannot be read.
     pub(crate) pattern: String,
     pub(crate) checks: StepChecks,
-    /// `checks` is what it is only because a file that was not read may hold a check.
+    /// `checks` is what it is only because a file that was not read may hold a check, or because
+    /// it is not known whether something in the step is one.
     pub(crate) assumed: bool,
 }
 
@@ -179,7 +180,7 @@ impl StepIndex {
         unread: &[&str],
         listed: bool,
     ) -> Self {
-        let read = read_files(files);
+        let read = read_files(files, unread);
         let families: BTreeSet<&'static str> = read
             .iter()
             .filter(|(_, _, file)| !file.found.is_empty())
@@ -368,10 +369,13 @@ pub(crate) fn renames_steps(files: &BTreeMap<&str, &str>) -> bool {
         let lang = source_lang(path).filter(|lang| *lang == TestLang::Python)?;
         Some((*path, lang, *text))
     });
-    !renamed(files).is_empty() || python::Shared::read(python).renames()
+    !renamed(files).is_empty() || python::Shared::read(python, &[]).renames()
 }
 
-fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang, FileSteps)> {
+fn read_files<'a>(
+    files: &BTreeMap<&'a str, &'a str>,
+    unread: &[&str],
+) -> Vec<(&'a str, TestLang, FileSteps)> {
     let of_family = |family: &'static str| {
         files.iter().filter_map(move |(path, text)| {
             let lang = source_lang(path).filter(|lang| lang.family() == family)?;
@@ -394,7 +398,7 @@ fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang,
         .filter(|(path, _, _)| path.ends_with("environment.py"))
         .find_map(|(_, _, text)| python::default_matcher(text))
         .unwrap_or("parse");
-    let shared = python::Shared::read(of_family(TestLang::Python.family()));
+    let shared = python::Shared::read(of_family(TestLang::Python.family()), unread);
     for (path, lang, text) in of_family(TestLang::Python.family()) {
         let names = [
             "pytest_bdd",
@@ -407,6 +411,9 @@ fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang,
             "@When",
             "@Then",
             "@Step",
+            ".given(",
+            ".when(",
+            ".then(",
         ];
         if (contains_any(text, &names) || shared.is_used(path, text))
             && let Some(tree) = parse(lang, text)
@@ -521,7 +528,7 @@ struct Body {
     called: Vec<Called>,
     absence_only: bool,
     checks_status: bool,
-    /// Its code, or what decides its result, cannot be read.
+    /// Its code, or what decides its result, cannot be read or is not known to be a check.
     unknown: bool,
     /// The function that is the step's code, when it is only named.
     handler: Option<String>,
@@ -707,11 +714,11 @@ struct Helpers<'a> {
 }
 
 impl Helpers<'_> {
-    /// What a step checks, and whether that is only assumed because a file was not read.
+    /// What a step checks, and whether that is only assumed.
     fn judge(&self, path: &str, lang: TestLang, body: &Body) -> (StepChecks, bool) {
         let explicit = body.checks.assertions.iter().any(is_explicit);
         let through = |assume| {
-            body.unknown
+            assume && body.unknown
                 || self
                     .files
                     .get(path)
@@ -734,7 +741,7 @@ impl Helpers<'_> {
         (checks, assumed)
     }
 
-    /// `assume` says whether a file that was not read counts as holding a check.
+    /// `assume` says whether what is not known to be a check counts as one.
     fn checks_through_helper(&self, file: usize, body: &Body, assume: bool) -> bool {
         let driver: HashSet<(usize, &str)> = body
             .called
@@ -808,8 +815,7 @@ impl Helpers<'_> {
             .any(|call| self.call_asserts(file, call, assume))
     }
 
-    /// Whether a call reaches a check or, with `assume`, a file that was not read and may hold
-    /// one.
+    /// Whether a call reaches a check or, with `assume`, something that may be one.
     fn call_asserts(&self, file: usize, call: &Call, assume: bool) -> bool {
         let verdict = self.index.verdict(file, &self.scanned[file], call);
         verdict.asserts || assume && verdict.open
