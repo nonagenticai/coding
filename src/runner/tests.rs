@@ -1150,7 +1150,7 @@ fn analyze_within(
 }
 
 #[cfg(test)]
-mod tests {
+mod limit_tests {
     use super::*;
 
     const EMPTY_TEST: &str = "#[test]\nfn empty() {}\n";
