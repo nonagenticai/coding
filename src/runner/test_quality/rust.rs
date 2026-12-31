@@ -165,6 +165,17 @@ fn result_checks(owner: Node<'_>, body: Node<'_>, source: &str, checks: &mut Che
     }
 }
 
+/// What a step function checks.
+pub(super) fn step_checks(path: &str, source: &str, function: Node<'_>) -> Option<Checks> {
+    let context = Context {
+        path,
+        source,
+        module_names: OwnNames::default(),
+    };
+    let body = function.child_by_field_name("body")?;
+    Some(checks(function, body, &context))
+}
+
 fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
     let source = context.source;
     let mut checks = Checks::default();

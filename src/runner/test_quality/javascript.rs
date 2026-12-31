@@ -326,6 +326,21 @@ fn strip(node: Node<'_>) -> Node<'_> {
     node
 }
 
+/// What a step handler checks; `None` when it is not a function written in place.
+pub(super) fn step_checks(path: &str, source: &str, handler: Node<'_>) -> Option<Checks> {
+    let function = if handler.kind() == "method_definition" {
+        handler
+    } else {
+        find_callback(handler)?
+    };
+    let context = Context {
+        path,
+        source,
+        module_names: OwnNames::default(),
+    };
+    Some(checks(function, &context))
+}
+
 // ── Classifying checks ──────────────────────────────────────────────────────────────────────
 
 fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {

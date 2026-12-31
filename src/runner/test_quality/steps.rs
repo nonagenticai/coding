@@ -1,8 +1,117 @@
 //! Step definitions of BDD frameworks and what each one checks.
+//!
+//! A wrong "this step checks nothing" costs more than a missed one. So a step whose helper
+//! cannot be found, but whose name could mean a check, counts as checking.
 
-use std::collections::BTreeMap;
+mod absence;
+mod javascript;
+mod pattern;
+mod python;
+mod rust;
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use tree_sitter::Node;
+
+use super::{
+    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, children, compact,
+    is_support_path, names_a_check, node_text, parse, scan_file, source_lang, starts_with_word,
+    visit,
+};
 use crate::intelligence::gherkin::StepRole;
+use absence::called_name;
+use pattern::{Matcher, Parameters, Written};
+
+/// Most step definitions that are read; more count as unread patterns.
+const MAX_DEFINITIONS: usize = 20_000;
+/// How many levels of `+` or constant are followed to read one pattern.
+const MAX_LITERAL_PARTS: usize = 16;
+/// How many levels of helper-calls-helper are followed for a status check.
+const MAX_STATUS_DEPTH: usize = 12;
+/// How far before a `throw` its condition is looked for.
+const MAX_GUARD_BYTES: usize = 300;
+
+/// A check on a response status.
+static STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\.status\b|status_?code|\.ok\(\)|\bres(?:p|ponse)?\??\.ok\b|to_?be_?ok\b|tohavestatus|is_success\(|assert(?:not)?contains\b|^(?:if|expect(?:\.soft)?|assert\w*!?)\W+\w*status\b",
+    )
+    .expect("status check")
+});
+/// A wait that fails when a named state does not come, or a query that fails without a match.
+/// Waiting for time, the network or a page load says nothing about the outcome.
+static CONDITION_WAIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\bwaitFor(?:URL|Selector|Function|Response|Request|Event)?\s*\(|\bwait_for(?:_url|_selector|_function|_response|_event)?\s*\(|\.until(?:_not)?\(|^screen\.(?:getBy|findBy)",
+    )
+    .expect("condition wait")
+});
+static ABSENCE_WAIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bstate['"]?\s*[:=]\s*['"](?:hidden|detached)['"]|\.until_not\(|invisibility_of"#)
+        .expect("absence wait")
+});
+
+/// Browser-driver methods. They act, wait or only return a value, whatever their name suggests.
+const DRIVER_METHODS: &[&str] = &[
+    "check",
+    "clear",
+    "click",
+    "close",
+    "count",
+    "dblclick",
+    "evaluate",
+    "fill",
+    "find_element",
+    "find_elements",
+    "focus",
+    "getAttribute",
+    "get_attribute",
+    "goto",
+    "hover",
+    "innerText",
+    "inner_text",
+    "isChecked",
+    "isDisabled",
+    "isEditable",
+    "isEnabled",
+    "isHidden",
+    "isVisible",
+    "is_checked",
+    "is_disabled",
+    "is_displayed",
+    "is_editable",
+    "is_enabled",
+    "is_hidden",
+    "is_selected",
+    "is_visible",
+    "locator",
+    "press",
+    "reload",
+    "screenshot",
+    "selectOption",
+    "select_option",
+    "send_keys",
+    "setChecked",
+    "set_checked",
+    "tap",
+    "textContent",
+    "text_content",
+    "title",
+    "type",
+    "uncheck",
+    "url",
+];
+/// Waits that name no outcome.
+const BARE_WAITS: &[&str] = &[
+    "waitForLoadState",
+    "waitForNavigation",
+    "waitForNetworkIdle",
+    "waitForTimeout",
+    "wait_for_load_state",
+    "wait_for_timeout",
+];
 
 /// What running a step definition can prove.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,23 +129,88 @@ pub(crate) struct StepChecks {
 pub(crate) struct StepDefinition {
     pub(crate) path: String,
     pub(crate) line: u32,
-    /// `None` for definitions that accept every keyword.
+    /// The keyword it is declared with; `None` for `Step`, `@step` and similar. Whether the
+    /// keyword also limits what it matches depends on the framework, see
+    /// [`StepIndex::matching`].
     pub(crate) role: Option<StepRole>,
     /// The pattern as written in the source.
     pub(crate) pattern: String,
     pub(crate) checks: StepChecks,
 }
 
+#[derive(Debug)]
+struct Binding {
+    /// `None` when the pattern cannot be read.
+    matcher: Option<Matcher>,
+    by_keyword: bool,
+}
+
 /// Every step definition of a tree.
 #[derive(Debug, Default)]
 pub(crate) struct StepIndex {
     definitions: Vec<StepDefinition>,
+    /// How each definition is matched, in the same order.
+    bindings: Vec<Binding>,
+    truncated: bool,
 }
 
 impl StepIndex {
     /// Read the step definitions of `files` (path to text).
-    pub(crate) fn build(_files: &BTreeMap<&str, &str>) -> Self {
-        Self::default()
+    pub(crate) fn build(files: &BTreeMap<&str, &str>) -> Self {
+        let read = read_files(files);
+        let families: BTreeSet<&str> = read
+            .iter()
+            .filter(|(_, _, file)| !file.found.is_empty())
+            .map(|(_, lang, _)| lang.family())
+            .collect();
+        let mut index = Self::default();
+        if families.is_empty() {
+            return index;
+        }
+        let scanned: Vec<ScannedFile<'_>> = files
+            .iter()
+            .filter_map(|(path, text)| {
+                let lang = source_lang(path).filter(|lang| families.contains(lang.family()))?;
+                let mut scan = scan_file(path, lang, text);
+                for helper in &mut scan.helpers {
+                    count_waits(&mut helper.checks);
+                }
+                Some(ScannedFile { path, lang, scan })
+            })
+            .collect();
+        let helpers = Helpers::build(&scanned, files, &read);
+        let mut parameters: HashMap<&str, Parameters> = HashMap::new();
+        for (_, lang, file) in &read {
+            let family = parameters.entry(lang.family()).or_default();
+            for (name, expressions) in &file.parameters {
+                family
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(expressions.iter().cloned());
+            }
+        }
+        let none = Parameters::new();
+        for (path, lang, file) in read {
+            let parameters = parameters.get(lang.family()).unwrap_or(&none);
+            for found in file.found {
+                if index.definitions.len() == MAX_DEFINITIONS {
+                    index.truncated = true;
+                    return index;
+                }
+                index.bindings.push(Binding {
+                    matcher: Matcher::new(&found.written, parameters),
+                    by_keyword: found.by_keyword,
+                });
+                index.definitions.push(StepDefinition {
+                    path: path.to_owned(),
+                    line: found.line,
+                    role: found.role,
+                    pattern: found.text,
+                    checks: helpers.judge(path, lang, &found.body),
+                });
+            }
+        }
+        index
     }
 
     /// Whether the tree has no step definitions, so nothing can be said about its steps.
@@ -47,12 +221,511 @@ impl StepIndex {
     /// Whether some definition's pattern could not be read. An unmatched step is then not
     /// proof that the step is unbound.
     pub(crate) fn has_unread_patterns(&self) -> bool {
-        false
+        self.truncated
+            || self
+                .bindings
+                .iter()
+                .any(|binding| binding.matcher.is_none())
     }
 
-    /// Every definition that matches a step. Matching ignores the keyword, as the frameworks do,
-    /// unless the framework itself binds by keyword.
-    pub(crate) fn matching(&self, _role: StepRole, _text: &str) -> Vec<&StepDefinition> {
-        Vec::new()
+    /// Every definition that matches a step, with outline placeholders already filled in.
+    ///
+    /// `pytest-bdd`, `behave` and Rust `cucumber` bind by keyword. `cucumber-js` does not, and
+    /// `playwright-bdd` only with its `matchKeywords` option, which is not read.
+    pub(crate) fn matching(&self, role: StepRole, text: &str) -> Vec<&StepDefinition> {
+        self.definitions
+            .iter()
+            .zip(&self.bindings)
+            .filter(|(definition, binding)| {
+                (!binding.by_keyword || definition.role.is_none_or(|own| own == role))
+                    && binding
+                        .matcher
+                        .as_ref()
+                        .is_some_and(|matcher| matcher.matches(text))
+            })
+            .map(|(definition, _)| definition)
+            .collect()
     }
 }
+
+// ── Reading files ───────────────────────────────────────────────────────────────────────────
+
+/// What one source file defines.
+#[derive(Debug, Default)]
+struct FileSteps {
+    found: Vec<Found>,
+    /// Custom parameter types with their regular expressions.
+    parameters: Vec<(String, Vec<Option<String>>)>,
+}
+
+/// A step definition before its helpers are looked up.
+#[derive(Debug)]
+struct Found {
+    line: u32,
+    role: Option<StepRole>,
+    by_keyword: bool,
+    text: String,
+    written: Written,
+    body: Body,
+}
+
+fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang, FileSteps)> {
+    let of_family = |family: &'static str| {
+        files.iter().filter_map(move |(path, text)| {
+            let lang = source_lang(path).filter(|lang| lang.family() == family)?;
+            Some((*path, lang, *text))
+        })
+    };
+    let script = TestLang::JavaScript.family();
+    let mut renamed = javascript::Renamed::new();
+    for (_, lang, text) in of_family(script) {
+        if text.contains("createBdd")
+            && let Some(tree) = parse(lang, text)
+        {
+            javascript::renamed(text, tree.root_node(), &mut renamed);
+        }
+    }
+    let mut read = Vec::new();
+    for (path, lang, text) in of_family(script) {
+        let names = ["Given", "When", "Then", "Step", "defineParameterType"];
+        if (contains_any(text, &names) || renamed.keys().any(|name| text.contains(name.as_str())))
+            && let Some(tree) = parse(lang, text)
+        {
+            let file = javascript::read(path, text, tree.root_node(), &renamed);
+            read.push((path, lang, file));
+        }
+    }
+    let default_matcher = of_family(TestLang::Python.family())
+        .filter(|(path, _, _)| path.ends_with("environment.py"))
+        .find_map(|(_, _, text)| python::default_matcher(text))
+        .unwrap_or("parse");
+    for (path, lang, text) in of_family(TestLang::Python.family()) {
+        let names = ["pytest_bdd", "behave", "@given", "@when", "@then", "@step"];
+        if contains_any(text, &names)
+            && let Some(tree) = parse(lang, text)
+        {
+            let file = python::read(text, tree.root_node(), default_matcher);
+            read.push((path, lang, file));
+        }
+    }
+    for (path, lang, text) in of_family(TestLang::Rust.family()) {
+        let names = ["given(", "when(", "then(", "param("];
+        if contains_any(text, &names)
+            && let Some(tree) = parse(lang, text)
+        {
+            read.push((path, lang, rust::read(path, text, tree.root_node())));
+        }
+    }
+    read
+}
+
+fn contains_any(text: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| text.contains(name))
+}
+
+/// The value of a string literal's contents. Python keeps the backslash of an escape it does
+/// not know; JavaScript drops it.
+fn unescape(text: &str, keep_unknown: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            break;
+        };
+        match escaped {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '\n' => {}
+            'x' | 'u' => {
+                let rest = chars.as_str();
+                let (digits, width) = if let Some(braced) = rest.strip_prefix('{') {
+                    let digits = braced.split('}').next().unwrap_or("");
+                    (digits, digits.len() + 2)
+                } else {
+                    let width = if escaped == 'x' { 2 } else { 4 };
+                    (rest.get(..width).unwrap_or(""), width)
+                };
+                let value = u32::from_str_radix(digits, 16)
+                    .ok()
+                    .and_then(char::from_u32);
+                if let (Some(value), Some(after)) = (value, rest.get(width..)) {
+                    out.push(value);
+                    chars = after.chars();
+                } else {
+                    out.push('\\');
+                    out.push(escaped);
+                }
+            }
+            '\\' | '\'' | '"' | '`' => out.push(escaped),
+            _ => {
+                if keep_unknown {
+                    out.push('\\');
+                }
+                out.push(escaped);
+            }
+        }
+    }
+    out
+}
+
+// ── What a step checks ──────────────────────────────────────────────────────────────────────
+
+/// What a step's own code says about its checks.
+#[derive(Debug, Default)]
+struct Body {
+    checks: Checks,
+    called: Vec<Called>,
+    absence_only: bool,
+    checks_status: bool,
+    /// Its code, or what decides its result, cannot be read.
+    unknown: bool,
+    /// The function that is the step's code, when it is only named.
+    handler: Option<String>,
+}
+
+/// A call in a step, with what tells a browser-driver action from a project's own method.
+#[derive(Debug)]
+struct Called {
+    name: String,
+    /// It is called on an object.
+    method: bool,
+    /// A method of the browser driver, not of a page object.
+    driver: bool,
+    /// Nothing uses the result, so the call only matters if it can fail.
+    discarded: bool,
+}
+
+impl Body {
+    fn unknown() -> Self {
+        Self {
+            unknown: true,
+            ..Self::default()
+        }
+    }
+
+    /// A step whose code is the function `name`.
+    fn named(name: &str) -> Self {
+        Self {
+            handler: Some(name.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn read(
+        mut checks: Checks,
+        function: Node<'_>,
+        root: Node<'_>,
+        source: &str,
+        is_absence: fn(Node<'_>, &str) -> bool,
+    ) -> Self {
+        count_waits(&mut checks);
+        let explicit: Vec<&Assertion> = checks
+            .assertions
+            .iter()
+            .filter(|assertion| is_explicit(assertion))
+            .collect();
+        let absence_only = !explicit.is_empty()
+            && explicit.iter().all(|assertion| {
+                let end = assertion.pos + assertion.text.len();
+                root.descendant_for_byte_range(assertion.pos, end)
+                    .is_some_and(|node| is_absence(node, source))
+            });
+        let checks_status = explicit
+            .iter()
+            .any(|assertion| is_status_check(assertion, source));
+        let called = calls(function, source, &checks);
+        Self {
+            checks,
+            called,
+            absence_only,
+            checks_status,
+            unknown: false,
+            handler: None,
+        }
+    }
+}
+
+/// Count a wait for a named state as an explicit check: a step can prove its outcome that way.
+fn count_waits(checks: &mut Checks) {
+    for assertion in &mut checks.assertions {
+        if assertion.kind == Kind::Implicit && CONDITION_WAIT.is_match(&assertion.text) {
+            assertion.kind = Kind::Real;
+        }
+    }
+}
+
+/// Whether a wait is for something to go away.
+fn waits_for_absence(node: Node<'_>, source: &str) -> bool {
+    ABSENCE_WAIT.is_match(node_text(node, source))
+}
+
+fn is_explicit(assertion: &Assertion) -> bool {
+    matches!(assertion.kind, Kind::Real | Kind::Unawaited)
+}
+
+fn is_status_check(assertion: &Assertion, source: &str) -> bool {
+    STATUS_CHECK.is_match(&assertion.text)
+        || guard(assertion, source).is_some_and(|guard| STATUS_CHECK.is_match(guard))
+}
+
+/// The text from the last `if` before a `throw`, `raise` or `panic!`.
+fn guard<'a>(assertion: &Assertion, source: &'a str) -> Option<&'a str> {
+    if !["throw", "raise", "panic", "Err("]
+        .iter()
+        .any(|word| assertion.text.starts_with(word))
+    {
+        return None;
+    }
+    let mut start = assertion.pos.saturating_sub(MAX_GUARD_BYTES);
+    while !source.is_char_boundary(start) {
+        start += 1;
+    }
+    let before = source.get(start..assertion.pos)?;
+    before.rfind("if").and_then(|at| before.get(at..))
+}
+
+/// The calls in a function that the shared classification did not already judge.
+fn calls(function: Node<'_>, source: &str, checks: &Checks) -> Vec<Called> {
+    let judged: HashSet<usize> = checks
+        .assertions
+        .iter()
+        .filter(|assertion| assertion.kind != Kind::Implicit)
+        .map(|assertion| assertion.pos)
+        .collect();
+    let mut called = Vec::new();
+    visit(function, &mut |node| {
+        if matches!(node.kind(), "call_expression" | "call") && !judged.contains(&node.start_byte())
+        {
+            let name = called_name(node, source);
+            let receiver = receiver(node, source);
+            // `expect(x)` without a matcher checks nothing.
+            let expect = name == "expect" || receiver.as_deref() == Some("expect");
+            if !name.is_empty() && !expect {
+                let driver = DRIVER_METHODS.contains(&name)
+                    && receiver
+                        .as_deref()
+                        .is_some_and(|name| !is_page_object(name));
+                called.push(Called {
+                    name: name.to_owned(),
+                    method: receiver.is_some(),
+                    driver,
+                    discarded: is_discarded(node),
+                });
+            }
+        }
+        true
+    });
+    called
+}
+
+/// What a method is called on, without whitespace.
+fn receiver(call: Node<'_>, source: &str) -> Option<String> {
+    let function = call.child_by_field_name("function")?;
+    ["object", "value"]
+        .iter()
+        .find_map(|field| function.child_by_field_name(field))
+        .map(|object| compact(node_text(object, source)))
+}
+
+/// Whether a receiver is named like a page object: `loginPage`, `world.login_page`.
+fn is_page_object(receiver: &str) -> bool {
+    let name = receiver.rsplit('.').next().unwrap_or(receiver);
+    name != "page"
+        && !name.contains('(')
+        && ["page", "screen", "dialog", "form", "component", "world"]
+            .iter()
+            .any(|end| name.to_ascii_lowercase().ends_with(end))
+}
+
+fn is_discarded(call: Node<'_>) -> bool {
+    let mut current = call.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "await_expression" | "await" | "try_expression" => current = parent.parent(),
+            kind => return kind == "expression_statement",
+        }
+    }
+    false
+}
+
+/// The helpers steps can call, and what they check.
+struct Helpers<'a> {
+    index: HelperIndex<'a>,
+    /// Position of each file in the index.
+    files: HashMap<&'a str, usize>,
+    /// Files that may hold page objects, which steps often receive as a fixture instead of
+    /// importing them.
+    page_objects: Vec<(usize, TestLang)>,
+    /// Functions that check a response status, by language family.
+    status: HashSet<(&'static str, &'a str)>,
+}
+
+impl<'a> Helpers<'a> {
+    fn build(
+        scanned: &'a [ScannedFile<'a>],
+        files: &BTreeMap<&str, &str>,
+        read: &[(&str, TestLang, FileSteps)],
+    ) -> Self {
+        let step_files: BTreeSet<&str> = read
+            .iter()
+            .filter(|(_, _, file)| !file.found.is_empty())
+            .map(|(path, _, _)| *path)
+            .collect();
+        let page_objects = scanned
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| {
+                let path = file.path.to_ascii_lowercase();
+                step_files.contains(file.path)
+                    || is_support_path(file.path)
+                    || contains_any(&path, &["page", "screen", "component", "world"])
+            })
+            .map(|(position, file)| (position, file.lang))
+            .collect();
+        Self {
+            index: HelperIndex::build(scanned),
+            files: scanned
+                .iter()
+                .enumerate()
+                .map(|(position, file)| (file.path, position))
+                .collect(),
+            page_objects,
+            status: status_helpers(scanned, files),
+        }
+    }
+
+    fn judge(&self, path: &str, lang: TestLang, body: &Body) -> StepChecks {
+        let explicit = body.checks.assertions.iter().any(is_explicit);
+        let through_helper = body.unknown
+            || self.files.get(path).is_none_or(|file| {
+                body.handler
+                    .as_deref()
+                    .is_some_and(|name| self.asserts(*file, lang, name, true))
+                    || body
+                        .checks
+                        .calls
+                        .iter()
+                        .any(|call| self.index.asserts(*file, lang, call))
+                    || body
+                        .called
+                        .iter()
+                        .any(|called| self.may_check(*file, lang, called))
+            });
+        let checks_status = body.checks_status
+            || body.called.iter().any(|called| {
+                !called.driver
+                    && (is_status_call(&called.name)
+                        || self.status.contains(&(lang.family(), called.name.as_str())))
+            });
+        StepChecks {
+            asserts: explicit || through_helper,
+            absence_only: body.absence_only && !through_helper,
+            checks_status,
+        }
+    }
+
+    /// Whether a call checks something, or could: its target is unknown and its name says so.
+    fn may_check(&self, file: usize, lang: TestLang, called: &Called) -> bool {
+        if called.driver {
+            return false;
+        }
+        let name = called.name.as_str();
+        if self.asserts(file, lang, name, false) {
+            return true;
+        }
+        // The answer only depends on the default when no scanned function has this name.
+        let unknown = self.asserts(file, lang, name, true);
+        unknown && could_check(called)
+            || called.method
+                && self.page_objects.iter().any(|(other, other_lang)| {
+                    other_lang.family() == lang.family()
+                        && self.asserts(*other, *other_lang, name, false)
+                })
+    }
+
+    fn asserts(&self, file: usize, lang: TestLang, name: &str, if_unknown: bool) -> bool {
+        let mut checks = Checks::default();
+        checks.call(name, 0, if_unknown);
+        checks
+            .calls
+            .iter()
+            .any(|call| self.index.asserts(file, lang, call))
+    }
+}
+
+/// Calls that fail on an error status.
+fn is_status_call(name: &str) -> bool {
+    matches!(name, "raise_for_status" | "error_for_status")
+}
+
+/// Whether the name of an unknown function could mean that it checks something.
+fn could_check(called: &Called) -> bool {
+    let name = called.name.as_str();
+    if BARE_WAITS.contains(&name) || matches!(name, "require" | "expect_err") {
+        return false;
+    }
+    names_a_check(name)
+        || is_status_call(name)
+        // behave: runs other steps, which can check.
+        || name == "execute_steps"
+        || name.starts_with("waitFor")
+        || name.starts_with("wait_for")
+        || starts_with_word(name, &["validate", "see"])
+        || called.discarded
+            && starts_with_word(name, &["is", "has", "have", "contains", "matches", "shows"])
+}
+
+/// Functions that check a response status, directly or through another one. Matched by name
+/// only: a wrong match can hide a finding but not cause one.
+fn status_helpers<'a>(
+    scanned: &'a [ScannedFile<'a>],
+    files: &BTreeMap<&str, &str>,
+) -> HashSet<(&'static str, &'a str)> {
+    let mut status = HashSet::new();
+    for file in scanned {
+        let source = files.get(file.path).copied().unwrap_or("");
+        for helper in &file.scan.helpers {
+            let direct = helper
+                .checks
+                .assertions
+                .iter()
+                .any(|assertion| is_explicit(assertion) && is_status_check(assertion, source))
+                || helper
+                    .checks
+                    .calls
+                    .iter()
+                    .any(|call| is_status_call(&call.name));
+            if direct {
+                status.insert((file.lang.family(), helper.name.as_str()));
+            }
+        }
+    }
+    for _ in 0..MAX_STATUS_DEPTH {
+        let before = status.len();
+        for file in scanned {
+            let family = file.lang.family();
+            for helper in &file.scan.helpers {
+                if helper
+                    .checks
+                    .calls
+                    .iter()
+                    .any(|call| status.contains(&(family, call.name.as_str())))
+                {
+                    status.insert((family, helper.name.as_str()));
+                }
+            }
+        }
+        if status.len() == before {
+            break;
+        }
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests;
