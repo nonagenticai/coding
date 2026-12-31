@@ -676,12 +676,7 @@ fn read_tree(
                 .and_then(|_| std::fs::read_to_string(dir.join(&path)).ok())
                 .unwrap_or_default()
         };
-        let group = if bdd::is_feature(&path) {
-            Some(ReadGroup::Tests)
-        } else {
-            test_quality::read_group(&path, text)
-        };
-        if let Some(group) = group {
+        if let Some(group) = test_quality::read_group(&path, text) {
             selected.push((group, path));
         } else {
             let count = &mut partition.files_skipped.unsupported_language;

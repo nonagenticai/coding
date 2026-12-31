@@ -1013,6 +1013,9 @@ static HOLDS_TESTS: LazyLock<Regex> = LazyLock::new(|| {
 /// The group of a file, or `None` for one the family does not read. `text` is only asked for when
 /// the path does not tell.
 pub(crate) fn read_group(path: &str, text: impl FnOnce() -> String) -> Option<ReadGroup> {
+    if bdd::is_feature(path) {
+        return Some(ReadGroup::Tests);
+    }
     source_lang(path)?;
     let group = if is_test_path(path) || HOLDS_TESTS.is_match(&text()) {
         ReadGroup::Tests
