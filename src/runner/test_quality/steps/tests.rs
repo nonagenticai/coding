@@ -466,7 +466,6 @@ fn checks_in_imported_helpers_count() {
     let unread = ["e2e/support/session.ts", "e2e/pages/list.ts"];
     let index = StepIndex::build_partial(&files, &unread, true);
     assert_eq!(only(&index, Then, "they press").checks, ASSERTS);
-    assert!(index.has_unread_patterns());
 }
 
 #[test]

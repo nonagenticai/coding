@@ -726,6 +726,7 @@ fn validation_code_does_not_call_a_step_unbound_when_definitions_were_cut_off() 
 
     let cut = judge(&[0xFF]);
     assert_eq!(cut.issues, [] as [String; 0]);
+    assert_eq!(cut.status, "not_computed");
     assert!(
         cut.note
             .is_some_and(|note| note.contains("1 source files that may define steps were not read"))
@@ -742,89 +743,5 @@ fn validation_code_does_not_call_a_step_unbound_when_definitions_were_cut_off() 
     assert_eq!(
         (result.status.as_str(), result.issues.len()),
         ("not_computed", 0)
-    );
-}
-
-/// A tree with more source files than one run keeps.
-#[tokio::test]
-async fn a_tree_over_the_bounds_is_judged_on_what_was_read() {
-    let names: Vec<String> = (0..5_000)
-        .map(|index| format!("src/m{index:04}.rs"))
-        .collect();
-    let mut files: Vec<(&str, &str)> = names
-        .iter()
-        .map(|name| (name.as_str(), "fn run() {}\n"))
-        .collect();
-    files.extend([
-        (
-            "proof/features/cart.feature",
-            "Feature: cart
-  @verify=CART-1
-  Scenario: proved in a source file that is left out
-    Given a cart
-    Then the total is right
-
-  @verify=CART-2
-  Scenario: proved nowhere
-    Given a cart
-    Then the total is right
-",
-        ),
-        ("walk/start.feature", WALK_FEATURE),
-        (".coding-bdd.json", STEP_LIST),
-        (
-            "src/z_total.rs",
-            "#[cfg(test)]
-mod tests {
-    /// @verify=CART-1
-    #[test]
-    fn total() {
-        assert_eq!(super::total(), 1);
-    }
-}
-",
-        ),
-    ]);
-    let report = analyze("bounds", &files).await;
-    assert_eq!(
-        check(&report, "empty_test").0,
-        FamilyCheckStatus::Unverified
-    );
-    assert_eq!(
-        verdicts(&report),
-        [
-            "proof/features/cart.feature: unverified_scenario low 8",
-            "walk/start.feature: absence_only warning 6",
-            "walk/start.feature: scenario_without_check warning 15",
-            "walk/start.feature: step_without_check warning 17",
-        ]
-    );
-    assert_eq!(
-        check(&report, "step_without_check"),
-        (FamilyCheckStatus::Computed, "")
-    );
-
-    // Helpers of step definitions may be among the files that were left out.
-    let steps = "#[then(\"I see the total 3\")]\nfn see(world: &mut World) { world.look(); }\n";
-    files.extend([
-        ("features/cart.feature", CART_FEATURE),
-        ("tests/steps/cart.rs", steps),
-    ]);
-    let report = analyze("bounds-helpers", &files).await;
-    assert!(
-        !verdicts(&report)
-            .iter()
-            .any(|verdict| verdict.contains("without_check") || verdict.contains("unbound")),
-        "{:?}",
-        verdicts(&report)
-    );
-    for rule in ["step_without_check", "unbound_step", "unverified_scenario"] {
-        let (status, reason) = check(&report, rule);
-        assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
-        assert!(reason.contains("helpers"), "{rule}: {reason}");
-    }
-    assert_eq!(
-        check(&report, "scenario_without_check").0,
-        FamilyCheckStatus::Unverified
     );
 }

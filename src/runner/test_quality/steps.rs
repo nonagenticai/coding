@@ -23,8 +23,9 @@ use crate::intelligence::gherkin::StepRole;
 use absence::called_name;
 use pattern::{Matcher, Parameters, Written};
 
-/// Most step definitions that are read; more count as unread patterns.
-const MAX_DEFINITIONS: usize = 20_000;
+/// Most step definitions that are read; more count as unread patterns. Each keeps a compiled
+/// pattern in memory.
+const MAX_DEFINITIONS: usize = 5_000;
 /// How many levels of `+` or constant are followed to read one pattern.
 const MAX_LITERAL_PARTS: usize = 16;
 /// How many levels of helper-calls-helper are followed for a status check.
@@ -157,13 +158,14 @@ pub(crate) struct StepIndex {
 
 impl StepIndex {
     /// Read the step definitions of `files` (path to text), the whole tree.
+    #[cfg(test)]
     pub(crate) fn build(files: &BTreeMap<&str, &str>) -> Self {
         Self::build_partial(files, &[], true)
     }
 
-    /// As [`StepIndex::build`] when source files are missing: `unread` lists them, and `listed` is
-    /// false when that list is incomplete. A step that may check through one counts as checking,
-    /// and as one may hold step definitions, [`StepIndex::has_unread_patterns`] is true.
+    /// Read the step definitions of `files` when others are missing: `unread` lists them, and `listed` is
+    /// false when that list is incomplete. A step that may check through one counts as checking.
+    /// Whether one of them defines steps is for the caller to know.
     pub(crate) fn build_partial(
         files: &BTreeMap<&str, &str>,
         unread: &[&str],
@@ -179,11 +181,6 @@ impl StepIndex {
         if families.is_empty() {
             return index;
         }
-        index.truncated = !listed
-            || unread
-                .iter()
-                .filter_map(|path| source_lang(path))
-                .any(|lang| families.contains(lang.family()));
         let (scanned, status) = scan_helpers(files, &families);
         let cut = if listed {
             unread
@@ -246,7 +243,20 @@ impl StepIndex {
         self.definitions.is_empty()
     }
 
-    /// Whether some definition or its pattern could not be read. An unmatched step is then not
+    pub(crate) fn len(&self) -> usize {
+        self.definitions.len()
+    }
+
+    /// The language families the definitions are written in.
+    pub(crate) fn families(&self) -> BTreeSet<&'static str> {
+        self.definitions
+            .iter()
+            .filter_map(|definition| source_lang(&definition.path))
+            .map(TestLang::family)
+            .collect()
+    }
+
+    /// Whether some definition's pattern could not be read. An unmatched step is then not
     /// proof that the step is unbound.
     pub(crate) fn has_unread_patterns(&self) -> bool {
         self.truncated

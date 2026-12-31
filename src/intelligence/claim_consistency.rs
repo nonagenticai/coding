@@ -1521,7 +1521,7 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
         std::str::from_utf8(&file.data).ok()
     };
     let mut sources = BTreeMap::new();
-    let mut unread = 0_usize;
+    let mut helpers: Vec<&str> = Vec::new();
     for (path, _) in tree
         .iter()
         .filter(|(path, file)| !file.symlink && bdd::may_define_steps(path))
@@ -1529,12 +1529,16 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
         if let Some(text) = text(path) {
             sources.insert(path.as_str(), text);
         } else {
-            unread += 1;
+            helpers.push(path);
         }
     }
+    let count = helpers.len();
     let unread =
-        (unread > 0).then(|| format!("{unread} source files that may define steps were not read"));
-    let mut missing = bdd::Unread::default();
+        (count > 0).then(|| format!("{count} source files that may define steps were not read"));
+    let mut missing = bdd::Unread {
+        helpers,
+        ..bdd::Unread::default()
+    };
     if let Some(reason) = &unread {
         missing.add_sources(reason);
     }
