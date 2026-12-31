@@ -317,6 +317,7 @@ ARG GCOVR_VERSION
 ARG PYTEST_COV_VERSION
 # build-essential/libssl: linking a target repo's native dependencies (aws-lc-sys, ring, …).
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
+# jq/curl: JSON and HTTP helpers the estate's gate and record scripts call; small Debian packages.
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
 # the estate's harnesses fail closed without TEST_REDIS_URL/REDIS_URL, and a kata Pod has no docker.
 # chromium/ffmpeg (which carries ffprobe): browser and film tests. Debian's own builds, like
@@ -326,8 +327,8 @@ ARG PYTEST_COV_VERSION
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates chromium clang-format cmake ffmpeg fonts-dejavu-core \
-        git perl pkg-config redis-server \
+        build-essential ca-certificates chromium clang-format cmake curl ffmpeg fonts-dejavu-core \
+        git jq perl pkg-config redis-server \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
@@ -482,6 +483,8 @@ RUN /opt/cargo/bin/rustc --version \
     && initdb --version \
     && pg_ctl --version \
     && redis-server --version \
+    && jq --version \
+    && curl --version \
     && chromium --version \
     && ffprobe -version \
     && ffmpeg -hide_banner -filters > /tmp/ffmpeg-filters \

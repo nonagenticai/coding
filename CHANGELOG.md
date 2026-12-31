@@ -8,6 +8,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
+  `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
+  `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
+  HTTP; startup/connection error on stdio). `fixed,git.commit,action:git.push` is 54 tools; the
+  minimal `coding-unit` set (`fixed` plus `git.commit`, `git.push`, `git.merge`, `git.fetch`,
+  `git.branch`, `git.continue`, `git.abort`, `git.status`) is 60 tools.
+- MCP `workspace_open` and `workspace_import` accept an optional `wait_seconds` (1..=120,
+  clamped; omitted or `0` unchanged): when the response state is `creating`, the tool polls
+  `/api/workspaces/status` until `ready` or `failed` or the deadline and returns the final
+  status (state, ingest progress, skipped entries, revision). A deadline expiry returns the last
+  observed status with `wait_timed_out: true`, never an error.
+- The runner base image carries `jq` and `curl`, for the estate's gate and record scripts.
+- Docs: the README and `docs/ARCHITECTURE.md` describe repository allowlists as deployment
+  environment variables (`CODING_SOURCE_REPOS`, `CODING_OUTPUT_REPOS`, `CODING_GITHUB_ADMIN_REPOS`,
+  `CODING_CREATE_ORGS`, including `*/*`) rather than two fixed organisations; the S3 wire-test
+  `test_filter` workaround and the absence of a synthetic git context for `command` jobs are
+  documented.
 - Workspace readiness is now enforced on every boundary of the async create/import state
   machine (#325): synchronous upload import and restore check `state` inside their transaction;
   testing execution jobs (`tests/run`, `coverage/run`, `tests/list`, `tests/batch`,

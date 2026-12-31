@@ -35,7 +35,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
     action_catalog::catalog()
         .actions
         .iter()
-        .filter(|entry| filter.includes_group(entry.group))
+        .filter(|entry| filter.includes_action(entry))
         .map(tool_definition)
         .collect()
 }

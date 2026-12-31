@@ -1936,6 +1936,305 @@ async fn run_parity_submits_schema_and_behaviour_jobs() {
     let _ = std::fs::remove_file(&journal);
 }
 
+#[tokio::test]
+async fn tool_filter_grammar_scopes_stdio_surface_to_exact_actions() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("filter-actions");
+    let mut client = Harness::spawn_with_env(
+        &url,
+        &journal,
+        None,
+        None,
+        &[("CODING_MCP_TOOLS", "fixed,git.commit,action:git.push")],
+    );
+    let init = client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }),
+        )
+        .await;
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    client.notify("notifications/initialized", json!({})).await;
+    let listed = client.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    let names: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(tools.len(), 54);
+    assert!(names.contains("workspace_open"), "{names:?}");
+    assert!(names.contains("coding_action_git_commit"), "{names:?}");
+    assert!(names.contains("coding_action_git_push"), "{names:?}");
+    assert!(!names.contains("coding_action_git_status"), "{names:?}");
+    assert!(
+        !names.contains("coding_action_workspace_create"),
+        "{names:?}"
+    );
+    assert!(!names.contains("coding_action_job_test"), "{names:?}");
+
+    // A tool outside the filter is refused before any coding HTTP request.
+    let refused = client
+        .call("coding_action_git_status", json!({"workspace_id": WS}))
+        .await;
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["error"]["class"],
+        json!("unsupported"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_file(&journal);
+
+    // An unknown action token refuses the adapter before initialize.
+    let bad_journal = temp_journal("filter-bad");
+    let mut bad = Harness::spawn_with_env(
+        &url,
+        &bad_journal,
+        None,
+        None,
+        &[("CODING_MCP_TOOLS", "fixed,action:git.nope")],
+    );
+    let error = bad.request("initialize", json!({})).await;
+    assert_eq!(error["error"]["code"], json!(-32_000), "{error}");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("adapter initialisation failed"),
+        "{message}"
+    );
+    assert!(message.contains("unknown token"), "{message}");
+    let _ = std::fs::remove_file(&bad_journal);
+}
+
+fn workspace_creating(id: &str, revision: i64, ingest_state: &str) -> Value {
+    json!({
+        "id": id,
+        "name": "issue/328",
+        "base_kind": "git",
+        "base_repo": "owner/repo",
+        "base_ref": "main",
+        "base_commit": "abc123",
+        "revision": revision,
+        "files": 0,
+        "bytes": 0,
+        "state": "creating",
+        "ingest": {
+            "kind": "create",
+            "state": ingest_state,
+            "files_done": 0,
+            "bytes_done": 0,
+            "skipped": []
+        },
+        "created_at": "2026-12-31T00:00:00Z",
+        "updated_at": "2026-12-31T00:00:00Z"
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one journey over the workspace readiness wait cases.
+async fn workspace_open_and_import_wait_for_ready_ingest() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("wait-ready");
+    let mut client = Harness::spawn(&url, &journal, None);
+
+    // Omitted wait_seconds keeps the immediate create response and never polls status.
+    mock.push("/api/workspaces", 201, workspace_creating(WS, 1, "queued"));
+    let immediate = client.ok("workspace_open", json!({"alias": "w"})).await;
+    assert_eq!(immediate["state"], json!("creating"));
+    assert_eq!(immediate["skipped"], json!([]));
+    assert!(mock.requests("/api/workspaces/status").is_empty());
+
+    // wait_seconds 0 is the same as omitted.
+    mock.push("/api/workspaces", 201, workspace_creating(WS, 1, "queued"));
+    let zero = client
+        .ok("workspace_open", json!({"alias": "w0", "wait_seconds": 0}))
+        .await;
+    assert_eq!(zero["state"], json!("creating"));
+    assert!(mock.requests("/api/workspaces/status").is_empty());
+
+    // creating -> running -> ready: returns the final status with ingest progress and skipped.
+    mock.push("/api/workspaces", 201, workspace_creating(WS, 1, "queued"));
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        workspace_creating(WS, 1, "running"),
+    );
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        json!({
+            "id": WS,
+            "name": "issue/328",
+            "base_kind": "git",
+            "base_repo": "owner/repo",
+            "base_ref": "main",
+            "base_commit": "abc123",
+            "revision": 2,
+            "files": 12,
+            "bytes": 345,
+            "state": "ready",
+            "ingest": {
+                "kind": "create",
+                "state": "done",
+                "files_done": 12,
+                "bytes_done": 345,
+                "skipped": [{"path": "big.bin", "reason": "too_large", "size": 40000000}]
+            },
+            "created_at": "2026-12-31T00:00:00Z",
+            "updated_at": "2026-12-31T00:00:02Z"
+        }),
+    );
+    let waited = client
+        .ok(
+            "workspace_open",
+            json!({
+                "from": {"kind": "git", "repo": "owner/repo", "ref": "main"},
+                "alias": "w2",
+                "wait_seconds": 5
+            }),
+        )
+        .await;
+    assert_eq!(waited["state"], json!("ready"));
+    assert_eq!(waited["revision"], json!(2));
+    assert_eq!(waited["files"], json!(12));
+    assert_eq!(waited["ingest"]["state"], json!("done"));
+    assert_eq!(waited["ingest"]["files_done"], json!(12));
+    assert_eq!(waited["skipped"][0]["path"], json!("big.bin"));
+    assert!(waited.get("wait_timed_out").is_none(), "{waited}");
+    let polls = mock.requests("/api/workspaces/status");
+    assert_eq!(polls.len(), 2, "running then ready");
+
+    // failed is returned as a normal result, not a transport error.
+    mock.push("/api/workspaces", 201, workspace_creating(WS, 1, "queued"));
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        json!({
+            "id": WS,
+            "name": "issue/328",
+            "base_kind": "git",
+            "revision": 1,
+            "files": 0,
+            "bytes": 0,
+            "state": "failed",
+            "error_code": "workspace_ingest_failed",
+            "error_message": "the ingest failed",
+            "ingest": {
+                "kind": "create",
+                "state": "failed",
+                "files_done": 0,
+                "bytes_done": 0,
+                "skipped": [],
+                "error_code": "workspace_ingest_failed",
+                "error_message": "the ingest failed"
+            },
+            "created_at": "2026-12-31T00:00:00Z",
+            "updated_at": "2026-12-31T00:00:01Z"
+        }),
+    );
+    let failed = client
+        .ok(
+            "workspace_open",
+            json!({
+                "from": {"kind": "git", "repo": "owner/repo", "ref": "main"},
+                "alias": "w3",
+                "wait_seconds": 5
+            }),
+        )
+        .await;
+    assert_eq!(failed["state"], json!("failed"));
+    assert_eq!(failed["error_code"], json!("workspace_ingest_failed"));
+    assert!(failed.get("wait_timed_out").is_none(), "{failed}");
+
+    // Deadline expiry returns the last observed status with wait_timed_out, not an error.
+    mock.push("/api/workspaces", 201, workspace_creating(WS, 1, "queued"));
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        workspace_creating(WS, 1, "running"),
+    );
+    let timed_out = client
+        .ok(
+            "workspace_open",
+            json!({
+                "from": {"kind": "git", "repo": "owner/repo", "ref": "main"},
+                "alias": "w4",
+                "wait_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(timed_out["state"], json!("creating"));
+    assert_eq!(timed_out["ingest"]["state"], json!("running"));
+    assert_eq!(timed_out["revision"], json!(1));
+    assert_eq!(timed_out["wait_timed_out"], json!(true));
+
+    // A negative wait is an invalid argument, not a silent no-op.
+    let invalid = client
+        .err("workspace_open", json!({"alias": "w5", "wait_seconds": -1}))
+        .await;
+    assert_eq!(invalid["class"], json!("invalid_argument"));
+
+    // workspace_import honours wait_seconds too, keeping its route fields.
+    mock.push(
+        "/api/workspaces/import",
+        200,
+        json!({
+            "id": WS,
+            "revision": 1,
+            "imported": 0,
+            "replaced": 0,
+            "existing_skipped": 0,
+            "skipped": [],
+            "files": 0,
+            "bytes": 0,
+            "state": "creating"
+        }),
+    );
+    mock.push(
+        "/api/workspaces/status",
+        200,
+        json!({
+            "id": WS,
+            "base_kind": "empty",
+            "revision": 2,
+            "files": 4,
+            "bytes": 40,
+            "state": "ready",
+            "ingest": {
+                "kind": "import",
+                "state": "done",
+                "files_done": 4,
+                "bytes_done": 40,
+                "skipped": [{"path": "skip.bin", "reason": "too_large", "size": 10}]
+            },
+            "created_at": "2026-12-31T00:00:00Z",
+            "updated_at": "2026-12-31T00:00:02Z"
+        }),
+    );
+    let imported = client
+        .ok(
+            "workspace_import",
+            json!({
+                "workspace": WS,
+                "from": {"kind": "git", "repo": "owner/repo", "ref": "sources/a"},
+                "prefix": "sources/a",
+                "expected_revision": 1,
+                "wait_seconds": 5
+            }),
+        )
+        .await;
+    assert_eq!(imported["state"], json!("ready"));
+    assert_eq!(imported["revision"], json!(2));
+    assert_eq!(imported["files"], json!(4));
+    assert_eq!(imported["imported"], json!(0));
+    assert_eq!(imported["ingest"]["kind"], json!("import"));
+    assert_eq!(imported["skipped"][0]["path"], json!("skip.bin"));
+    assert!(imported.get("wait_timed_out").is_none(), "{imported}");
+    let _ = std::fs::remove_file(&journal);
+}
+
 fn a_retryable_check(expected_class: &str, error: &Value) {
     let expected = expected_class == "infra_transient";
     assert_eq!(

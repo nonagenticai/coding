@@ -137,6 +137,8 @@ fn base_image_definition_has_toolchain_and_no_runner_binary() {
         "perl",
         "pkg-config",
         "redis-server",
+        "jq",
+        "curl",
         "chromium",
         "ffmpeg",
         "fonts-dejavu-core",

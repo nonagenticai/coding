@@ -130,6 +130,8 @@ jobs:
             initdb --version
             pg_ctl --version
             redis-server --version
+            jq --version
+            curl --version
             chromium --version
             ffmpeg -version
             ffprobe -version

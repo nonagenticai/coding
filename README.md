@@ -88,9 +88,11 @@ an archive upload (`.tar.gz`, gzip magic and size checked client-side, then `POS
 browser folder packing (deterministic sorted tar, gzip, default exclusions `.git`, `node_modules`,
 `target`, `dist`, `build`, `.venv`, `vendor`, `caches` — visible and editable, all upload limits
 enforced before upload), an allowlisted git repo (`owner/repo` + ref, depth 1, shown only when
-capabilities allow git), inline files (48 KiB cap) or a workspace id. Because the git allowlist
-is only `nonagenticai/*` and `conveyor-coding/*`, a private repository is scanned by packing the
-local folder or uploading an archive. A live **What will be scanned** panel shows the languages,
+capabilities allow git), inline files (48 KiB cap) or a workspace id. Repository allowlists are
+deployment environment variables (`CODING_SOURCE_REPOS`, `CODING_OUTPUT_REPOS`,
+`CODING_GITHUB_ADMIN_REPOS`, `CODING_CREATE_ORGS`) accepting `owner/name`, `owner/*` or `*/*`;
+a repository the deployment's allowlist does not include is scanned by packing the local folder
+or uploading an archive. A live **What will be scanned** panel shows the languages,
 fixed duplication exclusions, fixed thresholds, caps and upload limits from capabilities; the
 request preview is live JSON, the idempotency key rotates when the payload changes and is reused
 on retry, blocked submissions list every reason, and 400/402/403/404/409/413/422/429/5xx

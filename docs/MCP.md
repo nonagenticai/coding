@@ -87,7 +87,7 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
-| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 377 tools: 52 fixed + 325 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 377 tools: 52 fixed + 325 generated), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed`, action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`, `dev_env` — 13 groups) and exact action tokens (`<action.id>` bare, e.g. `git.push`, or `action:<action.id>`). An unknown group or action id is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
@@ -105,6 +105,16 @@ the 52 fixed tools plus 203 generated tools: 191 `git.*`/`github.gateway.*`/`wor
 (`analysis`, `testing`, `contracts`, `security`, `packages`, `quality`, `annotations`,
 `projects`) when a session needs it. A tool outside the filter is neither listed nor callable
 (`unsupported`: `tool "<name>" is not exposed by this server`).
+
+Exact action tokens (`<action.id>`, or `action:<action.id>`) select single catalog actions
+beside `fixed` and group tokens: `fixed,git.commit,action:git.push` lists the 52 fixed tools
+plus `coding_action_git_commit` and `coding_action_git_push` (54 tools). The minimal set for the
+`coding-unit` flow is
+`fixed,action:git.commit,action:git.push,action:git.merge,action:git.fetch,action:git.branch,action:git.continue,action:git.abort,action:git.status`
+— 52 fixed tools plus 8 generated actions (60 tools). `job_submit`/`job_wait` and `github_call`
+(all gateway ops: `pulls_create`, `pulls_checks`, `pulls_merge`, `pulls_merge_queue_enqueue`,
+`branches_create`, ...) are fixed tools, so no other action token is needed. An unknown action
+id is refused `-32602` on HTTP or a startup/connection error on stdio, like an unknown group.
 
 ### Transport
 
@@ -212,7 +222,7 @@ variables in [Enablement](#enablement) above.
 | `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. Also advertised as `pollIntervalMs` for MCP tasks. |
 | `CODING_MCP_TASKS` | Optional. Truthy (case-insensitive `1`, `true`, `yes` or `on`) enables the SEP-2663 MCP tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Optional task TTL in milliseconds, clamped 60 000..=31 536 000 000; default `604800000` (7 days). Advertised as `ttlMs`; expiry is keyed on terminal `finished_at + ttlMs`. |
-| `CODING_MCP_TOOLS` | Optional tool surface: unset/`all` (full surface), `fixed` (the 52 fixed tools only), or comma-separated `fixed` and/or action-group tokens (see the HTTP section). An unknown token refuses the connection. |
+| `CODING_MCP_TOOLS` | Optional tool surface: unset/`all` (full surface), `fixed` (the 52 fixed tools only), or comma-separated `fixed`, action-group and exact action tokens (`<id>` / `action:<id>`, see the HTTP section). An unknown token refuses the connection. |
 
 ## Journal
 
@@ -238,9 +248,10 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 tool per action in `GET /api/actions`; both transports serve the same list.
 
 A `ToolFilter` (`src/mcp/filter.rs`) narrows that list and the callable set: `CODING_MCP_TOOLS`
-sets the default for the server/adapter (`all`, `fixed`, or `fixed`/action-group tokens) and the
-HTTP header `X-Coding-Mcp-Tools` overrides it per request. A filtered-out tool is absent from
-`tools/list` and refused by `tools/call` before any request is sent.
+sets the default for the server/adapter (`all`, `fixed`, action-group tokens and exact action
+tokens `<id>`/`action:<id>`) and the HTTP header `X-Coding-Mcp-Tools` overrides it per request.
+A filtered-out tool is absent from `tools/list` and refused by `tools/call` before any request
+is sent.
 
 ### Catalog-generated tools
 
@@ -311,10 +322,10 @@ mid-document. Resources read no local filesystem.
 
 | tool | coding route |
 |---|---|
-| `workspace_open` | `POST /api/workspaces` (empty/upload/git; `local` is stdio-only; records alias, current workspace, revision) |
+| `workspace_open` | `POST /api/workspaces` (empty/upload/git; `local` is stdio-only; records alias, current workspace, revision; optional `wait_seconds` polls readiness) |
 | `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 256 MiB; stdio-only; returns `id`, `sha256`, `bytes`, `files`) |
 | `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
-| `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
+| `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`; optional `wait_seconds` polls readiness) |
 | `workspace_status` | `POST /api/workspaces/status` |
 | `workspace_list` | `POST /api/workspaces/list` |
 | `workspace_delete` | `POST /api/workspaces/delete` (marks the workspace deleted in the journal) |
@@ -334,6 +345,14 @@ mid-document. Resources read no local filesystem.
 `workspace_open` and `workspace_import` accept `read_only: true`; `/api/workspaces/status`
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
 a protected root fails with class `path_protected` (see error classes below).
+
+`workspace_open` and `workspace_import` also accept an optional `wait_seconds` (1..=120,
+clamped; omitted or `0` keeps the immediate response). When set and the response state is
+`creating`, the tool polls `/api/workspaces/status` until `ready` or `failed` or the deadline
+and returns the final status — `state`, `error_code`/`error_message`, `ingest` (progress and
+`skipped`), `revision`, with `skipped` mirrored at top level and the route's own fields kept.
+If the deadline expires while still `creating`, the last observed status is returned with
+`wait_timed_out: true`; that is a normal result, not a `workspace_not_ready` error.
 
 Git-sourced `workspace_open` and `workspace_import` answer immediately with `state: "creating"`
 (the initial response's `skipped` is `[]`); `workspace_status` reports `state`, `error_code`,
@@ -936,7 +955,11 @@ Claude Code config) — **not** in `~/.claude/settings.json`, which does not def
   `github.issue*` 3, `github.branch`, `github.compare`, `validation.pr`, `webhooks.list`). The
   13 group tokens are `execution`, `analysis`, `security`,
   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
-  `annotations`, `projects`, `dev_env`; add one when the session needs it. Without the header
+  `annotations`, `projects`, `dev_env`; add one when the session needs it. Exact action tokens
+  work here too: `fixed,action:git.commit,action:git.push` lists 54 tools, and
+  `fixed,action:git.commit,action:git.push,action:git.merge,action:git.fetch,action:git.branch,action:git.continue,action:git.abort,action:git.status`
+  lists the 60 tools the `coding-unit` flow needs (`job_submit`/`job_wait` and `github_call` are
+  fixed). Without the header
   the server lists the full 377 tools (~395 KB, ~99k tokens).
 - Local-filesystem tools (`source_upload`, `workspace_open` with `from.kind: "local"`) are
   stdio-only; over HTTP they fail `unsupported`. Open a workspace from `git` or an uploaded

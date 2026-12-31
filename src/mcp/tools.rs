@@ -19,6 +19,8 @@ use super::tasks::{TaskRecord, TaskSnapshot, now_timestamp};
 
 /// Maximum seconds `job_wait` and the run helpers may poll in one call.
 const MAX_WAIT_SECONDS: u64 = 45;
+/// Maximum seconds `workspace_open` and `workspace_import` may poll for readiness in one call.
+const MAX_WORKSPACE_WAIT_SECONDS: u64 = 120;
 /// Upper bound on status polls in one `job_wait` call, even with a tiny interval.
 const MAX_POLLS: u32 = 1_000;
 /// Every job kind the coding service accepts at create time.
@@ -228,6 +230,12 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
         "type": "string",
         "description": "Idempotency-Key override; defaults to a deterministic key for the call"
     });
+    let workspace_wait = json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_WORKSPACE_WAIT_SECONDS,
+        "description": "Optional bounded wait (1..=120 seconds, clamped) for a creating workspace to reach ready or failed; returns the final status with state, ingest progress, skipped and revision. Omitted returns the immediate response."
+    });
     let mut tools = vec![
         json!({
             "name": "workspace_open",
@@ -239,6 +247,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "name": {"type": "string"},
                     "alias": {"type": "string", "description": "Local journal alias for this workspace"},
                     "read_only": {"type": "boolean", "description": "Mark the workspace's whole-tree root read-only"},
+                    "wait_seconds": workspace_wait.clone(),
                     "idempotency_key": idempotency
                 },
                 "additionalProperties": false
@@ -278,6 +287,7 @@ pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
                     "exclude": {"type": "array", "items": {"type": "string"}},
                     "replace": {"type": "boolean"},
                     "read_only": {"type": "boolean", "description": "Mark the imported root read-only: later mutations under it are refused path_protected"},
+                    "wait_seconds": workspace_wait.clone(),
                     "expected_revision": expected_revision,
                     "idempotency_key": idempotency
                 },
@@ -2032,8 +2042,16 @@ async fn source_upload(ctx: &Context, map: &Map<String, Value>) -> Result<Value,
 async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(
         map,
-        &["from", "name", "alias", "read_only", "idempotency_key"],
+        &[
+            "from",
+            "name",
+            "alias",
+            "read_only",
+            "wait_seconds",
+            "idempotency_key",
+        ],
     )?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?;
     let from = map
         .get("from")
         .cloned()
@@ -2089,7 +2107,7 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
     }
     ctx.journal.set_current(&id).await?;
     record_revision(ctx, &id, &response).await?;
-    Ok(response)
+    await_workspace_ready(ctx, &id, response, wait_seconds).await
 }
 
 async fn workspace_use(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
@@ -2117,6 +2135,7 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
             "exclude",
             "replace",
             "read_only",
+            "wait_seconds",
             "expected_revision",
             "idempotency_key",
         ],
@@ -2127,6 +2146,7 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
         .cloned()
         .ok_or_else(|| AdapterError::invalid_argument("missing required argument from"))?;
     validate_from_map(&from, &["upload", "git"])?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?;
     let explicit = opt_i64(map, "expected_revision")?;
     let revision = pinned_revision(ctx, &id, explicit).await?;
     let mut body = Map::new();
@@ -2163,7 +2183,80 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
         .post("/api/workspaces/import", &payload, Some(&key))
         .await?;
     record_revision(ctx, &id, &response).await?;
-    Ok(response)
+    await_workspace_ready(ctx, &id, response, wait_seconds).await
+}
+
+/// Whether a workspace state is terminal for a bounded readiness wait.
+fn workspace_state_terminal(state: Option<&str>) -> bool {
+    matches!(state, Some("ready" | "failed"))
+}
+
+/// Merge the latest `/api/workspaces/status` response into the create/import response so the
+/// caller sees the final state, ingest progress, skipped entries and revision without losing
+/// the route-specific fields (`skipped`, `imported`, `import_check`).
+fn merge_workspace_status(initial: &Value, status: &Value) -> Value {
+    let mut merged = initial.as_object().cloned().unwrap_or_default();
+    if let Some(object) = status.as_object() {
+        for (key, value) in object {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    let ingest_skipped = status
+        .get("ingest")
+        .and_then(|ingest| ingest.get("skipped"))
+        .filter(|value| value.is_array())
+        .cloned();
+    if let Some(skipped) = ingest_skipped {
+        merged.insert("skipped".to_owned(), skipped);
+    } else if !merged.contains_key("skipped") {
+        merged.insert("skipped".to_owned(), json!([]));
+    }
+    Value::Object(merged)
+}
+
+/// Poll a creating workspace until it reaches `ready` or `failed` or the bounded deadline.
+///
+/// `wait_seconds` omitted or `0` returns the initial response unchanged. Otherwise the deadline
+/// is clamped to [`MAX_WORKSPACE_WAIT_SECONDS`]; a workspace still `creating` when the deadline
+/// expires is returned with its last observed status and `wait_timed_out: true`, not as an
+/// error.
+async fn await_workspace_ready(
+    ctx: &Context,
+    workspace_id: &str,
+    initial: Value,
+    wait_seconds: Option<u64>,
+) -> Result<Value, AdapterError> {
+    let Some(seconds) = wait_seconds.filter(|seconds| *seconds > 0) else {
+        return Ok(initial);
+    };
+    if workspace_state_terminal(initial.get("state").and_then(Value::as_str)) {
+        return Ok(initial);
+    }
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(MAX_WORKSPACE_WAIT_SECONDS));
+    let mut observed = initial;
+    loop {
+        let status = ctx
+            .http
+            .post("/api/workspaces/status", &json!({"id": workspace_id}), None)
+            .await?;
+        record_revision(ctx, workspace_id, &status).await?;
+        observed = merge_workspace_status(&observed, &status);
+        if workspace_state_terminal(status.get("state").and_then(Value::as_str)) {
+            return Ok(observed);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(object) = observed.as_object_mut() {
+                object.insert("wait_timed_out".to_owned(), Value::Bool(true));
+            }
+            return Ok(observed);
+        }
+        tokio::time::sleep(
+            ctx.poll_interval
+                .min(deadline.saturating_duration_since(now)),
+        )
+        .await;
+    }
 }
 
 async fn workspace_status(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
@@ -4383,6 +4476,82 @@ mod tests {
             task_ttl_ms: DEFAULT_TASK_TTL_MS,
             tool_filter: ToolFilter::all(),
         }
+    }
+
+    #[test]
+    fn definitions_honour_action_tokens_and_advertise_workspace_wait() {
+        let filter = ToolFilter::parse(Some("fixed,git.commit,action:git.push")).unwrap();
+        let tools = definitions(&filter);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools.len(), 54);
+        assert!(names.contains(&"workspace_open"), "{names:?}");
+        assert!(names.contains(&"coding_action_git_commit"), "{names:?}");
+        assert!(names.contains(&"coding_action_git_push"), "{names:?}");
+        assert!(!names.contains(&"coding_action_git_status"), "{names:?}");
+        assert!(
+            !names.contains(&"coding_action_workspace_create"),
+            "{names:?}"
+        );
+
+        let only = definitions(&ToolFilter::parse(Some("action:git.commit")).unwrap());
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0]["name"], "coding_action_git_commit");
+
+        let full = definitions(&ToolFilter::all());
+        for name in ["workspace_open", "workspace_import"] {
+            let tool = full
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"]["wait_seconds"]["type"],
+                json!("integer"),
+                "{name}"
+            );
+            assert_eq!(
+                schema["properties"]["wait_seconds"]["maximum"],
+                json!(MAX_WORKSPACE_WAIT_SECONDS),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_status_merge_keeps_route_fields_and_uses_ingest_skipped() {
+        let initial = json!({
+            "id": "ws-1",
+            "revision": 1,
+            "state": "creating",
+            "skipped": [],
+            "imported": 0,
+            "files": 0,
+            "bytes": 0
+        });
+        let status = json!({
+            "id": "ws-1",
+            "revision": 2,
+            "state": "ready",
+            "files": 12,
+            "bytes": 345,
+            "ingest": {
+                "kind": "import",
+                "state": "done",
+                "files_done": 12,
+                "bytes_done": 345,
+                "skipped": [{"path": "big.bin", "reason": "too_large", "size": 100}]
+            }
+        });
+        let merged = merge_workspace_status(&initial, &status);
+        assert_eq!(merged["state"], json!("ready"));
+        assert_eq!(merged["revision"], json!(2));
+        assert_eq!(merged["imported"], json!(0));
+        assert_eq!(merged["files"], json!(12));
+        assert_eq!(merged["ingest"]["state"], json!("done"));
+        assert_eq!(merged["skipped"][0]["path"], json!("big.bin"));
     }
 
     #[test]

@@ -7,19 +7,21 @@
 //!
 //! * unset, empty or `all` — the full surface (the default, unchanged);
 //! * `fixed` — only the fixed tools from `tools::definitions()`;
-//! * a comma-separated list of `fixed` and/or action-group names (`execution`, `analysis`,
-//!   `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`,
-//!   `packages`, `annotations`, `projects`, `dev_env`) — the fixed tools when `fixed` is named,
-//!   plus the generated tools of the named groups.
+//! * a comma-separated list of `fixed`, action-group names (`execution`, `analysis`, `security`,
+//!   `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`,
+//!   `annotations`, `projects`, `dev_env`) and exact action tokens — a catalog action id either
+//!   bare (`git.push`) or prefixed (`action:git.push`) — the fixed tools when `fixed` is named,
+//!   plus the generated tools of the named groups and of the explicitly named actions.
 //!
 //! An unknown token is an error, never silently ignored: `coding serve` refuses to start on a
 //! bad `CODING_MCP_TOOLS`, the stdio adapter refuses the connection, and an HTTP request with a
-//! bad `X-Coding-Mcp-Tools` header is answered `-32602`.
+//! bad `X-Coding-Mcp-Tools` header is answered `-32602`. An action token must name a catalog
+//! action; an unknown action id is an error just like an unknown group.
 
 use std::collections::BTreeSet;
 
 use super::actions::TOOL_PREFIX;
-use crate::action_catalog::{self, ActionGroup};
+use crate::action_catalog::{self, ActionEntry, ActionGroup};
 
 /// Environment variable selecting the tools this MCP server exposes.
 pub const TOOLS_ENV: &str = "CODING_MCP_TOOLS";
@@ -33,6 +35,8 @@ pub struct ToolFilter {
     fixed: bool,
     /// Action groups whose generated `coding_action_*` tools are exposed; `None` = every group.
     groups: Option<BTreeSet<String>>,
+    /// Catalog action ids explicitly selected by action tokens (bare or `action:<id>`).
+    actions: BTreeSet<String>,
 }
 
 impl ToolFilter {
@@ -42,10 +46,14 @@ impl ToolFilter {
         Self {
             fixed: true,
             groups: None,
+            actions: BTreeSet::new(),
         }
     }
 
-    /// Parse a filter expression: `all`, `fixed`, or comma-separated `fixed`/group tokens.
+    /// Parse a filter expression: `all`, `fixed`, or comma-separated `fixed`/group/action tokens.
+    ///
+    /// An action token is a catalog action id, bare (`git.push`) or prefixed
+    /// (`action:git.push`).
     ///
     /// # Errors
     ///
@@ -59,6 +67,7 @@ impl ToolFilter {
         }
         let mut fixed = false;
         let mut groups = BTreeSet::new();
+        let mut actions = BTreeSet::new();
         for token in value
             .split(',')
             .map(|token| token.trim().to_ascii_lowercase())
@@ -70,19 +79,23 @@ impl ToolFilter {
                 fixed = true;
             } else if let Some(group) = group_from_token(&token) {
                 groups.insert(group.as_str().to_owned());
+            } else if let Some(id) = action_token(&token) {
+                actions.insert(id);
             } else {
                 return Err(format!(
-                    "unknown token {token:?}; expected \"all\", \"fixed\" or one of: {}",
+                    "unknown token {token:?}; expected \"all\", \"fixed\", one of: {}, a catalog \
+                     action id (e.g. \"git.push\") or \"action:<id>\"",
                     group_tokens().join(", ")
                 ));
             }
         }
-        if !fixed && groups.is_empty() {
+        if !fixed && groups.is_empty() && actions.is_empty() {
             return Err("selects no tools".to_owned());
         }
         Ok(Self {
             fixed,
             groups: Some(groups),
+            actions,
         })
     }
 
@@ -92,12 +105,22 @@ impl ToolFilter {
         self.fixed
     }
 
-    /// Whether the generated tools of `group` are exposed.
+    /// Whether the whole action group `group` is selected by a group token.
+    ///
+    /// An action token inside the group does not set this; use [`Self::includes_action`] for a
+    /// single catalog entry.
     #[must_use]
     pub fn includes_group(&self, group: ActionGroup) -> bool {
         self.groups
             .as_ref()
             .is_none_or(|groups| groups.contains(group.as_str()))
+    }
+
+    /// Whether the generated tool for catalog `entry` is exposed: its group was named, or its
+    /// exact action id was selected.
+    #[must_use]
+    pub fn includes_action(&self, entry: &ActionEntry) -> bool {
+        self.includes_group(entry.group) || self.actions.contains(&entry.id)
     }
 
     /// Whether a tool name is exposed by this filter.
@@ -111,9 +134,7 @@ impl ToolFilter {
                 .actions
                 .iter()
                 .find(|entry| super::actions::tool_name(&entry.id) == name)
-                .map_or(self.groups.is_none(), |entry| {
-                    self.includes_group(entry.group)
-                })
+                .map_or(self.groups.is_none(), |entry| self.includes_action(entry))
         } else {
             self.fixed
         }
@@ -133,6 +154,19 @@ fn group_from_token(token: &str) -> Option<ActionGroup> {
         .iter()
         .copied()
         .find(|group| group.as_str() == token)
+}
+
+/// Resolve an action token (`<id>` or `action:<id>`) against the catalog.
+fn action_token(token: &str) -> Option<String> {
+    let id = token.strip_prefix("action:").unwrap_or(token);
+    if id.is_empty() {
+        return None;
+    }
+    action_catalog::catalog()
+        .actions
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.id.clone())
 }
 
 #[cfg(test)]
@@ -182,10 +216,62 @@ mod tests {
     }
 
     #[test]
+    fn action_tokens_select_exact_catalog_actions() {
+        let filter = ToolFilter::parse(Some("fixed,git.commit,action:git.push")).unwrap();
+        assert!(filter.includes_fixed());
+        assert!(filter.allows("workspace_open"));
+        assert!(filter.allows("coding_action_git_commit"));
+        assert!(filter.allows("coding_action_git_push"));
+        assert!(!filter.allows("coding_action_git_status"));
+        assert!(!filter.allows("coding_action_workspace_create"));
+        assert!(!filter.includes_group(ActionGroup::Github));
+
+        let only = ToolFilter::parse(Some("action:git.push")).unwrap();
+        assert!(!only.includes_fixed());
+        assert!(!only.allows("workspace_open"));
+        assert!(only.allows("coding_action_git_push"));
+        assert!(!only.allows("coding_action_git_commit"));
+        assert!(!only.allows("no_such_tool"));
+        assert!(!only.allows("coding_action_no_such_action"));
+
+        let combined = ToolFilter::parse(Some("git.commit,fixed,testing")).unwrap();
+        assert!(combined.includes_fixed());
+        assert!(combined.includes_group(ActionGroup::Testing));
+        assert!(combined.allows("coding_action_git_commit"));
+        assert!(combined.allows("coding_action_testing_run"));
+        assert!(!combined.allows("coding_action_git_push"));
+    }
+
+    #[test]
+    fn action_tokens_validate_against_the_catalog() {
+        for raw in [
+            "action:git.nope",
+            "git.nope",
+            "action:",
+            "action:workspace",
+            "action:fixed",
+        ] {
+            let error = ToolFilter::parse(Some(raw)).unwrap_err();
+            assert!(error.contains("unknown token"), "{raw}: {error}");
+        }
+        for entry in action_catalog::catalog().actions {
+            for raw in [entry.id.clone(), format!("action:{}", entry.id)] {
+                let filter = ToolFilter::parse(Some(raw.as_str()))
+                    .unwrap_or_else(|error| panic!("{raw}: {error}"));
+                assert!(
+                    filter.allows(&super::super::actions::tool_name(&entry.id)),
+                    "{raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unknown_tokens_and_empty_selections_are_errors() {
         let error = ToolFilter::parse(Some("bogus")).unwrap_err();
         assert!(error.contains("unknown token \"bogus\""), "{error}");
         assert!(ToolFilter::parse(Some("all,workspace")).is_err());
+        assert!(ToolFilter::parse(Some("all,git.push")).is_err());
         assert!(ToolFilter::parse(Some(",")).is_err());
     }
 
