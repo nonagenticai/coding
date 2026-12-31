@@ -51,6 +51,7 @@ struct Names<'a> {
 }
 
 /// The role a step function gives its definitions; the outer `None` for any other name.
+#[allow(clippy::option_option)] // reason: no step keyword, or one that fits every role.
 fn keyword(name: &str) -> Option<Option<StepRole>> {
     match name {
         "Given" => Some(Some(StepRole::Given)),

@@ -51,6 +51,7 @@ pub(super) fn default_matcher(environment: &str) -> Option<&str> {
 }
 
 /// The role a decorator gives its definitions; the outer `None` for any other name.
+#[allow(clippy::option_option)] // reason: no step keyword, or one that fits every role.
 fn keyword(name: &str) -> Option<Option<StepRole>> {
     match name {
         "given" | "Given" => Some(Some(StepRole::Given)),

@@ -16,9 +16,8 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, children, compact,
-    is_support_path, names_a_check, node_text, parse, scan_file, source_lang, starts_with_word,
-    visit,
+    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
+    names_a_check, node_text, parse, scan_file, source_lang, starts_with_word, visit,
 };
 use crate::intelligence::gherkin::StepRole;
 use absence::called_name;
