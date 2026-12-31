@@ -1207,6 +1207,9 @@ file changed both in the workspace and upstream.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
+The sweep never deletes a workspace that still holds unfinished work — uncommitted changes,
+unpushed commits, an open conflict, a running merge or rebase, an active ingest or a non-ready
+state — and logs each kept workspace with its reasons instead.
 
 `kind: repo_create` creates a new GitHub repository (`input.repo_create: {repo, private?,
 description?}`) with `auto_init: true` in an organisation listed in `CODING_CREATE_ORGS` —

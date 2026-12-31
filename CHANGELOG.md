@@ -146,6 +146,12 @@ All notable changes to this project are documented here. The format follows
   the runner-owned sccache server. Cache credentials, the job spec and per-job tokens stay in the
   runner process and never enter a child's environment; the cache still works because the runner
   starts the sccache server with its own credentials and children reach it over the local port.
+- The workspace retention sweep keeps an expired workspace instead of deleting it when it still
+  holds unfinished work — uncommitted working-tree changes, unpushed branch commits, an open
+  merge/rebase conflict, a running merge/rebase operation, an active ingest or a non-ready
+  state — and logs each kept workspace with its id and reasons; only clean, pushed workspaces
+  with no active work are deleted. `workspace_store::reap_expired_report` returns the deleted
+  count with the kept ids and reasons; `reap_expired` keeps its count-only signature. (#332)
 - Opening, importing, editing, fetching or merging a workspace sends Postgres only the file contents it
   does not have yet. Every content was sent before and then dropped, so opening a large repository took
   minutes although nearly all of it was stored already. (#323)
