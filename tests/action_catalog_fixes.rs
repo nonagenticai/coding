@@ -809,7 +809,7 @@ fn ps5_the_gates_offer_packages_features_and_test_targets() {
             "{id}"
         );
         let mut payload = json!({
-            "source": {"kind": "workspace", "id": "ws"},
+            "source": {"kind": "workspace", "id": "0b6f6a52-3c1e-4d0a-9a55-6f1f1f0c2d11"},
             "packages": ["alpha"],
             "features": ["alpha/tls"]
         });
@@ -821,6 +821,7 @@ fn ps5_the_gates_offer_packages_features_and_test_targets() {
         assert_eq!(options["packages"], json!(["alpha"]), "{id}: {options}");
         assert_eq!(options["features"], json!(["alpha/tls"]), "{id}: {options}");
         let typed: CreateJobRequest = serde_json::from_value(request.body).expect("a job request");
-        assert!(typed.input.validate(typed.kind).is_ok(), "{id}");
+        let validated = typed.input.validate(typed.kind);
+        assert!(validated.is_ok(), "{id}: {validated:?}");
     }
 }

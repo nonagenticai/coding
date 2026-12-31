@@ -5704,8 +5704,12 @@ mod tests {
         );
         let mut listing = selecting("packages", &["alpha"]);
         listing.options.list_tests = true;
-        listing.options.test_filter = Some("test(x)".to_owned());
-        assert!(listing.validate(JobKind::Test).is_ok());
+        let validated = listing.validate(JobKind::Test);
+        assert!(validated.is_ok(), "{validated:?}");
+        let mut filtered = selecting("packages", &["alpha"]);
+        filtered.options.test_filter = Some("test(x)".to_owned());
+        let validated = filtered.validate(JobKind::Test);
+        assert!(validated.is_ok(), "{validated:?}");
     }
 
     #[test]
