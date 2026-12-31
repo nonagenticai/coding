@@ -311,8 +311,11 @@ async fn rust_command_restores_saves_and_reports_cache_stats() {
         );
     }
 
-    // Warm: the same work dir (same target and cargo-home paths) with the target removed.
+    // Warm: a fresh Pod starts with an empty scratch volume. The same work dir keeps the same
+    // target and cargo-home paths (the archive's identity), but saving consumes the built
+    // dependencies and the registry files out of both directories, so clear them like a new Pod.
     std::fs::remove_dir_all(work.join("src.target")).expect("clear target");
+    std::fs::remove_dir_all(&cargo_home).expect("clear cargo home");
     let (stdout, result) = run_runner(&work, &spec, &cargo_home, Some(&sccache)).await;
     assert_eq!(result["status"], "succeeded", "{result}");
     assert!(
