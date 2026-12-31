@@ -15,6 +15,11 @@ All notable changes to this project are documented here. The format follows
   built registry dependencies afterwards. Any other command runs untouched — no archive fetch, no
   save, no `cache` field. Workspace uploads stay in the `uploads/` sccache namespace; the trusted
   `git/` namespace remains git-only.
+- The runner base image (`images/runner-base/Dockerfile`, `postgres:19`) installs
+  `postgresql-19-pgvector` pinned to PGDG's PostgreSQL 19 build (`1.0.0-1.pgdg13+1`), and the
+  image build asserts `CREATE EXTENSION vector` succeeds (extension version `1.0.0`, a vector
+  distance and `vector_dims`), so job migrations such as strata_rag's can use pgvector in the
+  throwaway PostgreSQL 19.
 - `commits_create_file_changes` accepts an optional `expected_head_sha` (full 40-hex commit sha):
   a branch head that differs answers `409 head_moved` with the current head in
   `details.head_sha` and writes no blob, tree, commit or ref; on success the response echoes
