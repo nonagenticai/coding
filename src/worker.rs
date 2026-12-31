@@ -228,6 +228,9 @@ const API_URL_ENV: &str = "CODING_API_URL";
 const SOURCE_RETENTION_SECONDS: i64 = 2 * 60 * 60;
 /// `CODING_WORKSPACE_RETENTION_SECONDS`: default age after which an untouched workspace (and its
 /// blobs) is reaped. Seven days keeps a multi-day agent session alive without unbounded growth.
+/// The sweep never deletes a workspace that still holds unfinished work — uncommitted changes,
+/// unpushed commits, an open conflict, a running merge or rebase, an active ingest or a
+/// non-ready state — and logs each kept workspace with its reasons.
 const WORKSPACE_RETENTION_ENV: &str = "CODING_WORKSPACE_RETENTION_SECONDS";
 const DEFAULT_WORKSPACE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// `CODING_RUNNER_LOG_RETENTION_SECONDS`: age after which the content of a job's `runner_log`
@@ -3444,9 +3447,13 @@ async fn reap_loop(pool: PgPool, sandbox: Option<Sandbox>, period: Duration) {
         }
         let retention =
             retention_seconds(WORKSPACE_RETENTION_ENV, DEFAULT_WORKSPACE_RETENTION_SECONDS);
-        match workspace_store::reap_expired(&pool, retention).await {
-            Ok(count) if count > 0 => {
-                tracing::info!(count, "reaper: deleted expired workspaces");
+        match workspace_store::reap_expired_report(&pool, retention).await {
+            Ok(report) if report.deleted > 0 || !report.kept.is_empty() => {
+                tracing::info!(
+                    deleted = report.deleted,
+                    kept = report.kept.len(),
+                    "reaper: workspace retention sweep finished; unfinished work is kept"
+                );
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: workspace sweep failed"),

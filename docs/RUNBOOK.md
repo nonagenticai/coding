@@ -120,7 +120,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYTES` | worker | largest compressed archive (default 1.5 GiB) |
 | `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
-| `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
+| `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced, clean and fully pushed workspace is reaped (default 7 days); workspaces with uncommitted changes, unpushed commits, an open conflict, a running operation, an active ingest or a non-ready state are kept and logged |
 | `CODING_RUNNER_LOG_RETENTION_SECONDS` | worker | age after which the content of a job's `runner_log` artifact is deleted (default 30 days). Only logs expire; reading an expired one answers `410 artifact_expired` |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
