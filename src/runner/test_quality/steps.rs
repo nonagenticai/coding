@@ -132,7 +132,7 @@ pub(crate) struct StepDefinition {
     /// keyword also limits what it matches depends on the framework, see
     /// [`StepIndex::matching`].
     pub(crate) role: Option<StepRole>,
-    /// The pattern as written in the source.
+    /// The pattern without its quotes, or its source text when it cannot be read.
     pub(crate) pattern: String,
     pub(crate) checks: StepChecks,
 }

@@ -243,7 +243,10 @@ fn definition(
         line: node_start_line(call),
         role: binding.keyword.role(),
         by_keyword: true,
-        text: node_text(pattern, source).to_owned(),
+        text: written
+            .text()
+            .unwrap_or_else(|| node_text(pattern, source))
+            .to_owned(),
         written,
         body,
     })

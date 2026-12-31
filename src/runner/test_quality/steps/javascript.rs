@@ -84,7 +84,10 @@ pub(super) fn read(path: &str, source: &str, root: Node<'_>, renamed: &Renamed) 
             line: node_start_line(call),
             role: binding.keyword.role(),
             by_keyword: false,
-            text: node_text(pattern, source).to_owned(),
+            text: written
+                .text()
+                .unwrap_or_else(|| node_text(pattern, source))
+                .to_owned(),
             written,
             body: body(path, source, root, handler),
         });

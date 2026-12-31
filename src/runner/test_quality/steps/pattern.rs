@@ -31,6 +31,19 @@ pub(super) enum Written {
     Unread,
 }
 
+impl Written {
+    /// The pattern without its quotes; `None` when it cannot be read.
+    pub(super) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Exact(text)
+            | Self::Cucumber(text)
+            | Self::Regex { text, .. }
+            | Self::Parse(text) => Some(text),
+            Self::Unread => None,
+        }
+    }
+}
+
 /// How much of the step a regular expression has to cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bounds {
@@ -51,14 +64,7 @@ pub(super) enum Matcher {
 impl Matcher {
     /// `None` when the pattern cannot be read.
     pub(super) fn new(written: &Written, parameters: &Parameters) -> Option<Self> {
-        let source = match written {
-            Written::Exact(text)
-            | Written::Cucumber(text)
-            | Written::Regex { text, .. }
-            | Written::Parse(text) => text,
-            Written::Unread => return None,
-        };
-        if source.chars().count() > MAX_PATTERN_CHARS {
+        if written.text()?.chars().count() > MAX_PATTERN_CHARS {
             return None;
         }
         match written {

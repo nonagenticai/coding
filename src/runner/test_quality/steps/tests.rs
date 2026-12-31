@@ -115,6 +115,7 @@ fn playwright_bdd_definitions_are_found_in_every_form() {
     let visitor = only(&index, Given, "a visitor");
     assert_eq!((visitor.role, visitor.line), (Some(Given), 2));
     assert_eq!(visitor.path, "e2e/steps/a.ts");
+    assert_eq!(visitor.pattern, "a visitor");
     assert_eq!(only(&index, When, "they open \"/a\"").role, Some(When));
     assert_eq!(only(&index, Then, "They see 1 item").role, Some(Then));
     assert_eq!(only(&index, Given, "anything goes").role, None);
@@ -214,6 +215,20 @@ def anywhere():
     assert_eq!(only(&index, Then, "they pay 3 euros").checks, ASSERTS);
     assert!(index.matching(Then, "they pay 3 euros now").is_empty());
     assert_eq!(only(&index, When, "anywhere").role, None);
+}
+
+#[test]
+fn a_function_bound_to_a_pytest_bdd_scenario_is_not_an_empty_test() {
+    let text = "from pytest_bdd import scenario\n\n\
+                @scenario(\"a.feature\", \"Opens\")\ndef test_opens():\n    pass\n\n\
+                def test_nothing():\n    pass\n";
+    let quality = super::super::check([("tests/test_a.py", text)].into_iter(), None);
+    let rules: Vec<(&str, u32)> = quality
+        .findings
+        .iter()
+        .map(|finding| (finding.rule.as_str(), finding.start_line))
+        .collect();
+    assert_eq!(rules, [("empty_test", 7)]);
 }
 
 #[test]
