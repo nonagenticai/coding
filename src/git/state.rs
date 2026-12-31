@@ -314,6 +314,7 @@ const COMMIT_COLUMNS: &str = "commit_id, branch, parent_commit, parents, revisio
     floor(extract(epoch from created_at))::bigint AS created_at_epoch, \
     upstream_repo, upstream_ref";
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct FileMetaRow {
     path: String,
@@ -1156,9 +1157,15 @@ pub(crate) async fn revision_exists(
     Ok(row.is_some())
 }
 
-/// Ensure git state exists for a workspace and return its current branch name.
-pub(crate) async fn ensure_state(
-    pool: &sqlx::PgPool,
+/// Ensure git state exists for a workspace inside the caller's transaction and return its
+/// current branch name. A fetch creates it in the same transaction that records the fetch, so a
+/// failed fetch leaves no branch row behind.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn ensure_state_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
     meta: &WorkspaceMeta,
 ) -> Result<String, AppError> {
@@ -1172,7 +1179,6 @@ pub(crate) async fn ensure_state(
     } else {
         (None, None, None)
     };
-    let mut tx = pool.begin().await?;
     sqlx::query(
         r"
         INSERT INTO workspace_git_state (tenant_id, workspace_id, current_branch)
@@ -1183,7 +1189,7 @@ pub(crate) async fn ensure_state(
     .bind(tenant)
     .bind(workspace_id)
     .bind(DEFAULT_BRANCH)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         r"
@@ -1199,7 +1205,7 @@ pub(crate) async fn ensure_state(
     .bind(base_repo)
     .bind(base_ref)
     .bind(base_commit)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let row: (String,) = sqlx::query_as(
         "SELECT current_branch FROM workspace_git_state \
@@ -1207,10 +1213,43 @@ pub(crate) async fn ensure_state(
     )
     .bind(tenant)
     .bind(workspace_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(row.0)
+}
+
+/// Ensure git state exists for a workspace and return its current branch name.
+pub(crate) async fn ensure_state(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    meta: &WorkspaceMeta,
+) -> Result<String, AppError> {
+    let mut tx = pool.begin().await?;
+    let branch = ensure_state_tx(&mut tx, tenant, meta).await?;
+    tx.commit().await?;
+    Ok(branch)
+}
+
+/// The workspace's current branch name without creating state: the stored one, or the default
+/// branch a first git operation would create.
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn current_branch_or_default(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<Option<String>, AppError> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT current_branch FROM workspace_git_state \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(stored)
 }
 
 pub(crate) async fn get_branch(
@@ -1394,43 +1433,6 @@ fn commit_summary_json(row: &CommitRow) -> Value {
     commit
 }
 
-async fn working_meta(
-    pool: &sqlx::PgPool,
-    tenant: &str,
-    workspace_id: &str,
-) -> Result<Vec<FileMetaRow>, AppError> {
-    let rows: Vec<FileMetaRow> = sqlx::query_as(
-        r"SELECT path, sha256, mode FROM workspace_files
-          WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
-async fn revision_meta(
-    pool: &sqlx::PgPool,
-    tenant: &str,
-    workspace_id: &str,
-    revision: i64,
-) -> Result<Vec<FileMetaRow>, AppError> {
-    if !revision_exists(pool, tenant, workspace_id, revision).await? {
-        return Err(revision_not_found(workspace_id, revision));
-    }
-    let rows: Vec<FileMetaRow> = sqlx::query_as(
-        r"SELECT path, sha256, mode FROM workspace_revision_files
-          WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3 ORDER BY path",
-    )
-    .bind(tenant)
-    .bind(workspace_id)
-    .bind(revision)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
 /// A source of workspace content for read-only comparisons and pushes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TreeSource {
@@ -1470,10 +1472,9 @@ pub(crate) async fn load_tree(
             sqlx::query_as(
                 r"
                 SELECT f.path, f.mode, b.bytes
-                FROM workspace_revision_files f
+                FROM workspace_revision_tree($1, $2::uuid, $3) f
                 LEFT JOIN workspace_blobs b
-                  ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
-                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+                  ON b.tenant_id = $1 AND b.sha256 = f.sha256
                 ORDER BY f.path
                 ",
             )
@@ -1542,11 +1543,10 @@ async fn backfill_git_blob_shas(
                 r"
                 WITH missing AS (
                     SELECT DISTINCT f.sha256
-                    FROM workspace_revision_files f
+                    FROM workspace_revision_tree($1, $2::uuid, $3) f
                     JOIN workspace_blobs b
-                      ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
-                    WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
-                      AND f.revision = $3 AND b.git_sha1 IS NULL
+                      ON b.tenant_id = $1 AND b.sha256 = f.sha256
+                    WHERE b.git_sha1 IS NULL
                 )
                 UPDATE workspace_blobs b
                 SET git_sha1 = coding_git_blob_sha1(b.bytes)
@@ -1610,10 +1610,9 @@ pub(crate) async fn load_tree_meta(
                 r"
                 SELECT f.path, f.mode, f.sha256, f.size,
                        COALESCE(b.git_sha1, coding_git_blob_sha1(b.bytes)) AS git_sha1
-                FROM workspace_revision_files f
+                FROM workspace_revision_tree($1, $2::uuid, $3) f
                 LEFT JOIN workspace_blobs b
-                  ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
-                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3
+                  ON b.tenant_id = $1 AND b.sha256 = f.sha256
                 ORDER BY f.path
                 ",
             )
@@ -1836,11 +1835,9 @@ pub(crate) async fn advance_base_tx(
     sqlx::query(
         r"
         INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path)
-        SELECT f.tenant_id, f.workspace_id, $3, '', f.path
+        SELECT $1, $2::uuid, $3, '', f.path
         FROM workspace_git_commits c
-        JOIN workspace_revision_files f
-          ON f.tenant_id = c.tenant_id AND f.workspace_id = c.workspace_id
-         AND f.revision = c.revision
+        JOIN LATERAL workspace_revision_tree($1, $2::uuid, c.revision) f ON true
         WHERE c.tenant_id = $1 AND c.workspace_id = $2::uuid AND c.commit_id = $4
         ON CONFLICT (workspace_id, repo, root, path) DO NOTHING
         ",
@@ -1851,6 +1848,73 @@ pub(crate) async fn advance_base_tx(
     .bind(commit)
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// [`advance_base_tx`] for a bounded delta: the recorded deletion-candidate paths change only by
+/// the added and removed paths, so they are updated in place instead of re-inserting the tree.
+///
+/// # Errors
+///
+/// A database error.
+#[allow(clippy::too_many_arguments)] // reason: one base-advance command over the recorded paths and their delta.
+pub(crate) async fn advance_base_delta_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    repo: &str,
+    git_ref: &str,
+    commit: &str,
+    added: &[String],
+    removed: &[String],
+) -> Result<(), AppError> {
+    let recorded = sqlx::query(
+        r"
+        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit, revision)
+        SELECT $1, w.id, $3, '', $4, $5, w.revision FROM workspaces w
+        WHERE w.tenant_id = $1 AND w.id = $2::uuid
+        ON CONFLICT (workspace_id, repo, root) DO UPDATE
+          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now(),
+              revision = EXCLUDED.revision
+          WHERE workspace_bases.git_ref IS NULL OR workspace_bases.git_ref = EXCLUDED.git_ref
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(repo)
+    .bind(git_ref)
+    .bind(commit)
+    .execute(&mut **tx)
+    .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(());
+    }
+    if !removed.is_empty() {
+        sqlx::query(
+            "DELETE FROM workspace_base_entries \
+             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = '' \
+               AND path = ANY($4)",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(repo)
+        .bind(removed)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !added.is_empty() {
+        sqlx::query(
+            "INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path) \
+             SELECT $1, $2::uuid, $3, '', p FROM unnest($4::text[]) AS p \
+             ON CONFLICT (workspace_id, repo, root, path) DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(repo)
+        .bind(added)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -1921,6 +1985,7 @@ struct MetaDelta {
     truncated: bool,
 }
 
+#[cfg(test)]
 fn meta_delta(reference: &[FileMetaRow], current: &[FileMetaRow]) -> MetaDelta {
     let ref_map: BTreeMap<&str, (&str, i32)> = reference
         .iter()
@@ -1974,6 +2039,74 @@ fn meta_delta(reference: &[FileMetaRow], current: &[FileMetaRow]) -> MetaDelta {
     }
 }
 
+/// The bounded working-tree delta between the workspace's current files and the tree of one
+/// revision, computed inside Postgres: no tree rows are transferred to the service. Lists are
+/// capped at [`MAX_LISTED_PATHS`]; `total` counts every changed path.
+async fn working_delta(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    reference: i64,
+) -> Result<MetaDelta, AppError> {
+    type Row = (i64, i64, i64, Vec<String>, Vec<String>, Vec<String>);
+    let (added, modified, removed, added_paths, modified_paths, removed_paths): Row =
+        sqlx::query_as(
+            r"
+            WITH rev AS MATERIALIZED (
+                SELECT path, sha256, mode
+                FROM workspace_revision_tree($1, $2::uuid, $3)
+                WHERE EXISTS (
+                    SELECT 1 FROM workspace_revisions r
+                    WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid AND r.revision = $3
+                )
+            ),
+            added_all AS (
+                SELECT f.path FROM workspace_files f
+                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
+                  AND NOT EXISTS (SELECT 1 FROM rev r WHERE r.path = f.path)
+            ),
+            modified_all AS (
+                SELECT f.path
+                FROM workspace_files f
+                JOIN rev r ON r.path = f.path
+                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
+                  AND (f.sha256 <> r.sha256 OR f.mode <> r.mode)
+            ),
+            removed_all AS (
+                SELECT r.path FROM rev r
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM workspace_files f
+                    WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.path = r.path
+                )
+            )
+            SELECT
+                (SELECT count(*) FROM added_all),
+                (SELECT count(*) FROM modified_all),
+                (SELECT count(*) FROM removed_all),
+                COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                    (SELECT path FROM added_all ORDER BY path LIMIT 500) a), '{}'::text[]),
+                COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                    (SELECT path FROM modified_all ORDER BY path LIMIT 500) m), '{}'::text[]),
+                COALESCE((SELECT array_agg(path ORDER BY path) FROM
+                    (SELECT path FROM removed_all ORDER BY path LIMIT 500) r), '{}'::text[])
+            ",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(reference)
+        .fetch_one(pool)
+        .await?;
+    let total = usize::try_from(added + modified + removed).unwrap_or(usize::MAX);
+    let truncated = added_paths.len() + modified_paths.len() + removed_paths.len() < total;
+    Ok(MetaDelta {
+        added: added_paths,
+        modified: modified_paths,
+        removed: removed_paths,
+        total,
+        truncated,
+    })
+}
+
 /// Whether the workspace's current working tree differs from the tree at `revision`.
 pub(crate) async fn working_differs_from_revision(
     pool: &sqlx::PgPool,
@@ -1981,9 +2114,10 @@ pub(crate) async fn working_differs_from_revision(
     workspace_id: &str,
     revision: i64,
 ) -> Result<bool, AppError> {
-    let working = working_meta(pool, tenant, workspace_id).await?;
-    let reference = revision_meta(pool, tenant, workspace_id, revision).await?;
-    Ok(meta_delta(&reference, &working).total > 0)
+    Ok(working_delta(pool, tenant, workspace_id, revision)
+        .await?
+        .total
+        > 0)
 }
 
 /// Validate an optional expected revision against the workspace's current revision.
@@ -2034,20 +2168,20 @@ async fn dirty_for_branch(
     tenant: &str,
     workspace_id: &str,
     branch: &BranchRow,
-    working: &[FileMetaRow],
 ) -> Result<bool, AppError> {
     let reference = match &branch.head_commit {
         Some(commit_id) => {
             let Some(commit) = get_commit(pool, tenant, workspace_id, commit_id).await? else {
                 return Ok(true);
             };
-            revision_meta(pool, tenant, workspace_id, commit.revision).await?
+            commit.revision
         }
-        None => revision_meta(pool, tenant, workspace_id, 0)
-            .await
-            .unwrap_or_default(),
+        None => 0,
     };
-    Ok(meta_delta(&reference, working).total > 0)
+    Ok(working_delta(pool, tenant, workspace_id, reference)
+        .await?
+        .total
+        > 0)
 }
 
 /// `POST /api/git/status`: branch, head, working-tree dirtiness, remote base and push state.
@@ -2078,7 +2212,6 @@ pub async fn status(
         .await?
         .ok_or_else(|| branch_not_found(&branch_name))?;
     let head = branch_head(pool, tenant, &meta.id, &branch).await?;
-    let working = working_meta(pool, tenant, &meta.id).await?;
     // The files belong to the checked-out branch, whichever branch was asked for.
     let is_current = branch_name == current_branch;
     let checked_out = if is_current {
@@ -2089,13 +2222,8 @@ pub async fn status(
             .ok_or_else(|| branch_not_found(&current_branch))?;
         branch_head(pool, tenant, &meta.id, &current).await?
     };
-    let reference = match &checked_out {
-        Some(commit) => revision_meta(pool, tenant, &meta.id, commit.revision).await?,
-        None => revision_meta(pool, tenant, &meta.id, 0)
-            .await
-            .unwrap_or_default(),
-    };
-    let delta = meta_delta(&reference, &working);
+    let reference = checked_out.as_ref().map_or(0, |commit| commit.revision);
+    let delta = working_delta(pool, tenant, &meta.id, reference).await?;
     let dirty = delta.total > 0;
     let branches = list_branch_names(pool, tenant, &meta.id).await?;
     let commits = list_commits(pool, tenant, &meta.id, &branch_name).await?;
@@ -2538,13 +2666,12 @@ pub async fn branch(
     let current_branch = ensure_state(pool, tenant, &meta).await?;
     match req.operation.as_str() {
         "list" => {
-            let working = working_meta(pool, tenant, &meta.id).await?;
             let rows = list_branches(pool, tenant, &meta.id).await?;
             let mut branches = Vec::with_capacity(rows.len());
             for row in &rows {
                 let head = branch_head(pool, tenant, &meta.id, row).await?;
                 let dirty = row.name == current_branch
-                    && dirty_for_branch(pool, tenant, &meta.id, row, &working).await?;
+                    && dirty_for_branch(pool, tenant, &meta.id, row).await?;
                 branches.push(branch_json(row, head.as_ref(), dirty));
             }
             Ok(json!({
@@ -2704,8 +2831,7 @@ pub async fn branch(
             let revision =
                 switch::switch_branch(pool, tenant, &meta, &current_branch, &branch).await?;
             let head = branch_head(pool, tenant, &meta.id, &branch).await?;
-            let working = working_meta(pool, tenant, &meta.id).await?;
-            let dirty = dirty_for_branch(pool, tenant, &meta.id, &branch, &working).await?;
+            let dirty = dirty_for_branch(pool, tenant, &meta.id, &branch).await?;
             Ok(json!({
                 "workspace_id": meta.id,
                 "operation": "switch",
@@ -2799,14 +2925,11 @@ async fn working_tree_clean(
     workspace_id: &str,
     head: Option<&CommitRow>,
 ) -> Result<bool, AppError> {
-    let working = working_meta(pool, tenant, workspace_id).await?;
-    let reference = match head {
-        Some(commit) => revision_meta(pool, tenant, workspace_id, commit.revision).await?,
-        None => revision_meta(pool, tenant, workspace_id, 0)
-            .await
-            .unwrap_or_default(),
-    };
-    Ok(meta_delta(&reference, &working).total == 0)
+    let reference = head.map_or(0, |commit| commit.revision);
+    Ok(working_delta(pool, tenant, workspace_id, reference)
+        .await?
+        .total
+        == 0)
 }
 
 pub(crate) fn workspace_git_dirty(workspace_id: &str, action: &str) -> AppError {

@@ -501,9 +501,8 @@ async fn revision_entries(
     }
     let rows: Vec<(String, i32, String)> = sqlx::query_as(
         "SELECT f.path, f.mode, COALESCE(b.git_sha1, coding_git_blob_sha1(b.bytes)) \
-         FROM workspace_revision_files f \
-         JOIN workspace_blobs b ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256 \
-         WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.revision = $3",
+         FROM workspace_revision_tree($1, $2::uuid, $3) f \
+         JOIN workspace_blobs b ON b.tenant_id = $1 AND b.sha256 = f.sha256",
     )
     .bind(&context.claim.tenant_id)
     .bind(workspace_id)

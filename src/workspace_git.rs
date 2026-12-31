@@ -822,6 +822,14 @@ pub(crate) struct ListedLeaf {
     pub(crate) sha: String,
 }
 
+/// One path that differs between two commits, as GitHub's compare API reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangedFile {
+    pub(crate) path: String,
+    pub(crate) previous_path: Option<String>,
+    pub(crate) status: String,
+}
+
 /// An authenticated, allowlisted read session on one source repository.
 #[derive(Clone)]
 pub struct UpstreamRepo {
@@ -991,6 +999,67 @@ impl UpstreamRepo {
             );
         }
         Ok((leaves, body["truncated"].as_bool().unwrap_or(false)))
+    }
+
+    /// The files that differ between `base` and `head`, or `None` when GitHub does not return a
+    /// usable list (the diff is too large and `files` was cut, or an entry is malformed).
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn compare_files(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<ChangedFile>>, AppError> {
+        let what = format!("comparing {base} with {head} in {}", self.repo);
+        let body = self
+            .read_json(&format!("compare/{base}...{head}"), &what)
+            .await?;
+        let Some(entries) = body.get("files").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (Some(path), Some(status)) = (
+                entry.get("filename").and_then(Value::as_str),
+                entry.get("status").and_then(Value::as_str),
+            ) else {
+                return Ok(None);
+            };
+            let previous_path = entry
+                .get("previous_filename")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            out.push(ChangedFile {
+                path: path.to_owned(),
+                previous_path,
+                status: status.to_owned(),
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// One blob's raw bytes by its git SHA-1. The caller verifies the id against the bytes.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`fetch_tree`].
+    pub(crate) async fn blob(&self, sha: &str) -> Result<Vec<u8>, AppError> {
+        let what = format!("blob {sha} of {}", self.repo);
+        let body = self.read_json(&format!("git/blobs/{sha}"), &what).await?;
+        if body.get("encoding").and_then(Value::as_str) != Some("base64") {
+            return Err(git_unavailable(format!(
+                "GitHub returned {what} in an encoding this service cannot read"
+            )));
+        }
+        let content = body
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| git_unavailable(format!("GitHub returned no content for {what}")))?;
+        let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
+        crate::workspace::base64_decode(&cleaned)
+            .map_err(|error| git_unavailable(format!("GitHub returned unreadable {what}: {error}")))
     }
 
     /// Resolve a ref (or commit id) to its commit, real parents included.
