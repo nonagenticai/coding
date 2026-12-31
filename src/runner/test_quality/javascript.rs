@@ -428,7 +428,7 @@ pub(super) fn step_checks(path: &str, source: &str, handler: Node<'_>) -> Option
     let function = if handler.kind() == "method_definition" {
         handler
     } else {
-        find_callback(handler)?
+        find_callback(handler, 0)?
     };
     let context = Context {
         path,
