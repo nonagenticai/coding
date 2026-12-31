@@ -2080,7 +2080,7 @@ async fn workspace_open_and_import_wait_for_ready_ingest() {
                 "state": "done",
                 "files_done": 12,
                 "bytes_done": 345,
-                "skipped": [{"path": "big.bin", "reason": "too_large", "size": 40000000}]
+                "skipped": [{"path": "big.bin", "reason": "too_large", "size": 40_000_000}]
             },
             "created_at": "2026-12-31T00:00:00Z",
             "updated_at": "2026-12-31T00:00:02Z"
