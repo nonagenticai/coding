@@ -228,6 +228,18 @@ pub async fn run_in_with(
     result
 }
 
+/// The end of a job that stopped during the selection check, or `None` when it may go on. A child
+/// is only stopped by the job's own deadline or by SIGTERM; both are the end of the job.
+fn stopped_in_selection(stop: Stop) -> Option<(Status, String)> {
+    let (status, what) = match stop {
+        Stop::Exited { .. } => return None,
+        Stop::TimedOut => (Status::Timeout, "the job deadline was exceeded"),
+        Stop::Cancelled => (Status::Cancelled, "the job was cancelled"),
+    };
+    let summary = format!("{what} while checking the selected packages and features");
+    Some((status, summary))
+}
+
 /// Refuse a build selection that names what the workspace does not have: `None` lets the plan run.
 ///
 /// Cargo builds any dependency by name and passes without compiling a line of the workspace. When
@@ -260,6 +272,9 @@ async fn refused_selection(
         )
         .await;
         let Ok(outcome) = outcome else { continue };
+        if let Some(end) = stopped_in_selection(outcome.stop) {
+            return Some(end);
+        }
         if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
             continue;
         }
@@ -1283,7 +1298,9 @@ async fn run_units(
 
     if let Some((status, problem)) = refused_selection(tools, spec, &units, deadline, cancel).await
     {
-        return command_failed(result, status, problem.clone(), Some(problem));
+        let stopped = matches!(status, Status::Timeout | Status::Cancelled);
+        let error = (!stopped).then(|| problem.clone());
+        return command_failed(result, status, problem, error);
     }
 
     // `list_tests` discovers test names without running the suite and without a database or
@@ -4810,6 +4827,18 @@ mod tests {
             assert_eq!(kept, output.chars().take(3).collect::<String>());
             assert_eq!(truncated, output.len() > 3);
         }
+    }
+
+    #[test]
+    fn ps2_a_job_that_stops_during_the_selection_check_does_not_run_its_plan() {
+        let status = |stop| stopped_in_selection(stop).map(|(status, _)| status);
+        assert_eq!(status(Stop::Cancelled), Some(Status::Cancelled));
+        assert_eq!(status(Stop::TimedOut), Some(Status::Timeout));
+        let failed = Stop::Exited {
+            code: Some(101),
+            signal: None,
+        };
+        assert_eq!(status(failed), None, "the plan reports it");
     }
 
     #[test]

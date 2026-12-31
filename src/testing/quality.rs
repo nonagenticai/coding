@@ -530,7 +530,8 @@ fn with_scope(mut signal: QualitySignal, result: &Value) -> QualitySignal {
     signal
 }
 
-/// The latest lint job of the workspace, leaving out jobs limited to packages.
+/// The latest lint job of the workspace, leaving out jobs limited to packages and jobs that ended
+/// before any check, such as a refused one.
 async fn latest_lint_result(
     pool: &PgPool,
     tenant: &str,
@@ -542,7 +543,7 @@ async fn latest_lint_result(
         FROM jobs
         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND kind = 'lint'
           AND status IN ('succeeded', 'failed', 'timed_out', 'unsupported')
-          AND result IS NOT NULL
+          AND result->'checks'->0 IS NOT NULL
           AND NOT coalesce(result->'build_scope' ?| ARRAY['packages', 'test_targets'], false)
         ORDER BY finished_at DESC NULLS LAST, id DESC
         LIMIT 1
@@ -577,6 +578,50 @@ async fn latest_coverage_result(
     .fetch_optional(pool)
     .await?;
     Ok(row)
+}
+
+/// Say in the evidence that a newer job limited to a part of the tree was passed over for `used`.
+async fn with_skipped_partial(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    used: &str,
+    mut signal: QualitySignal,
+) -> Result<QualitySignal, AppError> {
+    let skipped: Option<String> = sqlx::query_scalar(
+        r"
+        SELECT p.id::text
+        FROM jobs used
+        JOIN jobs p ON p.tenant_id = used.tenant_id AND p.kind = used.kind
+                   AND p.finished_at > used.finished_at
+        WHERE used.tenant_id = $1 AND used.id = $3::uuid AND p.workspace_id = $2::uuid
+          AND p.result->'build_scope' ?| ARRAY['packages', 'test_targets']
+          AND CASE p.kind
+                  WHEN 'lint' THEN p.status IN ('succeeded', 'failed', 'timed_out', 'unsupported')
+                                   AND p.result->'checks'->0 IS NOT NULL
+                  ELSE p.status = 'succeeded' AND p.result ? 'coverage'
+              END
+        ORDER BY p.finished_at DESC, p.id DESC
+        LIMIT 1
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(used)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(job_id) = skipped
+        && let Some(evidence) = signal.evidence.as_object_mut()
+    {
+        evidence.insert(
+            "skipped_partial".to_owned(),
+            json!({
+                "job_id": job_id,
+                "reason": "newer, but limited to packages or test targets",
+            }),
+        );
+    }
+    Ok(signal)
 }
 
 async fn resolve_lint_signal(
@@ -621,10 +666,8 @@ async fn resolve_lint_signal(
         return Ok(lint_signal_from_analysis(base, &result, &job_id));
     }
     if let Some((job_id, result)) = latest_lint_result(pool, tenant, workspace_id).await? {
-        return Ok(with_scope(
-            lint_signal_from_checks(base, &result, &job_id),
-            &result,
-        ));
+        let signal = with_scope(lint_signal_from_checks(base, &result, &job_id), &result);
+        return with_skipped_partial(pool, tenant, workspace_id, &job_id, signal).await;
     }
     Ok(unavailable(
         base,
@@ -674,12 +717,20 @@ async fn resolve_coverage_signal(
             json!({"workspace_id": workspace_id}),
         ));
     };
+    let signal = with_scope(coverage_signal(base, &result, &job_id), &result);
+    if req.coverage_job_id.is_some() {
+        return Ok(signal);
+    }
+    with_skipped_partial(pool, tenant, workspace_id, &job_id, signal).await
+}
+
+fn coverage_signal(base: QualitySignal, result: &Value, job_id: &str) -> QualitySignal {
     let Some(coverage) = result.get("coverage") else {
-        return Ok(unavailable(
+        return unavailable(
             base,
             format!("job {job_id} result carries no coverage object"),
             json!({"job_id": job_id}),
-        ));
+        );
     };
     let computed = coverage
         .get("computed")
@@ -690,11 +741,11 @@ async fn resolve_coverage_signal(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("coverage report was not produced");
-        return Ok(unavailable(
+        return unavailable(
             base,
             format!("coverage not computed: {error}"),
             json!({"job_id": job_id, "computed": false, "error": error}),
-        ));
+        );
     }
     let lines = coverage
         .get("totals")
@@ -703,11 +754,11 @@ async fn resolve_coverage_signal(
         .and_then(|line| line.get("percent"))
         .and_then(Value::as_f64)
     else {
-        return Ok(unavailable(
+        return unavailable(
             base,
             "coverage report carries no line percentage",
             json!({"job_id": job_id, "computed": true}),
-        ));
+        );
     };
     let evidence = json!({
         "job_id": job_id,
@@ -718,7 +769,7 @@ async fn resolve_coverage_signal(
         "lines_total": lines.and_then(|line| line.get("total")).and_then(Value::as_u64),
         "files_clipped": coverage.get("files_clipped").and_then(Value::as_bool).unwrap_or(false),
     });
-    Ok(with_scope(available(base, percent, evidence), &result))
+    available(base, percent, evidence)
 }
 
 /// The paths whose contents one tree signal reads, decided from metadata in path order.

@@ -1528,18 +1528,39 @@ async fn ps3_history_and_quality_do_not_take_a_package_run_for_a_full_one() {
     assert_eq!(full["partial"], false, "{full}");
     assert!(full.get("build_scope").is_none(), "{full}");
     // The package run finishes last and still does not replace the full one.
-    let _ = partial(JobKind::Test).await;
+    let newer_test = partial(JobKind::Test).await;
+    let full_lint = insert_finished_job(
+        &db.pool,
+        TENANT,
+        JobKind::Lint,
+        &workspace,
+        result(60.0, None),
+    )
+    .await;
+    let newer_lint = partial(JobKind::Lint).await;
+    // A refused job ran no check: it is no lint result at all.
+    insert_finished_job(
+        &db.pool,
+        TENANT,
+        JobKind::Lint,
+        &workspace,
+        json!({"status": "invalid_spec", "checks": []}),
+    )
+    .await;
     let check = post_ok(
         &state,
         "/api/quality/check",
         json!({"workspace_id": workspace}),
     )
     .await;
-    assert_eq!(
-        signal(&check, "coverage")["evidence"]["job_id"],
-        full_job,
-        "{check}"
-    );
+    for (name, used, skipped) in [
+        ("coverage", &full_job, &newer_test),
+        ("lint", &full_lint, &newer_lint),
+    ] {
+        let evidence = &signal(&check, name)["evidence"];
+        assert_eq!(evidence["job_id"], *used, "{check}");
+        assert_eq!(evidence["skipped_partial"]["job_id"], *skipped, "{check}");
+    }
     let metrics = post_ok(
         &state,
         "/api/testing/metrics",
