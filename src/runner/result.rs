@@ -2292,6 +2292,10 @@ pub struct TestReport {
 /// the code: the worker turns it into a retryable job error.
 pub const SOURCE_UNAVAILABLE: &str = "source_unavailable";
 
+/// [`RunnerResult::error_code`] when the kernel killed a process of the job for memory, and the code
+/// of the job error the worker makes of it.
+pub const OUT_OF_MEMORY: &str = "out_of_memory";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerResult {
     /// The verdict.
@@ -2318,7 +2322,8 @@ pub struct RunnerResult {
     /// Why the spec or the source setup failed, when that is the outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// A stable code for an `error` the worker handles itself ([`SOURCE_UNAVAILABLE`]).
+    /// A stable code for an `error` the worker handles itself ([`SOURCE_UNAVAILABLE`],
+    /// [`OUT_OF_MEMORY`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
     /// Compilation-cache counters, when a cache was configured and it answered.

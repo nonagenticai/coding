@@ -137,9 +137,7 @@ pub async fn create_job(
         Some(Source::Workspace { id, .. }) => Some(id.clone()),
         _ => None,
     };
-    let request_hash = crate::workspace::sha256_hex(
-        format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes(),
-    );
+    let request_hash = request_hash(&req, &input);
     // Context is display metadata, so it is not part of the idempotency request hash: a replay
     // with the same key returns the original job and its original context.
     let context = req.context.unwrap_or_default();
@@ -150,6 +148,7 @@ pub async fn create_job(
         workspace_id.as_deref(),
         &input,
         &context,
+        req.tier,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
         &request_hash,
@@ -159,6 +158,17 @@ pub async fn create_job(
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+/// The hash that tells a replay of a request from another request with the same idempotency key.
+/// A requested tier counts only when there is one, so the stored hashes of older jobs stay valid.
+pub(crate) fn request_hash(req: &CreateJobRequest, input: &serde_json::Value) -> String {
+    let mut text = format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds);
+    if let Some(tier) = req.tier {
+        text.push('\n');
+        text.push_str(tier.as_str());
+    }
+    crate::workspace::sha256_hex(text.as_bytes())
 }
 
 /// Render an [`InputError`] as the service's one error envelope. The shared [`AppError`] has no

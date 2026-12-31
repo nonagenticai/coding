@@ -297,6 +297,9 @@ impl Bench {
             input: json!({"source": source, "output": output}),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: coding::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
         };
         let github = self.state.github_app.as_deref();

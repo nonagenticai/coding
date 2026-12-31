@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+use crate::job_tier::JobTier;
+
 /// What a job does. Closed set: the worker maps each kind to an allowlisted runner image and
 /// command plan, so a request can never name an image or an arbitrary binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -5226,6 +5228,13 @@ pub struct Job {
     /// omitted when the job carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<JobContext>,
+    /// Where the job runs; omitted for a job that ended before tiers existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<JobTier>,
+    /// Set when a light job ran out of memory and was retried once as a heavy job:
+    /// `{from, to, reason, attempt}`. The job's result carries the same object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<Value>,
     pub timings: Timings,
 }
 
@@ -5247,6 +5256,10 @@ pub struct CreateJobRequest {
     /// never consulted for authorization or execution.
     #[serde(default)]
     pub context: Option<JobContext>,
+    /// Ask for a heavier tier than the service would choose: `heavy` gives a light job the large
+    /// Pod and a place under the heavy cap. A lighter tier than the classified one is refused.
+    #[serde(default)]
+    pub tier: Option<JobTier>,
 }
 
 fn default_timeout() -> u32 {
@@ -7643,6 +7656,8 @@ mod tests {
             result: None,
             error: None,
             context: None,
+            tier: None,
+            escalation: None,
             timings: Timings {
                 queued_at: "2026-12-17T10:00:00Z".to_owned(),
                 started_at: None,

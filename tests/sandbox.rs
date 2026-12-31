@@ -44,6 +44,9 @@ fn claim(id: &str, kind: JobKind, timeout_seconds: i64) -> JobClaim {
         input: json!({ "repo": "example" }),
         timeout_seconds,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }

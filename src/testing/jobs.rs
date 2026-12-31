@@ -12,7 +12,6 @@ use crate::domain::{
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
-use crate::workspace::sha256_hex;
 use crate::workspace_store;
 
 /// Default job timeout in seconds, matching `POST /api/jobs`.
@@ -97,8 +96,7 @@ pub(crate) async fn create_execution_job(
         Some(Source::Workspace { id, .. }) => Some(id.clone()),
         _ => None,
     };
-    let request_hash =
-        sha256_hex(format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes());
+    let request_hash = crate::routes::jobs::request_hash(req, &input);
     let context: JobContext = req.context.clone().unwrap_or_default();
     store::create_job_with_context(
         &state.pool,
@@ -107,6 +105,7 @@ pub(crate) async fn create_execution_job(
         workspace_id.as_deref(),
         &input,
         &context,
+        req.tier,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
         &request_hash,
@@ -196,6 +195,7 @@ pub(crate) fn build_batch_requests(
             idempotency_key: None,
             timeout_seconds,
             context: None,
+            tier: None,
         });
     }
     Ok(requests)
@@ -249,6 +249,7 @@ pub(crate) fn build_step_job_request(
         idempotency_key,
         timeout_seconds,
         context: None,
+        tier: None,
     })
 }
 
