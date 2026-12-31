@@ -1324,7 +1324,7 @@ fn fake_sccache(bin_dir: &Path, log_path: &Path) -> String {
              [ -n \"$CODING_JOB_SPEC\" ] && echo has_spec >> \"$log\"\n\
              exit 0 ;;\n\
            --show-stats)\n\
-             echo '{{\"stats\":{{\"cache_hits\":{{\"counts\":{{\"Rust\":1}}}},\"cache_misses\":{{\"counts\":{{\"Rust\":0}}}}}}'\n\
+             echo '{{\"stats\":{{\"cache_hits\":{{\"counts\":{{\"Rust\":1}}}},\"cache_misses\":{{\"counts\":{{\"Rust\":0}}}}}}}}'\n\
              exit 0 ;;\n\
            *) exec \"$@\" ;;\n\
          esac\n"
