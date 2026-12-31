@@ -3245,54 +3245,274 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
     Ok(true)
 }
 
-/// Delete workspaces untouched for `older_than_seconds` that no queued or running job references,
-/// then drop blobs no surviving workspace file, base snapshot or revision manifest references.
+/// An expired workspace the retention sweep kept because it still holds unfinished work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptWorkspace {
+    /// The workspace id.
+    pub workspace_id: String,
+    /// Every protection that matched: `uncommitted changes`,
+    /// `unpushed commits on branch(es): <names>`, `open conflict`,
+    /// `running operation (<kind>)`, `active ingest` or `not ready (<state>)`.
+    pub reasons: Vec<String>,
+}
+
+/// What one workspace retention sweep did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    /// How many expired workspaces were deleted.
+    pub deleted: u64,
+    /// Expired workspaces kept because they still hold unfinished work.
+    pub kept: Vec<KeptWorkspace>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReapCandidate {
+    id: String,
+    tenant_id: String,
+    state: String,
+    revision: i64,
+}
+
+/// Whether the working tree differs from the checked-out branch head commit tree, or from the
+/// creation/base revision 0 when the branch is unborn or absent. A missing head commit row is
+/// doubt and is treated as dirty (kept).
+async fn working_differs_from_head(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<bool, AppError> {
+    let head: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        r"
+        SELECT b.head_commit, c.revision
+        FROM workspace_git_state s
+        LEFT JOIN workspace_git_branches b
+          ON b.tenant_id = s.tenant_id
+         AND b.workspace_id = s.workspace_id
+         AND b.name = s.current_branch
+        LEFT JOIN workspace_git_commits c
+          ON c.tenant_id = b.tenant_id
+         AND c.workspace_id = b.workspace_id
+         AND c.commit_id = b.head_commit
+        WHERE s.tenant_id = $1 AND s.workspace_id = $2::uuid
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let reference_revision = match head {
+        None | Some((None, _)) => 0,
+        Some((Some(_), Some(revision))) => revision,
+        // A head commit whose commit row is missing is doubt: keep the workspace.
+        Some((Some(_), None)) => return Ok(true),
+    };
+    let differs: bool = sqlx::query_scalar(
+        r"
+        WITH working AS (
+            SELECT path, sha256, mode FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ),
+        head_tree AS (
+            SELECT path, sha256, mode FROM workspace_revision_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3
+        )
+        SELECT EXISTS (
+            SELECT 1
+            FROM working w
+            FULL OUTER JOIN head_tree h ON h.path = w.path
+            WHERE w.path IS NULL
+               OR h.path IS NULL
+               OR w.sha256 <> h.sha256
+               OR w.mode <> h.mode
+        )
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(reference_revision)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(differs)
+}
+
+/// The branches of the workspace whose head commit is local work not recorded as pushed. A head
+/// commit whose row is missing is doubt and protects its branch; an upstream commit
+/// (`upstream_repo` set) is on the remote by definition.
+async fn unpushed_branches(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let branches: Vec<String> = sqlx::query_scalar(
+        r"
+        SELECT b.name
+        FROM workspace_git_branches b
+        LEFT JOIN workspace_git_commits c
+          ON c.tenant_id = b.tenant_id
+         AND c.workspace_id = b.workspace_id
+         AND c.commit_id = b.head_commit
+        WHERE b.tenant_id = $1 AND b.workspace_id = $2::uuid
+          AND b.head_commit IS NOT NULL
+          AND (
+              c.commit_id IS NULL
+              OR (c.upstream_repo IS NULL
+                  AND b.pushed_commit IS DISTINCT FROM b.head_commit)
+          )
+        ORDER BY b.name
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(branches)
+}
+
+/// Every reason the expired workspace `candidate` must be kept instead of deleted. Runs after
+/// the caller locked the workspace row `FOR UPDATE`, in the same transaction as the delete.
+async fn protection_reasons(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate: &ReapCandidate,
+) -> Result<Vec<String>, AppError> {
+    let tenant = candidate.tenant_id.as_str();
+    let id = candidate.id.as_str();
+    let mut reasons = Vec::new();
+    if candidate.state != "ready" {
+        let state = candidate.state.as_str();
+        reasons.push(format!("not ready ({state})"));
+    }
+    let active_ingest: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM workspace_ingests \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND state IN ('queued', 'running'))",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if active_ingest {
+        reasons.push("active ingest".to_owned());
+    }
+    let operation: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM workspace_git_operations \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(kind) = operation {
+        reasons.push(format!("running operation ({kind})"));
+    }
+    if lineage::has_open_conflict(&mut *tx, tenant, id, candidate.revision).await? {
+        reasons.push("open conflict".to_owned());
+    }
+    let branches = unpushed_branches(tx, tenant, id).await?;
+    if !branches.is_empty() {
+        let branch_list = branches.join(", ");
+        reasons.push(format!("unpushed commits on branch(es): {branch_list}"));
+    }
+    if working_differs_from_head(tx, tenant, id).await? {
+        reasons.push("uncommitted changes".to_owned());
+    }
+    Ok(reasons)
+}
+
+/// Run one retention sweep over workspaces untouched for `older_than_seconds` that no queued or
+/// running job references, returning how many were deleted and which expired workspaces were
+/// kept because they still hold unfinished work.
 ///
-/// Expired workspaces are selected `FOR UPDATE SKIP LOCKED`: a workspace a reader or writer is
-/// using is left for the next pass instead of stalling the sweep. The orphan-blob collection
-/// runs on every pass — it also picks up orphans a [`delete`] left behind when its collection
-/// was skipped while a reader or writer was active — and skips the blob-GC lock while readers
-/// or writers hold the shared lock (with the bounded fallback described on
+/// A workspace is kept when it has uncommitted changes (the working tree differs from the tree of
+/// the checked-out branch head commit, or from revision 0 when the branch is unborn or absent),
+/// unpushed commits (a branch head commit that is local and not recorded pushed), an open
+/// conflict, a running merge or rebase operation, an active ingest, or a non-ready state. Each
+/// such candidate is logged with its workspace id and reasons.
+///
+/// Candidates are selected `FOR UPDATE OF w SKIP LOCKED` in the same transaction as the
+/// protection checks and the delete: a workspace a reader or writer is using, or whose row is
+/// locked by an edit, is skipped for the next pass; checks read the workspace after its row lock
+/// is held, so no edit can slip between check and delete. The orphan-blob collection runs on
+/// every pass — it also picks up orphans a [`delete`] left behind when its collection was
+/// skipped while a reader or writer was active — and skips the blob-GC lock while readers or
+/// writers hold the shared lock (with the bounded fallback described on
 /// [`delete_orphan_candidates_in`]).
 ///
 /// # Errors
 ///
 /// `AppError::Database` when a query fails.
-pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64, AppError> {
+pub async fn reap_expired_report(
+    pool: &PgPool,
+    older_than_seconds: i64,
+) -> Result<ReapReport, AppError> {
     let mut tx = pool.begin().await?;
-    let deleted = sqlx::query(
+    let candidates: Vec<ReapCandidate> = sqlx::query_as(
         r"
-        DELETE FROM workspaces w
-        WHERE w.id IN (
-            SELECT w2.id
-            FROM workspaces w2
-            WHERE w2.updated_at < now() - make_interval(secs => $1::int)
-              AND NOT EXISTS (
-                  SELECT 1 FROM jobs j
-                  WHERE j.status IN ('queued', 'running')
-                    AND (
-                        j.workspace_id = w2.id
-                        OR (j.input->'source'->>'kind' = 'workspace'
-                            AND j.input->'source'->>'id' = w2.id::text)
-                        OR EXISTS (
-                            SELECT 1
-                            FROM jsonb_array_elements(COALESCE(j.input->'sources', '[]'::jsonb)) s
-                            WHERE s->'source'->>'kind' = 'workspace'
-                              AND s->'source'->>'id' = w2.id::text
-                        )
+        SELECT w.id::text AS id, w.tenant_id, w.state, w.revision
+        FROM workspaces w
+        WHERE w.updated_at < now() - make_interval(secs => $1::int)
+          AND NOT EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.status IN ('queued', 'running')
+                AND (
+                    j.workspace_id = w.id
+                    OR (j.input->'source'->>'kind' = 'workspace'
+                        AND j.input->'source'->>'id' = w.id::text)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements(COALESCE(j.input->'sources', '[]'::jsonb)) s
+                        WHERE s->'source'->>'kind' = 'workspace'
+                          AND s->'source'->>'id' = w.id::text
                     )
-              )
-            FOR UPDATE SKIP LOCKED
-        )
+                )
+          )
+        FOR UPDATE OF w SKIP LOCKED
         ",
     )
     .bind(older_than_seconds)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut report = ReapReport::default();
+    for candidate in candidates {
+        let reasons = protection_reasons(&mut tx, &candidate).await?;
+        if reasons.is_empty() {
+            let deleted =
+                sqlx::query("DELETE FROM workspaces WHERE id = $1::uuid AND tenant_id = $2")
+                    .bind(&candidate.id)
+                    .bind(&candidate.tenant_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            report.deleted += deleted;
+            continue;
+        }
+        tracing::info!(
+            workspace_id = %candidate.id,
+            tenant_id = %candidate.tenant_id,
+            reasons = ?reasons,
+            "reaper: kept expired workspace; unfinished work is protected"
+        );
+        report.kept.push(KeptWorkspace {
+            workspace_id: candidate.id,
+            reasons,
+        });
+    }
     collect_orphan_blobs(&mut tx, None).await?;
     tx.commit().await?;
-    Ok(deleted)
+    Ok(report)
+}
+
+/// Delete workspaces untouched for `older_than_seconds` that no queued or running job references
+/// and that hold no unfinished work, then drop blobs no surviving workspace file, base snapshot
+/// or revision manifest references. Returns the number deleted.
+///
+/// A workspace with uncommitted changes, unpushed commits, an open conflict, a running operation,
+/// an active ingest or a non-ready state is kept and logged instead of deleted; see
+/// [`reap_expired_report`] for the per-workspace report.
+///
+/// # Errors
+///
+/// `AppError::Database` when a query fails.
+pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64, AppError> {
+    Ok(reap_expired_report(pool, older_than_seconds).await?.deleted)
 }
 
 /// Refresh a claimed idempotency row while its request is still alive.
