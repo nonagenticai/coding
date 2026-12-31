@@ -30,10 +30,11 @@ use crate::domain::{Job, JobKind};
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
-use crate::testing::history::job_build_scope;
 use crate::workspace::Tree;
 use crate::workspace_store::{self, FileMeta};
 use crate::workspace_view::{self, NotText};
+
+use super::history::job_build_scope;
 
 /// Schema id of the quality check document.
 const QUALITY_SCHEMA: &str = "coding.quality/1";
