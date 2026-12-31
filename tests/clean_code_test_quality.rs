@@ -779,13 +779,8 @@ async fn own_source_has_no_test_that_cannot_fail() {
     .await;
     let _ = std::fs::remove_dir_all(&copy);
     assert!(report.metrics.tests_found > 1_000, "{:?}", report.metrics);
-    // One generated fixture is too large to read; no test may be left undecided because of it.
-    let (_, reason) = check_result(&report, "assertion_free");
-    assert!(!reason.contains("the first is"), "{reason}");
-    assert!(
-        report.coverage.partition.files_skipped.total() <= 1,
-        "{reason}"
-    );
+    // Every source file was read, so no test was left without a verdict.
+    assert!(report.coverage.complete, "{:?}", report.coverage);
     let unexplained: Vec<String> = report
         .findings
         .iter()

@@ -947,19 +947,76 @@ pub(crate) struct Quality {
     pub(crate) undecided: Vec<FamilyFinding>,
 }
 
-/// How early to read a file when a limit may cut the tree off: test and support files first.
-pub(crate) fn read_rank(path: &str) -> u8 {
-    u8::from(!is_support_path(path))
+/// Why the family reads a file. When a limit cuts a tree off, the first group is read first. Files
+/// of another kind that define tests belong to [`ReadGroup::Tests`], and what they need to
+/// [`ReadGroup::Support`]; [`read_group`] is the one place that decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadGroup {
+    /// Files that hold tests.
+    Tests,
+    /// Files in test directories that tests take their helpers from.
+    Support,
+    /// Other source, which may define a helper and is checked for a mapped test.
+    Other,
 }
 
-/// Apply every rule to the tests in `files` (path and text). `unread` lists the source files of the
-/// tree that were not read; `listed` is false when that list itself is incomplete.
-pub(crate) fn check<'a>(
-    files: impl Iterator<Item = (&'a str, &'a str)>,
-    unread: &[&str],
-    listed: bool,
-) -> Quality {
-    let scanned = scan_files(files);
+impl ReadGroup {
+    pub(crate) const ALL: [Self; 3] = [Self::Tests, Self::Support, Self::Other];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Tests => "files with tests",
+            Self::Support => "test support files",
+            Self::Other => "other source files",
+        }
+    }
+}
+
+/// How each language writes a test, to find the tests outside test directories.
+static HOLDS_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?m)#\[(?:\w+::)*test\b|#\[(?:cfg\(test|rstest|test_case)|\bproptest!",
+        r"|^\s*(?:import|from)\s+(?:pytest|unittest)\b",
+        r"|^\s*(?:describe|it|test)(?:\.\w+)*\(",
+        r"|@(?:Test|ParameterizedTest|RepeatedTest|Property)\b",
+        r"|\[(?:Fact|Theory|Test|TestCase|TestMethod)\b",
+        r"|^\s*(?:TYPED_TEST|TEST|SCENARIO|BOOST_AUTO_TEST_CASE)\w*\s*\(",
+    ))
+    .expect("test forms")
+});
+
+/// The group of a file, or `None` for one the family does not read. `text` is only asked for when
+/// the path does not tell.
+pub(crate) fn read_group(path: &str, text: impl FnOnce() -> String) -> Option<ReadGroup> {
+    source_lang(path)?;
+    let group = if is_test_path(path) || HOLDS_TESTS.is_match(&text()) {
+        ReadGroup::Tests
+    } else if is_support_path(path) {
+        ReadGroup::Support
+    } else {
+        ReadGroup::Other
+    };
+    Some(group)
+}
+
+/// Scans a tree one file at a time, so that neither its text nor its syntax trees are held at once.
+#[derive(Default)]
+pub(crate) struct Scanner<'a>(Vec<ScannedFile<'a>>);
+
+impl<'a> Scanner<'a> {
+    pub(crate) fn add(&mut self, path: &'a str, text: &str) {
+        self.0.extend(scan_one(path, text));
+    }
+
+    /// Apply every rule to the tests found. `unread` lists the source files of the tree that were
+    /// not read; `listed` is false when that list itself is incomplete.
+    pub(crate) fn finish(mut self, unread: &[&str], listed: bool) -> Quality {
+        self.0.sort_by_key(|file| file.path);
+        check(&self.0, unread, listed)
+    }
+}
+
+fn check(scanned: &[ScannedFile<'_>], unread: &[&str], listed: bool) -> Quality {
     let cut = if listed {
         let support = unread.iter().filter(|path| is_support_path(path));
         support
@@ -970,7 +1027,7 @@ pub(crate) fn check<'a>(
         scanned.iter().map(|file| file.lang.family()).collect()
     };
     let partial = !listed || !unread.is_empty();
-    let index = HelperIndex::build(&scanned, unread, partial, cut);
+    let index = HelperIndex::build(scanned, unread, partial, cut);
     let mut quality = Quality::default();
     for (file_index, file) in scanned.iter().enumerate() {
         judge_file(file_index, file, &index, &mut quality);
@@ -1033,21 +1090,22 @@ pub(crate) fn check_one(path: &str, files: &BTreeMap<&str, Option<&str>>) -> Fil
 
 fn scan_files<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<ScannedFile<'a>> {
     files
-        .filter_map(|(path, text)| {
-            let lang = source_lang(path)?;
-            let mut scan = scan_file(path, lang, text);
-            // Only how a check fails matters for a helper, not its text.
-            for helper in &mut scan.helpers {
-                for assertion in &mut helper.checks.assertions {
-                    assertion
-                        .text
-                        .truncate(assertion.text.floor_char_boundary(16));
-                    assertion.text.shrink_to_fit();
-                }
-            }
-            Some(ScannedFile { path, lang, scan })
-        })
+        .filter_map(|(path, text)| scan_one(path, text))
         .collect()
+}
+
+fn scan_one<'a>(path: &'a str, text: &str) -> Option<ScannedFile<'a>> {
+    let lang = source_lang(path)?;
+    let mut scan = scan_file(path, lang, text);
+    // Only how a check fails matters for a helper, not its text.
+    for helper in &mut scan.helpers {
+        for assertion in &mut helper.checks.assertions {
+            let end = assertion.text.floor_char_boundary(16);
+            assertion.text.truncate(end);
+            assertion.text.shrink_to_fit();
+        }
+    }
+    Some(ScannedFile { path, lang, scan })
 }
 
 fn judge_file(
