@@ -222,7 +222,11 @@ fn a_function_bound_to_a_pytest_bdd_scenario_is_not_an_empty_test() {
     let text = "from pytest_bdd import scenario\n\n\
                 @scenario(\"a.feature\", \"Opens\")\ndef test_opens():\n    pass\n\n\
                 def test_nothing():\n    pass\n";
-    let quality = super::super::check([("tests/test_a.py", text)].into_iter(), &[], true);
+    let quality = super::super::check(
+        &super::super::scan_files([("tests/test_a.py", text)].into_iter()),
+        &[],
+        true,
+    );
     let rules: Vec<(&str, u32)> = quality
         .findings
         .iter()
