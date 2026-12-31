@@ -930,7 +930,7 @@ struct Rules<'i> {
     report: Report,
 }
 
-impl<'i> Rules<'i> {
+impl Rules<'_> {
     fn feature(&mut self, path: &str, feature: &FeatureFile) {
         self.standing = if self.judges_steps {
             self.standing(feature)
