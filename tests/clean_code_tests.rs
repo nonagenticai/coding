@@ -173,6 +173,7 @@ fn analyze_spec(source: Source, options: TestsOptions, changed: Option<ChangedSp
         artifact_upload: None,
         build_upload: None,
         dependency_cache: None,
+        no_cache: false,
     }
 }
 

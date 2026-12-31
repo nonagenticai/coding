@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- No-cache job mode for designated tenants: `CODING_SCCACHE_DISABLED_TENANTS` (worker,
+  comma-separated tenant ids/uuid strings) makes those tenants' job Pods carry no cache
+  environment, no cache Secret references, no cache volume and no dependency-cache offer, and
+  the runner runs the plain build/test without starting or querying sccache and with
+  `result.cache` absent. Unset leaves the cache on for every tenant; a present but empty,
+  blank, unreadable or malformed value disables the compilation and dependency caches for every
+  tenant (fail-safe) with a startup log line naming the setting's state (listed tenant ids only,
+  no secrets). Cost: listed tenants' builds are cold. See the runbook's "No-cache job mode".
 - The runner base image (`images/runner-base/Dockerfile`, `postgres:19`) installs
   `postgresql-19-pgvector` pinned to PGDG's PostgreSQL 19 build (`1.0.0-1.pgdg13+1`), and the
   image build asserts `CREATE EXTENSION vector` succeeds (extension version `1.0.0`, a vector

@@ -439,7 +439,7 @@ async fn run_test_discovery(
                     dir: &plan_dir,
                     target_dir: &target_dir,
                     env: env.as_slice(),
-                    no_cache: false,
+                    no_cache: spec.no_cache,
                 },
                 deadline,
                 cancel,
@@ -1261,9 +1261,10 @@ pub async fn run_in_with(
     let mut private_redis_url: Option<String> = None;
     let mut coverage_reports: Vec<(Option<String>, crate::runner::coverage::CoverageReport)> =
         Vec::new();
-    // Set when the compilation cache failed once: later steps run without `RUSTC_WRAPPER` so a
-    // broken cache can never turn the rest of the plan into failures about the code.
-    let mut cache_disabled = false;
+    // Set when the compilation cache failed once, or from the start for a no-cache job: later
+    // steps run without `RUSTC_WRAPPER` so a broken or absent cache can never turn the rest of
+    // the plan into failures about the code.
+    let mut cache_disabled = spec.no_cache;
     // The restored dependencies of a single-source Rust build; saved again after the checks.
     let mut dependency_cache: Option<DependencyCache> = None;
     // One plan per source, in the order the job declared them. The throwaway Postgres and Redis
@@ -1275,7 +1276,8 @@ pub async fn run_in_with(
         // share one, or their builds would race in one directory.
         let plan_dir = unit_plan_dir(unit);
         let target_dir = target_dir_for(&plan_dir);
-        if let Some(offer) = &spec.dependency_cache
+        if !spec.no_cache
+            && let Some(offer) = &spec.dependency_cache
             && units.len() == 1
             && unit.profile == Profile::Rust
             && let Some(cargo_home) = std::env::var_os("CARGO_HOME")
@@ -2124,7 +2126,10 @@ pub async fn run_in_with(
 
     // Informational only: the verdict was decided by the checks above, and a cache that is
     // unreachable, unconfigured or absent leaves this `None` rather than changing the result.
-    if let Some(stats) = sccache_stats().await {
+    // A no-cache job never runs sccache at all — not even `--show-stats` — and reports no cache.
+    if !spec.no_cache
+        && let Some(stats) = sccache_stats().await
+    {
         println!(
             "sccache hits={} misses={} errors={}",
             stats.hits, stats.misses, stats.errors
@@ -4041,8 +4046,9 @@ pub(crate) async fn run_child(
     // A cache that cannot work must never fail a check. The Pod environment carries
     // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
     // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
-    // A step retried after a cache failure drops it too (`ctx.no_cache`).
-    if ctx.no_cache || !sccache_available() {
+    // A step retried after a cache failure drops it too (`ctx.no_cache`), and a Pod with no
+    // RUSTC_WRAPPER at all (a cache-disabled tenant) never probes sccache for the child.
+    if ctx.no_cache || std::env::var_os("RUSTC_WRAPPER").is_none() || !sccache_available() {
         command.env_remove("RUSTC_WRAPPER");
     }
     // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts

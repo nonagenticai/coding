@@ -1,6 +1,7 @@
 //! Configuration from the environment. Nothing has a default port: the deployment sets
 //! `BIND_ADDR` explicitly (gitops onboarding picks the port), so the binary never guesses one.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,6 +10,79 @@ use crate::github_app::TENANT_KEY_ROOT_ENV;
 use crate::mcp::filter::{TOOLS_ENV, ToolFilter};
 
 const SANDBOX_BIND_ADDR_ENV: &str = "CODING_SANDBOX_BIND_ADDR";
+
+/// `CODING_SCCACHE_DISABLED_TENANTS`: comma-separated tenant ids whose job Pods get no
+/// compilation or dependency cache at all. Unset leaves cache behaviour unchanged; a value that
+/// is present but empty, blank, unreadable or contains an invalid token disables the cache for
+/// every tenant (fail-safe, never cache-on).
+pub const SCCACHE_DISABLED_TENANTS_ENV: &str = "CODING_SCCACHE_DISABLED_TENANTS";
+
+/// Which tenants' job Pods carry no cache credential or cache environment.
+///
+/// The variable's **presence** is significant: [`Self::Unset`] keeps today's behaviour, while
+/// [`Self::All`] is the fail-safe result of a present but unusable value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SccacheDisabledTenants {
+    /// `CODING_SCCACHE_DISABLED_TENANTS` is absent: the cache is on for every tenant.
+    #[default]
+    Unset,
+    /// The variable is present but empty, blank, unreadable or malformed: no tenant gets a cache.
+    All,
+    /// The variable is a valid list: exactly these tenant ids get no cache.
+    Listed(BTreeSet<String>),
+}
+
+impl SccacheDisabledTenants {
+    /// Whether `tenant` must receive no cache environment or credential in its job Pod.
+    #[must_use]
+    pub fn disables(&self, tenant: &str) -> bool {
+        match self {
+            Self::Unset => false,
+            Self::All => true,
+            Self::Listed(tenants) => tenants.contains(tenant),
+        }
+    }
+}
+
+/// Parse `CODING_SCCACHE_DISABLED_TENANTS`.
+///
+/// `None` means the variable is absent. `Some` of a valid comma-separated list of tenant ids
+/// (each trimmed, 1..=128 bytes of ASCII alphanumeric, `-` or `_`, duplicates collapsed) is
+/// [`SccacheDisabledTenants::Listed`]. Any other present value — empty, blank, an empty token, a
+/// malformed token, or a non-UTF-8 value the caller bridges through an invalid sentinel — is
+/// [`SccacheDisabledTenants::All`]: the cache is disabled for every tenant, never cache-on.
+#[must_use]
+pub fn parse_sccache_disabled_tenants(raw: Option<&str>) -> SccacheDisabledTenants {
+    let Some(raw) = raw else {
+        return SccacheDisabledTenants::Unset;
+    };
+    if raw.trim().is_empty() {
+        return SccacheDisabledTenants::All;
+    }
+    let mut tenants = BTreeSet::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if !valid_tenant_id_token(token) {
+            return SccacheDisabledTenants::All;
+        }
+        tenants.insert(token.to_owned());
+    }
+    if tenants.is_empty() {
+        SccacheDisabledTenants::All
+    } else {
+        SccacheDisabledTenants::Listed(tenants)
+    }
+}
+
+/// The tenant-id grammar the request header and the admission list use: 1..=128 bytes of ASCII
+/// alphanumeric, `-` or `_` (ids and UUIDs both fit).
+fn valid_tenant_id_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -329,5 +403,58 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sccache_disabled_tenants_unset_keeps_every_tenant_cached() {
+        let parsed = parse_sccache_disabled_tenants(None);
+        assert_eq!(parsed, SccacheDisabledTenants::Unset);
+        assert!(!parsed.disables("tenant-a"));
+        assert!(!parsed.disables("11111111-1111-4111-8111-111111111111"));
+    }
+
+    #[test]
+    fn sccache_disabled_tenants_parses_a_trimmed_comma_list() {
+        let parsed = parse_sccache_disabled_tenants(Some(
+            " tenant-a , 11111111-1111-4111-8111-111111111111 , tenant-a ",
+        ));
+        assert_eq!(
+            parsed,
+            SccacheDisabledTenants::Listed(BTreeSet::from([
+                "11111111-1111-4111-8111-111111111111".to_owned(),
+                "tenant-a".to_owned(),
+            ]))
+        );
+        assert!(parsed.disables("tenant-a"));
+        assert!(parsed.disables("11111111-1111-4111-8111-111111111111"));
+        assert!(!parsed.disables("tenant-b"));
+        assert!(!parsed.disables("tenant"));
+    }
+
+    #[test]
+    fn sccache_disabled_tenants_present_but_unusable_disables_everyone() {
+        let too_long = "a".repeat(129);
+        for raw in [
+            "",
+            "   ",
+            ",",
+            "tenant-a,",
+            ",tenant-a",
+            "tenant-a,,tenant-b",
+            "tenant a",
+            "tenant/a",
+            "tenant.a",
+            "\u{0}",
+            too_long.as_str(),
+        ] {
+            let parsed = parse_sccache_disabled_tenants(Some(raw));
+            assert_eq!(
+                parsed,
+                SccacheDisabledTenants::All,
+                "{raw:?} must disable the cache for every tenant"
+            );
+            assert!(parsed.disables("tenant-a"));
+            assert!(parsed.disables("anything"));
+        }
     }
 }

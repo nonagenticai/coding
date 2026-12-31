@@ -230,6 +230,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         ca_pem: None,
         pull_secret: Some("registry-pull-secret".to_owned()),
         cache: None,
+        sccache_disabled_tenants: coding::config::SccacheDisabledTenants::Unset,
         cargo_jobs: None,
     }
 }
