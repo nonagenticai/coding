@@ -5482,10 +5482,10 @@ test-threads = 16
             dependency_cache: None,
         };
         let cargo = spec_for(&["cargo", "check"], Profile::Rust);
-        let bash = spec_for(&["bash", "ok.sh"], Profile::Rust);
+        let shell_command = spec_for(&["bash", "ok.sh"], Profile::Rust);
         // A single Rust tree with any argv, and a cargo argv in any tree.
         assert!(command_uses_dependency_cache(
-            &bash,
+            &shell_command,
             &[unit(&rust, Profile::Rust, Some(&source))]
         ));
         assert!(command_uses_dependency_cache(
@@ -5494,7 +5494,7 @@ test-threads = 16
         ));
         // An arbitrary argv in a non-Rust tree is untouched, as is a non-Rust profile.
         assert!(!command_uses_dependency_cache(
-            &bash,
+            &shell_command,
             &[unit(&other, Profile::Rust, Some(&source))]
         ));
         let python_cargo = spec_for(&["cargo", "check"], Profile::Python);

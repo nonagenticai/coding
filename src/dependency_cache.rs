@@ -741,7 +741,7 @@ mod tests {
     fn a_rust_command_is_cacheable_and_other_commands_are_not() {
         let cache = cache();
         let command = |input: Value| claim("a", JobKind::Command, input);
-        let workspace = |profile: Option<&str>| {
+        let workspace_command = |profile: Option<&str>| {
             let mut input = json!({
                 "source": {"kind": "workspace", "id": "w1"},
                 "command": {"argv": ["cargo", "check", "--locked"]},
@@ -751,19 +751,23 @@ mod tests {
             }
             cache.key_for(&command(input), Some("main"))
         };
-        let default_profile = workspace(None).expect("a default-profile Rust command is cached");
-        assert_eq!(workspace(Some("rust")), Some(default_profile.clone()));
+        let default_profile =
+            workspace_command(None).expect("a default-profile Rust command is cached");
+        assert_eq!(
+            workspace_command(Some("rust")),
+            Some(default_profile.clone())
+        );
         assert!(
             default_profile.ends_with("/command.tar.gz"),
             "{default_profile}"
         );
         assert_ne!(
-            workspace(Some("rust")),
+            workspace_command(Some("rust")),
             cache.key_for(&claim("a", JobKind::Test, workspace("w1")), Some("main")),
             "a command archive never shares an object with a test archive"
         );
         assert_eq!(
-            workspace(Some("python")),
+            workspace_command(Some("python")),
             None,
             "a non-Rust profile is not cached"
         );
