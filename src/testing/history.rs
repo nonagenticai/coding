@@ -130,6 +130,11 @@ pub struct TestRunOut {
     pub cases_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_percent: Option<f64>,
+    /// Whether the run's job built only a part of the tree. Such a run says nothing about the rest.
+    pub partial: bool,
+    /// What the job was limited to: `build_scope` of its result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_scope: Option<Value>,
     pub created_at: String,
 }
 
@@ -196,6 +201,8 @@ pub struct TestMetrics {
     pub cancelled_runs: usize,
     /// Runs that executed zero test cases; never counted as passed.
     pub not_run_runs: usize,
+    /// Runs that covered only a part of the tree; they are in the other counts too.
+    pub partial_runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_rate: Option<f64>,
     pub total_cases: i64,
@@ -208,6 +215,7 @@ pub struct TestMetrics {
     pub avg_duration_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_coverage_percent: Option<f64>,
+    /// Coverage of a run limited to packages or test targets is in neither coverage number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avg_coverage_percent: Option<f64>,
 }
@@ -228,6 +236,8 @@ pub struct TrendPoint {
     pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_percent: Option<f64>,
+    /// Whether the run covered only a part of the tree.
+    pub partial: bool,
 }
 
 /// Response of test trends.
@@ -492,6 +502,22 @@ pub(crate) struct HistoryRun {
     pub cases: Vec<CaseRow>,
 }
 
+/// The `build_scope` a job's result names: what a limited Rust run covered.
+pub(crate) fn job_build_scope(result: Option<&Value>) -> Option<&Value> {
+    result?.get("build_scope").filter(|scope| scope.is_object())
+}
+
+/// Whether a run was limited to packages or test targets, so its coverage is not the project's.
+/// A `root` alone is where the project lives, and its coverage is the best number there is.
+pub(crate) fn names_a_part(scope: &Value) -> bool {
+    ["packages", "test_targets"].iter().any(|field| {
+        scope
+            .get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|names| !names.is_empty())
+    })
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -550,7 +576,8 @@ async fn load_runs(
         r#"
         SELECT id::text AS id, workspace_id::text AS workspace_id, job_id::text AS job_id,
                source, label, status, total, passed, failed, skipped, duration_ms, reported,
-               cases_complete, coverage_percent,
+               cases_complete, coverage_percent, build_scope,
+               coalesce((build_scope->>'partial')::boolean, false) AS partial,
                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM test_runs
         WHERE tenant_id = $1 AND ($2::uuid IS NULL OR workspace_id = $2::uuid)
@@ -641,7 +668,8 @@ async fn load_run_detail(
         r#"
         SELECT id::text AS id, workspace_id::text AS workspace_id, job_id::text AS job_id,
                source, label, status, total, passed, failed, skipped, duration_ms, reported,
-               cases_complete, coverage_percent,
+               cases_complete, coverage_percent, build_scope,
+               coalesce((build_scope->>'partial')::boolean, false) AS partial,
                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM test_runs
         WHERE tenant_id = $1 AND id = $2::uuid
@@ -701,6 +729,7 @@ pub(crate) async fn record_run(
 ) -> Result<TestRunDetail, AppError> {
     ensure_workspace(pool, tenant, &req.workspace_id).await?;
     validate_case_count(req.cases.len())?;
+    let mut build_scope: Option<Value> = None;
     if let Some(job_id) = &req.job_id {
         crate::domain::validate_uuid(job_id, "job_id")
             .map_err(|error| AppError::BadRequest(error.message))?;
@@ -713,6 +742,7 @@ pub(crate) async fn record_run(
                 req.workspace_id
             )));
         }
+        build_scope = job_build_scope(job.result.as_ref()).cloned();
     }
     if let Some(duration) = req.duration_ms
         && !(0..=604_800_000).contains(&duration)
@@ -825,8 +855,8 @@ pub(crate) async fn record_run(
         r"
         INSERT INTO test_runs
             (tenant_id, workspace_id, job_id, source, label, status, total, passed, failed,
-             skipped, duration_ms, reported, cases_complete, coverage_percent, meta)
-        VALUES ($1, $2::uuid, $3::uuid, 'recorded', $4, $5, $6, $7, $8, $9, $10, true, true, $11, $12)
+             skipped, duration_ms, reported, cases_complete, coverage_percent, meta, build_scope)
+        VALUES ($1, $2::uuid, $3::uuid, 'recorded', $4, $5, $6, $7, $8, $9, $10, true, true, $11, $12, $13)
         RETURNING id::text
         ",
     )
@@ -842,6 +872,7 @@ pub(crate) async fn record_run(
     .bind(req.duration_ms)
     .bind(req.coverage_percent)
     .bind(json!({"recorded": true}))
+    .bind(build_scope)
     .fetch_one(&mut *tx)
     .await;
     let run_id = match inserted {
@@ -1069,8 +1100,8 @@ pub(crate) async fn ingest_job(
         r"
         INSERT INTO test_runs
             (tenant_id, workspace_id, job_id, source, label, status, total, passed, failed,
-             skipped, duration_ms, reported, cases_complete, coverage_percent, meta)
-        VALUES ($1, $2::uuid, $3::uuid, 'job', $4, $5, $6, $7, $8, $9, $10, true, false, $11, $12)
+             skipped, duration_ms, reported, cases_complete, coverage_percent, meta, build_scope)
+        VALUES ($1, $2::uuid, $3::uuid, 'job', $4, $5, $6, $7, $8, $9, $10, true, false, $11, $12, $13)
         RETURNING id::text
         ",
     )
@@ -1091,6 +1122,7 @@ pub(crate) async fn ingest_job(
         "truncated_cases": truncated_cases,
         "coverage_error": report.coverage.as_ref().and_then(|c| c.error.clone()),
     }))
+    .bind(job_build_scope(Some(result)))
     .fetch_one(&mut *tx)
     .await?;
     for (name, message) in &cases {
@@ -1157,6 +1189,7 @@ fn compute_metrics(
     let mut failed_runs = 0usize;
     let mut cancelled_runs = 0usize;
     let mut not_run_runs = 0usize;
+    let mut partial_runs = 0usize;
     let mut total_cases = 0i64;
     let mut passed_cases = 0i64;
     let mut failed_cases = 0i64;
@@ -1180,7 +1213,9 @@ fn compute_metrics(
         if let Some(duration) = history.run.duration_ms {
             durations.push(duration);
         }
-        if let Some(coverage) = history.run.coverage_percent {
+        partial_runs += usize::from(history.run.partial);
+        let whole = !history.run.build_scope.as_ref().is_some_and(names_a_part);
+        if let Some(coverage) = history.run.coverage_percent.filter(|_| whole) {
             if latest_coverage.is_none() {
                 latest_coverage = Some(coverage);
             }
@@ -1216,6 +1251,7 @@ fn compute_metrics(
             failed_runs,
             cancelled_runs,
             not_run_runs,
+            partial_runs,
             pass_rate,
             total_cases,
             passed_cases,
@@ -1282,6 +1318,7 @@ pub(crate) async fn trends(
                 pass_rate,
                 duration_ms: run.duration_ms,
                 coverage_percent: run.coverage_percent,
+                partial: run.partial,
             }
         })
         .collect();
@@ -1978,7 +2015,7 @@ pub(crate) async fn recommendations(
                 rule: "no_coverage_history".to_owned(),
                 severity: "info".to_owned(),
                 title: "No coverage recorded".to_owned(),
-                message: "No recorded run carries coverage; run tests with options.coverage and ingest the job."
+                message: "No recorded run of the whole project carries coverage; run tests with options.coverage, without packages or test_targets, and ingest the job."
                     .to_owned(),
                 evidence: json!({"runs": metrics.runs}),
             });
@@ -2019,6 +2056,8 @@ mod tests {
                 reported: true,
                 cases_complete: true,
                 coverage_percent: None,
+                partial: false,
+                build_scope: None,
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
             },
             cases: Vec::new(),
@@ -2046,6 +2085,35 @@ mod tests {
             matches!(error, AppError::BadRequest(ref message) if message.contains("cases must carry")),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn ps3_coverage_of_a_package_run_is_not_the_projects() {
+        let covered = |id: &str, coverage: f64, scope: Option<Value>| {
+            let mut history = run(id, "passed");
+            history.run.coverage_percent = Some(coverage);
+            history.run.partial = scope.is_some();
+            history.run.build_scope = scope;
+            history
+        };
+        let history = [
+            covered(
+                "r3",
+                99.0,
+                Some(json!({"packages": ["alpha"], "partial": true})),
+            ),
+            covered(
+                "r2",
+                70.0,
+                Some(json!({"roots": ["server"], "partial": true})),
+            ),
+            covered("r1", 60.0, None),
+        ];
+        let (metrics, _) = compute_metrics(None, &history);
+        assert_eq!(metrics.runs, 3);
+        assert_eq!(metrics.partial_runs, 2);
+        assert_eq!(metrics.latest_coverage_percent, Some(70.0));
+        assert_eq!(metrics.avg_coverage_percent, Some(65.0));
     }
 
     #[test]

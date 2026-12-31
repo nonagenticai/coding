@@ -35,6 +35,7 @@ pub mod redis;
 pub mod reports;
 pub mod result;
 pub mod security;
+pub mod selection;
 pub mod spec;
 pub mod tests;
 pub mod upgrade;
@@ -1983,6 +1984,15 @@ mod runner_plan_tests {
                 "{expected}: {argv:?}"
             );
         }
+
+        // After a `--` cargo hands an argument on to clippy or the test program, which would
+        // build everything and only then complain, or ignore it.
+        let mut argv = step_argv(&RUST_CLIPPY, options.test_filter.as_deref());
+        apply_test_run_options(&RUST_CLIPPY, &options, &mut argv);
+        apply_build_selection(&RUST_CLIPPY, &options, &mut argv);
+        let at = |wanted: &str| argv.iter().position(|arg| arg == wanted);
+        let package = at("--package=alpha").expect("the package");
+        assert!(package < at("--").expect("a separator"), "{argv:?}");
     }
 
     #[test]

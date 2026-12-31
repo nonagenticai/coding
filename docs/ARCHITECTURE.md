@@ -248,7 +248,18 @@ cancellation within one 200 ms cancel poll.
     the start of `summary` name what was built. **Crates that depend on the selected ones are not
     built or tested**, so a package run is never a pass for the workspace: finish with a run
     without a selection, or CI. A run limited by `root` reports its scope the same way.
-  - Gated on the runner image's `CODING_RUNNER_BUILD_SELECTION` flag.
+  - *Names:* every package must be a member of the workspace, and every feature must belong to a
+    selected package. The runner asks `cargo metadata` before the plan starts and otherwise ends
+    `invalid_spec`, naming the unknown names and close matches: cargo itself would build a
+    dependency by name and pass without compiling any of the workspace. A package that no
+    `Cargo.toml` of a workspace or inline source defines is already refused at submission
+    (`400 unknown_package`).
+  - *Stored numbers:* a test run in the history carries `partial` and `build_scope`. Coverage of a
+    job limited to packages or test targets is left out of the coverage metrics, and `quality/check`
+    uses such a lint or test job only when the request names it; the evidence then says so.
+  - Gated on `CODING_RUNNER_BUILD_SELECTION`, set on the API and on the worker. While the API's is
+    off, `runner_capabilities.build_selection` is `false` and such a job is refused at submission
+    with `400 sandbox_not_configured`.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
   with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B

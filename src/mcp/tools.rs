@@ -3701,9 +3701,14 @@ const GATE_ONLY_KEYS: &[&str] = &[
 fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {
     for key in GATE_ONLY_KEYS {
         if map.contains_key(*key) {
+            let tools = match *key {
+                "features" => "run_check/run_test/run_lint/run_build/run_evaluate",
+                "test_targets" => "run_test, or run_evaluate with kind test",
+                _ => "run_check/run_test/run_lint/run_build/run_format/run_lock/run_evaluate",
+            };
             return Err(AdapterError::invalid_argument(format!(
                 "{tool} does not run a test or gate job, so {key} is not valid here; {key} \
-                 belongs on run_check/run_test/run_lint/run_build/run_format/run_lock/run_evaluate"
+                 belongs on {tools}"
             )));
         }
     }

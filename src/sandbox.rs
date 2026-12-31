@@ -111,6 +111,8 @@ pub const TEST_RUN_OPTIONS_ENV: &str = "CODING_RUNNER_TEST_RUN_OPTIONS";
 /// `CODING_RUNNER_BUILD_SELECTION`: whether the pinned runner image understands
 /// `input.options.packages`, `features` and `test_targets`. Off unless set, for the same reason as
 /// [`TEST_FILTER_ENV`].
+///
+/// The API reads the same name ([`build_selection_enabled`]): set both together.
 pub const BUILD_SELECTION_ENV: &str = "CODING_RUNNER_BUILD_SELECTION";
 /// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
@@ -967,6 +969,13 @@ fn flag_from(value: Option<&str>) -> bool {
         value.map(str::trim),
         Some("1" | "true" | "yes" | "TRUE" | "YES")
     )
+}
+
+/// Whether this process may offer and accept a build selection: [`BUILD_SELECTION_ENV`]. The worker
+/// has its own setting, so the API refuses at submission what the worker would refuse much later.
+#[must_use]
+pub fn build_selection_enabled() -> bool {
+    flag_from(std::env::var(BUILD_SELECTION_ENV).ok().as_deref())
 }
 
 /// Parse `CODING_SCCACHE_WRITE_REPOS`: a comma-separated allowlist, normalised so the job's own

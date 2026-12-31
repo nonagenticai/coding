@@ -230,6 +230,10 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert_eq!(runner["analyze_exhaustive"], true);
+    assert_eq!(
+        runner["build_selection"], false,
+        "CODING_RUNNER_BUILD_SELECTION is not set, so such a job would be refused"
+    );
     assert_eq!(runner["dependency_upgrade"], true);
     assert_eq!(
         runner["dependency_upgrade_profiles"],

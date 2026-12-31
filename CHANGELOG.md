@@ -11,8 +11,11 @@ All notable changes to this project are documented here. The format follows
 - Rust `test`, `lint`, `check` and `build` jobs take `options.packages` and `options.features`, and
   `test` jobs `options.test_targets`, so only those are built: on MCP, the generated actions and
   `coding check` (`--package`, `--features`, `--test-target`). `result.build_scope` and the summary
-  name what was built and say that dependent crates were not. Off until the worker sets
-  `CODING_RUNNER_BUILD_SELECTION=1` together with a runner image that has them (#337).
+  name what was built and say that dependent crates were not. A name that is no workspace member,
+  such as a dependency, or a feature no selected package has, is refused. Test history marks such a
+  run `partial`, and quality scores do not take it for the whole project. Off until the API and the
+  worker both set `CODING_RUNNER_BUILD_SELECTION=1`, together with a runner image that has them
+  (#337).
 - A gate on a workspace, inline or uploaded tree without the profile's marker file is refused at
   submission with `400 profile_marker_missing`, naming the file, the profiles that match and the
   directories that can be used as `root`, instead of ending `unsupported` after the queue (#337).

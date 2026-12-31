@@ -2407,6 +2407,44 @@ async fn ps1_listing_tests_is_limited_to_the_selection() {
         ]
     );
     assert!(result.summary.contains("alpha"), "{}", result.summary);
+    let scope = result.build_scope.expect("a build scope");
+    assert_eq!(scope.packages, ["alpha"]);
+    assert!(scope.partial);
+}
+
+/// `serde` is a real dependency of `alpha`: cargo would build it, and nothing of this workspace.
+#[tokio::test]
+async fn ps2_a_name_that_is_no_member_or_no_feature_is_refused_before_any_check() {
+    let mut tree = workspace_with_a_broken_member();
+    let Source::Inline { files } = &mut tree else {
+        panic!("an inline source");
+    };
+    let alpha = files
+        .iter_mut()
+        .find(|file| file.path == "alpha/Cargo.toml")
+        .expect("alpha's manifest");
+    alpha.text.push_str("\n[dependencies]\nserde = \"1\"\n");
+
+    let no_features: &[&str] = &[];
+    for (packages, features, unknown) in [
+        (&["serde"][..], no_features, "\"serde\""),
+        (&["alpha", "bta"], &[], "\"bta\" (close matches: beta"),
+        (&["beta"], &["loud"], "\"loud\""),
+        (&["alpha"], &["lod"], "\"lod\" (close matches: loud"),
+    ] {
+        let work = WorkDir::new("unknown-selection");
+        let mut request = spec(JobKind::Build, Some(tree.clone()));
+        request.input.options.packages = names(packages);
+        request.input.options.features = names(features);
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in(&request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::InvalidSpec, "{result:?}");
+        assert!(result.checks.is_empty(), "nothing was built: {result:?}");
+        assert!(result.build_scope.is_none(), "{result:?}");
+        let error = result.error.expect("an error");
+        assert!(error.contains(unknown), "{error}");
+        assert_eq!(result.summary, error);
+    }
 }
 
 #[tokio::test]

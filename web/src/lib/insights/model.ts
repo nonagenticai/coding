@@ -720,6 +720,7 @@ export interface TestRunRow {
 	reported?: boolean;
 	cases_complete?: boolean;
 	coverage_percent?: number | null;
+	partial?: boolean;
 	created_at?: string;
 }
 

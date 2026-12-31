@@ -64,6 +64,7 @@ struct RunFactRow {
     reported: bool,
     cases_complete: bool,
     coverage_percent: Option<f64>,
+    build_scope: Option<Value>,
     created_at: String,
 }
 
@@ -341,6 +342,7 @@ pub(crate) async fn collect_testing(ctx: &EvidenceContext<'_>) -> Result<Evidenc
                reported,
                cases_complete,
                coverage_percent,
+               build_scope,
                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM test_runs
         WHERE tenant_id = $1 AND workspace_id = $2::uuid
@@ -517,6 +519,7 @@ fn run_fact_json(run: &RunFactRow) -> Value {
         "reported": run.reported,
         "cases_complete": run.cases_complete,
         "coverage_percent": run.coverage_percent,
+        "build_scope": run.build_scope,
         "created_at": run.created_at,
     })
 }
@@ -589,6 +592,7 @@ async fn collect_test_failure(
                reported,
                cases_complete,
                coverage_percent,
+               build_scope,
                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM test_runs
         WHERE tenant_id = $1 AND workspace_id = $2::uuid

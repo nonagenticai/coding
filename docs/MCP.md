@@ -558,7 +558,10 @@ On a large Rust workspace, pass `packages` (and `features`, or `test_targets` fo
 `run_test`, `run_lint`, `run_check` and `run_build`: only those packages are built, while
 `test_filter` alone still builds everything. `root` runs the gate in one member directory instead,
 without the dependency cache. Either way crates that depend on the selection are not tested, and
-`result.build_scope` says so. A gate on a tree without the profile's marker file is refused at once
+`result.build_scope` says so. A package must be a workspace member, not a dependency, and a feature
+must belong to a selected package; anything else is refused with close matches. When
+`capabilities` reports `runner_capabilities.build_selection: false`, these arguments are refused
+at once (`unsupported`). A gate on a tree without the profile's marker file is refused at once
 (`profile_marker_missing`, with the profiles and directories that would work), and so is a stale
 revision pin (`conflict_revision`). Edits made after a gate was submitted do not affect it.
 `job_wait`, `job_status`, `job_events` and `job_cancel` are the compatibility polling path for

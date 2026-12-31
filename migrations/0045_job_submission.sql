@@ -10,3 +10,6 @@ ALTER TABLE sources ADD COLUMN landmarks text[];
 -- The dependency-cache ref of the workspace revision a job was submitted with. The workspace may be
 -- on another ref by the time the job starts.
 ALTER TABLE jobs ADD COLUMN workspace_ref text;
+
+-- What a recorded test run covered: `build_scope` of its job's result. NULL means the whole tree.
+ALTER TABLE test_runs ADD COLUMN build_scope jsonb;

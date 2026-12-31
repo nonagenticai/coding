@@ -194,25 +194,94 @@ impl Drop for ScopedFile {
 /// Run a job in `work_dir` ([`WORK_DIR`] in a Pod) with the image's scanner binaries. Its `src` is
 /// emptied first. Always returns a result; a crash is the only way to get no result line.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
-    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
-    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
-    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
-    let mut result = Box::pin(run_in_with(
+    run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
-    ))
-    .await;
+    )
+    .await
+}
+
+/// [`run_in`] with the given scanner binaries.
+pub async fn run_in_with(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    cancel: &mut Cancellation,
+    work_dir: &Path,
+) -> RunnerResult {
+    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
+    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
+    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
+    let mut result = Box::pin(run_units(tools, spec, cancel, work_dir)).await;
     if let Some(partition) = &spec.input.options.partition {
         result.summary = format!("partition {partition} only: {}", result.summary);
         result.partition = Some(partition.clone());
     }
-    if let Some(scope) = BuildScope::of(spec.kind, &spec.input) {
+    // A refused selection covered nothing, so it has no scope.
+    if result.status != Status::InvalidSpec
+        && let Some(scope) = BuildScope::of(spec.kind, &spec.input)
+    {
         result.summary = format!("{}: {}", scope.label(), result.summary);
         result.build_scope = Some(scope);
     }
     result
+}
+
+/// Refuse a build selection that names what the workspace does not have: `None` lets the plan run.
+///
+/// Cargo builds any dependency by name and passes without compiling a line of the workspace. When
+/// `cargo metadata` itself fails the plan runs, and fails for the same reason with its own output.
+async fn refused_selection(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    units: &[Unit<'_>],
+    deadline: TokioInstant,
+    cancel: &mut Cancellation,
+) -> Option<(Status, String)> {
+    let options = &spec.input.options;
+    if options.packages.is_empty() && options.features.is_empty() {
+        return None;
+    }
+    for unit in units.iter().filter(|unit| unit.profile == Profile::Rust) {
+        let dir = unit_plan_dir(unit);
+        let outcome = run_child(
+            Mode::Report,
+            tools.program("cargo"),
+            &["metadata", "--no-deps", "--format-version", "1"],
+            &ChildCtx {
+                dir: &dir,
+                target_dir: &target_dir_for(&dir),
+                env: &[],
+                no_cache: false,
+            },
+            deadline,
+            cancel,
+        )
+        .await;
+        let Ok(outcome) = outcome else { continue };
+        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+            continue;
+        }
+        let place = unit
+            .name
+            .map(|name| format!("source {name:?}: "))
+            .unwrap_or_default();
+        let metadata: crate::runner::selection::Metadata =
+            match serde_json::from_str(&outcome.stdout) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return Some((
+                        Status::Failed,
+                        format!("{place}the output of cargo metadata could not be read: {error}"),
+                    ));
+                }
+            };
+        if let Err(problem) = crate::runner::selection::check(options, &metadata) {
+            return Some((Status::InvalidSpec, format!("{place}{problem}")));
+        }
+    }
+    None
 }
 
 /// Whether the doctest step failed only because no selected package has a library. That says
@@ -614,10 +683,10 @@ async fn run_test_discovery(
     result
 }
 
-/// [`run_in`] with the given scanner binaries.
+/// The whole job, before its result says which part of the tree it covered.
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
-pub async fn run_in_with(
+async fn run_units(
     tools: &crate::runner::security::Tools,
     spec: &RunnerSpec,
     cancel: &mut Cancellation,
@@ -1211,6 +1280,11 @@ pub async fn run_in_with(
             };
             return result;
         }
+    }
+
+    if let Some((status, problem)) = refused_selection(tools, spec, &units, deadline, cancel).await
+    {
+        return command_failed(result, status, problem.clone(), Some(problem));
     }
 
     // `list_tests` discovers test names without running the suite and without a database or

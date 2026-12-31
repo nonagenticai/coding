@@ -1297,12 +1297,15 @@ async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
         report_args.insert(key.to_owned(), value.clone());
         let error = client.err("run_report", Value::Object(report_args)).await;
         assert_eq!(error["class"], "invalid_argument", "{key}: {error}");
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(key)),
-            "{key}: {error}"
-        );
+        let message = error["message"].as_str().expect("message");
+        assert!(message.contains(key), "{key}: {error}");
+        for (tool, takes_it) in [
+            ("run_test", true),
+            ("run_lint", key != "test_targets"),
+            ("run_format", !matches!(key, "features" | "test_targets")),
+        ] {
+            assert_eq!(message.contains(tool), takes_it, "{key}: {message}");
+        }
         let mut upgrade_args = serde_json::Map::new();
         upgrade_args.insert("workspace".to_owned(), json!("w"));
         upgrade_args.insert("apply".to_owned(), json!(false));

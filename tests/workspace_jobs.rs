@@ -2959,6 +2959,77 @@ async fn ps6_an_evaluation_is_checked_unless_its_changes_or_detection_decide() {
 }
 
 #[tokio::test]
+async fn ps5_a_build_selection_is_refused_at_submission_while_it_is_off() {
+    let db = TestDb::new().await;
+    let state = app_state(&db.pool);
+    let id = workspace_with(&db.pool, CRATE).await;
+    let source = json!({"kind": "workspace", "id": id});
+    let (status, body) = submit(
+        &state,
+        "test",
+        json!({"source": source, "options": {"packages": ["x"]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "sandbox_not_configured", "{body}");
+    assert_eq!(body["error"]["retryable"], false, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(coding::sandbox::BUILD_SELECTION_ENV)),
+        "{body}"
+    );
+    assert_eq!(job_count(&db.pool).await, 0);
+    let (status, body) = submit(&state, "test", json!({"source": source})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn ps2_a_package_the_tree_does_not_define_is_refused_at_submission() {
+    let db = TestDb::new().await;
+    let files: &[(&str, &str)] = &[
+        ("Cargo.toml", "[workspace]\nmembers = [\"alpha\"]\n"),
+        (
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\n[dependencies]\nserde = \"1\"\n",
+        ),
+    ];
+    let inline: Vec<Value> = files
+        .iter()
+        .map(|(path, text)| json!({"path": path, "text": text}))
+        .collect();
+    let stored = json!({"kind": "workspace", "id": workspace_with(&db.pool, files).await});
+    let uploaded = json!({"kind": "upload", "id": upload(&db.pool, files, true).await});
+    let mut connection = db.pool.acquire().await.expect("connection");
+    // (source, package, whether the submission can tell that it does not exist)
+    for (source, package, refused) in [
+        (&stored, "alpha", false),
+        (&stored, "serde", true),
+        (&json!({"kind": "inline", "files": inline}), "alhpa", true),
+        (&uploaded, "serde", false),
+    ] {
+        let input: coding::domain::JobInput = serde_json::from_value(json!({
+            "source": source, "options": {"packages": [package]}
+        }))
+        .expect("input");
+        let admitted =
+            coding::submission::admit_with(&mut connection, TENANT, JobKind::Build, &input, true)
+                .await;
+        match admitted {
+            Ok(_) => assert!(!refused, "{package} in {source}"),
+            Err(error) => {
+                assert!(refused, "{package} in {source}: {error}");
+                let text = error.to_string();
+                assert!(text.contains(package), "{text}");
+            }
+        }
+    }
+    drop(connection);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn ps7_a_source_that_cannot_be_looked_into_is_still_accepted() {
     let db = TestDb::new().await;
     let state = app_state(&db.pool);

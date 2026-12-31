@@ -409,6 +409,8 @@ async fn handle(State(mock): State<Mock>, request: Request) -> Response {
             (StatusCode::OK, catalog())
         } else if method == "POST" && path == "/api/actions/build" {
             build_response(&body)
+        } else if method == "POST" && path == "/api/sources" {
+            (StatusCode::CREATED, json!({"id": "source-1"}))
         } else if method == "POST" && path == "/api/jobs" {
             (
                 StatusCode::ACCEPTED,
@@ -1203,4 +1205,60 @@ async fn ps5_check_takes_a_build_selection_and_refuses_test_targets_for_other_ga
     .await;
     assert_eq!(out.code, 2, "{}", out.stderr);
     assert!(out.stderr.contains("--test-target"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn ps5_check_sends_the_build_selection_with_the_job() {
+    let (mock, url) = spawn_mock().await;
+    let dir = std::env::temp_dir().join(format!("coding-cli-selection-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("repository dir");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("manifest");
+    std::fs::write(dir.join("Cargo.lock"), "version = 4\n").expect("lockfile");
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&dir)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    let repository = dir.to_str().expect("utf-8 path");
+    let check = |extra: &'static [&'static str]| {
+        let mut args = vec![
+            "check", "--url", &url, "--dir", repository, "--kind", "test",
+        ];
+        args.extend(extra);
+        args
+    };
+
+    let out = run_cli(&check(&[
+        "--package",
+        "x",
+        "--package",
+        "y",
+        "--features",
+        "tls,y/slow",
+        "--test-target",
+        "smoke",
+    ]))
+    .await;
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let out = run_cli(&check(&[])).await;
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let jobs = mock.requests("POST", "/api/jobs");
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].body["kind"], "test");
+    assert_eq!(
+        jobs[0].body["input"]["options"],
+        json!({
+            "packages": ["x", "y"],
+            "features": ["tls", "y/slow"],
+            "test_targets": ["smoke"],
+        })
+    );
+    assert!(
+        jobs[1].body["input"].get("options").is_none(),
+        "a job without a selection keeps the body older runners read"
+    );
 }

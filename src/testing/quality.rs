@@ -30,6 +30,7 @@ use crate::domain::{Job, JobKind};
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
+use crate::testing::history::job_build_scope;
 use crate::workspace::Tree;
 use crate::workspace_store::{self, FileMeta};
 use crate::workspace_view::{self, NotText};
@@ -516,6 +517,19 @@ async fn latest_analyze_result(
     Ok(row)
 }
 
+/// Name in the evidence what the job was limited to, so the score is not read as the whole tree's.
+fn with_scope(mut signal: QualitySignal, result: &Value) -> QualitySignal {
+    if let Some(scope) = job_build_scope(Some(result))
+        && let Some(evidence) = signal.evidence.as_object_mut()
+    {
+        let partial = scope.get("partial").cloned().unwrap_or(json!(false));
+        evidence.insert("partial".to_owned(), partial);
+        evidence.insert("build_scope".to_owned(), scope.clone());
+    }
+    signal
+}
+
+/// The latest lint job of the workspace, leaving out jobs limited to packages.
 async fn latest_lint_result(
     pool: &PgPool,
     tenant: &str,
@@ -528,6 +542,7 @@ async fn latest_lint_result(
         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND kind = 'lint'
           AND status IN ('succeeded', 'failed', 'timed_out', 'unsupported')
           AND result IS NOT NULL
+          AND NOT coalesce(result->'build_scope' ?| ARRAY['packages', 'test_targets'], false)
         ORDER BY finished_at DESC NULLS LAST, id DESC
         LIMIT 1
         ",
@@ -539,6 +554,7 @@ async fn latest_lint_result(
     Ok(row)
 }
 
+/// The latest coverage of the workspace, leaving out jobs limited to packages or test targets.
 async fn latest_coverage_result(
     pool: &PgPool,
     tenant: &str,
@@ -550,6 +566,7 @@ async fn latest_coverage_result(
         FROM jobs
         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND kind = 'test'
           AND status = 'succeeded' AND result IS NOT NULL AND result ? 'coverage'
+          AND NOT coalesce(result->'build_scope' ?| ARRAY['packages', 'test_targets'], false)
         ORDER BY finished_at DESC NULLS LAST, id DESC
         LIMIT 1
         ",
@@ -581,7 +598,10 @@ async fn resolve_lint_signal(
         if parse_analysis_quality(result, &job.id).is_some() {
             return Ok(lint_signal_from_analysis(base, result, &job.id));
         }
-        return Ok(lint_signal_from_checks(base, result, &job.id));
+        return Ok(with_scope(
+            lint_signal_from_checks(base, result, &job.id),
+            result,
+        ));
     }
     if let Some(job_id) = &req.analyze_job_id {
         let job = fetch_job(pool, tenant, job_id).await?;
@@ -600,11 +620,15 @@ async fn resolve_lint_signal(
         return Ok(lint_signal_from_analysis(base, &result, &job_id));
     }
     if let Some((job_id, result)) = latest_lint_result(pool, tenant, workspace_id).await? {
-        return Ok(lint_signal_from_checks(base, &result, &job_id));
+        return Ok(with_scope(
+            lint_signal_from_checks(base, &result, &job_id),
+            &result,
+        ));
     }
     Ok(unavailable(
         base,
-        "no analyze quality family or lint job result for this workspace",
+        "no analyze quality family or lint job result for this workspace (a lint job limited to \
+         packages counts only when lint_job_id names it)",
         json!({"workspace_id": workspace_id}),
     ))
 }
@@ -644,7 +668,8 @@ async fn resolve_coverage_signal(
     let Some((job_id, result)) = found else {
         return Ok(unavailable(
             base,
-            "no succeeded test job with a coverage result for this workspace",
+            "no succeeded test job with a coverage result for this workspace (a job limited to \
+             packages or test targets counts only when coverage_job_id names it)",
             json!({"workspace_id": workspace_id}),
         ));
     };
@@ -692,7 +717,7 @@ async fn resolve_coverage_signal(
         "lines_total": lines.and_then(|line| line.get("total")).and_then(Value::as_u64),
         "files_clipped": coverage.get("files_clipped").and_then(Value::as_bool).unwrap_or(false),
     });
-    Ok(available(base, percent, evidence))
+    Ok(with_scope(available(base, percent, evidence), &result))
 }
 
 /// The paths whose contents one tree signal reads, decided from metadata in path order.

@@ -3,7 +3,8 @@
 //! Jobs that run code wait for each other, so a job may start long after it was submitted. Two
 //! things that would end it are known at once and are answered here, before a row exists: a
 //! workspace that has already moved past the revision the job pins (`409 revision_conflict`), and
-//! a source without the file its profile needs (`400 profile_marker_missing`).
+//! a source without the file its profile needs (`400 profile_marker_missing`). So is a build
+//! selection that this deployment's runner does not have, or that names no package of the tree.
 //!
 //! A job that only reads its workspace runs on the revision it was submitted with: revisions are
 //! immutable, so an edit made while the job waits cannot change or fail it. A job that returns
@@ -26,6 +27,8 @@ use crate::workspace_store;
 const MAX_LANDMARKS: usize = 5000;
 /// How many directories a refusal proposes as `root`.
 const MAX_CANDIDATE_ROOTS: usize = 10;
+
+const CARGO_MANIFEST: &str = "Cargo.toml";
 
 const PROFILES: [Profile; 7] = [
     Profile::Rust,
@@ -59,10 +62,18 @@ struct WorkspaceNow {
     revision: i64,
     reference: Option<String>,
     landmarks: Option<Landmarks>,
+    /// The contents of every `Cargo.toml`, when the job names packages.
+    manifests: Option<Vec<Vec<u8>>>,
 }
 
-/// Revision, state, dependency-cache ref and landmark paths.
-type WorkspaceRow = (i64, String, Option<String>, Option<Vec<String>>);
+/// Revision, state, dependency-cache ref, landmark paths and Cargo manifests.
+type WorkspaceRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<Vec<String>>,
+    Option<Vec<Vec<u8>>>,
+);
 
 /// One plan of the job: a source, the profile it runs under and the directory it runs in.
 struct Unit<'a> {
@@ -296,6 +307,7 @@ async fn workspace_now(
     tenant: &str,
     id: &str,
     with_landmarks: bool,
+    with_manifests: bool,
 ) -> Result<WorkspaceNow, AppError> {
     let mut names = Vec::new();
     let mut suffixes = Vec::new();
@@ -314,6 +326,12 @@ async fn workspace_now(
                    WHERE f.tenant_id = w.tenant_id AND f.workspace_id = w.id
                      AND (f.mode = $5 OR substring(f.path FROM '[^/]*$') = ANY($6)
                           OR lower(f.path) LIKE ANY($7))
+               ) END,
+               CASE WHEN $8 THEN ARRAY(
+                   SELECT b.bytes FROM workspace_files f
+                   JOIN workspace_blobs b ON b.tenant_id = f.tenant_id AND b.sha256 = f.sha256
+                   WHERE f.tenant_id = w.tenant_id AND f.workspace_id = w.id
+                     AND f.mode <> $5 AND substring(f.path FROM '[^/]*$') = $9
                ) END
         FROM workspaces w
         WHERE w.tenant_id = $1 AND w.id = $2::uuid
@@ -327,10 +345,12 @@ async fn workspace_now(
         .bind(SYMLINK_MODE)
         .bind(names)
         .bind(suffixes)
+        .bind(with_manifests)
+        .bind(CARGO_MANIFEST)
         .fetch_optional(db)
         .await
         .map_err(|error| workspace_store::map_uuid(error, "workspace", id))?;
-    let Some((revision, state, reference, landmarks)) = row else {
+    let Some((revision, state, reference, landmarks, manifests)) = row else {
         return Err(workspace_store::workspace_not_found(id));
     };
     if state != "ready" {
@@ -340,27 +360,119 @@ async fn workspace_now(
         revision,
         reference,
         landmarks: landmarks.map(Landmarks::of),
+        manifests,
     })
+}
+
+/// Refuse a build selection this deployment cannot run, instead of when its turn comes.
+fn selection_supported(input: &JobInput, enabled: bool) -> Result<(), AppError> {
+    if enabled || !input.options.selects_build() {
+        return Ok(());
+    }
+    Err(AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "sandbox_not_configured",
+        format!(
+            "this deployment does not run input.options.packages, features or test_targets yet; \
+             submit the job without them (the operator sets {}=1 on the API and the worker, with \
+             a runner image that has them)",
+            crate::sandbox::BUILD_SELECTION_ENV
+        ),
+    ))
+}
+
+/// Refuse packages that no `Cargo.toml` of the tree defines, such as the name of a dependency.
+///
+/// Which of the tree's packages are workspace members only cargo can say, so the runner checks
+/// that. A tree with a manifest that cannot be read here is left to the runner as well.
+fn packages_exist<'a>(
+    wanted: &[String],
+    manifests: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), AppError> {
+    let mut known = BTreeSet::new();
+    for manifest in manifests {
+        let parsed = std::str::from_utf8(manifest)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(text).ok());
+        let Some(manifest) = parsed else {
+            return Ok(());
+        };
+        let Some(package) = manifest.get("package") else {
+            continue;
+        };
+        let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
+            return Ok(());
+        };
+        known.insert(name.to_owned());
+    }
+    let unknown: Vec<&str> = wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !known.contains(*name))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = known.iter().map(String::as_str).collect();
+    Err(AppError::coded(
+        StatusCode::BAD_REQUEST,
+        "unknown_package",
+        format!(
+            "input.options.packages must name packages of this workspace, not dependencies; no \
+             Cargo.toml of the source defines {}",
+            crate::runner::selection::describe(&unknown, &names)
+        ),
+    )
+    .with_details(json!({"unknown_packages": unknown})))
 }
 
 /// Check a new job against its sources as they are now, and say what to store with it.
 ///
 /// # Errors
 ///
-/// `revision_conflict` (409) with `details.current_revision` when a pinned workspace has moved,
-/// `profile_marker_missing` (400) when a source that can be looked into has no marker file for its
-/// profile, `workspace_not_found` (404), `workspace_not_ready` (409), and `AppError::Database`.
+/// `sandbox_not_configured` (400) for a build selection while [`crate::sandbox::BUILD_SELECTION_ENV`]
+/// is off in this process, and the errors of [`admit_with`].
 pub async fn admit(
     db: &mut PgConnection,
     tenant: &str,
     kind: JobKind,
     input: &JobInput,
 ) -> Result<Admission, AppError> {
+    let enabled = crate::sandbox::build_selection_enabled();
+    admit_with(db, tenant, kind, input, enabled).await
+}
+
+/// [`admit`] with the deployment's setting for build selections.
+///
+/// # Errors
+///
+/// `unknown_package` (400) when a workspace or inline source defines no such package,
+/// `revision_conflict` (409) with `details.current_revision` when a pinned workspace has moved,
+/// `profile_marker_missing` (400) when a source that can be looked into has no marker file for its
+/// profile, `workspace_not_found` (404), `workspace_not_ready` (409), and `AppError::Database`.
+// reason: one linear run over the checks, all on what was read once.
+#[allow(clippy::too_many_lines)]
+pub async fn admit_with(
+    db: &mut PgConnection,
+    tenant: &str,
+    kind: JobKind,
+    input: &JobInput,
+    build_selection: bool,
+) -> Result<Admission, AppError> {
+    selection_supported(input, build_selection)?;
     let units = marked_units(kind, input);
+    let packages = &input.options.packages;
     let mut workspaces: BTreeMap<&str, WorkspaceNow> = BTreeMap::new();
     for id in input.workspace_source_ids() {
         if !workspaces.contains_key(id) {
-            let now = workspace_now(&mut *db, tenant, id, !units.is_empty()).await?;
+            let now = workspace_now(
+                &mut *db,
+                tenant,
+                id,
+                !units.is_empty(),
+                !packages.is_empty(),
+            )
+            .await?;
             workspaces.insert(id, now);
         }
     }
@@ -426,6 +538,33 @@ pub async fn admit(
         {
             return Err(marker_missing(unit, root, landmarks));
         }
+        // Trial changes may add a package, and a symlink may lead to one.
+        let adds_manifest = changes
+            .iter()
+            .flat_map(op_paths)
+            .any(|path| file_name(path) == CARGO_MANIFEST);
+        if packages.is_empty() || adds_manifest || !landmarks.symlinks.is_empty() {
+            continue;
+        }
+        match unit.source {
+            Source::Workspace { id, .. } => {
+                if let Some(manifests) = workspaces
+                    .get(id.as_str())
+                    .and_then(|now| now.manifests.as_ref())
+                {
+                    packages_exist(packages, manifests.iter().map(Vec::as_slice))?;
+                }
+            }
+            Source::Inline { files } => {
+                let manifests = files
+                    .iter()
+                    .filter(|file| file_name(&file.path) == CARGO_MANIFEST)
+                    .map(|file| file.text.as_bytes());
+                packages_exist(packages, manifests)?;
+            }
+            // Only the names of an archive's files are stored; the runner reads the rest.
+            Source::Upload { .. } | Source::Git { .. } => {}
+        }
     }
 
     if follows_workspace(kind, input) {
@@ -444,4 +583,61 @@ pub async fn admit(
             .collect(),
         workspace_ref,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packages(result: Result<(), AppError>) -> String {
+        format!("{:?}", result.expect_err("refused"))
+    }
+
+    #[test]
+    fn ps5_a_selection_is_refused_while_the_deployment_lacks_it() {
+        let input = |options: Value| -> JobInput {
+            serde_json::from_value(json!({
+                "source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": ""}]},
+                "options": options,
+            }))
+            .expect("input")
+        };
+        for options in [
+            json!({"packages": ["alpha"]}),
+            json!({"features": ["tls"]}),
+            json!({"test_targets": ["smoke"]}),
+        ] {
+            let input = input(options);
+            assert!(selection_supported(&input, true).is_ok());
+            let error = packages(selection_supported(&input, false));
+            assert!(error.contains("sandbox_not_configured"), "{error}");
+            assert!(
+                error.contains(crate::sandbox::BUILD_SELECTION_ENV),
+                "{error}"
+            );
+        }
+        let plain = input(json!({"skip_doc_tests": true}));
+        assert!(selection_supported(&plain, false).is_ok());
+    }
+
+    #[test]
+    fn ps2_only_names_of_the_trees_own_packages_pass() {
+        let tree: [&[u8]; 3] = [
+            b"[workspace]\nmembers = [\"alpha\"]\n[workspace.dependencies]\nserde = \"1\"\n",
+            b"[package]\nname = \"alpha\"\n[dependencies]\nserde = \"1\"\n",
+            b"[package]\nname = \"beta\"\n",
+        ];
+        let wanted = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert!(packages_exist(&wanted(&["alpha", "beta"]), tree).is_ok());
+        let error = packages(packages_exist(&wanted(&["alpha", "serde", "bta"]), tree));
+        assert!(error.contains("unknown_package"), "{error}");
+        assert!(error.contains("serde"), "{error}");
+        assert!(error.contains("close matches: beta"), "{error}");
+
+        // A manifest that cannot be read may define the package: the runner decides.
+        let unreadable: [&[u8]; 2] = [tree[1], b"[package\n"];
+        assert!(packages_exist(&wanted(&["serde"]), unreadable).is_ok());
+    }
 }
