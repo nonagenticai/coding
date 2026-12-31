@@ -21,7 +21,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Call, Checks, HelperIndex, Kind, ScannedFile, Target, TestLang, compact,
+    Assertion, Call, Checks, HelperIndex, Import, Kind, ScannedFile, Target, TestLang, compact,
     is_support_path, names_a_check, node_text, parse, scan_file, source_lang, starts_with_word,
     visit,
 };
@@ -442,9 +442,9 @@ fn scan_helpers<'a>(
         let mut scan = scan_file(path, lang, text);
         for (position, helper) in scan.helpers.iter_mut().enumerate() {
             count_waits(&mut helper.checks);
-            mark_driver_calls(&mut helper.checks, text);
+            mark_driver_calls(&mut helper.checks, text, &scan.imports);
             if lang == TestLang::Rust {
-                rust::count_failures(&mut helper.checks);
+                rust::count_helper_failures(&mut helper.checks);
             }
             if checks_status(&helper.checks, text) {
                 status.push((scanned.len(), position));
@@ -666,8 +666,8 @@ fn calls(function: Node<'_>, source: &str, checks: &Checks) -> Vec<Called> {
 }
 
 /// Mark the browser-driver methods a helper calls. `check` is left out, because it may be a
-/// project's own method.
-fn mark_driver_calls(checks: &mut Checks, source: &str) {
+/// project's own method, and so is a call on something the file imports from the repository.
+fn mark_driver_calls(checks: &mut Checks, source: &str, imports: &[Import]) {
     for call in &mut checks.calls {
         let name = call.name.as_str();
         if call.target != Target::Member || names_a_check(name) || !DRIVER_METHODS.contains(&name) {
@@ -677,7 +677,13 @@ fn mark_driver_calls(checks: &mut Checks, source: &str) {
         let driver = source
             .get(call.pos..end)
             .and_then(|text| text.split_once(&format!(".{name}(")))
-            .is_some_and(|(receiver, _)| !is_page_object(&compact(receiver)));
+            .is_some_and(|(receiver, _)| {
+                let receiver = compact(receiver);
+                let object = receiver.split(['.', '(', '[']).next().unwrap_or_default();
+                let imported =
+                    !object.is_empty() && imports.iter().any(|import| import.brings(object));
+                !is_page_object(&receiver) && !imported
+            });
         if driver {
             call.target = Target::Driver;
         }
@@ -703,7 +709,7 @@ fn is_page_object(receiver: &str) -> bool {
             .any(|end| name.to_ascii_lowercase().ends_with(end))
 }
 
-fn is_discarded(call: Node<'_>) -> bool {
+pub(super) fn is_discarded(call: Node<'_>) -> bool {
     let mut current = call.parent();
     while let Some(parent) = current {
         match parent.kind() {

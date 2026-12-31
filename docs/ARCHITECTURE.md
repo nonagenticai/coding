@@ -667,8 +667,8 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
 
 ### BDD step lists (`.coding-bdd.json`)
 
-The `tests` family judges Gherkin scenarios by what their steps check, also in a tree that holds no
-source code. It reads the step
+The `tests` family judges Gherkin scenarios by what their steps check. In a tree that holds no source
+code, or only HTML, CSS or shell, it does so when the job names the family. It reads the step
 definitions of `playwright-bdd`, `cucumber-js`, `pytest-bdd`, `behave` and Rust `cucumber`. An
 executor with a fixed step list has none, so the repository describes its steps in
 `.coding-bdd.json` in the tree root:
@@ -726,7 +726,8 @@ executor with a fixed step list has none, so the repository describes its steps 
   it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
   `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
   `expect` and `?` count on a lookup or such a wait, and not on an action. On anything
-  else, such as the plain field `world.result.as_ref()`, a `Then` step is undecided.
+  else, such as the plain field `world.result.as_ref()`, a `Then` step is undecided. In a helper a
+  plain field makes the step undecided only when nothing uses its value.
 - `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
   `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
 - A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature

@@ -210,6 +210,7 @@ fn checks(text: &Text<'_>, start: usize, end: usize) -> Checks {
             line: text.line(from),
             end_line: text.line(to),
             text: text.source[from..to].to_owned(),
+            discarded: true,
         });
     };
     for found in CHECK.captures_iter(body) {

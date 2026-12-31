@@ -287,6 +287,8 @@ struct Assertion {
     line: u32,
     end_line: u32,
     text: String,
+    /// Nothing uses its value.
+    discarded: bool,
 }
 
 /// A call that may lead to an asserting helper.
@@ -346,6 +348,7 @@ impl Checks {
             line: node_start_line(node),
             end_line: node_end_line(node),
             text: text.to_owned(),
+            discarded: steps::is_discarded(node),
         });
     }
 
@@ -362,6 +365,7 @@ impl Checks {
             line,
             end_line: line,
             text: String::new(),
+            discarded: true,
         });
     }
 
@@ -424,6 +428,7 @@ fn helper_from(name: &str, body: Node<'_>, source: &str, mut checks: Checks) -> 
             line: node_start_line(body),
             end_line: node_end_line(body),
             text: record.as_str().to_owned(),
+            discarded: true,
         });
     }
     let statements = children(body);

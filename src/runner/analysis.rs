@@ -233,7 +233,7 @@ impl AnalyzeEcosystem {
 }
 
 /// Whether the tests of a tree without a test language are its Gherkin feature files, which the
-/// `tests` family judges in any tree.
+/// `tests` family then judges when the job asks for it.
 fn only_features_hold_tests(ecosystem: AnalyzeEcosystem, dir: &Path) -> bool {
     matches!(
         ecosystem,

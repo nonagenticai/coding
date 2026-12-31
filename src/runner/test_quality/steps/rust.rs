@@ -287,6 +287,17 @@ pub(super) fn count_failures(checks: &mut Checks) {
     }
 }
 
+/// The same for a function that steps call. An empty field whose value nothing uses is all such a
+/// line can fail on, so it may be the result that the step is about.
+pub(super) fn count_helper_failures(checks: &mut Checks) {
+    count_failures(checks);
+    checks.undecided |= checks.assertions.iter().any(|assertion| {
+        assertion.kind == Kind::Implicit
+            && assertion.discarded
+            && failure(&assertion.text) == Failure::Access
+    });
+}
+
 fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>, role: StepRole) -> Body {
     let Some(mut checks) = rust::step_checks(path, source, function) else {
         return Body::unknown();

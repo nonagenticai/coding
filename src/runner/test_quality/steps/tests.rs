@@ -457,16 +457,20 @@ fn a_rust_step_that_may_fail_otherwise_is_undecided() {
             "mod support;\nuse cucumber::{then, when};\nuse support::{load, open};\n\n\
              #[then(\"it loads\")]\nfn a(world: &mut World) { load(world); }\n\n\
              #[then(\"it opens\")]\nfn b(world: &mut World) { open(world); }\n\n\
+             #[then(\"it succeeds\")]\nfn d(world: &mut World) { support::succeeded(world); }\n\n\
              #[when(\"it reloads\")]\nfn c(world: &mut World) { world.page.as_ref().unwrap().reload(); }\n",
         ),
         (
             "tests/support.rs",
             "pub fn load(world: &World) { world.text.parse::<u32>().unwrap(); }\n\
-             pub fn open(world: &World) { world.page.as_ref().unwrap().open(); }\n",
+             pub fn open(world: &World) { world.page.as_ref().unwrap().open(); }\n\
+             pub fn succeeded(world: &World) { world.result.as_ref().expect(\"success\"); }\n",
         ),
     ]);
     let load = only(&index, Then, "it loads");
     assert_eq!((load.checks, load.assumed), (ASSERTS, true));
+    let succeeds = only(&index, Then, "it succeeds");
+    assert_eq!((succeeds.checks, succeeds.assumed), (ASSERTS, true));
     let open = only(&index, Then, "it opens");
     assert_eq!((open.checks, open.assumed), (NOTHING, false));
     let reload = only(&index, When, "it reloads");
@@ -653,6 +657,19 @@ fn a_helper_that_only_drives_the_browser_checks_nothing_in_a_partial_tree() {
     ] {
         assert_eq!(judge(body), (ASSERTS, true), "{body}");
     }
+}
+
+/// A method with the name of a driver method may be the project's own when its object is.
+#[test]
+fn a_helper_that_calls_an_unread_object_is_undecided() {
+    let steps = "import { Then } from './bdd';\nimport { sum } from './sum';\n\
+                 Then('it is so', async ({ page }) => { await sum(page); });\n";
+    let sum = "import { cartTotals } from '../e2e/steps/s0';\n\
+               export async function sum(page) {\n  await cartTotals.evaluate('3');\n}\n";
+    let files = BTreeMap::from([("zz/total.ts", steps), ("zz/sum.ts", sum)]);
+    let index = StepIndex::build_partial(&files, &["e2e/steps/s0.ts"], true);
+    let step = only(&index, Then, "it is so");
+    assert_eq!((step.checks, step.assumed), (ASSERTS, true));
 }
 
 #[test]
