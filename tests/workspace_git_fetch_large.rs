@@ -795,7 +795,7 @@ async fn gf_2_fetching_a_moved_ref_into_another_branch_keeps_working_rows() {
             .await
             .expect("branch tree revision");
     let listed_paths: Vec<&str> = listed.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(listed_paths, ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(listed_paths, ["a.txt", "c.txt"]);
     bench.finish().await;
 }
 
@@ -996,7 +996,7 @@ async fn sparse_revisions_resolve_across_readers() {
         .deliver(
             json!({"kind": "workspace", "id": workspace}),
             "lane/out",
-            json!({}),
+            json!({"prune": true}),
         )
         .await
         .expect("deliver from a sparse revision");

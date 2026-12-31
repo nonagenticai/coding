@@ -339,21 +339,19 @@ pub(super) async fn working_is_dirty(
                 SELECT 1 FROM workspace_revisions r
                 WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid AND r.revision = $3
             )
+        ),
+        working AS MATERIALIZED (
+            SELECT path, sha256, mode FROM workspace_files
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
         )
         SELECT EXISTS (
-            SELECT 1 FROM workspace_files f
-            WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
-              AND NOT EXISTS (
-                  SELECT 1 FROM rev r
-                  WHERE r.path = f.path AND r.sha256 = f.sha256 AND r.mode = f.mode
-              )
+            SELECT 1 FROM working w
+            LEFT JOIN rev r ON r.path = w.path
+            WHERE r.path IS NULL OR r.sha256 <> w.sha256 OR r.mode <> w.mode
             UNION ALL
             SELECT 1 FROM rev r
-            WHERE NOT EXISTS (
-                SELECT 1 FROM workspace_files f
-                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
-                  AND f.path = r.path AND f.sha256 = r.sha256 AND f.mode = r.mode
-            )
+            LEFT JOIN working w ON w.path = r.path
+            WHERE w.path IS NULL
         )
         ",
     )
@@ -1339,11 +1337,17 @@ pub async fn fetch(
 
     // Everything after the commit is best effort: an applied fetch must not become an error
     // because a follow-up read failed.
-    let imported = match import_check::status(pool, tenant, &meta.id).await {
+    let imported = match import_check::after_import(pool, tenant, &meta.id, &upstream).await {
         Ok(check) => check,
         Err(error) => {
-            tracing::warn!(%error, workspace_id = %meta.id, "the fetch import check could not be read");
-            None
+            tracing::warn!(%error, workspace_id = %meta.id, "the fetch import check could not be recorded");
+            match import_check::status(pool, tenant, &meta.id).await {
+                Ok(check) => check,
+                Err(error) => {
+                    tracing::warn!(%error, workspace_id = %meta.id, "the fetch import check could not be read");
+                    None
+                }
+            }
         }
     };
     let status_value = match state::status_value(pool, tenant, &meta.id, &branch_name).await {

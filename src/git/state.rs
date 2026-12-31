@@ -2060,24 +2060,24 @@ async fn working_delta(
                     WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid AND r.revision = $3
                 )
             ),
+            working AS MATERIALIZED (
+                SELECT path, sha256, mode FROM workspace_files
+                WHERE tenant_id = $1 AND workspace_id = $2::uuid
+            ),
             added_all AS (
-                SELECT f.path FROM workspace_files f
-                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
-                  AND NOT EXISTS (SELECT 1 FROM rev r WHERE r.path = f.path)
+                SELECT w.path FROM working w
+                LEFT JOIN rev r ON r.path = w.path
+                WHERE r.path IS NULL
             ),
             modified_all AS (
-                SELECT f.path
-                FROM workspace_files f
-                JOIN rev r ON r.path = f.path
-                WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid
-                  AND (f.sha256 <> r.sha256 OR f.mode <> r.mode)
+                SELECT w.path FROM working w
+                JOIN rev r ON r.path = w.path
+                WHERE w.sha256 <> r.sha256 OR w.mode <> r.mode
             ),
             removed_all AS (
                 SELECT r.path FROM rev r
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM workspace_files f
-                    WHERE f.tenant_id = $1 AND f.workspace_id = $2::uuid AND f.path = r.path
-                )
+                LEFT JOIN working w ON w.path = r.path
+                WHERE w.path IS NULL
             )
             SELECT
                 (SELECT count(*) FROM added_all),
