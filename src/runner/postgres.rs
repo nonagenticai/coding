@@ -13,8 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::process::Command;
 use tokio::time::Instant;
+
+use crate::runner::child_env;
 
 /// The port the cluster listens on. Inside the Pod's own network namespace 5432 cannot collide
 /// with anything, and the URL matches what CI and rbuild hand to the same test harnesses.
@@ -129,22 +130,21 @@ impl ThrowawayPostgres {
     ///
     /// A message when `psql` cannot start, exceeds `timeout`, or exits non-zero.
     pub async fn psql(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
-        let output = tokio::time::timeout(
-            timeout,
-            Command::new(binary("psql"))
-                .arg("-h")
-                .arg("127.0.0.1")
-                .arg("-p")
-                .arg(self.port.to_string())
-                .args(["-U", "postgres", "-d", "postgres", "-X", "-A", "-t"])
-                .args(["-v", "ON_ERROR_STOP=1"])
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| format!("psql did not finish within {}s", timeout.as_secs()))?
-        .map_err(|err| format!("psql could not start: {err}"))?;
+        let mut command =
+            child_env::tokio_command(binary("psql"), child_env::Profile::RunnerInternal);
+        command
+            .arg("-h")
+            .arg("127.0.0.1")
+            .arg("-p")
+            .arg(self.port.to_string())
+            .args(["-U", "postgres", "-d", "postgres", "-X", "-A", "-t"])
+            .args(["-v", "ON_ERROR_STOP=1"])
+            .args(args)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(timeout, command.output())
+            .await
+            .map_err(|_| format!("psql did not finish within {}s", timeout.as_secs()))?
+            .map_err(|err| format!("psql could not start: {err}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -185,11 +185,13 @@ impl ThrowawayPostgres {
 
     /// Stop the cluster, keeping the log so a caller can report why it died.
     pub fn stop(&self) {
-        let _ = std::process::Command::new(binary("pg_ctl"))
+        let mut command =
+            child_env::std_command(binary("pg_ctl"), child_env::Profile::RunnerInternal);
+        command
             .arg("-D")
             .arg(&self.data_dir)
-            .args(["-m", "immediate", "stop"])
-            .output();
+            .args(["-m", "immediate", "stop"]);
+        let _ = command.output();
     }
 
     /// The last lines of the cluster log, for an error message.
@@ -366,12 +368,13 @@ pub async fn start_on_port(scratch: &Path, port: u16) -> Result<ThrowawayPostgre
             .map_err(|err| format!("cannot clear {:?}: {err}", data_dir.display()))?;
     }
 
-    let initdb = Command::new(binary("initdb"))
+    let mut initdb = child_env::tokio_command(binary("initdb"), child_env::Profile::RunnerInternal);
+    initdb
         .args(["-D"])
         .arg(&data_dir)
         .args(["-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"])
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    let initdb = initdb.output();
     let output = tokio::time::timeout(STARTUP_BUDGET, initdb)
         .await
         .map_err(|_| "initdb did not finish within 60s".to_owned())?
@@ -394,13 +397,15 @@ pub async fn start_on_port(scratch: &Path, port: u16) -> Result<ThrowawayPostgre
     // kata guest's /dev/shm is small and dynamic shared memory is the first thing to fail there.
     //
     let settings = server_settings(port);
-    let start = Command::new(binary("pg_ctl"))
+    let mut start = child_env::tokio_command(binary("pg_ctl"), child_env::Profile::RunnerInternal);
+    start
         .arg("-D")
         .arg(&data_dir)
         .args(["-o", &settings, "-l"])
         .arg(&log_path)
         .args(["start", "-w", "-t", "60"])
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    let start = start
         .output()
         .await
         .map_err(|err| format!("pg_ctl could not start: {err}"))?;

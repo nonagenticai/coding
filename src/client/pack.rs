@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::source_archive::{self, MAX_FILE_BYTES, PackFile};
 
@@ -328,12 +328,15 @@ fn build_from_entries(
 /// write, which is why every local run passed.
 fn read_blobs(root: &Path, shas: Vec<String>) -> Result<HashMap<String, Vec<u8>>, PackError> {
     let count = shas.len();
-    let mut child = Command::new("git")
+    let mut command =
+        crate::runner::child_env::std_command("git", crate::runner::child_env::Profile::Client);
+    command
         .arg("-C")
         .arg(root)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command
         .spawn()
         .map_err(|err| PackError::Io(format!("git cat-file could not start: {err}")))?;
     let mut stdin = child
@@ -458,7 +461,9 @@ fn parse_tree_entries(bytes: &[u8]) -> Vec<(String, String, String)> {
 
 /// The exit code of a git command, or `None` if it could not run.
 fn git_exit(dir: &Path, args: &[&str]) -> Option<i32> {
-    Command::new("git")
+    let mut command =
+        crate::runner::child_env::std_command("git", crate::runner::child_env::Profile::Client);
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -510,10 +515,10 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// A git command's raw stdout.
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    let mut command =
+        crate::runner::child_env::std_command("git", crate::runner::child_env::Profile::Client);
+    command.arg("-C").arg(dir).args(args);
+    let output = command
         .output()
         .map_err(|err| format!("git could not start: {err}"))?;
     if !output.status.success() {
@@ -535,6 +540,7 @@ pub fn pack(tree: &Tree) -> Result<Vec<u8>, PackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn secret_shaped_names_are_recognised() {
