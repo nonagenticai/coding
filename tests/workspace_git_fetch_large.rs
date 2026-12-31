@@ -1220,7 +1220,8 @@ async fn sparse_revisions_resolve_across_readers() {
 /// @verify=GF-2
 /// A delta whose base commit is not the recorded base (another branch was switched in between)
 /// rebuilds `workspace_base_entries` from the fetched tree instead of patching a stale set, and
-/// a prune delivery from the workspace still matches the remote tree.
+/// a prune delivery from the workspace still matches the fetched tree: it prunes the path the
+/// workspace deleted and keeps no stale base entry.
 #[tokio::test]
 async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
     let bench = Bench::new().await;
@@ -1325,7 +1326,12 @@ async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
     );
     assert_eq!(bench.read(&workspace, "d_only.txt").await, None);
 
-    // A prune delivery from the workspace succeeds and pushes E's tree.
+    // A prune delivery from the workspace deletes the path the workspace removed and pushes the
+    // rest: the rebuilt base entries drive the deletion, and no stale entry keeps `d_only.txt`
+    // alive.
+    bench
+        .apply(&workspace, json!([{"op": "delete", "path": "e_new.txt"}]))
+        .await;
     let delivered = bench
         .deliver(
             json!({"kind": "workspace", "id": workspace}),
@@ -1340,7 +1346,7 @@ async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
     let entries = bench.remote.tree(&tree).expect("delivered tree entries");
     let mut paths: Vec<&str> = entries.keys().map(String::as_str).collect();
     paths.sort_unstable();
-    assert_eq!(paths, ["a.txt", "b.txt", "e_new.txt", "keep.txt"]);
+    assert_eq!(paths, ["a.txt", "b.txt", "keep.txt"]);
     assert_eq!(
         entries.get("a.txt").map(|(_, _, sha)| sha.as_str()),
         Some(blob_sha(b"a2\n").as_str())
