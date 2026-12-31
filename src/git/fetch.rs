@@ -323,6 +323,12 @@ async fn insert_upstream_tx(
 
 /// Whether the workspace's current files differ from the tree of `tip`'s revision. Computed
 /// inside Postgres, so no tree rows travel to the service.
+///
+/// A full-manifest revision (`base_revision IS NULL`) is read straight from
+/// `workspace_revision_files`; only a sparse revision walks `workspace_revision_tree`. The
+/// comparison is a FULL OUTER JOIN so the planner hashes both sides: a LEFT JOIN with an `OR`
+/// filter over materialized CTEs degraded to a nested loop over both 30k-row sides whenever the
+/// table statistics were not analysed yet.
 pub(super) async fn working_is_dirty(
     conn: &mut sqlx::PgConnection,
     tenant: &str,
@@ -333,11 +339,21 @@ pub(super) async fn working_is_dirty(
     let dirty: bool = sqlx::query_scalar(
         r"
         WITH rev AS MATERIALIZED (
-            SELECT path, sha256, mode
-            FROM workspace_revision_tree($1, $2::uuid, $3)
+            SELECT f.path, f.sha256, f.mode
+            FROM workspace_revisions r
+            JOIN workspace_revision_files f
+              ON f.tenant_id = r.tenant_id
+             AND f.workspace_id = r.workspace_id
+             AND f.revision = r.revision
+            WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
+              AND r.revision = $3 AND r.base_revision IS NULL
+            UNION ALL
+            SELECT t.path, t.sha256, t.mode
+            FROM workspace_revision_tree($1, $2::uuid, $3) t
             WHERE EXISTS (
                 SELECT 1 FROM workspace_revisions r
-                WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid AND r.revision = $3
+                WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
+                  AND r.revision = $3 AND r.base_revision IS NOT NULL
             )
         ),
         working AS MATERIALIZED (
@@ -346,12 +362,10 @@ pub(super) async fn working_is_dirty(
         )
         SELECT EXISTS (
             SELECT 1 FROM working w
-            LEFT JOIN rev r ON r.path = w.path
-            WHERE r.path IS NULL OR r.sha256 <> w.sha256 OR r.mode <> w.mode
-            UNION ALL
-            SELECT 1 FROM rev r
-            LEFT JOIN working w ON w.path = r.path
-            WHERE w.path IS NULL
+            FULL OUTER JOIN rev r ON r.path = w.path
+            WHERE w.path IS NULL OR r.path IS NULL
+               OR w.sha256 IS DISTINCT FROM r.sha256
+               OR w.mode IS DISTINCT FROM r.mode
         )
         ",
     )

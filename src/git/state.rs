@@ -2042,6 +2042,12 @@ fn meta_delta(reference: &[FileMetaRow], current: &[FileMetaRow]) -> MetaDelta {
 /// The bounded working-tree delta between the workspace's current files and the tree of one
 /// revision, computed inside Postgres: no tree rows are transferred to the service. Lists are
 /// capped at [`MAX_LISTED_PATHS`]; `total` counts every changed path.
+///
+/// A full-manifest revision (`base_revision IS NULL`) is read straight from
+/// `workspace_revision_files`; only a sparse revision walks `workspace_revision_tree`. The
+/// comparison is a FULL OUTER JOIN so the planner hashes both sides: a LEFT JOIN with an `OR`
+/// filter over materialized CTEs degraded to a nested loop over both 30k-row sides whenever the
+/// table statistics were not analysed yet.
 async fn working_delta(
     pool: &sqlx::PgPool,
     tenant: &str,
@@ -2053,42 +2059,50 @@ async fn working_delta(
         sqlx::query_as(
             r"
             WITH rev AS MATERIALIZED (
-                SELECT path, sha256, mode
-                FROM workspace_revision_tree($1, $2::uuid, $3)
+                SELECT f.path, f.sha256, f.mode
+                FROM workspace_revisions r
+                JOIN workspace_revision_files f
+                  ON f.tenant_id = r.tenant_id
+                 AND f.workspace_id = r.workspace_id
+                 AND f.revision = r.revision
+                WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
+                  AND r.revision = $3 AND r.base_revision IS NULL
+                UNION ALL
+                SELECT t.path, t.sha256, t.mode
+                FROM workspace_revision_tree($1, $2::uuid, $3) t
                 WHERE EXISTS (
                     SELECT 1 FROM workspace_revisions r
-                    WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid AND r.revision = $3
+                    WHERE r.tenant_id = $1 AND r.workspace_id = $2::uuid
+                      AND r.revision = $3 AND r.base_revision IS NOT NULL
                 )
             ),
             working AS MATERIALIZED (
                 SELECT path, sha256, mode FROM workspace_files
                 WHERE tenant_id = $1 AND workspace_id = $2::uuid
             ),
-            added_all AS (
-                SELECT w.path FROM working w
-                LEFT JOIN rev r ON r.path = w.path
-                WHERE r.path IS NULL
-            ),
-            modified_all AS (
-                SELECT w.path FROM working w
-                JOIN rev r ON r.path = w.path
-                WHERE w.sha256 <> r.sha256 OR w.mode <> r.mode
-            ),
-            removed_all AS (
-                SELECT r.path FROM rev r
-                LEFT JOIN working w ON w.path = r.path
-                WHERE w.path IS NULL
+            diff AS MATERIALIZED (
+                SELECT COALESCE(w.path, r.path) AS path,
+                       CASE
+                           WHEN w.path IS NULL THEN 'removed'
+                           WHEN r.path IS NULL THEN 'added'
+                           ELSE 'modified'
+                       END AS kind
+                FROM working w
+                FULL OUTER JOIN rev r ON r.path = w.path
+                WHERE w.path IS NULL OR r.path IS NULL
+                   OR w.sha256 IS DISTINCT FROM r.sha256
+                   OR w.mode IS DISTINCT FROM r.mode
             )
             SELECT
-                (SELECT count(*) FROM added_all),
-                (SELECT count(*) FROM modified_all),
-                (SELECT count(*) FROM removed_all),
+                (SELECT count(*) FROM diff WHERE kind = 'added'),
+                (SELECT count(*) FROM diff WHERE kind = 'modified'),
+                (SELECT count(*) FROM diff WHERE kind = 'removed'),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM added_all ORDER BY path LIMIT $4) a), '{}'::text[]),
+                    (SELECT path FROM diff WHERE kind = 'added' ORDER BY path LIMIT $4) a), '{}'::text[]),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM modified_all ORDER BY path LIMIT $4) m), '{}'::text[]),
+                    (SELECT path FROM diff WHERE kind = 'modified' ORDER BY path LIMIT $4) m), '{}'::text[]),
                 COALESCE((SELECT array_agg(path ORDER BY path) FROM
-                    (SELECT path FROM removed_all ORDER BY path LIMIT $4) r), '{}'::text[])
+                    (SELECT path FROM diff WHERE kind = 'removed' ORDER BY path LIMIT $4) r), '{}'::text[])
             ",
         )
         .bind(tenant)
