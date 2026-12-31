@@ -708,6 +708,11 @@ executor with a fixed step list has none, so the repository describes its steps 
   `scenario_without_check` is `unverified` and reports only scenarios without a `Then` step. When
   only a possible helper is unread, a step that may check through it counts as checking and the
   checks are `unverified`. Steps known only from `.coding-bdd.json` do not depend on source files.
+- In a step definition, a wait that names a condition counts as a check, because it fails without
+  it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
+  `findBy...`. A timeout, a wait for a load state, a click and `unwrap` do not count.
+- A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
+  file. When that file was not read, the checks say so and name the function.
 - Keywords are read in English and Dutch. A feature file in another language is not judged, and the
   checks say so.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor

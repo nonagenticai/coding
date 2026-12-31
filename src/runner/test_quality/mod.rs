@@ -177,11 +177,7 @@ pub(crate) fn plan_helpers<'a>(
             let imported = lang.sees_its_package() && directory(candidate) == directory(path)
                 || imports.iter().any(|import| import.is_file(candidate));
             let name = candidate.rsplit('/').next().unwrap_or(candidate);
-            let support = is_support_path(candidate)
-                && !name.starts_with("test_")
-                && !name.contains("_test.")
-                && !name.contains(".test.")
-                && !name.contains(".spec.");
+            let support = is_support_path(candidate) && !is_test_name(name);
             (imported || support)
                 .then(|| (!imported, common_segments(path, candidate), candidate, size))
         })
@@ -246,6 +242,14 @@ fn path_stem(path: &str) -> &str {
         .iter()
         .find_map(|name| stem.strip_suffix(name))
         .unwrap_or(stem)
+}
+
+/// Whether a file is named after the tests in it, so that no other file takes helpers from it.
+fn is_test_name(name: &str) -> bool {
+    name.starts_with("test_")
+        || ["_test.", ".test.", ".spec."]
+            .iter()
+            .any(|part| name.contains(part))
 }
 
 /// How many leading path segments two paths share.
@@ -423,6 +427,14 @@ struct SkippedMarker {
     conditional: bool,
 }
 
+/// A function `pytest-bdd` binds to a scenario. It is not judged itself: its feature file is.
+#[derive(Debug)]
+struct ScenarioFunction {
+    line: u32,
+    /// The feature file as the source names it.
+    feature: Option<String>,
+}
+
 /// What one language file reports about one source file.
 #[derive(Debug, Default)]
 struct FileScan {
@@ -432,6 +444,7 @@ struct FileScan {
     skip_ranges: Vec<(u32, u32)>,
     imports: Vec<Import>,
     criteria: Criteria,
+    scenarios: Vec<ScenarioFunction>,
 }
 
 impl FileScan {
@@ -955,6 +968,8 @@ pub(crate) struct Quality {
     /// Tests in which no assertion was found, but which call something that may be one and whose
     /// definition was not read.
     pub(crate) undecided: Vec<FamilyFinding>,
+    /// Path, line and feature file of the functions `pytest-bdd` binds to a scenario.
+    pub(crate) scenario_functions: Vec<(String, u32, Option<String>)>,
 }
 
 /// Why the family reads a file. When a limit cuts a tree off, the first group is read first. Files
@@ -1053,6 +1068,8 @@ pub(crate) struct FileQuality {
     /// As [`Quality::undecided`].
     pub(crate) undecided: Vec<FamilyFinding>,
     pub(crate) tests_found: u64,
+    /// Functions bound to a scenario, which is judged with its feature file.
+    pub(crate) scenario_functions: usize,
 }
 
 /// Apply every rule to the tests of the file at `path`. `files` lists the whole tree with the text
@@ -1095,6 +1112,7 @@ pub(crate) fn check_one(path: &str, files: &BTreeMap<&str, Option<&str>>) -> Fil
         findings: quality.findings,
         undecided: quality.undecided,
         tests_found: quality.metrics.tests_found,
+        scenario_functions: quality.scenario_functions.len(),
     }
 }
 
@@ -1128,6 +1146,14 @@ fn judge_file(
     if !file.scan.tests.is_empty() && !file.lang.checks_own_source() {
         quality.own_source_unchecked.insert(file.lang.family());
     }
+    let bound = file.scan.scenarios.iter();
+    quality.scenario_functions.extend(bound.map(|function| {
+        (
+            file.path.to_owned(),
+            function.line,
+            function.feature.clone(),
+        )
+    }));
     let criteria = &file.scan.criteria;
     for marker in &file.scan.skipped {
         let mut finding = skipped_finding(file.path, marker);

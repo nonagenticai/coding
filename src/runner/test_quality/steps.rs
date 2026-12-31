@@ -2,6 +2,10 @@
 //!
 //! A wrong "this step checks nothing" costs more than a missed one. So a step whose helper
 //! cannot be found, but whose name could mean a check, counts as checking.
+//!
+//! A wait that names a condition (`waitForURL`, `waitForSelector`, `locator.waitFor()`, `until`,
+//! `getBy...`, `findBy...`) fails without it, so it is a check. A timeout, a wait for a load state,
+//! a click and `unwrap` are not.
 
 mod absence;
 mod javascript;
@@ -163,8 +167,8 @@ impl StepIndex {
         Self::build_partial(files, &[], true)
     }
 
-    /// Read the step definitions of `files` when others are missing: `unread` lists them, and `listed` is
-    /// false when that list is incomplete. A step that may check through one counts as checking.
+    /// Read the step definitions of `files` when others are missing: `unread` lists them, and
+    /// `listed` is false when that list is incomplete. A step that may check through one counts as checking.
     /// Whether one of them defines steps is for the caller to know.
     pub(crate) fn build_partial(
         files: &BTreeMap<&str, &str>,
@@ -254,6 +258,27 @@ impl StepIndex {
             .filter_map(|definition| source_lang(&definition.path))
             .map(TestLang::family)
             .collect()
+    }
+
+    /// Why [`StepIndex::has_unread_patterns`] is true.
+    pub(crate) fn unread_pattern(&self) -> Option<String> {
+        let first = self
+            .definitions
+            .iter()
+            .zip(&self.bindings)
+            .find(|(_, binding)| binding.matcher.is_none())
+            .map(|(definition, _)| {
+                format!(
+                    "the pattern of the step definition at {}:{} cannot be read",
+                    definition.path, definition.line
+                )
+            });
+        let more = self
+            .truncated
+            .then(|| format!("only the first {MAX_DEFINITIONS} step definitions were read"));
+        first
+            .or(more)
+            .map(|reason| format!("{reason}, so no step of the tree is called unbound"))
     }
 
     /// Whether some definition's pattern could not be read. An unmatched step is then not

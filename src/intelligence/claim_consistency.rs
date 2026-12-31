@@ -1608,6 +1608,12 @@ fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult
         0 => "no tests were found in this file".to_owned(),
         found => format!("tests found: {found}"),
     };
+    let note = match quality.scenario_functions {
+        0 => note,
+        bound => format!(
+            "{note}; functions bound to a scenario of a feature file, to be judged there: {bound}"
+        ),
+    };
     tests_verdict(path, &quality.findings, undecided, Some(note))
 }
 

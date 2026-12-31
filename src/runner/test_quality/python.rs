@@ -6,9 +6,9 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, directory, field_text,
-    helper_from, is_test_path, looks_asserting, node_end_line, node_start_line, node_text,
-    same_operand, too_deep, visit, visit_own,
+    Checks, FileScan, Kind, Own, OwnNames, ScenarioFunction, TestCase, children, compact,
+    directory, field_text, helper_from, is_test_path, looks_asserting, node_end_line,
+    node_start_line, node_text, same_operand, too_deep, visit, visit_own,
 };
 
 static SKIP_DECORATOR: LazyLock<Regex> = LazyLock::new(|| {
@@ -250,12 +250,21 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
         .collect();
     let fixture = decorators.iter().any(|text| text.contains("fixture"));
     // pytest-bdd runs the steps of a feature file before this body, which is usually empty.
-    let runs_scenario = decorators
+    let scenario = decorators
         .iter()
-        .any(|text| text.starts_with("@scenario(") || text.contains(".scenario("));
+        .find(|text| text.starts_with("@scenario(") || text.contains(".scenario("));
+    if let Some(decorator) = scenario {
+        scan.scenarios.push(ScenarioFunction {
+            line: node_start_line(node),
+            feature: decorator
+                .split(['"', '\''])
+                .find(|text| text.ends_with(".feature"))
+                .map(str::to_owned),
+        });
+    }
     let is_test = !scope.in_function
         && !fixture
-        && !runs_scenario
+        && scenario.is_none()
         && (scope.in_test_case && name.starts_with("test")
             || context.test_file && is_pytest_name(name));
     let checks = checks(body, context);

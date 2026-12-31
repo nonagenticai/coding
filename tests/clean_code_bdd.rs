@@ -627,10 +627,53 @@ async fn an_unbound_step_is_reported_only_when_all_definitions_were_read() {
     ];
     let unread = analyze("dynamic", &files).await;
     assert_eq!(verdicts(&unread), [] as [String; 0]);
+    let (status, reason) = check(&unread, "unbound_step");
+    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert!(reason.contains("e2e/steps/cart.ts:7"), "{reason}");
+}
+
+/// @verify=VB-06
+#[tokio::test]
+async fn a_function_bound_to_a_scenario_is_judged_through_its_feature() {
+    let feature = "Feature: cart
+  Scenario: total
+    Given an empty cart
+    Then I see nothing
+";
+    let steps = "from pytest_bdd import given, scenario, then
+
+
+@scenario('features/cart.feature', 'total')
+def test_total():
+    pass
+
+
+@given('an empty cart')
+def empty_cart(client):
+    client.open('/cart')
+
+
+@then('I see nothing')
+def see_nothing(client):
+    client.look()
+";
+    let files = [
+        ("tests/test_cart.py", steps),
+        ("tests/features/cart.feature", feature),
+    ];
+    let report = analyze("bound", &files).await;
     assert_eq!(
-        check(&unread, "unbound_step").0,
-        FamilyCheckStatus::Unverified
+        verdicts(&report),
+        [
+            "tests/features/cart.feature: scenario_without_check warning 2",
+            "tests/test_cart.py: step_without_check warning 14",
+        ]
     );
+    let alone = analyze("bound-alone", &files[..1]).await;
+    assert_eq!(verdicts(&alone), [] as [String; 0]);
+    let (status, reason) = check(&alone, "scenario_without_check");
+    assert_eq!(status, FamilyCheckStatus::NotComputed);
+    assert!(reason.contains("tests/test_cart.py:"), "{reason}");
 }
 
 #[tokio::test]

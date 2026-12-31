@@ -14,7 +14,9 @@ use regex::Regex;
 
 use super::bdd_config::{self, CONFIG_NAME, StepList};
 use super::steps::{StepChecks, StepDefinition, StepIndex};
-use super::{TestLang, clamp_evidence, common_segments, is_support_path, name_ids, source_lang};
+use super::{
+    TestLang, clamp_evidence, common_segments, is_support_path, is_test_name, name_ids, source_lang,
+};
 use crate::intelligence::gherkin::{self, FeatureScenario, Step, StepRole};
 use crate::runner::result::{FamilyCheck, FamilyCheckStatus, FamilyFinding, TestsMetrics};
 
@@ -60,7 +62,7 @@ static SCRIPT_STEPS: LazyLock<Regex> = LazyLock::new(|| {
         .expect("script steps")
 });
 static RUST_STEPS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"#\[\s*(?:\w+\s*::\s*)*(?:given|when|then|param)\s*\(").expect("rust steps")
+    Regex::new(r"#\[\s*(?:\w+\s*::\s*)*(?:given|when|then)\s*\(").expect("rust steps")
 });
 
 /// Whether a path is a Gherkin feature file.
@@ -200,7 +202,7 @@ pub(crate) struct Collector {
     features: BTreeMap<String, String>,
     /// Files that define steps.
     defining: Vec<String>,
-    /// Other files that may hold helpers of the steps.
+    /// Other files that may hold helpers of the steps. A file named after its tests does not.
     others: Vec<String>,
     /// The `@verify` ids tests carry.
     verified: BTreeSet<String>,
@@ -227,12 +229,11 @@ impl Collector {
         } else if may_define_steps(path) {
             let ids = gherkin::verify_tags(path, text);
             self.verified.extend(ids.into_iter().map(|tag| tag.id));
-            let files = if defines_steps(path, text) {
-                &mut self.defining
-            } else {
-                &mut self.others
-            };
-            files.push(path.to_owned());
+            if defines_steps(path, text) {
+                self.defining.push(path.to_owned());
+            } else if !is_test_name(path.rsplit('/').next().unwrap_or(path)) {
+                self.others.push(path.to_owned());
+            }
         }
     }
 
@@ -255,8 +256,15 @@ impl Collector {
     }
 
     /// Apply the rules to the tree below `dir`. `outside` lists its source files outside the
-    /// requested scope; `listed` is false when the tree has more files than were walked.
-    pub(crate) fn finish(self, dir: &Path, outside: &[&str], listed: bool) -> Report {
+    /// requested scope; `listed` is false when the tree has more files than were walked. `bound`
+    /// is [`super::Quality::scenario_functions`].
+    pub(crate) fn finish(
+        self,
+        dir: &Path,
+        outside: &[&str],
+        listed: bool,
+        bound: &[(String, u32, Option<String>)],
+    ) -> Report {
         let mut unread = Unread {
             unlisted: !listed,
             ..Unread::default()
@@ -291,7 +299,8 @@ impl Collector {
             }
         }
         let reason = |count: usize, what: &str| (count > 0).then(|| format!("{what}: {count}"));
-        unread.features = reason(self.unread_features, "feature files not read");
+        unread.features = reason(self.unread_features, "feature files not read")
+            .or_else(|| self.unread_scenarios(bound));
         unread.definitions = reason(cut_off, "files with step definitions not read");
         if !listed {
             let more = "the tree has more files than one run walks";
@@ -330,6 +339,27 @@ impl Collector {
             verified: self.verified,
             unread,
         })
+    }
+}
+
+impl Collector {
+    /// Says which functions run a scenario of a feature file that was not read.
+    fn unread_scenarios(&self, bound: &[(String, u32, Option<String>)]) -> Option<String> {
+        let mut unread = bound.iter().filter(|(_, _, feature)| {
+            !feature.as_deref().is_some_and(|feature| {
+                let name = feature.trim_start_matches(['.', '/']);
+                self.features.keys().any(|path| {
+                    path.strip_suffix(name)
+                        .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+                })
+            })
+        });
+        let (path, line, _) = unread.next()?;
+        Some(format!(
+            "functions bound to a scenario whose feature file was not read: {}; the first is \
+             {path}:{line}",
+            unread.count() + 1
+        ))
     }
 }
 
@@ -541,9 +571,8 @@ fn computed(name: &str, reason: Option<&str>) -> FamilyCheck {
 
 /// How far each rule could be applied, so that a missing finding does not read as a clean result.
 fn checks(index: &StepIndex, gaps: &Gaps<'_>) -> Vec<FamilyCheck> {
-    let unread_pattern = index
-        .has_unread_patterns()
-        .then_some("the pattern of one or more step definitions could not be read");
+    let unread_pattern = index.unread_pattern();
+    let unread_pattern = unread_pattern.as_deref();
     let no_definitions =
         format!("the steps come from {CONFIG_NAME}; there are no step definitions");
     let rule = |name: &str, gap: Option<&str>, reason: Option<&str>| match gap {
@@ -1024,7 +1053,7 @@ mod tests {
             for path in left_out {
                 collector.add_left_out(&dir, path);
             }
-            let report = collector.finish(&dir, &[], true);
+            let report = collector.finish(&dir, &[], true, &[]);
             (report.findings.len(), report.not_judged, report.checks)
         };
         std::fs::write(dir.join("b.rs"), "#[then(\"it opens\")]\nfn b() {}\n").expect("file");
@@ -1049,6 +1078,7 @@ mod tests {
     fn definitions_are_told_from_ordinary_calls() {
         assert!(defines_steps("a.rs", "#[cucumber::then(expr = \"x\")]"));
         assert!(!defines_steps("a.rs", "ready.then(|| 1)"));
+        assert!(!defines_steps("a.rs", "#[param(minimum = 1)]"));
         assert!(defines_steps("a.ts", "Given('a cart', open)"));
         assert!(!defines_steps("a.ts", "load().then(open)"));
         assert!(defines_steps("a.py", "from behave import given"));

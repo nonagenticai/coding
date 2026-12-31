@@ -738,11 +738,12 @@ fn read_tree(
             }
         }
     }
+    let quality = scanner.finish(&unread_paths, listed);
     SourceTree {
         partition,
         files,
-        quality: scanner.finish(&unread_paths, listed),
-        scenarios: scenarios.finish(dir, &outside, listed),
+        scenarios: scenarios.finish(dir, &outside, listed, &quality.scenario_functions),
+        quality,
         unread,
     }
 }
