@@ -376,7 +376,7 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
     let args = arguments(node);
     for argument in &args {
         if argument.kind() == "identifier" {
-            checks.call(node_text(*argument, source), node.start_byte(), false);
+            checks.argument(node_text(*argument, source), node.start_byte());
         }
     }
     let soft_check = SOFT_CHECKS.contains(&name)

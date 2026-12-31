@@ -232,6 +232,21 @@ impl AnalyzeEcosystem {
     }
 }
 
+/// Whether the tests of a tree without a test language are its Gherkin feature files, which the
+/// `tests` family judges in any tree.
+fn only_features_hold_tests(ecosystem: AnalyzeEcosystem, dir: &Path) -> bool {
+    matches!(
+        ecosystem,
+        AnalyzeEcosystem::Html
+            | AnalyzeEcosystem::Css
+            | AnalyzeEcosystem::Shell
+            | AnalyzeEcosystem::Unknown
+    ) && collect_source_files(dir, MAX_ANALYSIS_WALK_FILES)
+        .0
+        .iter()
+        .any(|path| crate::runner::test_quality::bdd::is_feature(path))
+}
+
 fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     if dir.join("Cargo.toml").is_file() || dir.join("Cargo.lock").is_file() {
         return AnalyzeEcosystem::Rust;
@@ -479,7 +494,9 @@ pub async fn run_with_base(
     let mut artifacts: Vec<ReportArtifact> = Vec::new();
     for family in families {
         let started = Instant::now();
-        let run = if ecosystem.supports(family) {
+        let supported = ecosystem.supports(family)
+            || family == AnalyzeFamily::Tests && only_features_hold_tests(ecosystem, dir);
+        let run = if supported {
             match run_family(
                 tools, family, ecosystem, dir, source, target_dir, spec, base_dir, deadline, cancel,
             )

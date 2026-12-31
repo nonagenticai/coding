@@ -1411,7 +1411,7 @@ mod limit_tests {
         let (status, reason) = check(&other, "assertion_free");
         assert_eq!(status, FamilyCheckStatus::Unverified);
         assert!(
-            reason.contains("the first is d/tests/called.rs:3"),
+            reason.contains("the first is d/tests/called.rs:4"),
             "{reason}"
         );
 

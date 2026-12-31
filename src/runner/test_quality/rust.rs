@@ -274,7 +274,7 @@ fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
         .map_or_default(children);
     for argument in &arguments {
         if argument.kind() == "identifier" {
-            checks.call(node_text(*argument, source), node.start_byte(), false);
+            checks.argument(node_text(*argument, source), node.start_byte());
         }
     }
     let Some(mut function) = node.child_by_field_name("function") else {

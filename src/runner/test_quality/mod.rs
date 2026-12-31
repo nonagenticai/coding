@@ -296,9 +296,27 @@ struct Call {
     pos: usize,
     /// Whether the call counts as a check when no scanned file defines it.
     asserts_if_unknown: bool,
+    target: Target,
+}
+
+/// What a [`Call`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Function,
     /// A method of a value whose type is not known, so that a function of the same name in an
     /// unrelated file says nothing about it.
-    member: bool,
+    Member,
+    /// A method of the browser driver, which checks nothing.
+    Driver,
+    /// A value passed to another function. When it is itself a function, the code of that other
+    /// function says whether it is called.
+    Argument,
+}
+
+impl Call {
+    fn is_member(&self) -> bool {
+        matches!(self.target, Target::Member | Target::Driver)
+    }
 }
 
 /// Everything in a test or helper body that bears on whether it can fail.
@@ -348,20 +366,23 @@ impl Checks {
     }
 
     fn call(&mut self, name: &str, pos: usize, asserts_if_unknown: bool) {
-        self.calls.push(Call {
-            name: name.to_owned(),
-            pos,
-            asserts_if_unknown,
-            member: false,
-        });
+        self.record(name, pos, asserts_if_unknown, Target::Function);
     }
 
     fn member(&mut self, name: &str, pos: usize, asserts_if_unknown: bool) {
+        self.record(name, pos, asserts_if_unknown, Target::Member);
+    }
+
+    fn argument(&mut self, name: &str, pos: usize) {
+        self.record(name, pos, false, Target::Argument);
+    }
+
+    fn record(&mut self, name: &str, pos: usize, asserts_if_unknown: bool, target: Target) {
         self.calls.push(Call {
             name: name.to_owned(),
             pos,
             asserts_if_unknown,
-            member: true,
+            target,
         });
     }
 }
@@ -865,7 +886,7 @@ impl<'a> HelperIndex<'a> {
         let shared = || {
             self.shared
                 .get(&(file.lang.family(), name))
-                .filter(|_| !call.member || names_a_check(name))
+                .filter(|_| !call.is_member() || names_a_check(name))
                 .copied()
         };
         self.local[file_index]
@@ -876,13 +897,15 @@ impl<'a> HelperIndex<'a> {
             .or_else(shared)
             .unwrap_or_else(|| Verdict {
                 asserts: call.asserts_if_unknown,
-                open: self.imports_cut.contains(&file_index)
-                    || self.partial
-                        && (self.cut.contains(file.lang.family())
-                            || names_a_check(name)
-                            || self.unread[file_index]
-                                .iter()
-                                .any(|import| call.member || import.brings(name))),
+                open: call.target != Target::Driver
+                    && (self.imports_cut.contains(&file_index)
+                        || self.partial
+                            && (call.target != Target::Argument
+                                && self.cut.contains(file.lang.family())
+                                || names_a_check(name)
+                                || self.unread[file_index]
+                                    .iter()
+                                    .any(|import| call.is_member() || import.brings(name)))),
             })
     }
 }

@@ -21,8 +21,9 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Call, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
-    names_a_check, node_text, parse, scan_file, source_lang, starts_with_word, visit,
+    Assertion, Call, Checks, HelperIndex, Kind, ScannedFile, Target, TestLang, compact,
+    is_support_path, names_a_check, node_text, parse, scan_file, source_lang, starts_with_word,
+    visit,
 };
 use crate::intelligence::gherkin::StepRole;
 use absence::called_name;
@@ -39,6 +40,8 @@ const MAX_STATUS_DEPTH: usize = 12;
 const MAX_HELPER_TEXT: usize = 16;
 /// How far before a `throw` its condition is looked for.
 const MAX_GUARD_BYTES: usize = 300;
+/// How far the method of a call is looked for from the start of the call, in bytes.
+const MAX_RECEIVER_BYTES: usize = 1_024;
 
 /// A check on a response status.
 static STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| {
@@ -439,6 +442,7 @@ fn scan_helpers<'a>(
         let mut scan = scan_file(path, lang, text);
         for (position, helper) in scan.helpers.iter_mut().enumerate() {
             count_waits(&mut helper.checks);
+            mark_driver_calls(&mut helper.checks, text);
             if lang == TestLang::Rust {
                 rust::count_failures(&mut helper.checks);
             }
@@ -659,6 +663,25 @@ fn calls(function: Node<'_>, source: &str, checks: &Checks) -> Vec<Called> {
         true
     });
     called
+}
+
+/// Mark the browser-driver methods a helper calls. `check` is left out, because it may be a
+/// project's own method.
+fn mark_driver_calls(checks: &mut Checks, source: &str) {
+    for call in &mut checks.calls {
+        let name = call.name.as_str();
+        if call.target != Target::Member || names_a_check(name) || !DRIVER_METHODS.contains(&name) {
+            continue;
+        }
+        let end = source.floor_char_boundary(call.pos.saturating_add(MAX_RECEIVER_BYTES));
+        let driver = source
+            .get(call.pos..end)
+            .and_then(|text| text.split_once(&format!(".{name}(")))
+            .is_some_and(|(receiver, _)| !is_page_object(&compact(receiver)));
+        if driver {
+            call.target = Target::Driver;
+        }
+    }
 }
 
 /// What a method is called on, without whitespace.

@@ -592,7 +592,7 @@ fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Ch
     let args = arguments(node);
     for argument in &args {
         if argument.kind() == "identifier" {
-            checks.call(node_text(*argument, source), node.start_byte(), false);
+            checks.argument(node_text(*argument, source), node.start_byte());
         }
     }
     let Some(function) = node.child_by_field_name("function") else {

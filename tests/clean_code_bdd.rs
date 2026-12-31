@@ -604,22 +604,31 @@ async fn an_unbound_step_is_reported_only_when_all_definitions_were_read() {
         ("e2e/steps/cart.ts", steps.as_str()),
         ("other/steps/fruit.ts", "export const fruit = 1;\n"),
     ];
+    let expected = ["features/cart.feature: unbound_step warning 4"];
     let report = analyze("unbound", &files).await;
-    assert_eq!(
-        verdicts(&report),
-        ["features/cart.feature: unbound_step warning 4"]
-    );
+    assert_eq!(verdicts(&report), expected);
     assert_eq!(report.metrics.unbound_steps, 1);
 
+    // A file outside the scope matters only when it defines steps.
     let scope = AnalyzeScope {
         exclude: vec!["other/**".to_owned()],
         ..AnalyzeScope::default()
     };
+    let scoped = analyze_scoped("scoped-other", &files, scope.clone()).await;
+    assert_eq!(verdicts(&scoped), expected);
+    assert_eq!(
+        check(&scoped, "unbound_step"),
+        (FamilyCheckStatus::Computed, "")
+    );
+    let mut files = files;
+    files[2].1 = "import { createBdd } from 'playwright-bdd';\nconst { When } = createBdd();\n\
+                  When('I add a pear', async ({ page }) => { await page.click('#pear'); });\n";
     let scoped = analyze_scoped("scoped", &files, scope).await;
     assert_eq!(verdicts(&scoped), [] as [String; 0]);
     let (status, reason) = check(&scoped, "unbound_step");
     assert_eq!(status, FamilyCheckStatus::NotComputed);
     assert!(reason.contains("scope"), "{reason}");
+    assert!(reason.contains("other/steps/fruit.ts"), "{reason}");
 
     // A pattern built at run time may be the one that matches.
     let dynamic = steps.replace("'I add an apple'", "buildPattern('apple')");

@@ -667,7 +667,8 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
 
 ### BDD step lists (`.coding-bdd.json`)
 
-The `tests` family judges Gherkin scenarios by what their steps check. It reads the step
+The `tests` family judges Gherkin scenarios by what their steps check, also in a tree that holds no
+source code. It reads the step
 definitions of `playwright-bdd`, `cucumber-js`, `pytest-bdd`, `behave` and Rust `cucumber`. An
 executor with a fixed step list has none, so the repository describes its steps in
 `.coding-bdd.json` in the tree root:

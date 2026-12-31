@@ -622,6 +622,39 @@ fn checks_in_imported_helpers_count() {
     assert_eq!((click.checks, click.assumed), (NOTHING, false));
 }
 
+/// Unread files do not make a helper undecided that was read and only drives the browser.
+#[test]
+fn a_helper_that_only_drives_the_browser_checks_nothing_in_a_partial_tree() {
+    let steps = "import { Then } from './bdd';\nimport { sum } from './sum';\n\
+                 Then('it is so', async ({ page }) => { await sum(page); });\n";
+    let judge = |body: &str| {
+        let sum = format!("export async function sum(page) {{\n  {body}\n}}\n");
+        let files = BTreeMap::from([("zz/total.ts", steps), ("zz/sum.ts", sum.as_str())]);
+        let index = StepIndex::build_partial(&files, &["e2e/steps/s0.ts"], true);
+        let step = only(&index, Then, "it is so");
+        (step.checks, step.assumed)
+    };
+    for body in [
+        "await page.click('#sum');",
+        "await page.locator(ID).click();",
+    ] {
+        assert_eq!(judge(body), (NOTHING, false), "{body}");
+    }
+    assert_eq!(
+        judge("await expect(page).toHaveText('3');"),
+        (ASSERTS, false)
+    );
+    // Each of these may be defined in the file that was not read.
+    for body in [
+        "await loginPage.click('#sum');",
+        "await cart.check('3');",
+        "await total(page);",
+        "await run(page, checkTotal);",
+    ] {
+        assert_eq!(judge(body), (ASSERTS, true), "{body}");
+    }
+}
+
 #[test]
 fn a_rust_step_that_returns_an_error_checks() {
     let index = index(&[(
