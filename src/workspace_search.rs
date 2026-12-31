@@ -18,7 +18,7 @@
 //! on blocking threads, a few at a time, and looks at the clock within a file; the prefilter runs
 //! under a statement timeout, a few at a time.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -514,6 +514,60 @@ pub async fn search(
     };
     let matched = scan.run(first).await?;
     Ok(respond(&manifest, &files, first, matched, identity))
+}
+
+/// The paths of the files whose content holds at least one of the texts they are listed under,
+/// found inside Postgres without fetching a content. It takes one filter slot and does not wait
+/// for it: `None` when none is free or the search did not finish within `time`.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn files_holding(
+    pool: &PgPool,
+    tenant: &str,
+    groups: &BTreeMap<&[&str], Vec<&FileMeta>>,
+    time: Duration,
+) -> Result<Option<BTreeSet<String>>, AppError> {
+    let slots = Arc::clone(FILTERING.get_or_init(|| Arc::new(Semaphore::new(FILTER_SLOTS))));
+    let Ok(_permit) = slots.try_acquire_owned() else {
+        return Ok(None);
+    };
+    let budget = SearchBudget::default();
+    let deadline = Instant::now() + time;
+    let mut holding = BTreeSet::new();
+    for (needles, files) in groups {
+        let prefilter = Prefilter {
+            needles: needles
+                .iter()
+                .map(|needle| needle.as_bytes().to_vec())
+                .collect(),
+            ignore_case: false,
+            folds_beyond_ascii: false,
+        };
+        let mut rest = files.as_slice();
+        while !rest.is_empty() {
+            let (chunk, after) =
+                rest.split_at(batch_len(rest, budget.scan_files, budget.scan_bytes));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let shas: BTreeSet<&str> = chunk.iter().map(|file| file.sha256.as_str()).collect();
+            let shas: Vec<String> = shas.into_iter().map(str::to_owned).collect();
+            let timeout = budget.statement_timeout.min(left);
+            let Some(flags) = flag_blobs(pool, tenant, &prefilter, &shas, timeout).await? else {
+                return Ok(None);
+            };
+            // A content that is not stored is left for the load to report.
+            let held = chunk
+                .iter()
+                .filter(|file| flags.get(&file.sha256) != Some(&false));
+            holding.extend(held.map(|file| file.path.clone()));
+            rest = after;
+        }
+    }
+    Ok(Some(holding))
 }
 
 struct Scan<'a> {

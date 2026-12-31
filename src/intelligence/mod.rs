@@ -17,6 +17,7 @@ pub mod architecture;
 pub mod claim_consistency;
 pub mod claim_references;
 pub mod diagrams;
+pub mod gherkin;
 pub mod graph;
 pub mod impact;
 pub mod imports;
@@ -28,6 +29,7 @@ pub mod snippet_references;
 pub mod stats;
 pub mod traceability;
 pub mod validation;
+pub(crate) mod verify_tags;
 
 use std::collections::{BTreeMap, BTreeSet};
 

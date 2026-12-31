@@ -24,7 +24,7 @@ use super::{Scope, digest_value, truncate};
 pub use super::claim_consistency::{
     CLAIM_CONSISTENCY_SCHEMA, CODE_VALIDATION_SCHEMA, CodeValidationError, CodeValidationReport,
     ConsistencyResponse, check_class_consistency, check_function_consistency,
-    check_module_consistency, validate_code,
+    check_module_consistency, validate_code, validate_code_with,
 };
 pub use super::claim_references::{
     CLASS_REFERENCE_SCHEMA, ClassReferenceReport, FILE_REFERENCE_SCHEMA, FUNCTION_REFERENCE_SCHEMA,

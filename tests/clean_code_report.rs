@@ -45,6 +45,7 @@ fn family_finding(
         evidence: Some(format!("evidence for {rule}")),
         heuristic: false,
         hint: hint.to_owned(),
+        verify_ids: Vec::new(),
     }
 }
 
@@ -366,10 +367,10 @@ fn full_report() -> AnalysisReport {
             coverage_branches_bp: Some(6_500),
             files_analyzed: 6,
             skipped_tests: 1,
-            assertion_free_tests: 0,
             flaky_tests: 0,
             patch_covered_lines: 4,
             patch_total_lines: 5,
+            ..TestsMetrics::default()
         },
         findings: vec![
             family_finding(

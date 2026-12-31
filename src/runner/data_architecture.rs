@@ -206,6 +206,7 @@ fn finding(
         evidence: evidence.map(|text| clamp_evidence(&text)),
         heuristic: false,
         hint,
+        verify_ids: Vec::new(),
     }
 }
 

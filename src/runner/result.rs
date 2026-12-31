@@ -1636,6 +1636,9 @@ pub struct FamilyFinding {
     pub heuristic: bool,
     /// Deterministic fix hint; never a generated patch.
     pub hint: String,
+    /// The `@verify` ids of the acceptance criteria this finding is about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_ids: Vec<String>,
 }
 
 /// Coverage skip counts over eligible family files (mutually exclusive).
@@ -1800,7 +1803,7 @@ pub struct DesignReport {
 /// The tests family's stable engine identity.
 pub const TESTS_ENGINE_NAME: &str = "coding-tests";
 /// The tests family's engine implementation version.
-pub const TESTS_ENGINE_VERSION: &str = "1.0.0";
+pub const TESTS_ENGINE_VERSION: &str = "1.1.0";
 /// The tests family's report contract version.
 pub const TESTS_CONTRACT: &str = "coding.tests/1";
 
@@ -1929,8 +1932,32 @@ pub struct TestsMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_branches_bp: Option<u32>,
     pub files_analyzed: u64,
+    /// Tests the scanner recognised; zero means there was nothing to judge.
+    pub tests_found: u64,
     pub skipped_tests: u64,
     pub assertion_free_tests: u64,
+    /// Tests with no code at all.
+    pub empty_tests: u64,
+    /// Tests with an assertion that is always true.
+    pub tautological_tests: u64,
+    /// Tests that search their own source for text the assertion itself contains.
+    pub self_referential_tests: u64,
+    /// Tests with a promise assertion nothing waits for.
+    pub unawaited_tests: u64,
+    /// Tests that can return before their first assertion.
+    pub silent_return_tests: u64,
+    /// Scenarios read from feature files, counting an outline once.
+    pub scenarios_found: u64,
+    /// Scenarios without a Then step that checks anything.
+    pub scenarios_without_check: u64,
+    /// Then steps that check nothing, counted once per definition.
+    pub steps_without_check: u64,
+    /// Scenarios that only check that something is absent.
+    pub absence_only_scenarios: u64,
+    /// Steps no step definition matches.
+    pub unbound_steps: u64,
+    /// `@verify` ids of scenarios that no test carries.
+    pub unverified_scenarios: u64,
     pub flaky_tests: u64,
     pub patch_covered_lines: u64,
     pub patch_total_lines: u64,
