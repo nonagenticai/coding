@@ -17,7 +17,7 @@
 # for main, in BOTH this file and images/runner/Dockerfile (tests/runner_image_split.rs asserts
 # the two pins are equal); the dev-env-image workflow rebuilds on images/dev-env/** changes.
 
-ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:0c0482628087ed91df3b038b01dfb0ce05c2d970a345102c951120f6bed51aae
+ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:72994fb5ef909927effe32088a25b58a7933917293e104d241b76b1f360b9e7a
 # BuildKit is not packaged in Debian trixie; fetched from the upstream release with its sha256.
 ARG BUILDKIT_VERSION=v0.35.2
 ARG BUILDKIT_SHA256=4c4f173e211d644cc02b04f6af5701d570888edcc28509e2b2835fa1cff49b67
