@@ -1582,6 +1582,21 @@ pub fn plan_with_tree(
     plan_with_toolchains(profile, kind, options, js, c, java)
 }
 
+/// Whether the doctests stay out of a Rust test plan. They run once per job set, in the first
+/// shard; a filter and named test targets select from the suite, and `--doc` cannot be combined
+/// with `--test`.
+fn skips_doctests(options: &JobOptions) -> bool {
+    let later_shard = options
+        .partition
+        .as_deref()
+        .and_then(crate::domain::parse_test_partition)
+        .is_some_and(|(shard, _)| shard > 1);
+    options.skip_doc_tests
+        || options.test_filter.is_some()
+        || !options.test_targets.is_empty()
+        || later_shard
+}
+
 /// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
 /// manager, the marker-selected C/C++ build tool and the marker-selected Java build tool. `None`
 /// means this runner cannot execute it — an unimplemented kind, or a kind the profile has no gate
@@ -1623,19 +1638,7 @@ pub fn plan_with_toolchains(
             Profile::CSharp => return Some(CSHARP_COVERAGE),
         }
     }
-    // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
-    // full doctest compile is the cost a targeted run exists to avoid.
-    // Doctests cannot be partitioned: shard 1 runs them, so N shards equal one whole run.
-    let later_shard = options
-        .partition
-        .as_deref()
-        .and_then(crate::domain::parse_test_partition)
-        .is_some_and(|(shard, _)| shard > 1);
-    // `--doc` cannot be combined with `--test <name>`, and named targets exclude doctests.
-    let skip_doctests = options.skip_doc_tests
-        || options.test_filter.is_some()
-        || !options.test_targets.is_empty()
-        || later_shard;
+    let skip_doctests = skips_doctests(options);
     Some(match (profile, kind) {
         (Profile::Rust, JobKind::Test) if skip_doctests => RUST_TEST_LITE,
         (Profile::Rust, JobKind::Check) if skip_doctests => RUST_CHECK_LITE,

@@ -3196,6 +3196,7 @@ async fn job_state(pool: &PgPool, id: &str) -> (String, Option<Value>) {
         .expect("read job")
 }
 
+#[allow(clippy::too_many_lines)] // reason: one queue journey over every writing kind.
 #[tokio::test]
 async fn ps10_a_pinned_writing_job_fails_while_it_still_waits() {
     let db = TestDb::new().await;

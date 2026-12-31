@@ -61,6 +61,9 @@ struct WorkspaceNow {
     landmarks: Option<Landmarks>,
 }
 
+/// Revision, state, dependency-cache ref and landmark paths.
+type WorkspaceRow = (i64, String, Option<String>, Option<Vec<String>>);
+
 /// One plan of the job: a source, the profile it runs under and the directory it runs in.
 struct Unit<'a> {
     name: Option<&'a str>,
@@ -316,18 +319,17 @@ async fn workspace_now(
         WHERE w.tenant_id = $1 AND w.id = $2::uuid
         "
     );
-    let row: Option<(i64, String, Option<String>, Option<Vec<String>>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(tenant)
-            .bind(id)
-            .bind(DEFAULT_BRANCH)
-            .bind(with_landmarks)
-            .bind(SYMLINK_MODE)
-            .bind(names)
-            .bind(suffixes)
-            .fetch_optional(db)
-            .await
-            .map_err(|error| workspace_store::map_uuid(error, "workspace", id))?;
+    let row: Option<WorkspaceRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .bind(id)
+        .bind(DEFAULT_BRANCH)
+        .bind(with_landmarks)
+        .bind(SYMLINK_MODE)
+        .bind(names)
+        .bind(suffixes)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| workspace_store::map_uuid(error, "workspace", id))?;
     let Some((revision, state, reference, landmarks)) = row else {
         return Err(workspace_store::workspace_not_found(id));
     };
