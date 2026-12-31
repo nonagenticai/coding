@@ -36,6 +36,7 @@ use crate::workspace_store;
         (status = 202, description = "Job accepted", body = Job),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Missing or invalid tenant"),
+        (status = 403, description = "Tenant is not admitted"),
         (status = 404, description = "Referenced source or workspace not found"),
     )
 )]

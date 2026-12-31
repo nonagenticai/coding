@@ -38,6 +38,7 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: None,
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 
@@ -840,6 +841,7 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
             github_admin_repos: Vec::new(),
             mcp_http: None,
             github_key_root: None,
+            admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
         },
         pool,
     )

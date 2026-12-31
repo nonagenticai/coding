@@ -239,6 +239,7 @@ async fn the_route_refuses_a_non_allowlisted_org() {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: Some(root.path().to_path_buf()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     };
     let body = json!({"kind": "repo_create", "input": {"repo_create": {"repo": REPO}}});
     let resp = app(state)

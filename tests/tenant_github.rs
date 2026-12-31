@@ -120,6 +120,7 @@ fn state_with_app(pool: &PgPool, github_app: Option<Arc<GitHubApp>>, key_root: &
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: Some(key_root.to_path_buf()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 

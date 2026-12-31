@@ -85,6 +85,7 @@ impl Bench {
             github_admin_repos: Vec::new(),
             mcp_http: None,
             github_key_root: Some(keys.path().to_path_buf()),
+            admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
         };
         Self {
             state,
