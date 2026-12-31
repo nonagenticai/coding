@@ -777,11 +777,17 @@ async fn gf_3_a_cancelled_fetch_leaves_no_partial_state() {
         .seed_commit("one", &[("a.txt", "a2\n"), ("b.txt", "b\n")], &[&c0]);
     bench.remote.set_ref("main", &c1);
 
-    // Snapshot through SQL only: no /api/git/status call has created any git state yet.
+    // Snapshot through SQL only: workspace creation already recorded the base-ref remote head
+    // (acme/app, main at c0), and no git read has created any further state yet.
     let before = git_tables(&bench, &workspace).await;
+    assert_eq!(
+        before.remotes,
+        vec![(REPO.to_owned(), "main".to_owned(), c0)],
+        "only the base-ref remote head recorded at workspace creation may exist: {before:?}"
+    );
     assert!(
-        before.remotes.is_empty() && before.ancestry.is_empty(),
-        "no git read ran before the cancelled fetch: {before:?}"
+        before.ancestry.is_empty(),
+        "no ancestry row may exist before the cancelled fetch: {before:?}"
     );
 
     // The moved ref is fetched through the tarball path, held open while the request is cancelled.
@@ -1254,7 +1260,7 @@ async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
         base_state(&bench, &workspace).await,
         (
             d.clone(),
-            owned(&["a.txt", "b.txt", "keep.txt", "d_only.txt"])
+            owned(&["a.txt", "b.txt", "d_only.txt", "keep.txt"])
         )
     );
 
@@ -1302,7 +1308,7 @@ async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
     );
     assert_eq!(
         base_state(&bench, &workspace).await,
-        (e, owned(&["a.txt", "b.txt", "keep.txt", "e_new.txt"])),
+        (e, owned(&["a.txt", "b.txt", "e_new.txt", "keep.txt"])),
         "the base entries must be the fetched tree, not the stale base patched by a C-based delta"
     );
     assert_eq!(
