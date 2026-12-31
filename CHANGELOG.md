@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Light lane (#333). Every job has a `tier`, classified from its kind and input and shown on the job.
+  `test`, `lint`, `check` and `command` with a profile other than Rust, and `analyze` with a path
+  scope, now run in the light slots in a 2 GiB Pod and no longer wait behind a heavy Rust job.
+  `POST /api/jobs` takes `tier: "heavy"` to promote a light job; a lighter tier than the classified
+  one is refused. `ci_wait` has slots of its own and holds no heavy one. Every heavy job, also a
+  promoted one, gets the large Pod.
+- A light job that runs out of memory fails as `out_of_memory` and is retried once as a heavy job,
+  recorded as `escalation` on the job and in its result.
+- No light Pod starts while the node that runs the job Pods has less than
+  `CODING_LIGHT_MIN_FREE_MEMORY_MIB` available memory or `CODING_LIGHT_MIN_FREE_SHM_MIB` free
+  `/dev/shm`, read from `CODING_NODE_METRICS_URL`. Without that setting the worker uses at most one
+  light slot.
+- A worker that is shut down by a deployment no longer uses up an attempt of the jobs it runs, at
+  most 10 times for one job. A worker that crashes still does.
 - The runner base image (`images/runner-base/Dockerfile`, `postgres:19`) installs
   `postgresql-19-pgvector` pinned to PGDG's PostgreSQL 19 build (`1.0.0-1.pgdg13+1`), and the
   image build asserts `CREATE EXTENSION vector` succeeds (extension version `1.0.0`, a vector
