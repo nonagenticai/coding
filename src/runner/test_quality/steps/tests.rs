@@ -83,7 +83,7 @@ fn a_tree_without_step_definitions_is_empty() {
         ("src/a.rs", "fn given() {}\nfn a() { given(); }"),
     ]);
     assert!(index.is_empty());
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     assert!(index.matching(Given, "a comment").is_empty());
 }
 
@@ -120,7 +120,7 @@ fn playwright_bdd_definitions_are_found_in_every_form() {
              }\n",
         ),
     ]);
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     let visitor = only(&index, Given, "a visitor");
     assert_eq!((visitor.role, visitor.line), (Some(Given), 2));
     assert_eq!(visitor.path, "e2e/steps/a.ts");
@@ -152,7 +152,7 @@ fn cucumber_js_definitions_are_found_with_their_parameter_types() {
              defineStep(new RegExp('^wait (\\\\d+)s$'), function () {});\n",
         ),
     ]);
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     assert_eq!(only(&index, Given, "a red door").role, Some(Given));
     assert!(index.matching(Given, "a pink door").is_empty());
     assert_eq!(only(&index, Then, "the door is open").checks, ASSERTS);
@@ -167,7 +167,7 @@ fn a_pattern_that_cannot_be_read_is_reported_as_such() {
          Given(`the ${kind} page`, async () => {});\n\
          Then('it works', async () => {});\n",
     )]);
-    assert!(index.has_unread_patterns());
+    assert!(index.unread_pattern().is_some());
     assert!(index.matching(Given, "the home page").is_empty());
     assert_eq!(only(&index, Then, "it works").checks, NOTHING);
 }
@@ -213,7 +213,7 @@ def anywhere():
     pass
 "#,
     )]);
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     assert_eq!(only(&index, Given, "a {literal} user").role, Some(Given));
     assert!(index.matching(Given, "a new user").is_empty());
     assert_eq!(only(&index, Given, "a named step").line, 7);
@@ -249,7 +249,7 @@ fn python_step_decorators_come_from_a_bdd_framework() {
          @then(\"it loads\")\ndef load():\n    pass\n",
     ] {
         let index = index(&[("tests/test_load.py", text)]);
-        assert!(index.has_unread_patterns(), "{text}");
+        assert!(index.unread_pattern().is_some(), "{text}");
         let reason = index.unread_pattern().expect("reason");
         assert!(reason.contains("tests/test_load.py:"), "{reason}");
     }
@@ -320,7 +320,7 @@ def anything(context, thing):
 "#,
         ),
     ]);
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     assert_eq!(only(&index, Given, "two users").role, Some(Given));
     assert!(index.matching(When, "two users").is_empty());
     assert_eq!(only(&index, Then, "the total is 5").checks, ASSERTS);
@@ -360,7 +360,7 @@ fn sign(world: &mut World, text: String) {
 }
 "##,
     )]);
-    assert!(!index.has_unread_patterns());
+    assert!(!index.unread_pattern().is_some());
     assert_eq!(only(&index, Given, "a door (closed)").line, 12);
     assert_eq!(only(&index, Given, "a red small door").line, 13);
     assert!(index.matching(Given, "a pink small door").is_empty());
@@ -395,11 +395,9 @@ fn acting_and_waiting_for_time_check_nothing() {
         "world.client.goto(\"/cart\").await.unwrap();",
         "world.client.click(\"#total (all)\").await.context(\"click\").expect(\"a click\");",
         "world.client.wait_for_timeout(500).await.unwrap();",
-        "world.last.unwrap();",
-        "world.page.as_mut().unwrap().scroll();",
         "world.page.get_or_insert(page).title();",
         // The result of the lookup is dropped.
-        "let client = world.client.as_ref().unwrap();\nlet _ = client.find(Css(\"#total\")).await;",
+        "let _ = world.client.find(Css(\"#total\")).await;",
     ] {
         assert_eq!(rust(body), NOTHING, "{body}");
     }
@@ -441,6 +439,11 @@ fn explicit_checks_and_waits_for_a_state_are_checks() {
 fn a_rust_step_that_may_fail_otherwise_is_undecided() {
     for body in [
         "world.last.take().unwrap();",
+        // The field may hold the result or only what the step needs.
+        "world.last.unwrap();",
+        "world.result.as_ref().expect(\"success\");",
+        "world.page.as_mut().unwrap().scroll();",
+        "let client = world.client.as_ref().unwrap();\nlet _ = client.find(Css(\"#total\")).await;",
         "let total: u32 = world.text.parse().expect(\"a number\");",
         // It may hold the result of a lookup.
         "let found = world.client.find(css).await;\nfound.unwrap();",
@@ -451,9 +454,10 @@ fn a_rust_step_that_may_fail_otherwise_is_undecided() {
     let index = index(&[
         (
             "tests/steps.rs",
-            "mod support;\nuse cucumber::then;\nuse support::{load, open};\n\n\
+            "mod support;\nuse cucumber::{then, when};\nuse support::{load, open};\n\n\
              #[then(\"it loads\")]\nfn a(world: &mut World) { load(world); }\n\n\
-             #[then(\"it opens\")]\nfn b(world: &mut World) { open(world); }\n",
+             #[then(\"it opens\")]\nfn b(world: &mut World) { open(world); }\n\n\
+             #[when(\"it reloads\")]\nfn c(world: &mut World) { world.page.as_ref().unwrap().reload(); }\n",
         ),
         (
             "tests/support.rs",
@@ -465,6 +469,8 @@ fn a_rust_step_that_may_fail_otherwise_is_undecided() {
     assert_eq!((load.checks, load.assumed), (ASSERTS, true));
     let open = only(&index, Then, "it opens");
     assert_eq!((open.checks, open.assumed), (NOTHING, false));
+    let reload = only(&index, When, "it reloads");
+    assert_eq!((reload.checks, reload.assumed), (NOTHING, false));
 }
 
 #[test]
@@ -681,5 +687,5 @@ fn deep_and_long_input_is_read_without_failing() {
     );
     let index = index(&[("e2e/steps/a.ts", &deep)]);
     assert!(only(&index, Then, "deep").checks.asserts);
-    assert!(index.has_unread_patterns());
+    assert!(index.unread_pattern().is_some());
 }

@@ -842,21 +842,29 @@ async fn a_rust_step_that_may_fail_in_an_unknown_way_is_undecided() {
         ];
         analyze(name, &files).await
     };
-    let dropped =
-        "let client = world.client.as_ref().unwrap();\n    let _ = client.find(css).await;";
-    let report = run("dropped", dropped).await;
+    // It only clicks.
+    let report = run("clicks", "").await;
     assert_eq!(report.metrics.steps_without_check, 1);
     assert_eq!(report.metrics.scenarios_without_check, 1);
 
-    let report = run("unknown", "world.text.parse::<u32>().unwrap();").await;
-    assert_eq!(verdicts(&report), [] as [String; 0]);
-    for rule in STEP_CHECKS {
-        let (status, reason) = check(&report, rule);
-        assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
-        assert!(
-            reason.ends_with(": 1; the first is features/cart.feature:5"),
-            "{rule}: {reason}"
-        );
+    for (name, body) in [
+        ("parse", "world.text.parse::<u32>().unwrap();"),
+        ("field", "world.result.as_ref().expect(\"success\");"),
+        (
+            "dropped",
+            "let client = world.client.as_ref().unwrap();\n    let _ = client.find(css).await;",
+        ),
+    ] {
+        let report = run(name, body).await;
+        assert_eq!(verdicts(&report), [] as [String; 0], "{name}");
+        for rule in STEP_CHECKS {
+            let (status, reason) = check(&report, rule);
+            assert_eq!(status, FamilyCheckStatus::Unverified, "{name} {rule}");
+            assert!(
+                reason.ends_with(": 1; the first is features/cart.feature:5"),
+                "{name} {rule}: {reason}"
+            );
+        }
     }
 }
 

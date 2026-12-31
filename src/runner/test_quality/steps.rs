@@ -6,7 +6,7 @@
 //! A wait that names a condition (`waitForURL`, `waitForSelector`, `locator.waitFor()`, `until`,
 //! `getBy...`, `findBy...`) fails without it, so it is a check. A timeout, a wait for a load state
 //! and a click are not. In Rust, `expect(..)` or `?` on a lookup or such a wait is a check. On an
-//! action or a plain field it is not, and on anything else the step is undecided.
+//! action it is not, and on anything else, such as a plain field, a `Then` step is undecided.
 
 mod absence;
 mod javascript;
@@ -258,7 +258,8 @@ impl StepIndex {
         self.definitions.len()
     }
 
-    /// Why [`StepIndex::has_unread_patterns`] is true.
+    /// Which definition's pattern could not be read. An unmatched step is then not proof that the
+    /// step is unbound.
     pub(crate) fn unread_pattern(&self) -> Option<String> {
         let first = self
             .definitions
@@ -277,16 +278,6 @@ impl StepIndex {
         first
             .or(more)
             .map(|reason| format!("{reason}, so no step of the tree is called unbound"))
-    }
-
-    /// Whether some definition's pattern could not be read. An unmatched step is then not
-    /// proof that the step is unbound.
-    pub(crate) fn has_unread_patterns(&self) -> bool {
-        self.truncated
-            || self
-                .bindings
-                .iter()
-                .any(|binding| binding.matcher.is_none())
     }
 
     /// Every definition that matches a step, with outline placeholders already filled in.

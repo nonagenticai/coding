@@ -174,7 +174,7 @@ fn step(
         by_keyword: true,
         text,
         written,
-        body: body(path, source, root, function),
+        body: body(path, source, root, function, role),
     });
 }
 
@@ -205,7 +205,7 @@ enum Failure {
     Check,
     /// An action could not be done.
     Act,
-    /// The step was not prepared: a field holds nothing.
+    /// A field holds nothing: the step was not prepared, or a result is missing.
     Access,
     Unknown,
 }
@@ -287,12 +287,18 @@ pub(super) fn count_failures(checks: &mut Checks) {
     }
 }
 
-fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
+fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>, role: StepRole) -> Body {
     let Some(mut checks) = rust::step_checks(path, source, function) else {
         return Body::unknown();
     };
     count_failures(&mut checks);
-    let mut unknown = checks.undecided;
+    // Only of a Then step may an empty field be the result it is about.
+    let on_access = role == StepRole::Then;
+    let mut unknown = checks.undecided
+        || on_access
+            && checks.assertions.iter().any(|assertion| {
+                assertion.kind == Kind::Implicit && failure(&assertion.text) == Failure::Access
+            });
     let block = function
         .child_by_field_name("body")
         .filter(|_| field_text(function, source, "return_type").contains("Result"));
@@ -304,7 +310,8 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
             if node.kind() == "try_expression" {
                 match failure(node_text(node, source)) {
                     Failure::Check => checks.push(Kind::Real, node, source),
-                    Failure::Act | Failure::Access => {}
+                    Failure::Act => {}
+                    Failure::Access => unknown |= on_access,
                     Failure::Unknown => unknown = true,
                 }
             }

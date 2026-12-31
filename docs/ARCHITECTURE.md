@@ -709,7 +709,8 @@ executor with a fixed step list has none, so the repository describes its steps 
   `behave` and is not resolved.
 - Source files that a limit leaves out, and files in `build`, `dist`, `vendor` and similar
   directories, are searched for `@verify` ids and step definitions as well. Only `node_modules` and
-  minified files are not. A generated file that is too large is left out and named in the reason.
+  minified files are not. A minified file, or a generated file that is too large, is left out. When
+  it defines steps, `unbound_step` is undecided and names it.
 - A file that defines steps can still be unread: it is outside the scope, too large or cannot be
   read. The steps of the feature files that use the same language, or no known definition, are then
   not judged, and the checks name the file. When only a possible helper is unread, a step that may
@@ -723,8 +724,8 @@ executor with a fixed step list has none, so the repository describes its steps 
 - In a step definition, a wait that names a condition counts as a check, because it fails without
   it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
   `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
-  `expect` and `?` count on a lookup or such a wait, and not on an action or a plain field such as
-  `world.client.as_ref()`. On anything else the step is undecided.
+  `expect` and `?` count on a lookup or such a wait, and not on an action. On anything
+  else, such as the plain field `world.result.as_ref()`, a `Then` step is undecided.
 - `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
   `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
 - A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
