@@ -13,21 +13,23 @@ use std::ffi::{OsStr, OsString};
 /// non-secret variables; a credential, job spec or token is in none of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// A fixed runner-internal helper (git, PostgreSQL, Redis, rustc/cargo probes, sccache client).
+    /// A fixed runner-internal helper (`git`, `PostgreSQL`, `Redis`, `rustc`/`cargo` probes,
+    /// `sccache` client).
     RunnerInternal,
     /// Repository-controlled code: build/test steps, bounded commands and parity side services.
     RepositoryCode,
-    /// Local client CLI commands (git on a developer checkout).
+    /// Local client CLI commands (`git` on a developer checkout).
     Client,
-    /// Builder Pod helpers and rootless BuildKit.
+    /// Builder Pod helpers and rootless `BuildKit`.
     Builder,
 }
 
 impl Profile {
     fn allowlist(self) -> &'static [&'static str] {
         match self {
-            Self::RunnerInternal | Self::RepositoryCode | Self::Builder => INHERITED_ENV,
+            Self::RunnerInternal | Self::RepositoryCode => INHERITED_ENV,
             Self::Client => CLIENT_INHERITED_ENV,
+            Self::Builder => BUILDER_INHERITED_ENV,
         }
     }
 }
@@ -68,6 +70,24 @@ pub const INHERITED_ENV: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
     "PKG_CONFIG_PATH",
+];
+
+/// The minimal allowlist for the builder Pod's helper processes (`buildctl`, rootless
+/// `BuildKit`): OS paths, home/temp, locale and CA settings only.
+const BUILDER_INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
 ];
 
 /// The smaller allowlist for a local client CLI process: the base OS/tool resolution variables a
