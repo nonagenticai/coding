@@ -3,9 +3,9 @@
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, belongs_to, children, compact,
-    field_text, looks_asserting, node_end_line, node_start_line, node_text, resolve_beside,
-    same_operand, visit,
+    Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, field_text, helper_from,
+    looks_asserting, node_end_line, node_start_line, node_text, path_stem, resolve_beside,
+    same_operand, source_lang, too_deep, visit, visit_own,
 };
 
 const FUNCTIONS: &[&str] = &[
@@ -32,27 +32,51 @@ const EQUALITY_MATCHERS: &[&str] = &[
 ];
 /// Equality by identity: two object literals are never identical.
 const IDENTITY_MATCHERS: &[&str] = &["toBe", "equal", "equals", "eq", "strictEqual"];
-/// chai assertions that are properties, not calls.
-const PROPERTY_CHECKS: &[&str] = &[
-    "true",
-    "false",
-    "ok",
-    "null",
-    "undefined",
-    "exist",
-    "empty",
-    "NaN",
-    "called",
-    "calledOnce",
-    "notCalled",
-    "fulfilled",
-    "rejected",
-    "extensible",
-    "sealed",
-    "frozen",
-    "finite",
-    "arguments",
+/// Words of a chai chain that check nothing by themselves. Any other property at the end of
+/// such a chain is a check: `.to.be.true`, `.to.have.been.calledTwice`.
+const CHAIN_WORDS: &[&str] = &[
+    "to",
+    "be",
+    "been",
+    "is",
+    "that",
+    "which",
+    "and",
+    "has",
+    "have",
+    "with",
+    "at",
+    "of",
+    "same",
+    "but",
+    "does",
+    "still",
+    "also",
+    "not",
+    "deep",
+    "nested",
+    "own",
+    "ordered",
+    "any",
+    "all",
+    "a",
+    "an",
+    "include",
+    "includes",
+    "contain",
+    "contains",
+    "eventually",
+    "itself",
 ];
+/// Calls that make a fake: what the function inside does is the test's setup.
+const MOCK_CALLS: &[&str] = &[
+    "fn",
+    "mockImplementation",
+    "mockImplementationOnce",
+    "stub",
+    "fake",
+];
+const MAX_NESTED_CALLS: usize = 8;
 /// `node:assert` functions that are often imported by name.
 const NODE_ASSERTS: &[&str] = &[
     "strictEqual",
@@ -121,7 +145,12 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
                 helper(field_text(node, source, "name"), node, &context, scan);
             }
             "variable_declarator" => {
+                required(node, &context, scan);
                 named_function(node, "name", "value", &context, scan);
+            }
+            "import_statement" | "export_statement" => {
+                let file = field_text(node, source, "source");
+                import(file, node_text(node, source), &context, scan);
             }
             "pair" => named_function(node, "key", "value", &context, scan),
             "field_definition" => named_function(node, "property", "value", &context, scan),
@@ -139,7 +168,15 @@ fn named_function(
     context: &Context<'_>,
     scan: &mut FileScan,
 ) {
-    if let Some(function) = node.child_by_field_name(value).and_then(find_callback) {
+    let Some(value) = node.child_by_field_name(value) else {
+        return;
+    };
+    let fakes = value.kind() == "call_expression"
+        && value.child_by_field_name("function").is_some_and(|made| {
+            let made = node_text(made, context.source);
+            MOCK_CALLS.contains(&made.rsplit('.').next().unwrap_or(made))
+        });
+    if let Some(function) = find_callback(value, 0).filter(|_| !fakes) {
         helper(
             field_text(node, context.source, name),
             function,
@@ -150,27 +187,67 @@ fn named_function(
 }
 
 fn helper(name: &str, function: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
-    scan.helpers.push(Helper {
-        name: name.to_owned(),
-        checks: checks(function, context),
-    });
+    if let Some(body) = function.child_by_field_name("body") {
+        let checks = checks(function, context);
+        scan.helpers
+            .push(helper_from(name, body, context.source, checks));
+    }
+}
+
+/// `const { check } = require('./checks')`, also with `await import(...)`.
+fn required(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
+    let value = field_text(node, context.source, "value");
+    let file = ["require(", "await import(", "(await import("]
+        .iter()
+        .find_map(|call| value.strip_prefix(call))
+        .and_then(|rest| rest.split(')').next());
+    if let Some(file) = file {
+        import(file, node_text(node, context.source), context, scan);
+    }
+}
+
+/// Record the file of this repository that a module name stands for: a relative path, or one
+/// behind an alias such as `$lib/` and `@/`.
+fn import(file: &str, clause: &str, context: &Context<'_>, scan: &mut FileScan) {
+    let file = file.trim_matches(['\'', '"']);
+    let stem = if source_lang(file).is_some() {
+        path_stem(file)
+    } else {
+        file
+    };
+    if stem.starts_with('.') {
+        if let Some(stem) = resolve_beside(context.path, stem) {
+            scan.import(stem, true, clause);
+        }
+    } else if stem.starts_with(['$', '@', '~', '#'])
+        && let Some((alias, rest)) = stem.split_once('/')
+        // `@scope/package` is a published package; an alias is a lone sign or a `$name`.
+        && (alias.len() == 1 || !alias.starts_with('@'))
+    {
+        scan.import(rest.to_owned(), false, clause);
+    }
 }
 
 // ── Finding tests ───────────────────────────────────────────────────────────────────────────
 
 /// The dotted name of an expression, looking through TypeScript's `!` and parentheses.
 fn chain<'a>(node: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
-    match node.kind() {
-        "identifier" | "this" => Some(vec![node_text(node, source)]),
-        "member_expression" => {
-            let mut parts = chain(node.child_by_field_name("object")?, source)?;
-            parts.push(field_text(node, source, "property"));
-            Some(parts)
-        }
-        "non_null_expression" | "parenthesized_expression" => {
-            chain(*children(node).first()?, source)
-        }
-        _ => None,
+    let mut parts = Vec::new();
+    let mut node = node;
+    loop {
+        node = match node.kind() {
+            "identifier" | "this" => {
+                parts.push(node_text(node, source));
+                parts.reverse();
+                return Some(parts);
+            }
+            "member_expression" => {
+                parts.push(field_text(node, source, "property"));
+                node.child_by_field_name("object")?
+            }
+            "non_null_expression" | "parenthesized_expression" => *children(node).first()?,
+            _ => return None,
+        };
     }
 }
 
@@ -230,31 +307,48 @@ fn role(parts: &[&str]) -> Role {
     }
 }
 
-/// The dotted name of a test call: `test(...)`, or the inner call of `test.each(table)(...)`.
-fn test_chain<'a>(call: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
-    let function = call.child_by_field_name("function")?;
-    if function.kind() != "call_expression" {
-        return chain(function, source);
+/// The dotted name of a test call, `test(...)` or the inner call of `test.each(table)(...)`, and
+/// whether it is such an inner call by its name.
+fn test_chain<'a>(call: Node<'_>, source: &'a str) -> Option<(Vec<&'a str>, bool)> {
+    let mut function = call.child_by_field_name("function")?;
+    let mut calls = 0;
+    while function.kind() == "call_expression" && calls < MAX_NESTED_CALLS {
+        function = function.child_by_field_name("function")?;
+        calls += 1;
     }
-    test_chain(function, source).filter(|parts| {
-        parts
-            .last()
-            .is_some_and(|last| matches!(*last, "each" | "for" | "prop" | "skipIf" | "runIf"))
-    })
+    let parts = chain(function, source)?;
+    let builds = parts
+        .last()
+        .is_some_and(|last| matches!(*last, "each" | "for" | "prop" | "skipIf" | "runIf"));
+    (calls == 0 || builds).then_some((parts, builds))
 }
 
 fn test_call(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
     let source = context.source;
-    let is_inner = node.parent().is_some_and(|parent| {
-        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node)
-    });
-    // `test.each(table)` alone defines no test; the call around it does.
-    let Some(parts) = test_chain(node, source).filter(|_| !is_inner) else {
+    let Some((parts, builds)) = test_chain(node, source) else {
         return;
     };
-    match role(&parts) {
+    // `test.each(table)` alone defines no test; the call around it does.
+    let is_inner = || {
+        node.parent().is_some_and(|parent| {
+            parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(node)
+        })
+    };
+    let role = role(&parts);
+    if role == Role::Other || builds && is_inner() {
+        return;
+    }
+    match role {
         Role::Other => {}
-        Role::SkippedTest => scan.marker(node_start_line(node), source),
+        Role::SkippedTest => {
+            // Playwright: `test.skip(condition, 'reason')` inside a test.
+            let conditional = arguments(node).first().is_some_and(|first| {
+                !matches!(first.kind(), "string" | "template_string")
+                    && find_callback(*first, 0).is_none()
+            });
+            scan.skip(node_start_line(node), source, conditional);
+        }
         Role::SkippedSuite => {
             scan.marker(node_start_line(node), source);
             scan.skip_range(node);
@@ -266,7 +360,7 @@ fn test_call(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
                 .find(|argument| matches!(argument.kind(), "string" | "template_string"));
             let Some(callback) = arguments
                 .iter()
-                .find_map(|argument| find_callback(*argument))
+                .find_map(|argument| find_callback(*argument, 0))
             else {
                 return;
             };
@@ -302,18 +396,21 @@ fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
 }
 
 /// The function in an argument, also inside a cast or a wrapper call such as `withDb(async ...)`.
-fn find_callback(node: Node<'_>) -> Option<Node<'_>> {
+fn find_callback(node: Node<'_>, depth: usize) -> Option<Node<'_>> {
+    let node = strip(node);
     match node.kind() {
         "arrow_function" | "function_expression" | "generator_function" => Some(node),
-        "call_expression" => arguments(node).into_iter().find_map(find_callback),
-        _ if strip(node) != node => find_callback(strip(node)),
+        "call_expression" if depth < MAX_NESTED_CALLS => arguments(node)
+            .into_iter()
+            .find_map(|argument| find_callback(argument, depth + 1)),
         _ => None,
     }
 }
 
 /// `node` without parentheses and TypeScript's `as`, `satisfies` and `!`.
 fn strip(node: Node<'_>) -> Node<'_> {
-    if matches!(
+    let mut node = node;
+    while matches!(
         node.kind(),
         "parenthesized_expression"
             | "as_expression"
@@ -321,7 +418,7 @@ fn strip(node: Node<'_>) -> Node<'_> {
             | "non_null_expression"
     ) && let Some(inner) = children(node).first()
     {
-        return strip(*inner);
+        node = *inner;
     }
     node
 }
@@ -331,7 +428,7 @@ pub(super) fn step_checks(path: &str, source: &str, handler: Node<'_>) -> Option
     let function = if handler.kind() == "method_definition" {
         handler
     } else {
-        find_callback(handler)?
+        find_callback(handler, 0)?
     };
     let context = Context {
         path,
@@ -354,7 +451,7 @@ fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
     let Some(body) = callback.child_by_field_name("body") else {
         return checks;
     };
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         track_name(node, context, &mut names);
         match node.kind() {
             "call_expression" => call(node, context, &names, &mut checks),
@@ -362,11 +459,11 @@ fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
                 checks.push(Kind::Real, node, source);
             }
             // A throw inside a nested function is usually a mock, not a check.
-            "throw_statement" if belongs_to(node, callback, FUNCTIONS) => {
+            "throw_statement" if own => {
                 checks.push(Kind::Real, node, source);
             }
             "return_statement"
-                if belongs_to(node, callback, FUNCTIONS)
+                if own
                     && children(node)
                         .iter()
                         .all(|value| matches!(node_text(*value, source), "undefined" | "null")) =>
@@ -398,7 +495,12 @@ fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Ch
     let configured = function.kind() == "call_expression"
         && function_chain(function, source).is_some_and(|parts| parts == ["expect", "configure"]);
     let parts = chain(function, source).unwrap_or_default();
-    if configured || matches!(parts[..], ["expect"] | ["expect", "soft" | "poll"]) {
+    if configured
+        || matches!(
+            parts[..],
+            ["expect"] | ["expect", "soft" | "poll" | "element"]
+        )
+    {
         expect(node, &parts, context, names, checks);
         return;
     }
@@ -419,15 +521,19 @@ fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Ch
             checks.push(Kind::Real, node, source);
         }
         // `expect.any(...)`, `expect.extend(...)` and similar build values; they check nothing.
-        ["expect", ..] => {}
+        // `require(...)` loads a module.
+        ["expect", ..] | ["require"] => {}
         [name] if NODE_ASSERTS.contains(&name) => {
             node_assert(node, name, &args, context, names, checks);
         }
         _ if parts.contains(&"assert") => node_assert(node, last, &args, context, names, checks),
         ["t", name] if HANDLE_CHECKS.contains(&name) => checks.push(Kind::Real, node, source),
         ["cy", "contains"] => checks.push(Kind::Real, node, source),
-        ["screen", name] if name.starts_with("getBy") || name.starts_with("findBy") => {
-            // Testing Library throws when the element is missing.
+        // Testing Library throws when the element is missing. Playwright's `page.getByText` does not.
+        [name] | ["screen", name] if is_query(name) => {
+            checks.push(Kind::Implicit, node, source);
+        }
+        [object, name] if is_query(name) && names.get(object) == Some(Own::Rendered) => {
             checks.push(Kind::Implicit, node, source);
         }
         _ if last.starts_with("waitFor") && last != "waitForTimeout" => {
@@ -435,11 +541,15 @@ fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Ch
         }
         // supertest: `request(app).get('/').expect(200)`.
         _ if last == "expect" => checks.push(Kind::Real, node, source),
-        _ if looks_asserting(last) || (1..=2).contains(&parts.len()) => {
-            checks.call(last, node.start_byte(), looks_asserting(last));
-        }
-        _ => {}
+        [_] | ["this", _] => checks.call(last, node.start_byte(), looks_asserting(last)),
+        _ => checks.member(last, node.start_byte(), looks_asserting(last)),
     }
+}
+
+fn is_query(name: &str) -> bool {
+    ["getBy", "getAllBy", "findBy", "findAllBy"]
+        .iter()
+        .any(|query| name.starts_with(query))
 }
 
 /// `expect(value)` with the modifiers and matcher that follow it.
@@ -475,7 +585,10 @@ fn expectation<'t, 'a>(call: Node<'t>, source: &'a str) -> Option<Expectation<'t
         Some((index, expected)) => (index, Some(expected)),
         None => (names.len().checked_sub(1)?, None),
     };
-    if expected.is_none() && !PROPERTY_CHECKS.contains(&names[index]) {
+    if expected.is_none()
+        && (CHAIN_WORDS.contains(&names[index])
+            || !names[..index].iter().any(|name| CHAIN_WORDS.contains(name)))
+    {
         return None;
     }
     Some(Expectation {
@@ -498,7 +611,7 @@ fn expect(
     let Some(expectation) = expectation(node, source) else {
         return;
     };
-    let is_promise = parts.last() == Some(&"poll")
+    let is_promise = matches!(parts, [_, "poll" | "element"])
         || expectation
             .modifiers
             .iter()
@@ -508,6 +621,7 @@ fn expect(
     } else if let Some(value) = arguments(node).first()
         && !expectation.modifiers.contains(&"not")
         && !is_promise
+        && !too_deep(*value)
     {
         matcher_kind(strip(*value), &expectation, context, names)
     } else {
@@ -588,6 +702,7 @@ fn node_assert(
     let second = args.get(1).map(|argument| strip(*argument));
     let kind = match name {
         "rejects" | "doesNotReject" if is_dropped(node) => Kind::Unawaited,
+        _ if first.is_some_and(too_deep) => Kind::Real,
         "assert" | "ok" | "isTrue" | "isOk" => match first {
             Some(value) if is_truthy(value, source) => Kind::AlwaysTrue,
             Some(value) if searches_own_source(value, context, names) => Kind::OwnSource,
@@ -684,6 +799,7 @@ fn track_name(node: Node<'_>, context: &Context<'_>, names: &mut OwnNames) {
                 node.child_by_field_name("name"),
                 node.child_by_field_name("value"),
             ) && name.kind() == "identifier"
+                && !too_deep(value)
             {
                 let value = own(value, context, names);
                 names.assign(node_text(name, source), value);
@@ -745,6 +861,7 @@ fn own(node: Node<'_>, context: &Context<'_>, names: &OwnNames) -> Option<Own> {
                 | ("text", _, Some(Own::Handle))
                 | ("toString", _, Some(Own::Source)) => Some(Own::Source),
                 ("file", Some(Own::Path), _) => Some(Own::Handle),
+                ("render", _, None) => Some(Own::Rendered),
                 _ => None,
             }
         }

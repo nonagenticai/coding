@@ -16,7 +16,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Assertion, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
+    Assertion, Call, Checks, HelperIndex, Kind, ScannedFile, TestLang, compact, is_support_path,
     names_a_check, node_text, parse, scan_file, source_lang, starts_with_word, visit,
 };
 use crate::intelligence::gherkin::StepRole;
@@ -29,6 +29,8 @@ const MAX_DEFINITIONS: usize = 20_000;
 const MAX_LITERAL_PARTS: usize = 16;
 /// How many levels of helper-calls-helper are followed for a status check.
 const MAX_STATUS_DEPTH: usize = 12;
+/// How much of a helper's assertion is kept: how it fails, not what it says.
+const MAX_HELPER_TEXT: usize = 16;
 /// How far before a `throw` its condition is looked for.
 const MAX_GUARD_BYTES: usize = 300;
 
@@ -43,7 +45,7 @@ static STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| {
 /// Waiting for time, the network or a page load says nothing about the outcome.
 static CONDITION_WAIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\bwaitFor(?:URL|Selector|Function|Response|Request|Event)?\s*\(|\bwait_for(?:_url|_selector|_function|_response|_event)?\s*\(|\.until(?:_not)?\(|^screen\.(?:getBy|findBy)",
+        r"\bwaitFor(?:URL|Selector|Function|Response|Request|Event)?\s*\(|\bwait_for(?:_url|_selector|_function|_response|_event)?\s*\(|\.until(?:_not)?\(|^(?:\w+\.)?(?:get|find)(?:All)?By\w+\(",
     )
     .expect("condition wait")
 });
@@ -154,10 +156,21 @@ pub(crate) struct StepIndex {
 }
 
 impl StepIndex {
-    /// Read the step definitions of `files` (path to text).
+    /// Read the step definitions of `files` (path to text), the whole tree.
     pub(crate) fn build(files: &BTreeMap<&str, &str>) -> Self {
+        Self::build_partial(files, &[], true)
+    }
+
+    /// As [`StepIndex::build`] when source files are missing: `unread` lists them, and `listed` is
+    /// false when that list is incomplete. A step that may check through one counts as checking,
+    /// and as one may hold step definitions, [`StepIndex::has_unread_patterns`] is true.
+    pub(crate) fn build_partial(
+        files: &BTreeMap<&str, &str>,
+        unread: &[&str],
+        listed: bool,
+    ) -> Self {
         let read = read_files(files);
-        let families: BTreeSet<&str> = read
+        let families: BTreeSet<&'static str> = read
             .iter()
             .filter(|(_, _, file)| !file.found.is_empty())
             .map(|(_, lang, _)| lang.family())
@@ -166,18 +179,34 @@ impl StepIndex {
         if families.is_empty() {
             return index;
         }
-        let scanned: Vec<ScannedFile<'_>> = files
-            .iter()
-            .filter_map(|(path, text)| {
-                let lang = source_lang(path).filter(|lang| families.contains(lang.family()))?;
-                let mut scan = scan_file(path, lang, text);
-                for helper in &mut scan.helpers {
-                    count_waits(&mut helper.checks);
-                }
-                Some(ScannedFile { path, lang, scan })
-            })
-            .collect();
-        let helpers = Helpers::build(&scanned, files, &read);
+        index.truncated = !listed
+            || unread
+                .iter()
+                .filter_map(|path| source_lang(path))
+                .any(|lang| families.contains(lang.family()));
+        let (scanned, status) = scan_helpers(files, &families);
+        let cut = if listed {
+            unread
+                .iter()
+                .filter(|path| is_support_path(path))
+                .filter_map(|path| source_lang(path))
+                .map(TestLang::family)
+                .collect()
+        } else {
+            families
+        };
+        let partial = !listed || !unread.is_empty();
+        let helpers = Helpers {
+            index: HelperIndex::build(&scanned, unread, partial, cut),
+            scanned: &scanned,
+            files: scanned
+                .iter()
+                .enumerate()
+                .map(|(position, file)| (file.path, position))
+                .collect(),
+            page_objects: page_objects(&scanned, &read),
+            status: status_helpers(&scanned, &status),
+        };
         let mut parameters: HashMap<&str, Parameters> = HashMap::new();
         for (_, lang, file) in &read {
             let family = parameters.entry(lang.family()).or_default();
@@ -217,7 +246,7 @@ impl StepIndex {
         self.definitions.is_empty()
     }
 
-    /// Whether some definition's pattern could not be read. An unmatched step is then not
+    /// Whether some definition or its pattern could not be read. An unmatched step is then not
     /// proof that the step is unbound.
     pub(crate) fn has_unread_patterns(&self) -> bool {
         self.truncated
@@ -333,6 +362,35 @@ fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang,
         }
     }
     read
+}
+
+/// The functions of every file of these language families, and which of them check a status
+/// themselves, by file and position.
+fn scan_helpers<'a>(
+    files: &BTreeMap<&'a str, &'a str>,
+    families: &BTreeSet<&'static str>,
+) -> (Vec<ScannedFile<'a>>, Vec<(usize, usize)>) {
+    let mut scanned = Vec::new();
+    let mut status = Vec::new();
+    for (path, text) in files {
+        let Some(lang) = source_lang(path).filter(|lang| families.contains(lang.family())) else {
+            continue;
+        };
+        let mut scan = scan_file(path, lang, text);
+        for (position, helper) in scan.helpers.iter_mut().enumerate() {
+            count_waits(&mut helper.checks);
+            if checks_status(&helper.checks, text) {
+                status.push((scanned.len(), position));
+            }
+            for assertion in &mut helper.checks.assertions {
+                let short = assertion.text.floor_char_boundary(MAX_HELPER_TEXT);
+                assertion.text.truncate(short);
+                assertion.text.shrink_to_fit();
+            }
+        }
+        scanned.push(ScannedFile { path, lang, scan });
+    }
+    (scanned, status)
 }
 
 fn contains_any(text: &str, names: &[&str]) -> bool {
@@ -451,9 +509,7 @@ impl Body {
                 root.descendant_for_byte_range(assertion.pos, end)
                     .is_some_and(|node| is_absence(node, source))
             });
-        let checks_status = explicit
-            .iter()
-            .any(|assertion| is_status_check(assertion, source));
+        let checks_status = checks_status(&checks, source);
         let called = calls(function, source, &checks);
         Self {
             checks,
@@ -572,66 +628,24 @@ fn is_discarded(call: Node<'_>) -> bool {
 /// The helpers steps can call, and what they check.
 struct Helpers<'a> {
     index: HelperIndex<'a>,
-    /// Position of each file in the index.
+    scanned: &'a [ScannedFile<'a>],
+    /// Position of each scanned file.
     files: HashMap<&'a str, usize>,
     /// Files that may hold page objects, which steps often receive as a fixture instead of
     /// importing them.
-    page_objects: Vec<(usize, TestLang)>,
+    page_objects: Vec<usize>,
     /// Functions that check a response status, by language family.
     status: HashSet<(&'static str, &'a str)>,
 }
 
-impl<'a> Helpers<'a> {
-    fn build(
-        scanned: &'a [ScannedFile<'a>],
-        files: &BTreeMap<&str, &str>,
-        read: &[(&str, TestLang, FileSteps)],
-    ) -> Self {
-        let step_files: BTreeSet<&str> = read
-            .iter()
-            .filter(|(_, _, file)| !file.found.is_empty())
-            .map(|(path, _, _)| *path)
-            .collect();
-        let page_objects = scanned
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| {
-                let path = file.path.to_ascii_lowercase();
-                step_files.contains(file.path)
-                    || is_support_path(file.path)
-                    || contains_any(&path, &["page", "screen", "component", "world"])
-            })
-            .map(|(position, file)| (position, file.lang))
-            .collect();
-        Self {
-            index: HelperIndex::build(scanned),
-            files: scanned
-                .iter()
-                .enumerate()
-                .map(|(position, file)| (file.path, position))
-                .collect(),
-            page_objects,
-            status: status_helpers(scanned, files),
-        }
-    }
-
+impl Helpers<'_> {
     fn judge(&self, path: &str, lang: TestLang, body: &Body) -> StepChecks {
         let explicit = body.checks.assertions.iter().any(is_explicit);
         let through_helper = body.unknown
-            || self.files.get(path).is_none_or(|file| {
-                body.handler
-                    .as_deref()
-                    .is_some_and(|name| self.asserts(*file, lang, name, true))
-                    || body
-                        .checks
-                        .calls
-                        .iter()
-                        .any(|call| self.index.asserts(*file, lang, call))
-                    || body
-                        .called
-                        .iter()
-                        .any(|called| self.may_check(*file, lang, called))
-            });
+            || self
+                .files
+                .get(path)
+                .is_none_or(|file| self.checks_through_helper(*file, body));
         let checks_status = body.checks_status
             || body.called.iter().any(|called| {
                 !called.driver
@@ -645,33 +659,79 @@ impl<'a> Helpers<'a> {
         }
     }
 
+    fn checks_through_helper(&self, file: usize, body: &Body) -> bool {
+        body.handler
+            .as_deref()
+            .is_some_and(|name| self.asserts(file, name, false, true))
+            || body
+                .checks
+                .calls
+                .iter()
+                .any(|call| self.call_asserts(file, call))
+            || body
+                .called
+                .iter()
+                .any(|called| self.may_check(file, called))
+    }
+
     /// Whether a call checks something, or could: its target is unknown and its name says so.
-    fn may_check(&self, file: usize, lang: TestLang, called: &Called) -> bool {
+    fn may_check(&self, file: usize, called: &Called) -> bool {
         if called.driver {
             return false;
         }
         let name = called.name.as_str();
-        if self.asserts(file, lang, name, false) {
+        if self.asserts(file, name, called.method, false) {
             return true;
         }
         // The answer only depends on the default when no scanned function has this name.
-        let unknown = self.asserts(file, lang, name, true);
-        unknown && could_check(called)
-            || called.method
-                && self.page_objects.iter().any(|(other, other_lang)| {
-                    other_lang.family() == lang.family()
-                        && self.asserts(*other, *other_lang, name, false)
-                })
+        let unknown = self.asserts(file, name, called.method, true);
+        let family = self.scanned[file].lang.family();
+        unknown
+            && (could_check(called)
+                || called.method
+                    && self.page_objects.iter().any(|other| {
+                        self.scanned[*other].lang.family() == family
+                            && self.asserts(*other, name, false, false)
+                    }))
     }
 
-    fn asserts(&self, file: usize, lang: TestLang, name: &str, if_unknown: bool) -> bool {
+    fn asserts(&self, file: usize, name: &str, method: bool, if_unknown: bool) -> bool {
         let mut checks = Checks::default();
-        checks.call(name, 0, if_unknown);
+        if method {
+            checks.member(name, 0, if_unknown);
+        } else {
+            checks.call(name, 0, if_unknown);
+        }
         checks
             .calls
             .iter()
-            .any(|call| self.index.asserts(file, lang, call))
+            .any(|call| self.call_asserts(file, call))
     }
+
+    /// Whether a call reaches a check, or a file that was not read and may hold one.
+    fn call_asserts(&self, file: usize, call: &Call) -> bool {
+        let verdict = self.index.verdict(file, &self.scanned[file], call);
+        verdict.asserts || verdict.open
+    }
+}
+
+fn page_objects(scanned: &[ScannedFile<'_>], read: &[(&str, TestLang, FileSteps)]) -> Vec<usize> {
+    let step_files: BTreeSet<&str> = read
+        .iter()
+        .filter(|(_, _, file)| !file.found.is_empty())
+        .map(|(path, _, _)| *path)
+        .collect();
+    scanned
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| {
+            let path = file.path.to_ascii_lowercase();
+            step_files.contains(file.path)
+                || is_support_path(file.path)
+                || contains_any(&path, &["page", "screen", "component", "world"])
+        })
+        .map(|(position, _)| position)
+        .collect()
 }
 
 /// Calls that fail on an error status.
@@ -696,31 +756,28 @@ fn could_check(called: &Called) -> bool {
             && starts_with_word(name, &["is", "has", "have", "contains", "matches", "shows"])
 }
 
-/// Functions that check a response status, directly or through another one. Matched by name
+/// Whether a function checks a response status itself.
+fn checks_status(checks: &Checks, source: &str) -> bool {
+    checks
+        .assertions
+        .iter()
+        .any(|assertion| is_explicit(assertion) && is_status_check(assertion, source))
+        || checks.calls.iter().any(|call| is_status_call(&call.name))
+}
+
+/// Functions that check a response status, `direct`ly or through another one. Matched by name
 /// only: a wrong match can hide a finding but not cause one.
 fn status_helpers<'a>(
     scanned: &'a [ScannedFile<'a>],
-    files: &BTreeMap<&str, &str>,
+    direct: &[(usize, usize)],
 ) -> HashSet<(&'static str, &'a str)> {
-    let mut status = HashSet::new();
-    for file in scanned {
-        let source = files.get(file.path).copied().unwrap_or("");
-        for helper in &file.scan.helpers {
-            let direct = helper
-                .checks
-                .assertions
-                .iter()
-                .any(|assertion| is_explicit(assertion) && is_status_check(assertion, source))
-                || helper
-                    .checks
-                    .calls
-                    .iter()
-                    .any(|call| is_status_call(&call.name));
-            if direct {
-                status.insert((file.lang.family(), helper.name.as_str()));
-            }
-        }
-    }
+    let mut status: HashSet<(&'static str, &'a str)> = direct
+        .iter()
+        .map(|(file, helper)| {
+            let file = &scanned[*file];
+            (file.lang.family(), file.scan.helpers[*helper].name.as_str())
+        })
+        .collect();
     for _ in 0..MAX_STATUS_DEPTH {
         let before = status.len();
         for file in scanned {

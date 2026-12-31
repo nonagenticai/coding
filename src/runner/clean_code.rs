@@ -1445,3 +1445,36 @@ fn merge_check_status(left: FamilyCheckStatus, right: FamilyCheckStatus) -> Fami
         _ => FamilyCheckStatus::Unverified,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_reports_add_up_the_tests_that_cannot_fail() {
+        let one = TestsMetrics {
+            tests_found: 10,
+            skipped_tests: 1,
+            assertion_free_tests: 2,
+            empty_tests: 3,
+            tautological_tests: 4,
+            self_referential_tests: 5,
+            unawaited_tests: 6,
+            silent_return_tests: 7,
+            ..TestsMetrics::default()
+        };
+        let mut merged = one.clone();
+        merge_tests_metrics(&mut merged, &one);
+        let found = [
+            merged.tests_found,
+            merged.skipped_tests,
+            merged.assertion_free_tests,
+            merged.empty_tests,
+            merged.tautological_tests,
+            merged.self_referential_tests,
+            merged.unawaited_tests,
+            merged.silent_return_tests,
+        ];
+        assert_eq!(found, [20, 2, 4, 6, 8, 10, 12, 14]);
+    }
+}

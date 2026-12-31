@@ -6,9 +6,9 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, belongs_to, children, compact,
-    field_text, is_test_path, looks_asserting, node_end_line, node_start_line, node_text,
-    same_operand, visit,
+    Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, directory, field_text,
+    helper_from, is_test_path, looks_asserting, node_end_line, node_start_line, node_text,
+    same_operand, too_deep, visit, visit_own,
 };
 
 static SKIP_DECORATOR: LazyLock<Regex> = LazyLock::new(|| {
@@ -20,6 +20,15 @@ static SKIP_DECORATOR: LazyLock<Regex> = LazyLock::new(|| {
 static SKIP_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bmark\.(?:skip|skipif|xfail)\b").expect("python skip mark"));
 
+/// An import of a test library, so that `test_*` functions of the file are tests.
+static TEST_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*(?:import|from)\s+(?:pytest|unittest)\b").expect("python test library")
+});
+
+/// A skip that depends on a condition: the test still runs without it.
+static SKIP_CONDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bskip(?:if|If|Unless)\b").expect("python skip condition"));
+
 const SKIP_CALLS: &[&str] = &[
     "pytest.skip",
     "pytest.xfail",
@@ -27,6 +36,31 @@ const SKIP_CALLS: &[&str] = &[
     "self.skipTest",
 ];
 const FUNCTIONS: &[&str] = &["function_definition", "lambda"];
+/// Methods of pytest-check's `check`, which record a failure.
+const SOFT_CHECKS: &[&str] = &[
+    "equal",
+    "not_equal",
+    "is_",
+    "is_not",
+    "is_true",
+    "is_false",
+    "is_none",
+    "is_not_none",
+    "is_in",
+    "is_not_in",
+    "is_instance",
+    "is_not_instance",
+    "is_nan",
+    "is_not_nan",
+    "almost_equal",
+    "not_almost_equal",
+    "greater",
+    "greater_equal",
+    "less",
+    "less_equal",
+    "between",
+    "between_equal",
+];
 /// unittest and numpy checks that pass when their first two arguments are equal.
 const EQUALITY_CHECKS: &[&str] = &[
     "assertEqual",
@@ -60,12 +94,60 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
         track_name(node, source, &mut module_names);
         !FUNCTIONS.contains(&node.kind())
     });
+    imports(path, source, root, scan);
     let context = Context {
         source,
-        test_file: is_test_path(path) || source.contains("pytest") || source.contains("unittest"),
+        test_file: is_test_path(path) || TEST_LIBRARY.is_match(source),
         module_names,
     };
-    walk(node_scope(root), &context, scan);
+    // Its own stack: generated code can nest thousands of levels.
+    let mut pending = vec![node_scope(root)];
+    while let Some(scope) = pending.pop() {
+        let below = enter(scope, &context, scan);
+        let inside = children(scope.node).into_iter().rev();
+        pending.extend(inside.map(|node| Scope { node, ..below }));
+    }
+}
+
+/// Record the files of this repository that `import a.b` and `from .a import b` may name.
+fn imports(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan) {
+    visit(root, &mut |node| {
+        let clause = node_text(node, source);
+        let mut cursor = node.walk();
+        let names: Vec<String> = node
+            .children_by_field_name("name", &mut cursor)
+            .map(|name| match name.kind() {
+                "aliased_import" => field_text(name, source, "name"),
+                _ => node_text(name, source),
+            })
+            .map(|name| name.replace('.', "/"))
+            .collect();
+        match node.kind() {
+            "import_statement" => {
+                for name in names {
+                    scan.import(name, false, clause);
+                }
+            }
+            "import_from_statement" => {
+                let module = compact(field_text(node, source, "module_name"));
+                let rest = module.trim_start_matches('.');
+                let dots = module.len() - rest.len();
+                let mut parts: Vec<&str> = Vec::new();
+                if dots > 0 {
+                    parts.extend(directory(path).split('/').filter(|part| !part.is_empty()));
+                    parts.truncate((parts.len() + 1).saturating_sub(dots));
+                }
+                parts.extend(rest.split('.').filter(|part| !part.is_empty()));
+                let base = parts.join("/");
+                for name in names {
+                    scan.import(format!("{base}/{name}"), dots > 0, clause);
+                }
+                scan.import(base, dots > 0, clause);
+            }
+            _ => {}
+        }
+        true
+    });
 }
 
 /// Where a node sits: the class around it, if any, and whether a function encloses it.
@@ -84,35 +166,42 @@ fn node_scope(node: Node<'_>) -> Scope<'_> {
     }
 }
 
-fn walk(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
+/// Read one node; the result is the scope of the nodes below it.
+fn enter<'t>(scope: Scope<'t>, context: &Context<'_>, scan: &mut FileScan) -> Scope<'t> {
     let node = scope.node;
     let source = context.source;
     let mut below = scope;
     match node.kind() {
         "decorator" if SKIP_DECORATOR.is_match(node_text(node, source).trim()) => {
-            scan.marker(node_start_line(node), source);
-            if let Some(parent) = node.parent()
+            let conditional = skips_on_condition(node_text(node, source));
+            scan.skip(node_start_line(node), source, conditional);
+            if !conditional
+                && let Some(parent) = node.parent()
                 && field_kind(parent, "definition") == "class_definition"
             {
                 scan.skip_range(parent);
             }
         }
         "call" if SKIP_CALLS.contains(&field_text(node, source, "function")) => {
-            scan.marker(node_start_line(node), source);
+            let conditional = !node.parent().is_some_and(is_top_level);
+            scan.skip(node_start_line(node), source, conditional);
         }
         "raise_statement" if node_text(node, source).contains("SkipTest") => {
-            scan.marker(node_start_line(node), source);
+            scan.skip(node_start_line(node), source, !is_top_level(node));
         }
         "assignment"
             if field_text(node, source, "left") == "pytestmark"
                 && SKIP_MARK.is_match(field_text(node, source, "right")) =>
         {
-            scan.marker(node_start_line(node), source);
-            let mut top = node;
-            while let Some(parent) = top.parent() {
-                top = parent;
+            let conditional = skips_on_condition(field_text(node, source, "right"));
+            scan.skip(node_start_line(node), source, conditional);
+            if !conditional {
+                let mut top = node;
+                while let Some(parent) = top.parent() {
+                    top = parent;
+                }
+                scan.skip_range(top);
             }
-            scan.skip_range(top);
         }
         "class_definition" => {
             below.in_test_case = field_text(node, source, "superclasses").contains("TestCase");
@@ -123,16 +212,20 @@ fn walk(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
         }
         _ => {}
     }
-    for child in children(node) {
-        walk(
-            Scope {
-                node: child,
-                ..below
-            },
-            context,
-            scan,
-        );
-    }
+    below
+}
+
+/// Whether a skip decorator or mark takes a condition.
+fn skips_on_condition(text: &str) -> bool {
+    SKIP_CONDITION.is_match(text)
+}
+
+/// Whether a statement runs whenever its function does.
+fn is_top_level(statement: Node<'_>) -> bool {
+    statement
+        .parent()
+        .and_then(|block| block.parent())
+        .is_some_and(|owner| owner.kind() == "function_definition")
 }
 
 fn field_kind<'t>(node: Node<'t>, field: &str) -> &'t str {
@@ -165,21 +258,20 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
         && !runs_scenario
         && (scope.in_test_case && name.starts_with("test")
             || context.test_file && is_pytest_name(name));
-    let checks = checks(node, body, context);
+    let checks = checks(body, context);
     if is_test {
         scan.tests.push(TestCase {
             name: name.to_owned(),
             start_line: node_start_line(node),
             end_line: node_end_line(node),
-            skipped: decorators.iter().any(|text| SKIP_DECORATOR.is_match(text)),
+            skipped: decorators
+                .iter()
+                .any(|text| SKIP_DECORATOR.is_match(text) && !skips_on_condition(text)),
             empty: children(body).into_iter().all(is_placeholder),
             checks,
         });
     } else {
-        scan.helpers.push(Helper {
-            name: name.to_owned(),
-            checks,
-        });
+        scan.helpers.push(helper_from(name, body, source, checks));
     }
 }
 
@@ -191,7 +283,7 @@ pub(super) fn step_checks(source: &str, function: Node<'_>) -> Option<Checks> {
         module_names: OwnNames::default(),
     };
     let body = function.child_by_field_name("body")?;
-    Some(checks(function, body, &context))
+    Some(checks(body, &context))
 }
 
 fn is_pytest_name(name: &str) -> bool {
@@ -213,15 +305,16 @@ fn is_placeholder(statement: Node<'_>) -> bool {
     }
 }
 
-fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
+fn checks(body: Node<'_>, context: &Context<'_>) -> Checks {
     let source = context.source;
     let mut checks = Checks::default();
     let mut names = context.module_names.clone();
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         track_name(node, source, &mut names);
         match node.kind() {
             "assert_statement" => {
                 let kind = match children(node).first() {
+                    Some(condition) if too_deep(*condition) => Kind::Real,
                     Some(condition) if always_true(*condition, source) => Kind::AlwaysTrue,
                     Some(condition) if searches_own_source(*condition, source, &names) => {
                         Kind::OwnSource
@@ -230,12 +323,11 @@ fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
                 };
                 checks.push(kind, node, source);
             }
-            "raise_statement" if belongs_to(node, owner, FUNCTIONS) => {
+            "raise_statement" if own => {
                 checks.push(Kind::Real, node, source);
             }
             "return_statement"
-                if belongs_to(node, owner, FUNCTIONS)
-                    && children(node).iter().all(|value| value.kind() == "none") =>
+                if own && children(node).iter().all(|value| value.kind() == "none") =>
             {
                 checks.plain_return(node);
             }
@@ -278,6 +370,8 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
             checks.call(node_text(*argument, source), node.start_byte(), false);
         }
     }
+    let soft_check = SOFT_CHECKS.contains(&name)
+        && receiver.is_some_and(|object| node_text(object, source) == "check");
     let own_receiver =
         receiver.is_none_or(|object| matches!(node_text(object, source), "self" | "cls"));
     if name == "expect" && receiver.is_none() {
@@ -288,7 +382,7 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
         {
             checks.push(Kind::Real, node, source);
         }
-    } else if matches!(name, "raises" | "warns" | "deprecated_call" | "fail") {
+    } else if matches!(name, "raises" | "warns" | "deprecated_call" | "fail") || soft_check {
         checks.push(Kind::Real, node, source);
     } else if name.starts_with("wait_for") && !name.ends_with("_timeout")
         || matches!(name, "until" | "until_not")
@@ -299,14 +393,16 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
         checks.push(kind, node, source);
     } else if looks_asserting(name) && !own_receiver {
         checks.push(Kind::Real, node, source);
-    } else if own_receiver || receiver.is_some_and(|object| object.kind() == "identifier") {
+    } else if own_receiver {
         checks.call(name, node.start_byte(), looks_asserting(name));
+    } else {
+        checks.member(name, node.start_byte(), false);
     }
 }
 
 /// Whether a `unittest`-style check can never fail, by its arguments.
 fn vacuous_check(name: &str, args: &[Node<'_>], source: &str, names: &OwnNames) -> Option<Kind> {
-    let first = *args.first()?;
+    let first = *args.first().filter(|first| !too_deep(**first))?;
     let always = match name {
         "assertTrue" => always_true(first, source),
         "assertFalse" => always_false(first, source),
@@ -428,6 +524,7 @@ fn track_name(node: Node<'_>, source: &str, names: &mut OwnNames) {
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
             ) && left.kind() == "identifier"
+                && !too_deep(right)
             {
                 let value = own(right, source, names);
                 names.assign(node_text(left, source), value);
@@ -436,6 +533,7 @@ fn track_name(node: Node<'_>, source: &str, names: &mut OwnNames) {
         "as_pattern" => {
             if let (Some(value), Some(alias)) =
                 (children(node).first(), node.child_by_field_name("alias"))
+                && !too_deep(*value)
             {
                 let value = own(*value, source, names);
                 names.assign(node_text(alias, source), value);

@@ -31,11 +31,6 @@ use crate::workspace::{Tree, validate_path};
 use crate::workspace_store::FileMeta;
 use crate::workspace_view::{self, NotText};
 
-/// Most support files read beside a file whose tests are judged (`validation_type: "tests"`).
-const MAX_TEST_HELPER_FILES: usize = 200;
-/// Most bytes of support files read beside a file whose tests are judged.
-const MAX_TEST_HELPER_BYTES: u64 = 4 * 1024 * 1024;
-
 /// Parse a JSON body, turning rejection details into the service's error envelope.
 fn parse_body<T: serde::de::DeserializeOwned>(
     payload: Result<Json<T>, JsonRejection>,
@@ -835,20 +830,28 @@ pub async fn validation_code(
         .validation_type
         .split(',')
         .any(|name| name.trim() == "tests");
+    // What the file imports decides which other files are read to judge its tests.
+    let own_text = if judges_tests {
+        let own = load_planned(&state, &tenant, &req.id, |_, _| {
+            BTreeSet::from([req.file_path.clone()])
+        })
+        .await?;
+        own.get(&req.file_path)
+            .and_then(|file| std::str::from_utf8(&file.data).ok())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
     let tree = load_planned(&state, &tenant, &req.id, |files, _| {
         let mut planned = workspace_view::paths_where(files, |path| {
             path == req.file_path || (python && snippet_binding::may_read_for_python_imports(path))
         });
         if judges_tests {
-            planned.extend(test_quality::helper_paths(
-                &req.file_path,
-                files.iter().map(|file| {
-                    let size = u64::try_from(file.size).unwrap_or(u64::MAX);
-                    (file.path.as_str(), size)
-                }),
-                MAX_TEST_HELPER_FILES,
-                MAX_TEST_HELPER_BYTES,
-            ));
+            let sizes = files
+                .iter()
+                .map(|file| (file.path.as_str(), workspace_view::file_size(file)));
+            planned.extend(test_quality::plan_helpers(&req.file_path, &own_text, sizes).paths);
         }
         planned
     })
@@ -860,7 +863,15 @@ pub async fn validation_code(
             format!("{} is not in workspace {}", req.file_path, req.id),
         ));
     }
-    match validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type) {
+    // Parsing the support files can take a while on a large tree.
+    let checked = tokio::task::spawn_blocking(move || {
+        validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type)
+    })
+    .await
+    .map_err(|error| {
+        AppError::Unavailable(format!("the validation stopped unexpectedly: {error}"))
+    })?;
+    match checked {
         Ok(report) => Ok(Json(report)),
         Err(validation::CodeValidationError::UnsupportedTypes(message)) => Err(AppError::coded(
             StatusCode::NOT_IMPLEMENTED,
