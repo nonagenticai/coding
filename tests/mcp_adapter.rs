@@ -1997,7 +1997,9 @@ async fn tool_filter_grammar_scopes_stdio_surface_to_exact_actions() {
         None,
         &[("CODING_MCP_TOOLS", "fixed,action:git.nope")],
     );
-    let error = bad.request("initialize", json!({})).await;
+    let error = bad
+        .raw(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string())
+        .await;
     assert_eq!(error["error"]["code"], json!(-32_000), "{error}");
     let message = error["error"]["message"].as_str().expect("message");
     assert!(
@@ -2020,6 +2022,7 @@ fn workspace_creating(id: &str, revision: i64, ingest_state: &str) -> Value {
         "files": 0,
         "bytes": 0,
         "state": "creating",
+        "skipped": [],
         "ingest": {
             "kind": "create",
             "state": ingest_state,
