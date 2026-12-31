@@ -38,6 +38,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant as TokioInstant;
 
+use crate::runner::child_env;
 use crate::runner::exec::Cancellation;
 use crate::runner::spec::DependencyCacheOffer;
 use crate::source_archive::sha256_hex;
@@ -526,12 +527,17 @@ pub fn looks_damaged(output: &str) -> bool {
 async fn identity(plan_dir: &Path, layout: &Layout) -> Option<String> {
     let mut hash = Sha256::new();
     for (program, flag) in [("rustc", "-vV"), ("cargo", "-vV")] {
-        let output = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg(flag)
             .current_dir(plan_dir)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
-            .output();
+            .env_clear();
+        for (key, value) in child_env::base_environment() {
+            command.env(key, value);
+        }
+        let output = command.output();
         let output = tokio::time::timeout(Duration::from_secs(20), output)
             .await
             .ok()?

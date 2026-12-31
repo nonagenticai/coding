@@ -413,7 +413,8 @@ fn diff_from_base(
              history; supply changed_lines"
         ));
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args([
@@ -424,6 +425,11 @@ fn diff_from_base(
             base,
             "--",
         ])
+        .env_clear();
+    for (key, value) in crate::runner::child_env::base_environment() {
+        command.env(key, value);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("git diff failed to start: {error}"))?;
     if !output.status.success() {

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
@@ -20,6 +21,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::Planned;
+use crate::runner::child_env;
 use crate::runner::dependency_cache::{DependencyCache, Layout, looks_damaged};
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
@@ -59,6 +61,12 @@ const MAX_ERROR_BODY: usize = 4096;
 /// How long sccache's own server may take to answer `--show-stats` before the job stops caring.
 /// The stats are informational; a wedged server must never cost a passing job its result line.
 const SCCACHE_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the runner-owned sccache server may take to start before the job runs uncached.
+const SCCACHE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Whether the runner-owned sccache server is running for this process. Set only after
+/// `sccache --start-server` succeeded with the runner's own cache environment; never inferred
+/// from the presence of the binary.
+static SCCACHE_SERVER_READY: AtomicBool = AtomicBool::new(false);
 /// How long the output pumps are given to finish after the child is gone. A grandchild can hold
 /// the pipe open; waiting on it forever would cost the job its result line.
 const PUMP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -680,6 +688,8 @@ pub async fn run_in_with(
             String::new()
         },
     );
+
+    ensure_sccache_server(deadline).await;
 
     let mut result = RunnerResult::new(Status::Succeeded, String::new());
     let coverage_requested = spec.kind == JobKind::Test && spec.input.options.coverage;
@@ -3929,29 +3939,110 @@ pub(crate) fn is_cache_failure(output: &str) -> bool {
 fn sccache_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        std::process::Command::new("sccache")
+        let mut command = std::process::Command::new("sccache");
+        command
             .arg("--version")
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .stderr(Stdio::null());
+        for (key, value) in child_env::base_environment() {
+            command.env(key, value);
+        }
+        command.status().is_ok_and(|status| status.success())
     })
+}
+
+/// Whether the runner-owned sccache server is ready for this job's children.
+fn sccache_client_ready() -> bool {
+    SCCACHE_SERVER_READY.load(Ordering::Relaxed)
+}
+
+/// Start the runner-owned sccache server once, when the Pod's environment enables the cache.
+///
+/// The server gets the cache backend settings and credentials from this process's environment; it
+/// is the runner's own child, never spawned with a repository-controlled environment. Every
+/// repository-controlled child only receives the non-secret client setting naming its local port.
+async fn ensure_sccache_server(deadline: TokioInstant) {
+    if sccache_client_ready() {
+        return;
+    }
+    if std::env::var("RUSTC_WRAPPER").ok().as_deref() != Some("sccache") {
+        return;
+    }
+    if !sccache_available() {
+        println!("== cache: sccache is not installed; running without the compilation cache");
+        return;
+    }
+    let mut command = Command::new("sccache");
+    command
+        .arg("--start-server")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (key, value) in child_env::sccache_server_environment() {
+        command.env(key, value);
+    }
+    let limit = deadline.min(TokioInstant::now() + SCCACHE_START_TIMEOUT);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            println!(
+                "== cache: sccache server could not start ({error}); running without the \
+                 compilation cache"
+            );
+            return;
+        }
+    };
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = tokio::time::sleep_until(limit) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            println!(
+                "== cache: the sccache server did not start before the deadline; running without \
+                 the compilation cache"
+            );
+            return;
+        }
+    };
+    match status {
+        Ok(status) if status.success() => {
+            SCCACHE_SERVER_READY.store(true, Ordering::Relaxed);
+            println!(
+                "== cache: sccache server started on 127.0.0.1:{}",
+                child_env::SCCACHE_SERVER_PORT
+            );
+        }
+        Ok(status) => println!(
+            "== cache: sccache server failed to start ({status}); running without the \
+             compilation cache"
+        ),
+        Err(error) => println!(
+            "== cache: sccache server failed ({error}); running without the compilation cache"
+        ),
+    }
 }
 
 /// What sccache reports for this job, when it is present and its output parses.
 ///
 /// Never an error: the cache cannot change a verdict, so every failure here is `None`.
 async fn sccache_stats() -> Option<CacheStats> {
-    if !sccache_available() {
+    if !sccache_client_ready() || !sccache_available() {
         return None;
     }
     let mut command = Command::new("sccache");
     command
         .args(["--show-stats", "--stats-format=json"])
+        .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    for (key, value) in child_env::sccache_client_environment() {
+        command.env(key, value);
+    }
     let output = tokio::time::timeout(SCCACHE_STATS_TIMEOUT, command.output())
         .await
         .ok()?
@@ -4008,6 +4099,11 @@ pub(crate) async fn run_child(
         .args(args)
         .current_dir(ctx.dir)
         .stdin(Stdio::null())
+        .env_clear();
+    for (key, value) in child_env::base_environment() {
+        command.env(key, value);
+    }
+    command
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", ctx.target_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -4038,12 +4134,15 @@ pub(crate) async fn run_child(
         .env("RUSTC_BOOTSTRAP", "1")
         .env("RUSTFLAGS", "-Z unstable-options --jobs-backend=4")
         .kill_on_drop(true);
-    // A cache that cannot work must never fail a check. The Pod environment carries
-    // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
-    // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
-    // A step retried after a cache failure drops it too (`ctx.no_cache`).
-    if ctx.no_cache || !sccache_available() {
-        command.env_remove("RUSTC_WRAPPER");
+    // A cache that cannot work must never fail a check. Children receive the wrapper only when
+    // the runner-owned server started; a step retried after a cache failure drops it too
+    // (`ctx.no_cache`). They get the local server port and never the cache backend settings or
+    // credentials, which stay in the runner process and its server.
+    if !ctx.no_cache && sccache_client_ready() {
+        command.env("RUSTC_WRAPPER", "sccache").env(
+            child_env::SCCACHE_SERVER_PORT_ENV,
+            child_env::SCCACHE_SERVER_PORT.to_string(),
+        );
     }
     // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
     // expect; prepend it to the inherited PATH (which carries the image's global binaries) for

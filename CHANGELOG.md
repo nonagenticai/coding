@@ -140,6 +140,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Runner children (build scripts, compilers, test binaries, package managers and bounded
+  commands) are spawned with an explicitly constructed environment: only the non-secret
+  toolchain settings the step needs and, when the compilation cache is enabled, the local port of
+  the runner-owned sccache server. Cache credentials, the job spec and per-job tokens stay in the
+  runner process and never enter a child's environment; the cache still works because the runner
+  starts the sccache server with its own credentials and children reach it over the local port.
 - Opening, importing, editing, fetching or merging a workspace sends Postgres only the file contents it
   does not have yet. Every content was sent before and then dropped, so opening a large repository took
   minutes although nearly all of it was stored already. (#323)

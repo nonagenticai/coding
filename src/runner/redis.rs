@@ -17,6 +17,8 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
+use crate::runner::child_env;
+
 /// The port the shared test Redis listens on. Inside the Pod's own network namespace 6379 cannot
 /// collide with anything, and the URL matches what CI and `rbuild` hand to the same harnesses.
 pub const PORT: u16 = 6379;
@@ -173,7 +175,8 @@ pub async fn start(scratch: &Path, port: u16) -> Result<ThrowawayRedis, String> 
 
     // No persistence: a crash discards the data anyway, and a dump file would only take the
     // writable scratch. `--daemonize no` keeps the child, so `kill_on_drop`/`start_kill` owns it.
-    let child = Command::new("redis-server")
+    let mut command = Command::new("redis-server");
+    command
         .arg("--port")
         .arg(port.to_string())
         .args(["--bind", "127.0.0.1"])
@@ -188,6 +191,11 @@ pub async fn start(scratch: &Path, port: u16) -> Result<ThrowawayRedis, String> 
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .env_clear();
+    for (key, value) in child_env::base_environment() {
+        command.env(key, value);
+    }
+    let child = command
         .spawn()
         .map_err(|err| format!("redis-server could not start: {err}"))?;
 
