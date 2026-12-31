@@ -13,7 +13,7 @@ use crate::domain::{InputError, JobKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobTier {
-    /// A small Pod (1 CPU, 2 GiB) or a GitHub call of the worker, in a light slot.
+    /// A small Pod (1 CPU, 2 GiB) in a light slot, or a GitHub call of the worker.
     Light,
     /// A compile-sized Pod or a whole-repository analysis, in a general slot under the heavy cap.
     Heavy,
@@ -34,6 +34,16 @@ pub const LIGHT_KINDS: &[JobKind] = &[
     JobKind::DependencyUpgrade,
     JobKind::CrateMap,
     JobKind::Contract,
+    JobKind::GithubOp,
+    JobKind::Github,
+    JobKind::RepoCreate,
+    JobKind::RepoTree,
+    JobKind::RepoFile,
+];
+
+/// The light kinds without a Pod: GitHub calls the worker makes itself. They cost the node no
+/// memory, so they have slots of their own and never wait for a light Pod.
+pub const CALL_KINDS: &[JobKind] = &[
     JobKind::GithubOp,
     JobKind::Github,
     JobKind::RepoCreate,
@@ -69,8 +79,7 @@ impl JobTier {
         let light = match kind {
             JobKind::CiWait => return Self::Wait,
             JobKind::Test | JobKind::Lint | JobKind::Check => !uses_rust(input),
-            // `cargo` compiles Rust whatever profile the caller names.
-            JobKind::Command => !uses_rust(input) && !runs_cargo(input),
+            JobKind::Command => !uses_rust(input) && !may_compile_rust(input),
             JobKind::Analyze => {
                 has_path_scope(input) && !(uses_rust(input) && may_run_clippy(input))
             }
@@ -118,10 +127,55 @@ fn uses_rust(input: &Value) -> bool {
     }
 }
 
-fn runs_cargo(input: &Value) -> bool {
-    input["command"]["argv"][0]
-        .as_str()
-        .is_some_and(|program| program.starts_with("cargo"))
+/// Programs that `uv run` can start and that compile Rust, or run commands of the project.
+const COMPILERS_AND_DRIVERS: &[&str] = &[
+    "cargo", "rustc", "maturin", "bash", "sh", "make", "cmake", "ctest", "ninja", "npm", "pnpm",
+    "bun", "mvn", "gradle", "sqlx",
+];
+
+/// Whether a command can compile Rust, whatever profile its caller names: the Rust compiler, what
+/// calls it, and every shell and build driver, because it runs commands of the project.
+///
+/// Only programs listed here as harmless are light, so a new one on the allowlist
+/// ([`crate::runner::command::ALLOWED_PROGRAMS`]) is heavy until someone decides. What a Python,
+/// Node or Java program starts, and what a package installation builds, cannot be read from the
+/// command: those stay light, and run out of memory in the small Pod if they do compile Rust.
+fn may_compile_rust(input: &Value) -> bool {
+    let argv: Vec<&str> = input["command"]["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let [program, args @ ..] = argv.as_slice() else {
+        return true;
+    };
+    let subcommand = args.first().copied().unwrap_or_default();
+    match *program {
+        "ruff" | "python" | "python3" | "pytest" | "node" | "java" | "rustfmt" | "clang-format" => {
+            false
+        }
+        "uv" => {
+            subcommand == "run"
+                && args.iter().any(|arg| {
+                    let name = arg.rsplit('/').next().unwrap_or(arg);
+                    COMPILERS_AND_DRIVERS.contains(&name)
+                        || std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension == "sh")
+                })
+        }
+        // Compiles the project to collect its queries.
+        "sqlx" => subcommand == "prepare",
+        "go" => subcommand == "generate",
+        // A package script is a shell command line.
+        "npm" | "pnpm" => matches!(
+            subcommand,
+            "run" | "run-script" | "start" | "test" | "t" | "build"
+        ),
+        "bun" => subcommand == "run",
+        _ => true,
+    }
 }
 
 /// Only a directory narrows the work for certain: a glob or a language can match a whole tree.

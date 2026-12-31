@@ -10,6 +10,8 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// `CODING_NODE_METRICS_URL`: the base URL of the Prometheus server.
@@ -27,11 +29,16 @@ pub const DEFAULT_MIN_MEMORY_MIB: u64 = 4096;
 /// heavy VM was measured to leave: one light Pod fits beside it, a second one does not.
 pub const DEFAULT_MIN_SHM_MIB: u64 = 1536;
 
-/// How long a started light Pod may not show in the metrics yet: a scrape interval of 30 s, and
-/// the boot of its VM.
-const SETTLE: Duration = Duration::from_secs(60);
-/// How long one reading is used. The claim loop runs every second.
-const READING_TTL: Duration = Duration::from_secs(5);
+/// How long a started light Pod may not show in the metrics yet: the oldest value that is used
+/// ([`SAMPLE_WINDOW`] and [`MAX_AGE`]), and the boot of its VM.
+const SETTLE: Duration = Duration::from_secs(90);
+/// The time between two readings.
+const REFRESH: Duration = Duration::from_secs(5);
+/// A reading older than this counts as none.
+const MAX_AGE: Duration = Duration::from_secs(15);
+/// `PromQL`: how old the value behind a reading may be. A plain query would still answer with the
+/// last value five minutes after the node stopped reporting.
+const SAMPLE_WINDOW: &str = "60s";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Where the free memory is read, and below what no light Pod starts.
@@ -43,6 +50,10 @@ pub struct MemoryFloor {
     pub min_shm_mib: u64,
     /// How long to wait after a light Pod started before another one may start beside it.
     pub settle: Duration,
+    /// The time between two readings.
+    pub refresh: Duration,
+    /// A reading older than this counts as none.
+    pub max_age: Duration,
 }
 
 /// One reading of the node.
@@ -77,6 +88,8 @@ impl MemoryFloor {
                 min_memory_mib: mebibytes(MIN_MEMORY_ENV, DEFAULT_MIN_MEMORY_MIB),
                 min_shm_mib: mebibytes(MIN_SHM_ENV, DEFAULT_MIN_SHM_MIB),
                 settle: SETTLE,
+                refresh: REFRESH,
+                max_age: MAX_AGE,
             }),
             (None, None) => None,
             _ => {
@@ -96,7 +109,7 @@ impl MemoryFloor {
     async fn read(&self, client: &reqwest::Client) -> Result<NodeMemory, String> {
         // A JSON string is a valid PromQL string.
         let query = format!(
-            "{{__name__=~\"node_memory_(MemAvailable|MemTotal|Shmem)_bytes\",instance={}}}",
+            "{{__name__=~\"node_memory_(MemAvailable|MemTotal|Shmem)_bytes\",instance={}}}[{SAMPLE_WINDOW}]",
             Value::from(self.instance.as_str())
         );
         let mut url =
@@ -129,8 +142,10 @@ fn node_memory(body: &Value) -> Result<NodeMemory, String> {
         let (Some(only), None) = (series.next(), series.next()) else {
             return Err(format!("not exactly one {name} series for this instance"));
         };
-        only["value"][1]
-            .as_str()
+        only["values"]
+            .as_array()
+            .and_then(|samples| samples.last())
+            .and_then(|sample| sample[1].as_str())
             .and_then(|bytes| bytes.parse::<u64>().ok())
             .map(|bytes| bytes / (1024 * 1024))
             .ok_or_else(|| format!("{name} is not a number of bytes"))
@@ -143,72 +158,88 @@ fn node_memory(body: &Value) -> Result<NodeMemory, String> {
     })
 }
 
-/// Decides, for one worker, whether a light Pod may start now.
+/// The latest reading, and when it was asked for.
+type Reading = Option<(Instant, NodeMemory)>;
+
+/// Decides, for one worker, whether a light Pod may start now. The node is read in a task of its
+/// own, so a slow metrics server never holds up the claim loop.
 pub struct MemoryGate {
-    floor: Option<MemoryFloor>,
-    client: reqwest::Client,
-    last: Option<(Instant, bool)>,
+    floor: MemoryFloor,
+    reading: watch::Receiver<Reading>,
+    reader: JoinHandle<()>,
     last_start: Option<Instant>,
+    was_open: Option<bool>,
+}
+
+impl Drop for MemoryGate {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+async fn keep_reading(floor: MemoryFloor, latest: watch::Sender<Reading>) {
+    let client = reqwest::Client::new();
+    let mut failing = false;
+    loop {
+        let asked = Instant::now();
+        match floor.read(&client).await {
+            Ok(memory) => {
+                failing = false;
+                latest.send_replace(Some((asked, memory)));
+            }
+            Err(error) => {
+                if !failing {
+                    tracing::warn!(%error, "node memory: no reading; light pods will wait");
+                }
+                failing = true;
+            }
+        }
+        tokio::time::sleep(floor.refresh).await;
+    }
 }
 
 impl MemoryGate {
+    /// Start reading the node. Needs a Tokio runtime.
     #[must_use]
-    pub fn new(floor: Option<MemoryFloor>) -> Self {
+    pub fn start(floor: MemoryFloor) -> Self {
+        let (latest, reading) = watch::channel(None);
+        let reader = tokio::spawn(keep_reading(floor.clone(), latest));
         Self {
             floor,
-            client: reqwest::Client::new(),
-            last: None,
+            reading,
+            reader,
             last_start: None,
+            was_open: None,
         }
     }
 
-    /// Record that a light Pod is about to start: the last reading does not include it.
+    /// Record that a light Pod is about to start: the metrics do not include it yet.
     pub fn started(&mut self) {
         self.last_start = Some(Instant::now());
-        self.last = None;
     }
 
-    /// Whether a light Pod may start. `beside_light`: another light job of this worker runs.
+    /// Whether a light Pod may start. `beside_light`: another light Pod of this worker runs.
     ///
-    /// Without a configured floor the answer is always yes. A node that cannot be read is treated
-    /// as full: the job waits in the queue, which is recoverable, and the running heavy job lives.
-    pub async fn open(&mut self, beside_light: bool) -> bool {
-        let Some(floor) = &self.floor else {
-            return true;
-        };
-        if beside_light
+    /// A node without a recent reading is treated as full: the job waits in the queue, which is
+    /// recoverable, and the running heavy job lives.
+    pub fn open(&mut self, beside_light: bool) -> bool {
+        let reading = *self.reading.borrow();
+        let fresh = reading
+            .filter(|(asked, _)| asked.elapsed() <= self.floor.max_age)
+            .map(|(_, memory)| memory);
+        let open = fresh.is_some_and(|memory| self.floor.allows(memory));
+        if self.was_open.replace(open) != Some(open) {
+            tracing::info!(
+                open,
+                reading = ?fresh,
+                "node memory: light pods may start only while open"
+            );
+        }
+        let settling = beside_light
             && self
                 .last_start
-                .is_some_and(|start| start.elapsed() < floor.settle)
-        {
-            return false;
-        }
-        if let Some((at, open)) = self.last
-            && at.elapsed() < READING_TTL
-        {
-            return open;
-        }
-        let was_open = self.last.is_none_or(|(_, open)| open);
-        let open = match floor.read(&self.client).await {
-            Ok(memory) => {
-                let open = floor.allows(memory);
-                if open != was_open {
-                    tracing::info!(
-                        open,
-                        available_mib = memory.available_mib,
-                        free_shm_mib = memory.free_shm_mib,
-                        "node memory: light pods may start only while open"
-                    );
-                }
-                open
-            }
-            Err(error) => {
-                tracing::warn!(%error, "node memory: no reading; light pods wait");
-                false
-            }
-        };
-        self.last = Some((Instant::now(), open));
-        open
+                .is_some_and(|start| start.elapsed() < self.floor.settle);
+        open && !settling
     }
 }
 
@@ -223,7 +254,7 @@ mod tests {
             .map(|(name, mib)| {
                 json!({
                     "metric": { "__name__": format!("node_memory_{name}_bytes") },
-                    "value": [1.0, (mib * 1024 * 1024).to_string()],
+                    "values": [[1.0, "0"], [2.0, (mib * 1024 * 1024).to_string()]],
                 })
             })
             .collect();

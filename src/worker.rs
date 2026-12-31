@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
-use crate::job_tier::JobTier;
+use crate::job_tier::{CALL_KINDS, JobTier, LIGHT_KINDS};
 use crate::log_text;
 use crate::node_memory::{self, MemoryFloor, MemoryGate};
 use crate::routes::sessions::engine::kube::SessionKube;
@@ -63,7 +63,8 @@ pub struct WorkerSettings {
     /// Slots that claim only light jobs, so a short job does not wait behind a long one. Zero
     /// turns them off: the general slots then take light jobs too, in queue order.
     pub light_concurrency: usize,
-    /// The free node memory below which no light Pod starts; `None` starts it regardless.
+    /// The free node memory below which no light Pod starts. It also turns the lanes per tier on:
+    /// with `None` the slots claim as before there were tiers (see [`lanes`]).
     pub memory_floor: Option<MemoryFloor>,
 }
 
@@ -102,6 +103,9 @@ const LIGHT_CONCURRENCY_ENV: &str = "CODING_WORKER_LIGHT_CONCURRENCY";
 /// Slots for jobs that only wait (`ci_wait`), beside the others. They need no Pod and hold no other
 /// slot, so a wait never delays work; the number bounds the polls against the GitHub rate limit.
 const WAIT_CONCURRENCY: usize = 4;
+/// Slots for the GitHub calls the worker makes itself ([`CALL_KINDS`]), beside the others. Few,
+/// because a delivery packs a whole tree in this process.
+const CALL_CONCURRENCY: usize = 2;
 
 /// Parse `CODING_WORKER_CONCURRENCY`.
 fn concurrency_from(raw: Option<&str>) -> usize {
@@ -2999,44 +3003,11 @@ async fn run_inner(
     let executor: Arc<JobExecutor> = Arc::from(executor);
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
-    // A light slot takes light jobs and a general slot heavy ones; the claim itself caps the heavy
-    // ones over all workers, because the Pods of a worker that died still run. Without light slots
-    // the general ones take both. A task holds its permit until it ends, however it ends, so a
-    // panicked slot is freed too.
-    let no_jobs = Slot {
-        light: LightJobs::None,
-        wait: false,
-        heavy_cap: 0,
-    };
-    let lanes = [
-        Lane::new(
-            settings.light_concurrency,
-            Slot {
-                light: LightJobs::All,
-                ..no_jobs
-            },
-        ),
-        Lane::new(
-            settings.concurrency,
-            Slot {
-                light: if settings.light_concurrency == 0 {
-                    LightJobs::All
-                } else {
-                    LightJobs::None
-                },
-                heavy_cap: settings.concurrency,
-                ..no_jobs
-            },
-        ),
-        Lane::new(
-            WAIT_CONCURRENCY,
-            Slot {
-                wait: true,
-                ..no_jobs
-            },
-        ),
-    ];
-    let mut memory = MemoryGate::new(settings.memory_floor.clone());
+    // The claim itself caps the heavy jobs over all workers, because the Pods of a worker that died
+    // still run. A task holds its permit until it ends, however it ends, so a panicked slot is freed
+    // too.
+    let lanes = lanes(&settings);
+    let mut memory = settings.memory_floor.clone().map(MemoryGate::start);
     let mut marked = false;
 
     loop {
@@ -3087,10 +3058,15 @@ async fn run_inner(
                 continue;
             };
             let mut slot = lane.slot;
-            if matches!(slot.light, LightJobs::All) {
+            if matches!(slot.light, LightJobs::Except(_))
+                && let Some(memory) = &mut memory
+            {
                 let beside_light = lane.permits.available_permits() + 1 < lane.size;
-                if !memory.open(beside_light).await {
-                    slot.light = LightJobs::Only(WORKER_SIDE_KINDS);
+                if !memory.open(beside_light) {
+                    if slot.heavy_cap == 0 {
+                        continue;
+                    }
+                    slot.light = LightJobs::None;
                 }
             }
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
@@ -3099,7 +3075,10 @@ async fn run_inner(
                 claim_or_backoff(&pool, &worker_id, settings.lease_seconds, slot).await
             {
                 claimed = true;
-                if claim.tier == JobTier::Light && !is_worker_side(claim.kind) {
+                if claim.tier == JobTier::Light
+                    && !is_worker_side(claim.kind)
+                    && let Some(memory) = &mut memory
+                {
                     memory.started();
                 }
                 let pool = pool.clone();
@@ -3168,6 +3147,66 @@ impl Lane {
             slot,
         }
     }
+}
+
+/// The slots of one worker.
+///
+/// With a memory floor every tier has its own: light Pods, heavy jobs, waits, and the GitHub calls.
+/// Without light slots the general ones take the light Pods too.
+///
+/// Without a memory floor nothing keeps a light Pod from filling the node beside a heavy one, so no
+/// job may run beside a heavy one that did not before there were tiers: a light slot takes only
+/// [`LIGHT_KINDS`], and a general slot takes the oldest job of any kind.
+fn lanes(settings: &WorkerSettings) -> Vec<Lane> {
+    let nothing = Slot {
+        light: LightJobs::None,
+        wait: false,
+        heavy_cap: 0,
+        light_kinds: None,
+    };
+    if settings.memory_floor.is_none() {
+        let light = Slot {
+            light: LightJobs::All,
+            light_kinds: Some(LIGHT_KINDS),
+            ..nothing
+        };
+        let general = Slot {
+            heavy_cap: settings.concurrency,
+            ..light
+        };
+        return vec![
+            Lane::new(settings.light_concurrency, light),
+            Lane::new(settings.concurrency, general),
+        ];
+    }
+    let pods = LightJobs::Except(CALL_KINDS);
+    let light = Slot {
+        light: pods,
+        ..nothing
+    };
+    let general = Slot {
+        light: if settings.light_concurrency == 0 {
+            pods
+        } else {
+            LightJobs::None
+        },
+        heavy_cap: settings.concurrency,
+        ..nothing
+    };
+    let wait = Slot {
+        wait: true,
+        ..nothing
+    };
+    let calls = Slot {
+        light: LightJobs::Only(CALL_KINDS),
+        ..nothing
+    };
+    vec![
+        Lane::new(settings.light_concurrency, light),
+        Lane::new(settings.concurrency, general),
+        Lane::new(WAIT_CONCURRENCY, wait),
+        Lane::new(CALL_CONCURRENCY, calls),
+    ]
 }
 
 /// Report a finished slot. A panicked slot is a `JoinError`; its job's lease then lapses and the
@@ -3764,6 +3803,8 @@ mod tests {
             min_memory_mib: 1,
             min_shm_mib: 1,
             settle: Duration::ZERO,
+            refresh: Duration::from_secs(5),
+            max_age: Duration::from_secs(15),
         };
         assert_eq!(guarded_light_concurrency(2, None), 1);
         assert_eq!(guarded_light_concurrency(0, None), 0);
@@ -3773,10 +3814,25 @@ mod tests {
     /// A light slot runs beside the heavy one, so a kind whose Pod is not small must not be in it.
     #[test]
     fn light_kinds_are_the_small_resource_tier() {
-        for kind in crate::job_tier::LIGHT_KINDS {
-            let resources = crate::sandbox::resources_for(*kind);
-            assert_eq!(resources["limits"]["memory"], "2048Mi", "{}", kind.as_str());
+        let small = json!({
+            "requests": { "cpu": "500m", "memory": "1Gi" },
+            "limits": { "cpu": "1", "memory": "2048Mi" },
+        });
+        for kind in LIGHT_KINDS {
+            assert_eq!(
+                crate::sandbox::resources_for(*kind),
+                small,
+                "{}",
+                kind.as_str()
+            );
+            assert_eq!(
+                is_worker_side(*kind),
+                CALL_KINDS.contains(kind),
+                "{}",
+                kind.as_str()
+            );
         }
+        assert!(CALL_KINDS.iter().all(|kind| LIGHT_KINDS.contains(kind)));
         for kind in [
             JobKind::Test,
             JobKind::Check,
@@ -3789,11 +3845,7 @@ mod tests {
             JobKind::CiWait,
             JobKind::ParityBehaviour,
         ] {
-            assert!(
-                !crate::job_tier::LIGHT_KINDS.contains(&kind),
-                "{}",
-                kind.as_str()
-            );
+            assert!(!LIGHT_KINDS.contains(&kind), "{}", kind.as_str());
         }
     }
 

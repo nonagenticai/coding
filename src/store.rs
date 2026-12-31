@@ -557,8 +557,12 @@ struct ClaimRow {
 /// NULL, while a retry ([`requeue_job`]) always sets it, after its Pod is gone.
 const LEASE_LAPSED: &str = "(attempts > 0 AND not_before IS NULL)";
 
-/// SQL: this row counts under the heavy cap. A tier this build does not know counts too.
-const HEAVY: &str = "(COALESCE(tier, 'heavy') NOT IN ('light', 'wait'))";
+/// SQL: this row may run in a light slot. `$7` is [`Slot::light_kinds`].
+const LIGHT: &str = "(tier = 'light' AND ($7::text[] IS NULL OR kind = ANY($7)))";
+/// SQL: this row counts under the heavy cap. A tier this build does not know counts too, and with
+/// [`Slot::light_kinds`] so does everything that is not [`LIGHT`].
+const HEAVY: &str = "(COALESCE(tier, 'heavy') NOT IN ('light', 'wait')
+     OR ($7::text[] IS NOT NULL AND (tier = 'wait' OR kind <> ALL($7))))";
 
 /// How many worker shutdowns may leave one job without using an attempt. Later ones do use one, so
 /// repeated deployments cannot keep a job in the queue for ever.
@@ -571,8 +575,8 @@ const HEAVY_CLAIM_LOCK: i64 = 4_204_171_003;
 #[derive(Debug, Clone, Copy)]
 pub enum LightJobs<'a> {
     None,
-    /// Only these kinds: the ones without a Pod, while the node has no memory for another Pod.
     Only(&'a [JobKind]),
+    Except(&'a [JobKind]),
     All,
 }
 
@@ -585,6 +589,14 @@ pub struct Slot<'a> {
     /// A heavy job is claimed only while fewer than this many heavy jobs run in all workers
     /// together. Zero: this slot takes no heavy job.
     pub heavy_cap: usize,
+    /// Set on every slot of a worker that has no memory floor: only light jobs of these kinds are
+    /// light. All others count as heavy, `ci_wait` too, and a job stored as light that is claimed
+    /// as heavy is stored as heavy from then on, because it runs in a large Pod.
+    pub light_kinds: Option<&'a [JobKind]>,
+}
+
+fn kind_names(kinds: &[JobKind]) -> Vec<&'static str> {
+    kinds.iter().map(|kind| kind.as_str()).collect()
 }
 
 /// Claim one queued job of any kind, with no cap on heavy jobs; a worker uses [`claim_job_of`].
@@ -608,6 +620,7 @@ pub async fn claim_job(
         light: LightJobs::All,
         wait: true,
         heavy_cap: usize::MAX,
+        light_kinds: None,
     };
     claim_job_of(pool, worker_id, lease_seconds, slot).await
 }
@@ -630,11 +643,12 @@ pub async fn claim_job_of(
     slot: Slot<'_>,
 ) -> Result<Option<JobClaim>, AppError> {
     let heavy_cap = i64::try_from(slot.heavy_cap).unwrap_or(i64::MAX);
-    // NULL: every light kind.
-    let light: Option<Vec<&str>> = match slot.light {
-        LightJobs::None => Some(Vec::new()),
-        LightJobs::Only(kinds) => Some(kinds.iter().map(|kind| kind.as_str()).collect()),
-        LightJobs::All => None,
+    // The listed kinds, and whether they are the ones to take or the ones to leave.
+    let (listed, take_listed) = match slot.light {
+        LightJobs::None => (Vec::new(), true),
+        LightJobs::Only(kinds) => (kind_names(kinds), true),
+        LightJobs::Except(kinds) => (kind_names(kinds), false),
+        LightJobs::All => (Vec::new(), false),
     };
     let mut tx = pool.begin().await?;
     if heavy_cap > 0 {
@@ -660,15 +674,16 @@ pub async fn claim_job_of(
             started_at = COALESCE(started_at, now()),
             not_before = NULL,
             attempts = attempts + CASE WHEN interrupted THEN 0 ELSE 1 END,
-            interrupted = false
+            interrupted = false,
+            tier = CASE WHEN tier = 'light' AND kind <> ALL($7) THEN 'heavy' ELSE tier END
         WHERE id = (
             SELECT id FROM jobs, heavy
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
-              AND ((tier = 'light' AND ($3::text[] IS NULL OR kind = ANY($3)))
-                   OR (tier = 'wait' AND $4)
+              AND (({LIGHT} AND (kind = ANY($3)) = $4)
+                   OR (tier = 'wait' AND $5)
                    OR ({HEAVY}
-                       AND CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $5))
+                       AND CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $6))
             ORDER BY ({HEAVY} AND {LEASE_LAPSED}) DESC, queued_at
             LIMIT 1
             FOR UPDATE OF jobs SKIP LOCKED
@@ -680,9 +695,11 @@ pub async fn claim_job_of(
     let row: Option<ClaimRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(worker_id)
         .bind(lease_seconds)
-        .bind(light)
-        .bind(slot.wait)
+        .bind(listed)
+        .bind(take_listed)
+        .bind(slot.wait && slot.light_kinds.is_none())
         .bind(heavy_cap)
+        .bind(slot.light_kinds.map(kind_names))
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -867,8 +884,11 @@ const MAX_RETRY_DELAY_SECONDS: f64 = 60.0;
 ///
 /// Returns `false` when the budget is spent (`attempts >= max_attempts`), when the job was asked
 /// to cancel, or when this claim no longer owns the row — the caller then records the terminal
-/// failure (or the lease-lost path). The error is kept on the queued row so a reader sees why the
-/// job is being retried; a later `complete_job` clears it.
+/// failure (or the lease-lost path). A job whose worker was told to stop ([`mark_interrupted`])
+/// keeps that mark here: a failure while the worker stops is put down to the deployment, so the next
+/// claim uses no attempt. That claim clears the mark, so a crash after it does use one. The error is
+/// kept on the queued row so a reader sees why the job is being retried; a later `complete_job`
+/// clears it.
 ///
 /// The job waits before it can be claimed again, so a short outage does not spend every attempt:
 /// [`RETRY_DELAY_SECONDS`] after the first attempt and four times longer after each next one, or
@@ -893,16 +913,15 @@ pub async fn requeue_job(
         .and_then(|details| details["retry_after_seconds"].as_f64())
         .unwrap_or(0.0);
     let mut tx = pool.begin().await?;
-    let delay: Option<i64> = sqlx::query_scalar(
+    let requeued: Option<(i64, bool)> = sqlx::query_as(
         r"
         UPDATE jobs
         SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3,
-            interrupted = false,
             not_before = now() + make_interval(secs => LEAST(
                 GREATEST($4 * power(4.0::float8, LEAST(attempts - 1, 10)), $5), $6))
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
-          AND attempts < max_attempts AND cancel_requested = false
-        RETURNING extract(epoch FROM not_before - now())::bigint
+          AND (attempts < max_attempts OR interrupted) AND cancel_requested = false
+        RETURNING extract(epoch FROM not_before - now())::bigint, interrupted
         ",
     )
     .bind(id)
@@ -913,7 +932,7 @@ pub async fn requeue_job(
     .bind(MAX_RETRY_DELAY_SECONDS)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(delay) = delay {
+    if let Some((delay, interrupted)) = requeued {
         append_event_on(
             &mut tx,
             id,
@@ -923,12 +942,13 @@ pub async fn requeue_job(
                 "message": error.message,
                 "retryable": true,
                 "retry_in_seconds": delay,
+                "worker_stopping": interrupted,
             }),
         )
         .await?;
     }
     tx.commit().await?;
-    Ok(delay.is_some())
+    Ok(requeued.is_some())
 }
 
 /// Put a light job that ran out of memory back in the queue as a heavy job, once.
@@ -1013,7 +1033,8 @@ pub async fn mark_interrupted(pool: &PgPool, worker_id: &str) -> Result<u64, App
     Ok(outcome.rows_affected())
 }
 
-/// Whether this job was already put back in the queue for an error with this `code`.
+/// Whether this job used up its one retry for an error with this `code`. A failure while its worker
+/// stops, now or earlier, does not count: see [`requeue_job`].
 ///
 /// # Errors
 ///
@@ -1021,9 +1042,11 @@ pub async fn mark_interrupted(pool: &PgPool, worker_id: &str) -> Result<u64, App
 pub async fn was_retried_for(pool: &PgPool, id: &str, code: &str) -> Result<bool, AppError> {
     Ok(sqlx::query_scalar(
         r"
-        SELECT EXISTS (
+        SELECT NOT EXISTS (SELECT 1 FROM jobs WHERE id = $1::uuid AND interrupted)
+           AND EXISTS (
             SELECT 1 FROM job_events
             WHERE job_id = $1::uuid AND kind = 'retrying' AND payload ->> 'code' = $2
+              AND payload ->> 'worker_stopping' IS DISTINCT FROM 'true'
         )
         ",
     )

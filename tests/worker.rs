@@ -34,6 +34,7 @@ const LIGHT_SLOT: Slot<'static> = Slot {
     light: LightJobs::All,
     wait: false,
     heavy_cap: 0,
+    light_kinds: None,
 };
 
 /// The lease tests only need an executor that fails without a cluster; M1's production
@@ -1068,6 +1069,51 @@ async fn an_unknown_kind_counts_as_heavy() {
         None,
         "a queued job of an unknown kind waits for a heavy place"
     );
+
+    // The same for a stored tier of a newer build, and for a row without one, on a kind that is
+    // light by itself.
+    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT jobs_tier_check")
+        .execute(&db.pool)
+        .await
+        .expect("allow a newer tier");
+    for tier in [Some("from_a_newer_build"), None] {
+        sqlx::query(
+            "UPDATE jobs SET kind = 'format', tier = $2, status = 'queued', attempts = 0
+             WHERE id = $1::uuid",
+        )
+        .bind(&ids[0])
+        .bind(tier)
+        .execute(&db.pool)
+        .await
+        .expect("store an unknown tier");
+        for light_kinds in [None, Some(coding::job_tier::LIGHT_KINDS)] {
+            let light = Slot {
+                light_kinds,
+                ..LIGHT_SLOT
+            };
+            let general = Slot {
+                heavy_cap: 1,
+                ..light
+            };
+            for slot in [light, general] {
+                let claimed = store::claim_job_of(&db.pool, "w-c", 60, slot)
+                    .await
+                    .expect("claim");
+                assert!(claimed.is_none(), "{tier:?} {slot:?}: {claimed:?}");
+            }
+        }
+    }
+    sqlx::query("UPDATE jobs SET status = 'succeeded' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&db.pool)
+        .await
+        .expect("free the heavy place");
+    let claimed = store::claim_job_of(&db.pool, "w-c", 60, slot)
+        .await
+        .expect("claim")
+        .expect("the heavy place is free");
+    assert_eq!(claimed.id, ids[0]);
+    assert_eq!(claimed.tier, coding::job_tier::JobTier::Heavy);
     db.finish().await;
 }
 

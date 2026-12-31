@@ -5,7 +5,7 @@
 #![allow(clippy::too_many_lines)] // reason: scenario tests read as one linear flow.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,7 @@ use coding::domain::{JobError, JobKind, JobStatus};
 use coding::error::AppError;
 use coding::job_tier::JobTier;
 use coding::node_memory::{MemoryFloor, MemoryGate};
+use coding::runner::command::{ALLOWED_PROGRAMS, validate_spec};
 use coding::sandbox::{PodShape, Sandbox};
 use coding::store::{self, JobClaim, LightJobs, MAX_FREE_SHUTDOWNS, Slot};
 use coding::worker::{self, ExecutorFuture, JobExecutor, WorkerSettings};
@@ -41,12 +42,14 @@ const LIGHT_SLOT: Slot<'static> = Slot {
     light: LightJobs::All,
     wait: false,
     heavy_cap: 0,
+    light_kinds: None,
 };
 /// The only general slot of a worker that also has light slots.
 const GENERAL_SLOT: Slot<'static> = Slot {
     light: LightJobs::None,
     wait: false,
     heavy_cap: 1,
+    light_kinds: None,
 };
 
 struct TestDb {
@@ -184,6 +187,10 @@ async fn status_of(pool: &PgPool, id: &str) -> JobStatus {
     store::get_job(pool, TENANT, id).await.expect("job").status
 }
 
+async fn tier_of(pool: &PgPool, id: &str) -> Option<JobTier> {
+    store::get_job(pool, TENANT, id).await.expect("job").tier
+}
+
 async fn wait_status(pool: &PgPool, id: &str, wanted: JobStatus) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -199,6 +206,7 @@ async fn wait_status(pool: &PgPool, id: &str, wanted: JobStatus) {
     }
 }
 
+/// One heavy and one light slot, and no memory floor: the slots claim as before there were tiers.
 fn settings() -> WorkerSettings {
     WorkerSettings {
         lease_seconds: 60,
@@ -209,6 +217,28 @@ fn settings() -> WorkerSettings {
         concurrency: 1,
         light_concurrency: 1,
         memory_floor: None,
+    }
+}
+
+/// [`settings`] with a memory floor, which turns the lanes per tier on, and a node with room.
+async fn laned() -> WorkerSettings {
+    let metrics = Metrics::default();
+    *metrics.node.lock().expect("metrics lock") = Some((20_000, 0));
+    WorkerSettings {
+        memory_floor: Some(floor_for(&metrics).await),
+        ..settings()
+    }
+}
+
+async fn floor_for(metrics: &Metrics) -> MemoryFloor {
+    MemoryFloor {
+        url: metrics.serve().await,
+        instance: "node-a".to_owned(),
+        min_memory_mib: 4096,
+        min_shm_mib: 1536,
+        settle: Duration::from_secs(60),
+        refresh: Duration::from_millis(20),
+        max_age: Duration::from_secs(2),
     }
 }
 
@@ -329,7 +359,8 @@ async fn tier_classification_is_persisted_and_claimed() {
 async fn light_lane_routes_non_rust_kinds_and_keeps_rust_compile_heavy() {
     let db = TestDb::new().await;
     let sandbox = sandbox_for(&stub(StubInner::default())).await;
-    let script = json!({ "argv": ["bash", "scripts/ci/x.sh"] });
+    let command = |argv: &[&str]| json!({ "profile": "python", "command": { "argv": argv } });
+    let script = json!({ "argv": ["python", "scripts/ci/x.py"] });
     let scope = json!({ "path_prefix": "scripts/ci" });
     let light = [
         ("test", json!({ "profile": "python" })),
@@ -351,7 +382,11 @@ async fn light_lane_routes_non_rust_kinds_and_keeps_rust_compile_heavy() {
         ("lint", json!({})),
         ("check", json!({})),
         ("command", json!({ "command": script })),
-        // Rust compiled under another profile's name.
+        // What compiles Rust, or runs the project's own commands, under another profile's name.
+        ("command", command(&["rustc", "x.rs"])),
+        ("command", command(&["sqlx", "prepare"])),
+        ("command", command(&["bash", "scripts/ci/x.sh"])),
+        ("command", command(&["make", "all"])),
         (
             "command",
             json!({ "profile": "python", "command": { "argv": ["cargo", "check"] } }),
@@ -409,6 +444,67 @@ async fn light_lane_routes_non_rust_kinds_and_keeps_rust_compile_heavy() {
                 .expect("clear the queue");
         }
     }
+    // Every program a command may name.
+    let commands: &[(&[&str], JobTier)] = &[
+        (&["cargo", "fmt"], JobTier::Heavy),
+        (&["rustc", "x.rs"], JobTier::Heavy),
+        (&["sqlx", "prepare"], JobTier::Heavy),
+        (&["bash", "scripts/ci/x.sh"], JobTier::Heavy),
+        (&["make"], JobTier::Heavy),
+        (&["cmake", "--build", "out"], JobTier::Heavy),
+        (&["ctest"], JobTier::Heavy),
+        (&["mvn", "compile"], JobTier::Heavy),
+        (&["gradle", "build"], JobTier::Heavy),
+        (&["dotnet", "build"], JobTier::Heavy),
+        (&["go", "generate", "./..."], JobTier::Heavy),
+        (&["npm", "run", "build"], JobTier::Heavy),
+        (&["npm", "test"], JobTier::Heavy),
+        (&["pnpm", "build"], JobTier::Heavy),
+        (&["pnpm", "run-script", "x"], JobTier::Heavy),
+        (&["bun", "run", "x"], JobTier::Heavy),
+        (&["uv", "run", "cargo", "build"], JobTier::Heavy),
+        (&["uv", "run", "--frozen", "make"], JobTier::Heavy),
+        (&["uv", "run", "maturin", "develop"], JobTier::Heavy),
+        (&["uv", "run", "bash", "x.sh"], JobTier::Heavy),
+        (&["uv", "run", "scripts/ci/x.sh"], JobTier::Heavy),
+        (&["uv", "run", "/usr/bin/make"], JobTier::Heavy),
+        (&["uv", "run", "pytest"], JobTier::Light),
+        (&["uv", "sync"], JobTier::Light),
+        (&["ruff", "check"], JobTier::Light),
+        (&["python", "scripts/ci/x.py"], JobTier::Light),
+        (&["python3", "scripts/ci/x.py"], JobTier::Light),
+        (&["pytest"], JobTier::Light),
+        (&["node", "x.mjs"], JobTier::Light),
+        (&["npm", "ci"], JobTier::Light),
+        (&["pnpm", "install"], JobTier::Light),
+        (&["bun", "test"], JobTier::Light),
+        (&["bun", "build", "x.ts"], JobTier::Light),
+        (&["go", "vet", "./..."], JobTier::Light),
+        (&["go", "test", "./..."], JobTier::Light),
+        (&["java", "--version"], JobTier::Light),
+        (&["rustfmt", "x.rs"], JobTier::Light),
+        (&["clang-format", "x.c"], JobTier::Light),
+        (&["sqlx", "migrate", "run"], JobTier::Light),
+        (&["sqlx", "database", "create"], JobTier::Light),
+        (&["npm", "ls"], JobTier::Light),
+        (&["go", "mod", "tidy"], JobTier::Light),
+    ];
+    for &(argv, tier) in commands {
+        let spec = serde_json::from_value(json!({ "argv": argv })).expect("a command");
+        validate_spec(&spec).expect("a command the service accepts");
+        assert_eq!(
+            JobTier::classify(JobKind::Command, &command(argv)),
+            tier,
+            "{argv:?}"
+        );
+    }
+    for program in ALLOWED_PROGRAMS {
+        assert!(
+            commands.iter().any(|(argv, _)| argv[0] == *program),
+            "{program}: decide its tier in job_tier.rs and add it here"
+        );
+    }
+
     // Building only some packages is still a Rust compile. Not over HTTP: there a selection needs a
     // setting of the process.
     for (kind, options) in [
@@ -465,7 +561,7 @@ async fn ci_wait_does_not_hold_the_heavy_permit() {
     let (handle, stop) = spawn_worker(
         &db.pool,
         "w-wait",
-        settings(),
+        laned().await,
         executor(&[JobKind::CiWait], &release),
     );
     for id in &waits {
@@ -487,9 +583,121 @@ async fn ci_wait_does_not_hold_the_heavy_permit() {
     db.finish().await;
 }
 
+#[tokio::test]
+async fn a_github_job_starts_beside_a_long_light_pod_job() {
+    let db = TestDb::new().await;
+    let release = Arc::new(Semaphore::new(0));
+    let (handle, stop) = spawn_worker(
+        &db.pool,
+        "w-calls",
+        laned().await,
+        executor(&[JobKind::Format, JobKind::Test], &release),
+    );
+    let format = enqueue(&db.pool, JobKind::Format, &json!({})).await;
+    let test = enqueue(&db.pool, JobKind::Test, &json!({})).await;
+    wait_status(&db.pool, &format, JobStatus::Running).await;
+    wait_status(&db.pool, &test, JobStatus::Running).await;
+
+    // Both the light and the heavy slot are taken now.
+    let scan = enqueue(&db.pool, JobKind::Scan, &json!({})).await;
+    for kind in [
+        JobKind::Github,
+        JobKind::GithubOp,
+        JobKind::RepoFile,
+        JobKind::RepoTree,
+        JobKind::RepoCreate,
+    ] {
+        let id = enqueue(&db.pool, kind, &json!({})).await;
+        wait_status(&db.pool, &id, JobStatus::Succeeded).await;
+    }
+    assert_eq!(status_of(&db.pool, &scan).await, JobStatus::Queued);
+    assert_eq!(status_of(&db.pool, &format).await, JobStatus::Running);
+    release.add_permits(2);
+    wait_status(&db.pool, &scan, JobStatus::Succeeded).await;
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn without_a_memory_floor_nothing_new_runs_beside_a_heavy_job() {
+    let db = TestDb::new().await;
+    let release = Arc::new(Semaphore::new(0));
+    let (handle, stop) = spawn_worker(
+        &db.pool,
+        "w-before",
+        settings(),
+        executor(&[JobKind::Build], &release),
+    );
+    let build = enqueue(&db.pool, JobKind::Build, &json!({})).await;
+    wait_status(&db.pool, &build, JobStatus::Running).await;
+    let python = json!({ "profile": "python" });
+    let script = json!({ "profile": "python", "command": { "argv": ["ruff", "check"] } });
+    let scoped = json!({
+        "profile": "python", "analyze": { "scope": { "path_prefix": "scripts/ci" } },
+    });
+    let mut waiting = Vec::new();
+    for (kind, input, tier) in [
+        (JobKind::Test, &python, JobTier::Light),
+        (JobKind::Lint, &python, JobTier::Light),
+        (JobKind::Check, &python, JobTier::Light),
+        (JobKind::Command, &script, JobTier::Light),
+        (JobKind::Analyze, &scoped, JobTier::Light),
+        (JobKind::CiWait, &json!({}), JobTier::Wait),
+    ] {
+        let id = enqueue(&db.pool, kind, input).await;
+        assert_eq!(tier_of(&db.pool, &id).await, Some(tier), "{kind:?}");
+        waiting.push((kind, id));
+    }
+    // The light slot passes them over for the kinds that were light before.
+    for kind in [JobKind::Format, JobKind::Github] {
+        let id = enqueue(&db.pool, kind, &json!({})).await;
+        wait_status(&db.pool, &id, JobStatus::Succeeded).await;
+        assert_eq!(tier_of(&db.pool, &id).await, Some(JobTier::Light));
+    }
+    for (kind, id) in &waiting {
+        assert_eq!(status_of(&db.pool, id).await, JobStatus::Queued, "{kind:?}");
+    }
+    release.add_permits(1);
+    for (kind, id) in &waiting {
+        wait_status(&db.pool, id, JobStatus::Succeeded).await;
+        let ran_as = if *kind == JobKind::CiWait {
+            JobTier::Wait
+        } else {
+            JobTier::Heavy
+        };
+        assert_eq!(tier_of(&db.pool, id).await, Some(ran_as), "{kind:?}");
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    // The Pods keep their size too.
+    let (stub, handle, stop) = pod_worker(
+        &db.pool,
+        settings(),
+        json!({ "status": { "phase": "Succeeded" } }),
+        "{\"coding_result\":{\"status\":\"succeeded\"}}\n",
+    )
+    .await;
+    for (kind, class) in [
+        (JobKind::Lint, "coding-kata-large"),
+        (JobKind::Format, "coding-kata"),
+    ] {
+        let id = enqueue(&db.pool, kind, &input(&python)).await;
+        wait_status(&db.pool, &id, JobStatus::Succeeded).await;
+        let pod = stub.inner.lock().expect("stub lock").created.pop();
+        let pod = pod.expect("a pod");
+        assert_eq!(pod["spec"]["runtimeClassName"], class, "{kind:?}");
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    db.finish().await;
+}
+
 /// A worker whose Pods all end the way `pod` and `log` say.
 async fn pod_worker(
     pool: &PgPool,
+    settings: WorkerSettings,
     pod: Value,
     log: &str,
 ) -> (Stub, WorkerHandle, oneshot::Sender<()>) {
@@ -500,7 +708,7 @@ async fn pod_worker(
         ..Default::default()
     });
     let executor = worker::sandbox_executor(sandbox_for(&stub).await, pool.clone(), None, None);
-    let (handle, stop) = spawn_worker(pool, "w-pod", settings(), executor);
+    let (handle, stop) = spawn_worker(pool, "w-pod", settings, executor);
     (stub, handle, stop)
 }
 
@@ -528,7 +736,7 @@ async fn light_oom_reports_out_of_memory_and_escalates_once() {
             &input(&json!({ "profile": "python" })),
         )
         .await;
-        let (stub, handle, stop) = pod_worker(&db.pool, pod, &log).await;
+        let (stub, handle, stop) = pod_worker(&db.pool, laned().await, pod, &log).await;
         wait_status(&db.pool, &id, JobStatus::Failed).await;
         let _ = stop.send(());
         handle.await.expect("worker task").expect("worker loop");
@@ -604,6 +812,8 @@ async fn light_oom_reports_out_of_memory_and_escalates_once() {
 struct Metrics {
     /// Available memory and shared memory in MiB; `None` answers an error.
     node: Arc<Mutex<Option<(u64, u64)>>>,
+    /// Take the request and never answer.
+    hangs: Arc<AtomicBool>,
     reads: Arc<AtomicUsize>,
 }
 
@@ -614,17 +824,20 @@ impl Metrics {
             assert!(query.contains("node-a"), "{query}");
             let node = *metrics.node.lock().expect("metrics lock");
             metrics.reads.fetch_add(1, Ordering::SeqCst);
+            if metrics.hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let Some((available, shmem)) = node else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             let series = |name: &str, mib: u64| {
                 json!({
                     "metric": { "__name__": format!("node_memory_{name}_bytes") },
-                    "value": [1.0, (mib * 1024 * 1024).to_string()],
+                    "values": [[1.0, (mib * 1024 * 1024).to_string()]],
                 })
             };
             Json(
-                json!({ "status": "success", "data": { "resultType": "vector", "result": [
+                json!({ "status": "success", "data": { "resultType": "matrix", "result": [
                 series("MemTotal", 32_028),
                 series("MemAvailable", available),
                 series("Shmem", shmem),
@@ -645,10 +858,11 @@ impl Metrics {
         format!("http://{address}")
     }
 
-    /// Change the node, and wait until the worker has read it twice.
+    /// Change the node, and wait until a reading of the new state is complete: the first request
+    /// counted here may still have the old one, and the third starts after the second has ended.
     async fn set(&self, node: Option<(u64, u64)>) {
         *self.node.lock().expect("metrics lock") = node;
-        let seen = self.reads.load(Ordering::SeqCst) + 2;
+        let seen = self.reads.load(Ordering::SeqCst) + 3;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while self.reads.load(Ordering::SeqCst) < seen {
             assert!(
@@ -664,13 +878,7 @@ impl Metrics {
 async fn light_job_does_not_start_below_free_memory_floor() {
     let db = TestDb::new().await;
     let metrics = Metrics::default();
-    let floor = MemoryFloor {
-        url: metrics.serve().await,
-        instance: "node-a".to_owned(),
-        min_memory_mib: 4096,
-        min_shm_mib: 1536,
-        settle: Duration::from_secs(60),
-    };
+    let floor = floor_for(&metrics).await;
     let format = enqueue(&db.pool, JobKind::Format, &json!({})).await;
     let mut limited = settings();
     limited.memory_floor = Some(floor.clone());
@@ -683,30 +891,50 @@ async fn light_job_does_not_start_below_free_memory_floor() {
         (Some((8000, 14_479)), "too little free /dev/shm"),
     ] {
         metrics.set(node).await;
+        // What starts no light Pod does not wait for the node; when it has run, the worker has also
+        // passed over the light job.
+        for kind in [JobKind::Test, JobKind::RepoFile] {
+            let id = enqueue(&db.pool, kind, &json!({})).await;
+            wait_status(&db.pool, &id, JobStatus::Succeeded).await;
+        }
         assert_eq!(
             status_of(&db.pool, &format).await,
             JobStatus::Queued,
             "{why}"
         );
     }
-    // What starts no light Pod does not wait for the node.
-    let test = enqueue(&db.pool, JobKind::Test, &json!({})).await;
-    let read = enqueue(&db.pool, JobKind::RepoFile, &json!({})).await;
-    wait_status(&db.pool, &test, JobStatus::Succeeded).await;
-    wait_status(&db.pool, &read, JobStatus::Succeeded).await;
-    assert_eq!(status_of(&db.pool, &format).await, JobStatus::Queued);
-
     *metrics.node.lock().expect("metrics lock") = Some((4096, 14_478));
     wait_status(&db.pool, &format, JobStatus::Succeeded).await;
+
+    // The server hangs: the last reading, a good one, soon counts as none. The claims of other jobs
+    // and the stop do not wait for the server.
+    metrics.hangs.store(true, Ordering::SeqCst);
+    tokio::time::sleep(floor.max_age + Duration::from_millis(500)).await;
+    let format = enqueue(&db.pool, JobKind::Format, &json!({})).await;
+    let test = enqueue(&db.pool, JobKind::Test, &json!({})).await;
+    wait_status(&db.pool, &test, JobStatus::Succeeded).await;
+    assert_eq!(status_of(&db.pool, &format).await, JobStatus::Queued);
     let _ = stop.send(());
-    handle.await.expect("worker task").expect("worker loop");
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the stop does not wait for the metrics server")
+        .expect("worker task")
+        .expect("worker loop");
 
     // A Pod that just started is not in the metrics yet, so no second one starts beside it.
-    let mut gate = MemoryGate::new(Some(floor));
-    assert!(gate.open(true).await);
+    metrics.hangs.store(false, Ordering::SeqCst);
+    let mut gate = MemoryGate::start(MemoryFloor {
+        max_age: Duration::from_secs(60),
+        ..floor
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !gate.open(true) {
+        assert!(tokio::time::Instant::now() < deadline, "never open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     gate.started();
-    assert!(!gate.open(true).await);
-    assert!(gate.open(false).await, "the first one has ended");
+    assert!(!gate.open(true));
+    assert!(gate.open(false), "the first one has ended");
     db.finish().await;
 }
 
@@ -715,13 +943,14 @@ async fn light_jobs_keep_small_tier_and_coding_kata() {
     let db = TestDb::new().await;
     let (stub, handle, stop) = pod_worker(
         &db.pool,
+        laned().await,
         json!({ "status": { "phase": "Succeeded" } }),
         "{\"coding_result\":{\"status\":\"succeeded\"}}\n",
     )
     .await;
     let python = json!({ "profile": "python" });
     let command =
-        json!({ "profile": "python", "command": { "argv": ["bash", "scripts/ci/x.sh"] } });
+        json!({ "profile": "python", "command": { "argv": ["python", "scripts/ci/x.py"] } });
     let jobs = [
         (JobKind::Format, json!({})),
         (JobKind::Lint, python.clone()),
@@ -838,6 +1067,69 @@ async fn a_worker_shutdown_does_not_use_an_attempt() {
         store::cancel_claimed(&db.pool, &second.lease_owner, &id)
             .await
             .expect("end it")
+    );
+
+    // The same deployment also makes the job fail while its worker stops. The job is on its last
+    // attempt and has had its one retry for this error; neither ends it.
+    let id = enqueue(&db.pool, JobKind::Test, &json!({})).await;
+    let unavailable = JobError {
+        code: "source_unavailable".to_owned(),
+        message: "the archive could not be fetched".to_owned(),
+        details: None,
+        retryable: true,
+    };
+    let ready = async || {
+        sqlx::query("UPDATE jobs SET not_before = now() WHERE id = $1::uuid AND status = 'queued'")
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .expect("skip the retry delay");
+    };
+    let requeue = async |held: &JobClaim| {
+        store::requeue_job(&db.pool, &held.lease_owner, &id, &unavailable)
+            .await
+            .expect("requeue")
+    };
+    let retried = async || {
+        store::was_retried_for(&db.pool, &id, "source_unavailable")
+            .await
+            .expect("read the retries")
+    };
+    let held = claim(&db.pool, GENERAL_SLOT).await.expect("a claim");
+    store::mark_interrupted(&db.pool, "w-claim")
+        .await
+        .expect("mark");
+    assert!(requeue(&held).await);
+    ready().await;
+    let held = claim(&db.pool, GENERAL_SLOT).await.expect("a free claim");
+    assert_eq!(held.attempts, 1);
+    assert!(!retried().await, "the job still has its one retry");
+    // A later failure without a shutdown is an ordinary one, and so is a crash after it.
+    assert!(requeue(&held).await);
+    assert!(retried().await);
+    ready().await;
+    let held = claim(&db.pool, GENERAL_SLOT)
+        .await
+        .expect("a second attempt");
+    assert_eq!(held.attempts, 2);
+    assert_eq!(lapse_and_reap(&db.pool, &id).await, (1, 0));
+    let held = claim(&db.pool, GENERAL_SLOT)
+        .await
+        .expect("a third attempt");
+    assert_eq!(held.attempts, 3, "a crash is not free");
+    assert!(!requeue(&held).await, "the attempts are spent");
+    store::mark_interrupted(&db.pool, "w-claim")
+        .await
+        .expect("mark");
+    assert!(!retried().await, "the deployment is to blame");
+    assert!(requeue(&held).await);
+    ready().await;
+    let held = claim(&db.pool, GENERAL_SLOT).await.expect("a free claim");
+    assert_eq!(held.attempts, 3);
+    assert_eq!(
+        lapse_and_reap(&db.pool, &id).await,
+        (0, 1),
+        "a crash after the free claim ends the job"
     );
 
     // Every worker of this job is shut down: it ends after a bounded number of claims.

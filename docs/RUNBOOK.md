@@ -34,7 +34,9 @@ is an outdated Pod that has not started. A worker that is told to stop (SIGTERM)
 still runs, and the next claim of a marked job uses none of its 3 attempts. That holds for 10
 shutdowns of one job (`jobs.shutdowns`); each later one uses an attempt, so repeated rollouts cannot
 keep a job in the queue for ever. A worker that dies without the signal leaves no mark, so its jobs
-do use an attempt: after the third the job ends as `lease_expired`; its Pod is deleted first.
+do use an attempt. A retryable failure after the mark, such as a source the API could not serve
+during the same rollout, uses none either. After the third attempt the job ends as `lease_expired`;
+its Pod is deleted first.
 A worker older than this rule replaces or adopts by its own rules, so make the first rollout when no
 job is running.
 
@@ -49,15 +51,32 @@ merge that change only while no job is running.
 
 **Tiers.** Every job gets a tier when it is created, from its kind and input; it is stored on the row
 and shown as `tier` on every job read. `POST /api/jobs` takes an optional `tier`: `heavy` promotes a
-light job, a lighter tier than the classified one is `400 invalid_job_input`.
+light job, a lighter tier than the classified one is `400 invalid_job_input`. The table holds for a
+worker with a memory floor (below).
 
 | tier | jobs | slots | Pod |
 |---|---|---|---|
-| `light` | `format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`, GitHub reads and writes; `test`, `lint`, `check` and `command` with a profile other than Rust (a `command` that runs `cargo` stays heavy); `analyze` with `scope.path_prefix`, and under the Rust profile only without the `quality` and `hunts` families, because those run clippy over the whole workspace | light | 1 CPU / 2 GiB, `CODING_KATA_RUNTIME_CLASS` |
+| `light` | `format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`; `test`, `lint` and `check` with a profile other than Rust; `command` with such a profile, unless it can compile Rust (below); `analyze` with `scope.path_prefix`, and under the Rust profile only without the `quality` and `hunts` families, because those run clippy over the whole workspace | light | 1 CPU / 2 GiB, `CODING_KATA_RUNTIME_CLASS` |
+| `light` | the GitHub calls: `github`, `github_op`, `repo_create`, `repo_tree`, `repo_file` | two of their own, so they never wait for a light Pod | none |
 | `heavy` | everything else, also every job with an omitted profile (that is Rust) of the four kinds above, a Rust job limited to some `packages`, and `build` for any profile | general | 4 CPU / 19 GiB, `CODING_KATA_RUNTIME_CLASS_LARGE` |
 | `wait` | `ci_wait` | four of its own; it holds no general or light slot | none |
 
-Rust is not compiled in a light Pod: the compile verdict of a Rust repository stays its
+**Without a memory floor the slots claim as before there were tiers.** Only the kinds in the first
+half of the `light` rows (`format` to `contract`) and the GitHub calls are light then, and all of them
+use the light slot. Every other job, `ci_wait` too, waits for a general slot, counts under the heavy
+cap and gets the large Pod. A job classified as light that runs that way shows `tier: heavy` from its
+claim on.
+
+**A `command` that can compile Rust is heavy under any profile**: `cargo`, `rustc`, `sqlx prepare`,
+`bash`, `make`, `cmake`, `ctest`, `mvn`, `gradle`, `dotnet`, `go generate`, the package scripts of
+`npm`, `pnpm` and `bun` (`run`, `test`, `start`, `pnpm build`), and `uv run` of one of these or of
+`maturin`. A program that is new on the allowlist is heavy until `job_tier.rs` says otherwise.
+
+What a Python, Node or Java program starts cannot be known when the job is submitted, nor what a
+`test` or `lint` job of another profile builds, such as a Python project with a Rust extension. Such a
+job stays light. When it does compile Rust it most likely runs out of its 2 GiB, and is then retried
+once as a heavy job (`out_of_memory`); submit it with `tier: "heavy"` to avoid the lost attempt.
+Rust is otherwise not compiled in a light Pod: the compile verdict of a Rust repository stays its
 GitHub-hosted preflight.
 
 **The memory floor of the light lane.** A light Pod starts beside a heavy one, so before it claims
@@ -72,19 +91,21 @@ is below its floor:
   light Pod therefore fits beside such a heavy VM and a second one does not.
 
 The values come from node_exporter through a Prometheus server, because the worker may run on another
-node: `MemTotal / 2 - Shmem` is the free `/dev/shm`. A reading is used for 5 s. For 60 s after a light
-Pod started no other one starts beside it, because the metrics do not show it yet. When the server
-does not answer, light Pods wait and the worker logs `node memory: no reading`; heavy jobs, `ci_wait`
-and the GitHub kinds, which have no Pod, go on. It is a check at the start and not a reservation: a
-heavy VM that is still growing can fill `/dev/shm` later, and that looks like exit 255 /
-`Dead agent` (`runner_infrastructure`), not like `out_of_memory`.
+node: `MemTotal / 2 - Shmem` is the free `/dev/shm`. The worker reads them every 5 s, beside its claim
+loop, so a slow server delays nothing. A reading older than 15 s, or a value the server itself got
+more than 60 s ago, counts as no reading. For 90 s after a light Pod started no other one starts
+beside it, because the metrics do not show it yet. Without a reading light Pods wait and the worker
+logs `node memory: no reading`; heavy jobs, `ci_wait` and the GitHub calls go on. It is a check at the
+start and not a reservation: a heavy VM that is still growing can fill `/dev/shm` later, and that
+looks like exit 255 / `Dead agent` (`runner_infrastructure`), not like `out_of_memory`.
 
-**Raising the light concurrency**, in this order:
+**Turning the lanes on**, in this order:
 
 1. Let the worker reach the Prometheus server (its egress NetworkPolicy), and set
-   `CODING_NODE_METRICS_URL` and `CODING_NODE_METRICS_INSTANCE`. Check `memory_floor` in the
-   `worker started` line. Until both are set there is no floor, and the worker uses at most one light
-   slot whatever the next setting says.
+   `CODING_NODE_METRICS_URL` and `CODING_NODE_METRICS_INSTANCE`. This is the switch: from the next
+   start of the worker the table above applies, with one light slot. Check `memory_floor` in the
+   `worker started` line and `open=true` in the `node memory` line. Until both are set, more than one
+   light slot is refused whatever the next setting says.
 2. Set `CODING_WORKER_LIGHT_CONCURRENCY=2`, as a separate change.
 3. Go to 3 only after a day of measured node memory and `/dev/shm`
    (`node_memory_MemAvailable_bytes`, `node_memory_Shmem_bytes`) with a heavy job running beside the
@@ -120,9 +141,9 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | base URL the worker gives job Pods for the source archive and their uploads. With `CODING_SANDBOX_BIND_ADDR` set, point it at that listener once every API replica serves it |
-| `CODING_WORKER_CONCURRENCY` | worker | general slots, for heavy jobs, oldest first; default 4, max 8 (bounded by the kata quota). It is also the number of heavy jobs that may run at once in all workers together, so give every worker the same value |
-| `CODING_WORKER_LIGHT_CONCURRENCY` | worker | slots for light jobs only; default 1, max 4. `0` turns them off: the general slots then take light jobs too, in queue order. More than 1 has an effect only with the memory floor configured |
-| `CODING_NODE_METRICS_URL`, `CODING_NODE_METRICS_INSTANCE` | worker | base URL of a Prometheus server, and the node_exporter `instance` label of the node that runs the job Pods; both or neither. Unset: no memory floor and at most one light slot |
+| `CODING_WORKER_CONCURRENCY` | worker | general slots, for heavy jobs (without the memory floor for any job), oldest first; default 4, max 8 (bounded by the kata quota). It is also the number of heavy jobs that may run at once in all workers together, so give every worker the same value |
+| `CODING_WORKER_LIGHT_CONCURRENCY` | worker | slots for light Pods; default 1, max 4. `0` turns them off: the general slots then take those jobs too, in queue order. More than 1 has an effect only with the memory floor configured. Without the floor they take only the kinds that are always light, see "Tiers" |
+| `CODING_NODE_METRICS_URL`, `CODING_NODE_METRICS_INSTANCE` | worker | base URL of a Prometheus server, and the node_exporter `instance` label of the node that runs the job Pods; both or neither. They switch the lanes per tier on. Unset: no memory floor, and the slots claim as before there were tiers |
 | `CODING_LIGHT_MIN_FREE_MEMORY_MIB`, `CODING_LIGHT_MIN_FREE_SHM_MIB` | worker | no light Pod starts with less available node memory (default 4096) or less free `/dev/shm` (default 1536) |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |

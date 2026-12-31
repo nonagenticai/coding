@@ -83,9 +83,11 @@ never exposed to browser code.
    and bounded separately (8 MiB).
    The row also stores the job's tier (`light`, `heavy` or `wait`), classified from kind and input in
    `job_tier.rs`; an optional `tier` in the request may only make it heavier.
-2. The worker claims the row in a slot of its tier: light jobs in light slots, while the node has
-   memory for another Pod (`node_memory.rs`), heavy ones in a general slot up to the heavy cap, and
-   `ci_wait` in a slot of its own. A claim uses one attempt, except after a worker that was told to
+2. The worker claims the row in a slot of its tier: light Pods in light slots, while the node has
+   memory for another one (`node_memory.rs`), heavy jobs in a general slot up to the heavy cap, and
+   `ci_wait` and the GitHub calls in slots of their own. Without a configured memory floor there are
+   no lanes per tier: a general slot takes any job, and a light slot only the kinds that are always
+   light (`worker.rs`, `lanes`). A claim uses one attempt, except after a worker that was told to
    stop, at most 10 times for one job (see "Running jobs during a rollout" in the runbook).
    It then prepares every source (an uploaded archive gets a capability URL,
    token and sha256; a github.com git source gets one minted App installation token, reused from a
