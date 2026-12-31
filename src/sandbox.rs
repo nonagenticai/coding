@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::dev_env::EnvVar;
 use crate::dev_env_build::BUILDER_IMAGE_ENV;
 use crate::domain::{JobKind, Profile};
+use crate::job_tier::JobTier;
 
 /// `CODING_RUNS_NAMESPACE`: the namespace runner Pods are created in. Required.
 pub const NAMESPACE_ENV: &str = "CODING_RUNS_NAMESPACE";
@@ -136,8 +137,8 @@ pub const JAVA_ENV: &str = "CODING_RUNNER_JAVA";
 pub const CSHARP_ENV: &str = "CODING_RUNNER_CSHARP";
 /// `CODING_KATA_RUNTIME_CLASS`: the `RuntimeClass` that puts the Pod on the kata runtime.
 pub const RUNTIME_CLASS_ENV: &str = "CODING_KATA_RUNTIME_CLASS";
-/// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the compile kinds (`build`,
-/// `test`, `check`) and `lint`, whose VMs must boot with more memory than the default profile.
+/// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the heavy
+/// tier, whose VMs must boot with more memory than the default profile.
 /// Absent falls back to [`RUNTIME_CLASS_ENV`], so a deployment that has not been told about the
 /// large profile keeps its previous behaviour instead of naming a class the node does not have.
 pub const RUNTIME_CLASS_LARGE_ENV: &str = "CODING_KATA_RUNTIME_CLASS_LARGE";
@@ -627,7 +628,7 @@ pub struct SandboxConfig {
     pub csharp: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
-    /// The `RuntimeClass` for compile kinds and `lint`, whose VMs must boot with their tier's
+    /// The `RuntimeClass` for the heavy tier, whose VMs must boot with that tier's
     /// memory. `None` means "use [`Self::runtime_class`]" — see [`RUNTIME_CLASS_LARGE_ENV`].
     pub runtime_class_large: Option<String>,
     /// The API server base URL, e.g. `https://10.43.0.1:443`.
@@ -1211,7 +1212,7 @@ impl Sandbox {
 
     /// The `RuntimeClass` a Pod of this kind runs under.
     ///
-    /// The compile kinds and `lint` use the large profile when one is configured: their VM has to
+    /// The heavy tier uses the large profile when one is configured: their VM has to
     /// **boot** with their memory. Measured on worker3 2026-11-19 — kata sizes every VM at
     /// `default_memory` (256 MiB in the small profile) and memory above ~6 GiB is never hot-plugged
     /// into it, so an 8 GiB Pod saw a 162 MiB guest. `lint` belongs here because the gate lints
@@ -1220,21 +1221,13 @@ impl Sandbox {
     /// value, which is why the large profile is a separate handler and `RuntimeClass` rather than a
     /// Pod annotation: the `io.katacontainers.config.hypervisor.default_memory` annotation is
     /// accepted but does not move the boot size on kata 3.31.0.
-    fn runtime_class_for(&self, kind: JobKind) -> &str {
-        match kind {
-            JobKind::Build
-            | JobKind::Test
-            | JobKind::Check
-            | JobKind::Command
-            | JobKind::Lint
-            | JobKind::Analyze
-            | JobKind::DevEnvBuild => self
-                .config
-                .runtime_class_large
-                .as_deref()
-                .unwrap_or(&self.config.runtime_class),
-            _ => &self.config.runtime_class,
+    fn runtime_class_for(&self, tier: JobTier) -> &str {
+        if tier == JobTier::Heavy
+            && let Some(large) = &self.config.runtime_class_large
+        {
+            return large;
         }
+        &self.config.runtime_class
     }
 
     /// The deterministic Pod name for a job. A repeated create therefore names the same object
@@ -1326,9 +1319,11 @@ impl Sandbox {
         &self,
         job_id: &str,
         tenant: &str,
-        kind: JobKind,
+        shape: impl Into<PodShape>,
         spec_json: &Value,
     ) -> Result<Value, SandboxError> {
+        let shape = shape.into();
+        let kind = shape.kind;
         if !is_label_value(job_id) {
             return Err(SandboxError::Manifest(format!(
                 "job id {job_id:?} is not a valid Kubernetes label value"
@@ -1411,7 +1406,7 @@ impl Sandbox {
                 "annotations": annotations,
             },
             "spec": {
-                "runtimeClassName": self.runtime_class_for(kind),
+                "runtimeClassName": self.runtime_class_for(shape.tier),
                 "restartPolicy": "Never",
                 // Cancel deletes the Pod; the runner needs this window to write its result.
                 "terminationGracePeriodSeconds": 10,
@@ -1428,7 +1423,7 @@ impl Sandbox {
                     "name": container_name,
                     "image": image,
                     "env": env,
-                    "resources": resources_for(kind),
+                    "resources": resources_for(shape),
                     "securityContext": {
                         "runAsNonRoot": true,
                         "runAsUser": RUN_AS_ID,
@@ -1545,9 +1540,11 @@ impl Sandbox {
         &self,
         job_id: &str,
         tenant: &str,
-        kind: JobKind,
+        shape: impl Into<PodShape>,
         spec_json: &Value,
     ) -> Result<String, SandboxError> {
+        let shape = shape.into();
+        let kind = shape.kind;
         // Refuse a spec shape or profile this worker was not configured with BEFORE a Pod is
         // created: the runner image that starts would not understand the spec, and that would
         // surface as an `invalid job spec` failure for a job that is perfectly well formed.
@@ -1694,7 +1691,7 @@ impl Sandbox {
         {
             return Err(SandboxError::TestRunnerNotEnabled);
         }
-        let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
+        let manifest = self.pod_manifest(job_id, tenant, shape, spec_json)?;
         let name = Self::pod_name(job_id);
         let namespace = self.namespace_for(kind);
         let image = self.image_for(kind)?;
@@ -2237,22 +2234,37 @@ fn pod_finished(pod: &Value) -> bool {
 /// cgroup — is what bounds parallelism. The `coding-runs` `ResourceQuota` (`limits.memory: 160Gi`)
 /// admits eight of the 20 GiB Pods.
 #[must_use]
-pub fn resources_for(kind: JobKind) -> Value {
-    let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
-        JobKind::Build
-        | JobKind::Test
-        | JobKind::Check
-        | JobKind::Analyze
-        | JobKind::DevEnvBuild
-        | JobKind::Lint
-        | JobKind::Command => ("1", "2Gi", "4", 19_456),
-        _ => ("500m", "1Gi", "1", 2_048),
-    };
+pub fn resources_for(shape: impl Into<PodShape>) -> Value {
+    let (request_cpu, request_memory, limit_cpu, limit_memory_mib) =
+        if shape.into().tier == JobTier::Heavy {
+            ("1", "2Gi", "4", 19_456)
+        } else {
+            ("500m", "1Gi", "1", 2_048)
+        };
     let limit_memory = format!("{limit_memory_mib}Mi");
     json!({
         "requests": { "cpu": request_cpu, "memory": request_memory },
         "limits": { "cpu": limit_cpu, "memory": limit_memory },
     })
+}
+
+/// What decides the size and the runtime class of a job Pod.
+#[derive(Debug, Clone, Copy)]
+pub struct PodShape {
+    /// The kind the Pod runs; it differs from the job's for `evaluate`.
+    pub kind: JobKind,
+    /// The tier on the job row.
+    pub tier: JobTier,
+}
+
+/// The shape of a job of this kind that says nothing else: the Rust profile, no scope.
+impl From<JobKind> for PodShape {
+    fn from(kind: JobKind) -> Self {
+        Self {
+            kind,
+            tier: JobTier::classify(kind, &Value::Null),
+        }
+    }
 }
 
 /// The Pod label carrying the dev-environment id; a `409` reattach only accepts a Pod with this

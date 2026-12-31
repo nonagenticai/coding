@@ -214,6 +214,7 @@ fn fast_settings() -> WorkerSettings {
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     }
 }
 

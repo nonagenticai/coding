@@ -221,6 +221,7 @@ pub async fn submit_job(
         workspace_id: workspace_id.as_deref(),
         input: &input_value,
         context: &JobContext::default(),
+        tier: None,
         idempotency_key: None,
         timeout_seconds,
         request_hash: &request_hash,

@@ -81,7 +81,15 @@ never exposed to browser code.
    52 KiB input cap applies only to inputs serialized into a Pod spec: worker-side kinds (`github_op`,
    `repo_create`, repository reads) are exempt, and `evaluate.changes` is applied in the worker
    and bounded separately (8 MiB).
-2. The worker claims the row, prepares every source (an uploaded archive gets a capability URL,
+   The row also stores the job's tier (`light`, `heavy` or `wait`), classified from kind and input in
+   `job_tier.rs`; an optional `tier` in the request may only make it heavier.
+2. The worker claims the row in a slot of its tier: light Pods in light slots, while the node has
+   memory for another one (`node_memory.rs`), heavy jobs in a general slot up to the heavy cap, and
+   `ci_wait` and the GitHub calls in slots of their own. Without a configured memory floor there are
+   no lanes per tier: a general slot takes any job, and a light slot only the kinds that are always
+   light (`worker.rs`, `lanes`). A claim uses one attempt, except after a worker that was told to
+   stop, at most 10 times for one job (see "Running jobs during a rollout" in the runbook).
+   It then prepares every source (an uploaded archive gets a capability URL,
    token and sha256; a github.com git source gets one minted App installation token, reused from a
    per-process cache), and creates **one Pod per job** in `coding-runs`.
 3. `coding-runner` materialises the source(s), starts a throwaway PostgreSQL 19 and Redis lazily
@@ -94,7 +102,9 @@ never exposed to browser code.
    conditions, node name, pod UID) with `log_tail`; exit 255/137/143 or a kata dead-agent status
    is the retryable `runner_infrastructure` (requeued within `max_attempts`, after a delay that
    grows with each attempt: 5 s, 20 s, at most 60 s, kept in `jobs.not_before`), anything else is
-   the terminal `runner_failed`. Every Pod job's log is stored as the `runner_log` artifact
+   the terminal `runner_failed`. A light job that ran out of memory is `out_of_memory` instead; it is
+   retried once as a heavy job, recorded in `jobs.escalation`, on the job and in its result.
+   Every Pod job's log is stored as the `runner_log` artifact
    (`coding.log/1`, the last 4 MiB), whatever the verdict, also for a timeout or a cancel, and is
    fetched through `POST /api/jobs/artifacts`. The worker deletes its content after 30 days
    (`CODING_RUNNER_LOG_RETENTION_SECONDS`). `truncated` is `null` when the log does not show its
@@ -816,11 +826,10 @@ forgotten:
 ## Sandbox
 
 `src/sandbox.rs` builds the Pod: read-only root, one 8 GiB `emptyDir` at `/tmp`, the pinned
-`CODING_RUNNER_IMAGE`, and only `CODING_JOB_SPEC` in the environment. Resources follow the kind:
-`build`/`test`/`check` request 1 CPU / 2 GiB and limit 4 CPU / 16 GiB on the large kata profile
-(its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); `lint` shares that
-profile and limit (4 CPU / 16 GiB); `command` shares the `lint` tier (large profile, 16 GiB) so
-codegen and builds fit; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
+`CODING_RUNNER_IMAGE`, and only `CODING_JOB_SPEC` in the environment. Resources follow the
+tier on the job row: a heavy job requests 1 CPU / 2 GiB and is limited to 4 CPU / 19 GiB on the large
+kata profile (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); a light job
+requests 500m / 1 GiB and is limited to 1 CPU / 2 GiB on the small one. Profile and multi-source
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
@@ -1517,6 +1526,8 @@ storage.
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
 | `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 325 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
+| `job_tier.rs` | the tier of a job from its kind and input |
+| `node_memory.rs` | the free-memory and `/dev/shm` floor for starting a light Pod |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |

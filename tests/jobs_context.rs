@@ -47,6 +47,8 @@ fn sample_job(context: Option<JobContext>) -> Job {
         result: None,
         error: None,
         context,
+        tier: None,
+        escalation: None,
         timings: Timings {
             queued_at: "2026-12-17T10:00:00Z".to_owned(),
             started_at: None,

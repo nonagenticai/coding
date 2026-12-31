@@ -105,6 +105,7 @@ fn fast_settings() -> WorkerSettings {
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     }
 }
 
@@ -3183,6 +3184,9 @@ async fn ps8_the_dependency_cache_ref_is_the_one_of_the_submitted_revision() {
         input: json!({"source": source}),
         timeout_seconds: 900,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: store::LeaseOwner::new("w/cache"),
     };
     let prepared = [json!({"id": workspace, "revision": 1})];

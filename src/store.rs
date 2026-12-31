@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 use crate::domain::{Job, JobContext, JobError, JobInput, JobKind, JobStatus, Timings};
 use crate::error::AppError;
+use crate::job_tier::JobTier;
 use crate::submission::Admission;
 
 /// One row of `jobs` in wire shape. Timestamps arrive as RFC 3339 text from Postgres.
@@ -22,6 +23,8 @@ pub struct JobRow {
     pub result: Option<Value>,
     pub error: Option<Value>,
     pub context: Value,
+    pub tier: Option<String>,
+    pub escalation: Option<Value>,
     pub queued_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -56,6 +59,8 @@ impl TryFrom<JobRow> for Job {
             result: row.result,
             error,
             context: (!context.is_empty()).then_some(context),
+            tier: row.tier.as_deref().map(|tier| JobTier::from_db(Some(tier))),
+            escalation: row.escalation,
             timings: Timings {
                 queued_at: row.queued_at,
                 started_at: row.started_at,
@@ -76,6 +81,8 @@ const JOB_COLUMNS: &str = r#"
     result,
     error,
     context,
+    tier,
+    escalation,
     to_char(queued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS queued_at,
     to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
     to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS finished_at,
@@ -99,6 +106,8 @@ const JOB_SUMMARY_COLUMNS: &str = r#"
     NULL::jsonb AS result,
     error,
     context,
+    tier,
+    escalation,
     to_char(queued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS queued_at,
     to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
     to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS finished_at,
@@ -131,6 +140,7 @@ pub async fn create_job(
         workspace_id,
         input,
         context: &JobContext::default(),
+        tier: None,
         idempotency_key,
         timeout_seconds,
         request_hash,
@@ -146,6 +156,8 @@ pub struct NewJob<'a> {
     pub workspace_id: Option<&'a str>,
     pub input: &'a Value,
     pub context: &'a JobContext,
+    /// The tier the caller asked for, if any. It may only be heavier than the job's own.
+    pub tier: Option<JobTier>,
     pub idempotency_key: Option<&'a str>,
     pub timeout_seconds: u32,
     pub request_hash: &'a str,
@@ -157,7 +169,8 @@ pub struct NewJob<'a> {
 ///
 /// # Errors
 ///
-/// The errors of [`create_job`] and of [`crate::submission::admit`]; no job exists then.
+/// The errors of [`create_job`] and of [`crate::submission::admit`], and `invalid_job_input` (400) for
+/// a `request.tier` the job may not have; no job exists then.
 pub async fn submit_job(
     pool: &PgPool,
     tenant: &str,
@@ -167,6 +180,19 @@ pub async fn submit_job(
     insert_job(pool, tenant, request, Some(typed)).await
 }
 
+/// The tier a new job gets, or the refusal of the one its caller asked for.
+fn admitted_tier(request: &NewJob<'_>) -> Result<JobTier, AppError> {
+    JobTier::resolve(request.kind, request.input, request.tier).map_err(|error| {
+        AppError::coded(
+            axum::http::StatusCode::BAD_REQUEST,
+            error.code,
+            error.message,
+        )
+    })
+}
+
+/// The job's tier is classified here, from the kind and the input that are stored, so no route can
+/// create a job without one.
 async fn insert_job(
     pool: &PgPool,
     tenant: &str,
@@ -178,10 +204,12 @@ async fn insert_job(
         workspace_id,
         input,
         context,
+        tier: _,
         idempotency_key,
         timeout_seconds,
         request_hash,
     } = *request;
+    let tier = admitted_tier(request)?;
     if let Some(ws) = workspace_id {
         let owned: Option<(String,)> = sqlx::query_as(
             "SELECT id::text FROM workspaces WHERE id = $1::uuid AND tenant_id = $2",
@@ -247,8 +275,8 @@ async fn insert_job(
         r"
         INSERT INTO jobs
             (tenant_id, kind, workspace_id, input, context, idempotency_key, request_hash,
-             timeout_seconds, workspace_revisions, workspace_ref)
-        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10)
+             timeout_seconds, workspace_revisions, workspace_ref, tier)
+        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING {JOB_COLUMNS}
         "
     );
@@ -263,6 +291,7 @@ async fn insert_job(
         .bind(i64::from(timeout_seconds))
         .bind(Value::Object(admission.revisions))
         .bind(admission.workspace_ref)
+        .bind(tier.as_str())
         .fetch_one(&mut *tx)
         .await?;
     append_event_on(&mut tx, &row.id, "queued", &json!({})).await?;
@@ -489,8 +518,21 @@ pub struct JobClaim {
     pub input: Value,
     pub timeout_seconds: i64,
     pub attempts: i32,
+    /// How often a worker that was told to stop left this job; those claims used no attempt.
+    pub shutdowns: i32,
+    pub tier: JobTier,
+    /// This is the one heavy retry of a light job that ran out of memory.
+    pub escalated: bool,
     /// The fencing token for this claim; every lease mutation presents it.
     pub lease_owner: LeaseOwner,
+}
+
+impl JobClaim {
+    /// Whether an earlier claim may have done part of the work, or left a Pod.
+    #[must_use]
+    pub fn ran_before(&self) -> bool {
+        self.attempts > 1 || self.shutdowns > 0
+    }
 }
 
 /// Row shape of the claim statement, before the kind is validated.
@@ -505,6 +547,9 @@ struct ClaimRow {
     /// whose Rust type widens the SQL column type.
     timeout_seconds: i64,
     attempts: i32,
+    shutdowns: i32,
+    tier: Option<String>,
+    escalated: bool,
     lease_owner: String,
 }
 
@@ -512,20 +557,46 @@ struct ClaimRow {
 /// NULL, while a retry ([`requeue_job`]) always sets it, after its Pod is gone.
 const LEASE_LAPSED: &str = "(attempts > 0 AND not_before IS NULL)";
 
+/// SQL: this row may run in a light slot. `$7` is [`Slot::light_kinds`].
+const LIGHT: &str = "(tier = 'light' AND ($7::text[] IS NULL OR kind = ANY($7)))";
+/// SQL: this row counts under the heavy cap. A tier this build does not know counts too, and with
+/// [`Slot::light_kinds`] so does everything that is not [`LIGHT`].
+const HEAVY: &str = "(COALESCE(tier, 'heavy') NOT IN ('light', 'wait')
+     OR ($7::text[] IS NOT NULL AND (tier = 'wait' OR kind <> ALL($7))))";
+
+/// How many worker shutdowns may leave one job without using an attempt. Later ones do use one, so
+/// repeated deployments cannot keep a job in the queue for ever.
+pub const MAX_FREE_SHUTDOWNS: i32 = 10;
+
 /// Advisory lock that serialises the claims of all general slots, in every worker.
 const HEAVY_CLAIM_LOCK: i64 = 4_204_171_003;
 
-/// Which jobs a worker slot may claim.
+/// Which light jobs a worker slot may claim.
 #[derive(Debug, Clone, Copy)]
-pub enum Slot<'a> {
-    /// Only these kinds.
-    Light(&'a [JobKind]),
-    /// Any kind. A job whose kind is not in `light`, known to this build or not, is heavy, and is
-    /// claimed only while fewer than `heavy_cap` heavy jobs run in all workers together.
-    General {
-        light: &'a [JobKind],
-        heavy_cap: usize,
-    },
+pub enum LightJobs<'a> {
+    None,
+    Only(&'a [JobKind]),
+    Except(&'a [JobKind]),
+    All,
+}
+
+/// Which jobs a worker slot may claim, by the tier on the job row.
+#[derive(Debug, Clone, Copy)]
+pub struct Slot<'a> {
+    pub light: LightJobs<'a>,
+    /// Jobs that only wait (`ci_wait`).
+    pub wait: bool,
+    /// A heavy job is claimed only while fewer than this many heavy jobs run in all workers
+    /// together. Zero: this slot takes no heavy job.
+    pub heavy_cap: usize,
+    /// Set on every slot of a worker that has no memory floor: only light jobs of these kinds are
+    /// light. All others count as heavy, `ci_wait` too, and a job stored as light that is claimed
+    /// as heavy is stored as heavy from then on, because it runs in a large Pod.
+    pub light_kinds: Option<&'a [JobKind]>,
+}
+
+fn kind_names(kinds: &[JobKind]) -> Vec<&'static str> {
+    kinds.iter().map(|kind| kind.as_str()).collect()
 }
 
 /// Claim one queued job of any kind, with no cap on heavy jobs; a worker uses [`claim_job_of`].
@@ -545,9 +616,11 @@ pub async fn claim_job(
     worker_id: &str,
     lease_seconds: i64,
 ) -> Result<Option<JobClaim>, AppError> {
-    let slot = Slot::General {
-        light: &[],
+    let slot = Slot {
+        light: LightJobs::All,
+        wait: true,
         heavy_cap: usize::MAX,
+        light_kinds: None,
     };
     claim_job_of(pool, worker_id, lease_seconds, slot).await
 }
@@ -569,11 +642,14 @@ pub async fn claim_job_of(
     lease_seconds: i64,
     slot: Slot<'_>,
 ) -> Result<Option<JobClaim>, AppError> {
-    let (light, heavy_cap) = match slot {
-        Slot::Light(kinds) => (kinds, 0),
-        Slot::General { light, heavy_cap } => (light, i64::try_from(heavy_cap).unwrap_or(i64::MAX)),
+    let heavy_cap = i64::try_from(slot.heavy_cap).unwrap_or(i64::MAX);
+    // The listed kinds, and whether they are the ones to take or the ones to leave.
+    let (listed, take_listed) = match slot.light {
+        LightJobs::None => (Vec::new(), true),
+        LightJobs::Only(kinds) => (kind_names(kinds), true),
+        LightJobs::Except(kinds) => (kind_names(kinds), false),
+        LightJobs::All => (Vec::new(), false),
     };
-    let light: Vec<&str> = light.iter().map(|kind| kind.as_str()).collect();
     let mut tx = pool.begin().await?;
     if heavy_cap > 0 {
         // Taken in its own statement: the claim below then sees every claim committed before it.
@@ -587,7 +663,7 @@ pub async fn claim_job_of(
         WITH heavy AS (
             SELECT count(*) FILTER (WHERE status = 'running') AS running, count(*) AS held
             FROM jobs
-            WHERE kind <> ALL($3)
+            WHERE {HEAVY}
               AND (status = 'running'
                    OR (status = 'queued' AND cancel_requested = false AND {LEASE_LAPSED}))
         )
@@ -597,26 +673,33 @@ pub async fn claim_job_of(
             lease_expires_at = now() + make_interval(secs => $2),
             started_at = COALESCE(started_at, now()),
             not_before = NULL,
-            attempts = attempts + 1
+            attempts = attempts + CASE WHEN interrupted THEN 0 ELSE 1 END,
+            interrupted = false,
+            tier = CASE WHEN tier = 'light' AND kind <> ALL($7) THEN 'heavy' ELSE tier END
         WHERE id = (
             SELECT id FROM jobs, heavy
             WHERE status = 'queued' AND cancel_requested = false
               AND (not_before IS NULL OR not_before <= now())
-              AND (kind = ANY($3)
-                   OR CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $4)
-            ORDER BY (kind <> ALL($3) AND {LEASE_LAPSED}) DESC, queued_at
+              AND (({LIGHT} AND (kind = ANY($3)) = $4)
+                   OR (tier = 'wait' AND $5)
+                   OR ({HEAVY}
+                       AND CASE WHEN {LEASE_LAPSED} THEN heavy.running ELSE heavy.held END < $6))
+            ORDER BY ({HEAVY} AND {LEASE_LAPSED}) DESC, queued_at
             LIMIT 1
             FOR UPDATE OF jobs SKIP LOCKED
         )
         RETURNING id::text, tenant_id, kind, workspace_id::text, input, timeout_seconds::bigint,
-                  attempts, lease_owner
+                  attempts, shutdowns, tier, escalation IS NOT NULL AS escalated, lease_owner
         "
     );
     let row: Option<ClaimRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(worker_id)
         .bind(lease_seconds)
-        .bind(light)
+        .bind(listed)
+        .bind(take_listed)
+        .bind(slot.wait && slot.light_kinds.is_none())
         .bind(heavy_cap)
+        .bind(slot.light_kinds.map(kind_names))
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -630,6 +713,9 @@ pub async fn claim_job_of(
              input,
              timeout_seconds,
              attempts,
+             shutdowns,
+             tier,
+             escalated,
              lease_owner,
          }| {
             let kind = JobKind::parse(&kind)
@@ -642,6 +728,9 @@ pub async fn claim_job_of(
                 input,
                 timeout_seconds,
                 attempts,
+                shutdowns,
+                tier: JobTier::from_db(tier.as_deref()),
+                escalated,
                 lease_owner: LeaseOwner::new(lease_owner),
             })
         },
@@ -708,7 +797,9 @@ pub async fn complete_job(
     let outcome = sqlx::query(
         r"
         UPDATE jobs
-        SET status = $4, result = $3, error = NULL,
+        SET status = $4, error = NULL,
+            result = CASE WHEN escalation IS NULL THEN $3
+                          ELSE $3 || jsonb_build_object('escalation', escalation) END,
             finished_at = now(), lease_owner = NULL, lease_expires_at = NULL
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
         ",
@@ -793,8 +884,11 @@ const MAX_RETRY_DELAY_SECONDS: f64 = 60.0;
 ///
 /// Returns `false` when the budget is spent (`attempts >= max_attempts`), when the job was asked
 /// to cancel, or when this claim no longer owns the row — the caller then records the terminal
-/// failure (or the lease-lost path). The error is kept on the queued row so a reader sees why the
-/// job is being retried; a later `complete_job` clears it.
+/// failure (or the lease-lost path). A job whose worker was told to stop ([`mark_interrupted`])
+/// keeps that mark here: a failure while the worker stops is put down to the deployment, so the next
+/// claim uses no attempt. That claim clears the mark, so a crash after it does use one. The error is
+/// kept on the queued row so a reader sees why the job is being retried; a later `complete_job`
+/// clears it.
 ///
 /// The job waits before it can be claimed again, so a short outage does not spend every attempt:
 /// [`RETRY_DELAY_SECONDS`] after the first attempt and four times longer after each next one, or
@@ -819,15 +913,15 @@ pub async fn requeue_job(
         .and_then(|details| details["retry_after_seconds"].as_f64())
         .unwrap_or(0.0);
     let mut tx = pool.begin().await?;
-    let delay: Option<i64> = sqlx::query_scalar(
+    let requeued: Option<(i64, bool)> = sqlx::query_as(
         r"
         UPDATE jobs
         SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3,
             not_before = now() + make_interval(secs => LEAST(
                 GREATEST($4 * power(4.0::float8, LEAST(attempts - 1, 10)), $5), $6))
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
-          AND attempts < max_attempts AND cancel_requested = false
-        RETURNING extract(epoch FROM not_before - now())::bigint
+          AND (attempts < max_attempts OR interrupted) AND cancel_requested = false
+        RETURNING extract(epoch FROM not_before - now())::bigint, interrupted
         ",
     )
     .bind(id)
@@ -838,7 +932,7 @@ pub async fn requeue_job(
     .bind(MAX_RETRY_DELAY_SECONDS)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(delay) = delay {
+    if let Some((delay, interrupted)) = requeued {
         append_event_on(
             &mut tx,
             id,
@@ -848,15 +942,99 @@ pub async fn requeue_job(
                 "message": error.message,
                 "retryable": true,
                 "retry_in_seconds": delay,
+                "worker_stopping": interrupted,
             }),
         )
         .await?;
     }
     tx.commit().await?;
-    Ok(delay.is_some())
+    Ok(requeued.is_some())
 }
 
-/// Whether this job was already put back in the queue for an error with this `code`.
+/// Put a light job that ran out of memory back in the queue as a heavy job, once.
+///
+/// The change of tier is recorded on the row (`escalation`), in the `retrying` event, and by
+/// [`complete_job`] in the result. Returns `false`, changing nothing, when the job is not light or
+/// was escalated before, when its attempts are spent, when it was asked to cancel, or when this
+/// claim no longer owns it. The caller deletes the light Pod first.
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when the error payload cannot be serialized, and
+/// `AppError::Database` when the update fails.
+pub async fn escalate_job(
+    pool: &PgPool,
+    owner: &LeaseOwner,
+    id: &str,
+    error: &JobError,
+) -> Result<bool, AppError> {
+    let payload = serde_json::to_value(error)
+        .map_err(|e| AppError::Unavailable(format!("cannot serialize job error: {e}")))?;
+    let mut tx = pool.begin().await?;
+    let escalation: Option<Value> = sqlx::query_scalar(
+        r"
+        UPDATE jobs
+        SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, error = $3,
+            interrupted = false, not_before = now(), tier = 'heavy',
+            escalation = jsonb_build_object(
+                'from', 'light', 'to', 'heavy', 'reason', $4::text, 'attempt', attempts)
+        WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
+          AND tier = 'light' AND escalation IS NULL
+          AND attempts < max_attempts AND cancel_requested = false
+        RETURNING escalation
+        ",
+    )
+    .bind(id)
+    .bind(owner.as_str())
+    .bind(&payload)
+    .bind(&error.code)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(escalation) = &escalation {
+        append_event_on(
+            &mut tx,
+            id,
+            "retrying",
+            &json!({
+                "code": error.code,
+                "message": error.message,
+                "retryable": true,
+                "retry_in_seconds": 0,
+                "escalation": escalation,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(escalation.is_some())
+}
+
+/// Record that this worker was told to stop, on every job it still runs. The next claim of such a
+/// job uses no attempt, and the reaper does not end it, at most [`MAX_FREE_SHUTDOWNS`] times.
+/// A worker that dies without this call leaves no mark, so its jobs do use an attempt.
+///
+/// Returns how many jobs were marked; a job that is marked already is not counted again.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn mark_interrupted(pool: &PgPool, worker_id: &str) -> Result<u64, AppError> {
+    let outcome = sqlx::query(
+        r"
+        UPDATE jobs SET interrupted = true, shutdowns = shutdowns + 1
+        WHERE status = 'running' AND starts_with(lease_owner, $1 || '/')
+          AND NOT interrupted AND shutdowns < $2
+        ",
+    )
+    .bind(worker_id)
+    .bind(MAX_FREE_SHUTDOWNS)
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
+}
+
+/// Whether this job used up its one retry for an error with this `code`. A failure while its worker
+/// stops, now or earlier, does not count: see [`requeue_job`].
 ///
 /// # Errors
 ///
@@ -864,9 +1042,11 @@ pub async fn requeue_job(
 pub async fn was_retried_for(pool: &PgPool, id: &str, code: &str) -> Result<bool, AppError> {
     Ok(sqlx::query_scalar(
         r"
-        SELECT EXISTS (
+        SELECT NOT EXISTS (SELECT 1 FROM jobs WHERE id = $1::uuid AND interrupted)
+           AND EXISTS (
             SELECT 1 FROM job_events
             WHERE job_id = $1::uuid AND kind = 'retrying' AND payload ->> 'code' = $2
+              AND payload ->> 'worker_stopping' IS DISTINCT FROM 'true'
         )
         ",
     )
@@ -944,14 +1124,15 @@ pub async fn lapsed_to_end(pool: &PgPool) -> Result<Vec<(String, String)>, AppEr
         r"
         SELECT id::text, kind FROM jobs
         WHERE status = 'running' AND lease_expires_at < now()
-          AND (cancel_requested = true OR attempts >= max_attempts)
+          AND (cancel_requested = true OR (attempts >= max_attempts AND NOT interrupted))
         ",
     )
     .fetch_all(pool)
     .await?)
 }
 
-/// Requeue jobs whose lease expired with attempts left; fail the rest. Returns (requeued, failed).
+/// Requeue jobs whose lease expired with attempts left, or whose worker was shut down; fail
+/// the rest. Returns (requeued, failed).
 ///
 /// With `pod_gone`, only the jobs it names are failed: the others stay `running`, and count under
 /// the heavy cap, until their Pod is deleted.
@@ -968,7 +1149,8 @@ pub async fn reap_expired(
         r"
         UPDATE jobs
         SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL
-        WHERE status = 'running' AND lease_expires_at < now() AND attempts < max_attempts
+        WHERE status = 'running' AND lease_expires_at < now()
+          AND (attempts < max_attempts OR interrupted)
           AND cancel_requested = false
         ",
     )
@@ -984,7 +1166,8 @@ pub async fn reap_expired(
                 'code', 'lease_expired',
                 'message', 'the worker stopped heartbeating and the attempt budget is spent',
                 'retryable', false)
-        WHERE status = 'running' AND lease_expires_at < now() AND attempts >= max_attempts
+        WHERE status = 'running' AND lease_expires_at < now()
+          AND attempts >= max_attempts AND NOT interrupted
           AND cancel_requested = false
           AND ($1::text[] IS NULL OR id::text = ANY($1))
         RETURNING id::text
@@ -2043,6 +2226,8 @@ mod tests {
             result: None,
             error: None,
             context: json!({}),
+            tier: None,
+            escalation: None,
             queued_at: "2026-12-17T10:00:00Z".to_owned(),
             started_at: None,
             finished_at: None,

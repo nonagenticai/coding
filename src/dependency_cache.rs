@@ -646,6 +646,9 @@ mod tests {
             input,
             timeout_seconds: 900,
             attempts: 1,
+            shutdowns: 0,
+            tier: crate::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("worker/1"),
         }
     }

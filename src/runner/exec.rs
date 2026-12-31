@@ -29,7 +29,7 @@ use crate::runner::redis;
 use crate::runner::result::{
     BuildScope, CacheStats, Check, CheckStatus, DuplicationArtifactManifest,
     DuplicationTruncationReason, FamilyReport, FamilyStatus, FindingsArtifactManifest,
-    MAX_CHECK_OUTPUT_BYTES, MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult,
+    MAX_CHECK_OUTPUT_BYTES, MAX_FIRST_ERROR_BYTES, OUT_OF_MEMORY, ReportArtifact, RunnerResult,
     SOURCE_UNAVAILABLE, SourceInfo, Status, failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
@@ -217,10 +217,24 @@ pub async fn run_in_with(
     cancel: &mut Cancellation,
     work_dir: &Path,
 ) -> RunnerResult {
+    let oom_before = postgres::cgroup_oom_kills();
     // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
     // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
     // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
     let mut result = Box::pin(run_units(tools, spec, cancel, work_dir)).await;
+    // Not every kind runs its tools as plan steps, which look at this counter themselves.
+    if result.status == Status::Failed
+        && result.error_code.is_none()
+        && oom_killed_during(oom_before, postgres::cgroup_oom_kills())
+    {
+        result.error_code = Some(OUT_OF_MEMORY);
+        result.error.get_or_insert_with(|| {
+            format!(
+                "the kernel OOM-killed a process of this job ({})",
+                postgres::cgroup_memory()
+            )
+        });
+    }
     if let Some(partition) = &spec.input.options.partition {
         result.summary = format!("partition {partition} only: {}", result.summary);
         result.partition = Some(partition.clone());
@@ -1857,6 +1871,7 @@ async fn run_units(
                             result.status = Status::Failed;
                             result.summary = format!("the job ran out of memory during {label}");
                             result.error = Some(message);
+                            result.error_code = Some(OUT_OF_MEMORY);
                             return result;
                         }
                         // A child killed by a signal, or `cargo clippy` exiting 255, is a dead
