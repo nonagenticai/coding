@@ -799,25 +799,18 @@ async fn try_delta(
                 ..known.clone()
             }
         } else {
-            if let Some(size) = leaf.size {
-                if !limits::file_fits(size) {
-                    tracing::info!(
-                        workspace_id,
-                        path,
-                        size,
-                        "a changed file is over the per-file cap; fetching the tree"
-                    );
-                    return Ok(None);
-                }
-                if downloaded_bytes.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
-                    > MAX_DELTA_BYTES
-                {
-                    tracing::info!(
-                        workspace_id,
-                        "the delta would be over the byte cap; fetching the tree"
-                    );
-                    return Ok(None);
-                }
+            if let Some(size) = leaf.size
+                && (!limits::file_fits(size)
+                    || downloaded_bytes.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+                        > MAX_DELTA_BYTES)
+            {
+                tracing::info!(
+                    workspace_id,
+                    path,
+                    size,
+                    "a changed file is over the delta size cap; fetching the tree"
+                );
+                return Ok(None);
             }
             let data = match upstream.blob(&leaf.sha).await {
                 Ok(data) => data,

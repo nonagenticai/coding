@@ -1302,10 +1302,7 @@ async fn gf_2_a_delta_over_a_stale_base_rebuilds_the_base_entries() {
     );
     assert_eq!(
         base_state(&bench, &workspace).await,
-        (
-            e.clone(),
-            owned(&["a.txt", "b.txt", "keep.txt", "e_new.txt"])
-        ),
+        (e, owned(&["a.txt", "b.txt", "keep.txt", "e_new.txt"])),
         "the base entries must be the fetched tree, not the stale base patched by a C-based delta"
     );
     assert_eq!(
@@ -1363,7 +1360,7 @@ async fn gf_2_a_file_over_the_per_file_cap_falls_back_to_the_tarball() {
     let tip = bench.remote.seed_entries(
         "big",
         &[
-            ("small.txt", "100644", &b"changed\n"[..]),
+            ("small.txt", "100644", b"changed\n".as_slice()),
             ("big.bin", "100644", big.as_slice()),
         ],
         &[&base],
@@ -1420,8 +1417,8 @@ async fn gf_2_an_unsafe_symlink_falls_back_to_the_tarball() {
     let tip = bench.remote.seed_entries(
         "link",
         &[
-            ("a.txt", "100644", &b"a2\n"[..]),
-            ("link", "120000", &b"../outside"[..]),
+            ("a.txt", "100644", b"a2\n".as_slice()),
+            ("link", "120000", b"../outside".as_slice()),
         ],
         &[&base],
     );
@@ -1499,8 +1496,8 @@ async fn gf_2_an_invalid_path_falls_back_and_fails_cleanly() {
     let tip = bench.remote.seed_entries(
         "bad",
         &[
-            ("a.txt", "100644", &b"a2\n"[..]),
-            (bad_path, "100644", &b"x\n"[..]),
+            ("a.txt", "100644", b"a2\n".as_slice()),
+            (bad_path, "100644", b"x\n".as_slice()),
         ],
         &[&base],
     );
@@ -1546,7 +1543,7 @@ async fn sparse_revisions_chain_across_deltas_with_a_removed_then_readded_path()
     bench.remote.set_ref("main", &base);
     let workspace = bench.open("main").await;
     wait_exact(&bench, &workspace).await;
-    let rev0 = bench.status(&workspace).await["revision"]
+    let rev_base = bench.status(&workspace).await["revision"]
         .as_i64()
         .expect("revision");
 
@@ -1570,11 +1567,14 @@ async fn sparse_revisions_chain_across_deltas_with_a_removed_then_readded_path()
             .all(|request| !request.contains("/tarball/")),
         "the first fetch must use the delta"
     );
-    let rev1 = bench.status(&workspace).await["revision"]
+    let rev_first = bench.status(&workspace).await["revision"]
         .as_i64()
         .expect("revision");
-    assert_eq!(rev1, rev0 + 1);
-    assert_eq!(base_revision_of(&bench, &workspace, rev1).await, Some(rev0));
+    assert_eq!(rev_first, rev_base + 1);
+    assert_eq!(
+        base_revision_of(&bench, &workspace, rev_first).await,
+        Some(rev_base)
+    );
 
     // C1 -> C2: modify a again, remove d, re-add c.
     let c2 = bench.remote.seed_commit(
@@ -1596,32 +1596,35 @@ async fn sparse_revisions_chain_across_deltas_with_a_removed_then_readded_path()
             .all(|request| !request.contains("/tarball/")),
         "the second fetch must use the delta over the sparse revision"
     );
-    let rev2 = bench.status(&workspace).await["revision"]
+    let rev_second = bench.status(&workspace).await["revision"]
         .as_i64()
         .expect("revision");
-    assert_eq!(rev2, rev1 + 1);
-    assert_eq!(base_revision_of(&bench, &workspace, rev2).await, Some(rev1));
+    assert_eq!(rev_second, rev_first + 1);
     assert_eq!(
-        physical_rows(&bench, &workspace, rev2).await,
+        base_revision_of(&bench, &workspace, rev_second).await,
+        Some(rev_first)
+    );
+    assert_eq!(
+        physical_rows(&bench, &workspace, rev_second).await,
         owned(&["a.txt", "c.txt"])
     );
     assert_eq!(
-        removed_rows(&bench, &workspace, rev2).await,
+        removed_rows(&bench, &workspace, rev_second).await,
         owned(&["d.txt"])
     );
 
     // Each revision resolves to its exact tree through the recursive resolver.
-    let tree0 = revision_tree(&bench, &workspace, rev0).await;
-    assert_eq!(tree_paths(&tree0), ["a.txt", "b.txt", "c.txt"]);
-    assert_eq!(tree0.get("c.txt").map(String::as_str), Some("c0\n"));
-    let tree1 = revision_tree(&bench, &workspace, rev1).await;
-    assert_eq!(tree_paths(&tree1), ["a.txt", "b.txt", "d.txt"]);
-    assert_eq!(tree1.get("a.txt").map(String::as_str), Some("a1\n"));
-    let tree2 = revision_tree(&bench, &workspace, rev2).await;
-    assert_eq!(tree_paths(&tree2), ["a.txt", "b.txt", "c.txt"]);
-    assert_eq!(tree2.get("a.txt").map(String::as_str), Some("a2\n"));
-    assert_eq!(tree2.get("c.txt").map(String::as_str), Some("c2\n"));
-    assert!(!tree2.contains_key("d.txt"));
+    let base_tree = revision_tree(&bench, &workspace, rev_base).await;
+    assert_eq!(tree_paths(&base_tree), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(base_tree.get("c.txt").map(String::as_str), Some("c0\n"));
+    let first_tree = revision_tree(&bench, &workspace, rev_first).await;
+    assert_eq!(tree_paths(&first_tree), ["a.txt", "b.txt", "d.txt"]);
+    assert_eq!(first_tree.get("a.txt").map(String::as_str), Some("a1\n"));
+    let second_tree = revision_tree(&bench, &workspace, rev_second).await;
+    assert_eq!(tree_paths(&second_tree), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(second_tree.get("a.txt").map(String::as_str), Some("a2\n"));
+    assert_eq!(second_tree.get("c.txt").map(String::as_str), Some("c2\n"));
+    assert!(!second_tree.contains_key("d.txt"));
 
     // The working files and the sparse revision resolve alike, and the status is clean.
     assert_eq!(
@@ -1642,9 +1645,10 @@ async fn sparse_revisions_chain_across_deltas_with_a_removed_then_readded_path()
     assert_eq!(status["working_tree"]["files_changed"], 0, "{status}");
 
     // list_revision_files resolves the chained sparse revision.
-    let listed = workspace_store::list_revision_files(&bench.state.pool, TENANT, &workspace, rev2)
-        .await
-        .expect("list rev2");
+    let listed =
+        workspace_store::list_revision_files(&bench.state.pool, TENANT, &workspace, rev_second)
+            .await
+            .expect("list the chained revision");
     let listed_paths: Vec<&str> = listed.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(listed_paths, ["a.txt", "b.txt", "c.txt"]);
     bench.finish().await;

@@ -2082,6 +2082,7 @@ async fn working_delta(
     workspace_id: &str,
     reference: i64,
 ) -> Result<MetaDelta, AppError> {
+    type Row = (i64, i64, i64, Vec<String>, Vec<String>, Vec<String>);
     let base_revision: Option<Option<i64>> = sqlx::query_scalar(
         "SELECT base_revision FROM workspace_revisions \
          WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
@@ -2094,7 +2095,6 @@ async fn working_delta(
     let Some(base_revision) = base_revision else {
         return Err(revision_not_found(workspace_id, reference));
     };
-    type Row = (i64, i64, i64, Vec<String>, Vec<String>, Vec<String>);
     let sql = if base_revision.is_some() {
         r"
         WITH rev AS MATERIALIZED (
