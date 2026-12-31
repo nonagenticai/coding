@@ -440,9 +440,10 @@ fn target_commitish() -> FieldDescriptor {
 
 fn expected_head_sha() -> FieldDescriptor {
     FieldDescriptor::string(
-        "expected_head_sha",
+        crate::github_gateway::FIELD_EXPECTED_HEAD_SHA,
         "Expected head SHA",
-        "40-character hex commit SHA the pull request head must still name.",
+        "40-character hex commit SHA the pull request head (pulls_update_branch) or the branch \
+         head (commits_create_file_changes) must still name.",
     )
     .limits(build::string_limits(40))
 }
@@ -732,6 +733,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             branch().required(),
             message().required(),
             changes().required(),
+            expected_head_sha(),
         ],
         GithubOp::PullsCreate => vec![
             repo().required(),
@@ -1123,7 +1125,9 @@ fn op_intent(op: GithubOp) -> &'static str {
         }
         GithubOp::CommitsCreateFileChanges => {
             "Creates one commit on a non-default branch from a batch of file writes and deletions, \
-             then moves the branch."
+             then moves the branch. An optional expected_head_sha (full 40-hex commit sha) is \
+             enforced: a moved head answers 409 head_moved with the current head and writes \
+             nothing."
         }
         GithubOp::PullsCreate => {
             "Opens a pull request with a title, head branch and optional base, body and draft flag."
@@ -1431,7 +1435,7 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         tag: build::string(values, "tag"),
         prerelease: build::boolean(values, "prerelease"),
         target_commitish: build::string(values, "target_commitish"),
-        expected_head_sha: build::string(values, "expected_head_sha"),
+        expected_head_sha: build::string(values, crate::github_gateway::FIELD_EXPECTED_HEAD_SHA),
         max_bytes: build::u32_field(values, "max_bytes")?,
         job_id: build::u64_field(values, "job_id")?,
         tail_lines: build::u32_field(values, "tail_lines")?,

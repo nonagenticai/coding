@@ -60,6 +60,15 @@ pub const MAX_ASSIGNEES: usize = 10;
 pub const MAX_REQUIRED_CHECKS: usize = 50;
 /// Largest file-change batch accepted by `commits_create_file_changes`.
 pub const MAX_CHANGES: usize = 100;
+/// Request field that guards `commits_create_file_changes` against lost updates.
+pub const FIELD_EXPECTED_HEAD_SHA: &str = "expected_head_sha";
+/// Feature token `GET /api/capabilities` advertises for the guarded file-change commit.
+pub const FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA: &str =
+    "commits_create_file_changes.expected_head_sha";
+/// Every GitHub gateway contract feature this build enforces, advertised by
+/// `GET /api/capabilities` under `github_gateway_features`.
+pub const GITHUB_GATEWAY_FEATURES: &[&str] =
+    &[FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA];
 /// Largest relative path accepted in a file change.
 pub const MAX_CHANGE_PATH_BYTES: usize = 512;
 /// Largest single file content accepted in a file change.
@@ -1004,7 +1013,8 @@ pub struct GithubRequest {
     /// Branch or commit SHA a release tag targets.
     #[serde(default)]
     pub target_commitish: Option<String>,
-    /// Expected head sha for `pulls_update_branch`.
+    /// Expected head sha (40 hex characters): the head `pulls_update_branch` must still name, or
+    /// the branch head `commits_create_file_changes` must still be before it writes.
     #[serde(default)]
     pub expected_head_sha: Option<String>,
     /// Byte cap for `actions_artifact_download` and `actions_artifact_file_get` (1..=1048576), and
@@ -1183,7 +1193,7 @@ impl GithubRequest {
             validate_ref("target_commitish", target_commitish, false)?;
         }
         if let Some(expected_head_sha) = &self.expected_head_sha {
-            validate_hex("expected_head_sha", expected_head_sha)?;
+            validate_hex(FIELD_EXPECTED_HEAD_SHA, expected_head_sha)?;
         }
         if let Some(reviewers) = &self.reviewers {
             validate_reviewers(reviewers)?;
@@ -1321,6 +1331,9 @@ impl GithubRequest {
                     return Err(bad(
                         "changes is required for commits_create_file_changes".to_owned()
                     ));
+                }
+                if let Some(expected) = self.expected_head_sha.as_deref() {
+                    validate_full_sha(FIELD_EXPECTED_HEAD_SHA, expected)?;
                 }
             }
             GithubOp::PullsCreate => {
@@ -2297,6 +2310,40 @@ fn permission_denied(message: impl Into<String>) -> AppError {
     AppError::coded(StatusCode::FORBIDDEN, "github_permission_denied", message)
 }
 
+/// The branch head no longer names the sha the write was conditioned on.
+fn head_moved_error(
+    repo: &str,
+    branch: &str,
+    expected_head_sha: &str,
+    head_sha: Option<&str>,
+) -> AppError {
+    let current = head_sha.unwrap_or("unknown");
+    AppError::coded(
+        StatusCode::CONFLICT,
+        "head_moved",
+        format!(
+            "branch {branch:?} on {repo} moved: expected head {expected_head_sha}, current head \
+             is {current}"
+        ),
+    )
+    .with_details(json!({
+        "repo": repo,
+        "branch": branch,
+        "expected_head_sha": expected_head_sha,
+        "head_sha": head_sha,
+    }))
+}
+
+/// Read the current head sha of `branch`, or `None` when the read fails or returns no sha.
+async fn current_branch_head(api: &Api<'_>, repo: &str, branch: &str) -> Option<String> {
+    let path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(branch));
+    let response = api.call(Method::GET, &path, None).await.ok()?;
+    if !response.status.is_success() {
+        return None;
+    }
+    response.body["object"]["sha"].as_str().map(str::to_owned)
+}
+
 fn bad(message: String) -> AppError {
     AppError::BadRequest(message)
 }
@@ -2789,6 +2836,40 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             }
             let message = need(req.message.as_deref(), "message")?;
             let changes = need(req.changes.as_ref(), "changes")?;
+            let expected_head_sha = req.expected_head_sha.as_deref();
+            if let Some(expected) = expected_head_sha {
+                validate_full_sha(FIELD_EXPECTED_HEAD_SHA, expected)?;
+            }
+            // Read the branch head before any write so a mismatched precondition writes nothing.
+            let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&branch));
+            let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
+            let head_sha = reference["object"]["sha"]
+                .as_str()
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no head sha for branch {branch:?}"),
+                    )
+                })?
+                .to_owned();
+            if let Some(expected) = expected_head_sha
+                && !head_sha.eq_ignore_ascii_case(expected)
+            {
+                return Err(head_moved_error(repo, &branch, expected, Some(&head_sha)));
+            }
+            let commit_path = format!("/repos/{repo}/git/commits/{}", encode_path(&head_sha));
+            let commit = api.expect_ok(Method::GET, &commit_path, None).await?;
+            let base_tree = commit["tree"]["sha"]
+                .as_str()
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no tree for commit {head_sha}"),
+                    )
+                })?
+                .to_owned();
             let mut entries = Vec::new();
             for change in changes {
                 if change.delete {
@@ -2824,30 +2905,6 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                     "sha": blob_sha,
                 }));
             }
-            let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&branch));
-            let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
-            let head_sha = reference["object"]["sha"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::coded(
-                        StatusCode::BAD_GATEWAY,
-                        "github_api_error",
-                        format!("GitHub returned no head sha for branch {branch:?}"),
-                    )
-                })?
-                .to_owned();
-            let commit_path = format!("/repos/{repo}/git/commits/{}", encode_path(&head_sha));
-            let commit = api.expect_ok(Method::GET, &commit_path, None).await?;
-            let base_tree = commit["tree"]["sha"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::coded(
-                        StatusCode::BAD_GATEWAY,
-                        "github_api_error",
-                        format!("GitHub returned no tree for commit {head_sha}"),
-                    )
-                })?
-                .to_owned();
             let tree = api
                 .expect_ok(
                     Method::POST,
@@ -2865,6 +2922,9 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                     "GitHub returned no tree sha".to_owned(),
                 )
             })?;
+            // The new commit's parent is the head just checked (the expected head when one was
+            // given); the ref move is conditional (`force: false`), so a push landing in the
+            // window between this read and the ref update is refused rather than overwritten.
             let new_commit = api
                 .expect_ok(
                     Method::POST,
@@ -2872,7 +2932,7 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                     Some(&json!({
                         "message": message,
                         "tree": tree_sha,
-                        "parents": [head_sha],
+                        "parents": [head_sha.as_str()],
                     })),
                 )
                 .await?;
@@ -2883,19 +2943,37 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                     "GitHub returned no commit sha".to_owned(),
                 )
             })?;
-            let updated_ref = api
-                .expect_ok(
+            let patch_path = format!("/repos/{repo}/git/refs/heads/{}", encode_path(&branch));
+            let response = api
+                .call(
                     Method::PATCH,
-                    &format!("/repos/{repo}/git/refs/heads/{}", encode_path(&branch)),
+                    &patch_path,
                     Some(&json!({
                         "sha": new_sha,
                         "force": false,
                     })),
                 )
                 .await?;
+            if !response.status.is_success() {
+                if response.status == StatusCode::CONFLICT
+                    || response.status == StatusCode::UNPROCESSABLE_ENTITY
+                {
+                    let current = current_branch_head(api, repo, &branch).await;
+                    let expected = expected_head_sha.unwrap_or(&head_sha);
+                    return Err(head_moved_error(
+                        repo,
+                        &branch,
+                        expected,
+                        current.as_deref(),
+                    ));
+                }
+                return Err(map_failure(&response, &patch_path));
+            }
+            let updated_ref = response.body;
             Ok(json!({
                 "repo": repo,
                 "branch": branch,
+                "expected_head_sha": expected_head_sha,
                 "commit": new_commit,
                 "ref": updated_ref,
             }))
@@ -5739,6 +5817,16 @@ fn validate_hex(field: &str, value: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn validate_full_sha(field: &str, value: &str) -> Result<(), AppError> {
+    let valid = value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid {
+        return Err(bad(format!(
+            "{field} must be a full 40-character hexadecimal commit sha"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_login(field: &str, login: &str) -> Result<(), AppError> {
     let bytes = login.as_bytes();
     let valid = !bytes.is_empty()
@@ -6141,6 +6229,68 @@ mod tests {
                 "inputs": {"bad key": "x"}
             }))
             .contains("input key")
+        );
+    }
+
+    #[test]
+    fn commits_create_file_changes_expected_head_sha_must_be_a_full_hex_sha() {
+        for bad_sha in [
+            "",
+            "abc123",
+            "0123456789abcdef0123456789abcdef0123456",
+            "0123456789abcdef0123456789abcdef012345678",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let message = bad_message(json!({
+                "op": "commits_create_file_changes",
+                "repo": "o/r",
+                "branch": "feature/x",
+                "message": "m",
+                "changes": [{"path": "a.txt", "content": "x"}],
+                "expected_head_sha": bad_sha
+            }));
+            assert!(
+                message.contains("expected_head_sha"),
+                "{bad_sha:?}: {message}"
+            );
+        }
+        let good = "0123456789abcdef0123456789abcdef01234567";
+        let parsed = parse_request(json!({
+            "op": "commits_create_file_changes",
+            "repo": "o/r",
+            "branch": "feature/x",
+            "message": "m",
+            "changes": [{"path": "a.txt", "content": "x"}],
+            "expected_head_sha": good
+        }));
+        parsed.validate().expect("a full 40-hex sha is accepted");
+        assert_eq!(parsed.expected_head_sha.as_deref(), Some(good));
+        let absent = parse_request(json!({
+            "op": "commits_create_file_changes",
+            "repo": "o/r",
+            "branch": "feature/x",
+            "message": "m",
+            "changes": [{"path": "a.txt", "content": "x"}]
+        }));
+        absent
+            .validate()
+            .expect("expected_head_sha stays optional with enforcement");
+        assert_eq!(absent.expected_head_sha, None);
+    }
+
+    #[test]
+    fn the_advertised_feature_names_the_enforced_op_and_field() {
+        assert_eq!(
+            FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA,
+            format!(
+                "{}.{}",
+                GithubOp::CommitsCreateFileChanges.as_str(),
+                FIELD_EXPECTED_HEAD_SHA
+            )
+        );
+        assert!(
+            GITHUB_GATEWAY_FEATURES
+                .contains(&FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA)
         );
     }
 

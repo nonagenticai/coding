@@ -1236,7 +1236,15 @@ A commit message in a list is cut at `MAX_COMMIT_SUMMARY_BYTES` (256) and marked
 (`actions_runs_get` and `pulls_get` return them for one run or pull request). Reads require
 `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, and merge/workflow control
 `CODING_GITHUB_ADMIN_REPOS`. The token is minted per repository owner and never handed to a Pod;
-unknown ops and fields are refused.
+unknown ops and fields are refused. `commits_create_file_changes` accepts an optional
+`expected_head_sha` (full 40-character hex commit sha): when the branch head no longer matches it
+the gateway answers `409 head_moved` with the current head in `details.head_sha` and writes
+nothing (no blob, tree, commit or ref); on success the response echoes `expected_head_sha`. The
+branch move is always conditional (`force: false`, the new commit's parent is the head read), so a
+push landing between the read and the ref update is refused with the same `409 head_moved` and the
+other push stays intact. `GET /api/capabilities` advertises
+`github_gateway_features: ["commits_create_file_changes.expected_head_sha"]` from the same
+constant the op enforces.
 
 ### GitHub App identities
 

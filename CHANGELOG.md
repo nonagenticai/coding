@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `commits_create_file_changes` accepts an optional `expected_head_sha` (full 40-hex commit sha):
+  a branch head that differs answers `409 head_moved` with the current head in
+  `details.head_sha` and writes no blob, tree, commit or ref; on success the response echoes
+  `expected_head_sha`. A malformed value is `400 invalid_request`. The ref move stays
+  conditional (`force: false`, the new commit's parent is the head read), and a refusal because
+  the ref moved maps to the same `409 head_moved` with the current head. `GET /api/capabilities`
+  advertises `github_gateway_features: ["commits_create_file_changes.expected_head_sha"]` from
+  the enforced constant.
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on

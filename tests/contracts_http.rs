@@ -600,6 +600,10 @@ async fn contract_capabilities_route_and_capabilities_document_expose_modes_and_
             .all(|mode| mode["output_schema"] == "coding.contracts/1")
     );
     assert_eq!(caps["runner_capabilities"]["contract"], true);
+    assert_eq!(
+        caps["github_gateway_features"],
+        json!(["commits_create_file_changes.expected_head_sha"])
+    );
     assert!(
         caps["schemas"]
             .as_array()

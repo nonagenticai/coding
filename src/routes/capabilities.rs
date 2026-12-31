@@ -207,6 +207,8 @@ pub struct Capabilities {
     pub contract_modes: &'static [ContractModeCapability],
     pub sources: SourcesCapability,
     pub presets: &'static [PresetCapability],
+    /// GitHub gateway contract features enforced by this build; callers gate writes on these.
+    pub github_gateway_features: &'static [&'static str],
 }
 
 const PROFILES: &[ProfileCapability] = &[
@@ -1087,6 +1089,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
         contract_modes: CONTRACT_MODES,
         sources: sources_capability(source_repos),
         presets: PRESETS,
+        github_gateway_features: crate::github_gateway::GITHUB_GATEWAY_FEATURES,
     }
 }
 
@@ -1131,6 +1134,43 @@ mod tests {
             .iter()
             .find(|limit| limit.name == name)
             .unwrap_or_else(|| panic!("limit {name}"))
+    }
+
+    #[test]
+    fn github_gateway_features_are_advertised_and_tied_to_enforcement() {
+        let doc = capabilities_doc(&[]);
+        assert_eq!(
+            doc.github_gateway_features,
+            &["commits_create_file_changes.expected_head_sha"]
+        );
+        assert_eq!(
+            doc.github_gateway_features,
+            crate::github_gateway::GITHUB_GATEWAY_FEATURES
+        );
+        let token = crate::github_gateway::FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA;
+        let (op, field) = token.split_once('.').expect("op.field");
+        assert_eq!(
+            op,
+            crate::github_gateway::GithubOp::CommitsCreateFileChanges.as_str()
+        );
+        assert_eq!(field, crate::github_gateway::FIELD_EXPECTED_HEAD_SHA);
+        // Enforcement validates the same field: a request naming it with a non-40-hex value is
+        // refused before any GitHub call.
+        let mut body = serde_json::json!({
+            "op": op,
+            "repo": "o/r",
+            "branch": "feature/x",
+            "message": "m",
+            "changes": [{"path": "a.txt", "content": "x"}],
+        });
+        body[field] = serde_json::json!("not-a-sha");
+        let request: crate::github_gateway::GithubRequest =
+            serde_json::from_value(body).expect("request parses");
+        let error = request.validate().expect_err("malformed sha is refused");
+        assert!(
+            error.to_string().contains(field),
+            "error names the enforced field: {error}"
+        );
     }
 
     #[test]
