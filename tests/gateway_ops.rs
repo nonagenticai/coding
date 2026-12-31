@@ -911,21 +911,22 @@ async fn branch_and_commit_operations_build_and_parse_requests() {
     )
     .await;
     assert_eq!(value["branch"], "feature/x");
+    assert_eq!(value["expected_head_sha"], Value::Null);
     assert_eq!(value["commit"]["sha"], "newcommit");
     assert_eq!(value["ref"]["object"]["sha"], "newcommit");
     assert_eq!(requests.len(), 7);
     assert_request(&requests[0], "GET", "/repos/acme/app");
-    assert_request(&requests[1], "POST", "/repos/acme/app/git/blobs");
-    assert_body(
-        &requests[1],
-        json!({"content": "hello\n", "encoding": "utf-8"}),
-    );
     assert_request(
-        &requests[2],
+        &requests[1],
         "GET",
         "/repos/acme/app/git/ref/heads/feature/x",
     );
-    assert_request(&requests[3], "GET", "/repos/acme/app/git/commits/head1");
+    assert_request(&requests[2], "GET", "/repos/acme/app/git/commits/head1");
+    assert_request(&requests[3], "POST", "/repos/acme/app/git/blobs");
+    assert_body(
+        &requests[3],
+        json!({"content": "hello\n", "encoding": "utf-8"}),
+    );
     assert_request(&requests[4], "POST", "/repos/acme/app/git/trees");
     assert_body(
         &requests[4],
@@ -3041,4 +3042,144 @@ async fn only_the_apps_own_comments_can_be_edited_or_deleted() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn commits_create_file_changes_with_matching_expected_head_sha_echoes_it() {
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+        Reply::json(
+            200,
+            json!({"ref": "refs/heads/feature/x", "object": {"sha": HEAD}}),
+        ),
+    );
+    mock.route(
+        "GET",
+        &format!("/repos/acme/app/git/commits/{HEAD}"),
+        Reply::json(200, json!({"sha": HEAD, "tree": {"sha": "tree0"}})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/blobs",
+        Reply::json(201, json!({"sha": "blob1"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/trees",
+        Reply::json(201, json!({"sha": "tree1"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/commits",
+        Reply::json(201, json!({"sha": "newcommit", "message": "update"})),
+    );
+    mock.route(
+        "PATCH",
+        "/repos/acme/app/git/refs/heads/feature/x",
+        Reply::json(
+            200,
+            json!({"ref": "refs/heads/feature/x", "object": {"sha": "newcommit"}}),
+        ),
+    );
+    let base = serve(mock.clone()).await;
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "commits_create_file_changes",
+            "repo": REPO,
+            "branch": "feature/x",
+            "message": "update",
+            "expected_head_sha": HEAD,
+            "changes": [{"path": "a.txt", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(value["expected_head_sha"], HEAD);
+    assert_eq!(value["commit"]["sha"], "newcommit");
+    assert_eq!(requests.len(), 7);
+    assert_request(
+        &requests[1],
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+    );
+    assert_request(&requests[5], "POST", "/repos/acme/app/git/commits");
+    assert_body(
+        &requests[5],
+        json!({"message": "update", "tree": "tree1", "parents": [HEAD]}),
+    );
+    assert_request(
+        &requests[6],
+        "PATCH",
+        "/repos/acme/app/git/refs/heads/feature/x",
+    );
+    assert_body(&requests[6], json!({"sha": "newcommit", "force": false}));
+    assert_eq!(mock.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn commits_create_file_changes_mismatched_expected_head_sha_is_a_409_without_writes() {
+    const EXPECTED: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CURRENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+        Reply::json(
+            200,
+            json!({"ref": "refs/heads/feature/x", "object": {"sha": CURRENT}}),
+        ),
+    );
+    let base = serve(mock.clone()).await;
+    let error = invoke(
+        &mock,
+        &base,
+        json!({
+            "op": "commits_create_file_changes",
+            "repo": REPO,
+            "branch": "feature/x",
+            "message": "update",
+            "expected_head_sha": EXPECTED,
+            "changes": [{"path": "a.txt", "content": "hi"}]
+        }),
+    )
+    .await
+    .expect_err("a moved head must be refused");
+    match error {
+        AppError::Coded {
+            status,
+            code,
+            details,
+            retryable,
+            ..
+        } => {
+            assert_eq!(status, StatusCode::CONFLICT, "status");
+            assert_eq!(code, "head_moved", "code");
+            assert!(!retryable, "not retryable");
+            let details = details.expect("details");
+            assert_eq!(details["repo"], REPO);
+            assert_eq!(details["branch"], "feature/x");
+            assert_eq!(details["expected_head_sha"], EXPECTED);
+            assert_eq!(details["head_sha"], CURRENT);
+        }
+        other => panic!("expected coded error, got {other:?}"),
+    }
+    let requests = mock.take_api_requests();
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+    );
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "a precondition mismatch writes nothing"
+    );
+    assert_eq!(mock.unexpected(), 0);
 }

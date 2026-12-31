@@ -3276,6 +3276,13 @@ struct ReapCandidate {
 /// Whether the working tree differs from the checked-out branch head commit tree, or from the
 /// creation/base revision 0 when the branch is unborn or absent. A missing head commit row is
 /// doubt and is treated as dirty (kept).
+///
+/// The head revision is resolved through `workspace_revision_tree`, so a sparse head revision (a
+/// delta over an earlier manifest) compares against its complete effective tree rather than its
+/// overlay rows alone; a full manifest (`base_revision IS NULL`) resolves to its complete tree
+/// the same way. Both sides are materialized and compared with a FULL OUTER JOIN so the planner
+/// hashes them, and any path present on one side only or a differing sha256 or mode is a change.
+/// A head revision other than 0 that was never recorded is doubt and keeps the workspace.
 async fn working_differs_from_head(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
@@ -3306,15 +3313,27 @@ async fn working_differs_from_head(
         // A head commit whose commit row is missing is doubt: keep the workspace.
         Some((Some(_), None)) => return Ok(true),
     };
+    let revision_recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM workspace_revisions \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3)",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(reference_revision)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !revision_recorded && reference_revision != 0 {
+        // A head revision that was never recorded is doubt: keep the workspace.
+        return Ok(true);
+    }
     let differs: bool = sqlx::query_scalar(
         r"
-        WITH working AS (
+        WITH working AS MATERIALIZED (
             SELECT path, sha256, mode FROM workspace_files
             WHERE tenant_id = $1 AND workspace_id = $2::uuid
         ),
-        head_tree AS (
-            SELECT path, sha256, mode FROM workspace_revision_files
-            WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3
+        head_tree AS MATERIALIZED (
+            SELECT path, sha256, mode FROM workspace_revision_tree($1, $2::uuid, $3)
         )
         SELECT EXISTS (
             SELECT 1
@@ -3322,8 +3341,8 @@ async fn working_differs_from_head(
             FULL OUTER JOIN head_tree h ON h.path = w.path
             WHERE w.path IS NULL
                OR h.path IS NULL
-               OR w.sha256 <> h.sha256
-               OR w.mode <> h.mode
+               OR w.sha256 IS DISTINCT FROM h.sha256
+               OR w.mode IS DISTINCT FROM h.mode
         )
         ",
     )

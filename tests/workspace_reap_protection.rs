@@ -22,6 +22,10 @@ const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
 /// An upstream commit id: fetched from GitHub, on the remote by definition.
 const UPSTREAM: &str = "3333333333333333333333333333333333333333";
+/// A head commit id for a workspace whose head points at a sparse revision.
+const SPARSE_HEAD: &str = "4444444444444444444444444444444444444444";
+/// A local commit id on a second branch, never pushed.
+const FEATURE_HEAD: &str = "5555555555555555555555555555555555555555";
 /// Retention window used by every test; aged workspaces are older than this.
 const WINDOW: i64 = 60;
 
@@ -179,6 +183,122 @@ async fn clean_pushed_workspace(pool: &PgPool) -> String {
     seed_state_and_branch(pool, &id, Some(HEAD), Some(HEAD)).await;
     insert_commit(pool, &id, HEAD, 1, None).await;
     id
+}
+
+/// A clean, fully pushed workspace whose initial full manifest (revision 1) has `files`.
+async fn clean_pushed_workspace_with(pool: &PgPool, files: &[(&str, &str)]) -> String {
+    let id = create_workspace(pool, files).await;
+    seed_state_and_branch(pool, &id, Some(HEAD), Some(HEAD)).await;
+    insert_commit(pool, &id, HEAD, 1, None).await;
+    id
+}
+
+/// Store `bytes` as a tenant blob and return its sha256.
+async fn insert_blob(pool: &PgPool, bytes: &[u8]) -> String {
+    let sha = coding::workspace::sha256_hex(bytes);
+    sqlx::query(
+        "INSERT INTO workspace_blobs (tenant_id, sha256, bytes) VALUES ($1, $2, $3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(TENANT)
+    .bind(&sha)
+    .bind(bytes)
+    .execute(pool)
+    .await
+    .expect("insert blob");
+    sha
+}
+
+/// Record `revision` as a sparse delta over `base`: `changed` paths are its physical overlay rows
+/// and `removed` paths its removal rows; every other path of `base` is inherited by
+/// `workspace_revision_tree`.
+async fn insert_sparse_revision(
+    pool: &PgPool,
+    id: &str,
+    revision: i64,
+    base: i64,
+    changed: &[(&str, &str)],
+    removed: &[&str],
+) {
+    sqlx::query(
+        "INSERT INTO workspace_revisions \
+         (tenant_id, workspace_id, revision, cause, base_revision) \
+         VALUES ($1, $2::uuid, $3, 'import', $4)",
+    )
+    .bind(TENANT)
+    .bind(id)
+    .bind(revision)
+    .bind(base)
+    .execute(pool)
+    .await
+    .expect("insert sparse revision");
+    for (path, text) in changed {
+        let bytes = text.as_bytes();
+        let sha = insert_blob(pool, bytes).await;
+        sqlx::query(
+            "INSERT INTO workspace_revision_files \
+             (tenant_id, workspace_id, revision, path, sha256, size, mode, is_binary) \
+             VALUES ($1, $2::uuid, $3, $4, $5, $6, 420, false)",
+        )
+        .bind(TENANT)
+        .bind(id)
+        .bind(revision)
+        .bind(*path)
+        .bind(&sha)
+        .bind(i64::try_from(bytes.len()).expect("fits"))
+        .execute(pool)
+        .await
+        .expect("insert sparse overlay row");
+    }
+    for path in removed {
+        sqlx::query(
+            "INSERT INTO workspace_revision_removed (tenant_id, workspace_id, revision, path) \
+             VALUES ($1, $2::uuid, $3, $4)",
+        )
+        .bind(TENANT)
+        .bind(id)
+        .bind(revision)
+        .bind(*path)
+        .execute(pool)
+        .await
+        .expect("insert sparse removed path");
+    }
+}
+
+/// Replace one working file's content directly, as an edit would leave the working tree.
+async fn replace_working_file(pool: &PgPool, id: &str, path: &str, text: &str) {
+    let bytes = text.as_bytes();
+    let sha = insert_blob(pool, bytes).await;
+    let updated = sqlx::query(
+        "UPDATE workspace_files SET sha256 = $3, size = $4 \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = $5",
+    )
+    .bind(TENANT)
+    .bind(id)
+    .bind(&sha)
+    .bind(i64::try_from(bytes.len()).expect("fits"))
+    .bind(path)
+    .execute(pool)
+    .await
+    .expect("replace working file")
+    .rows_affected();
+    assert_eq!(updated, 1, "working file {path} must exist to be replaced");
+}
+
+/// Remove one working file directly, as a delete would leave the working tree.
+async fn remove_working_file(pool: &PgPool, id: &str, path: &str) {
+    let deleted = sqlx::query(
+        "DELETE FROM workspace_files \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = $3",
+    )
+    .bind(TENANT)
+    .bind(id)
+    .bind(path)
+    .execute(pool)
+    .await
+    .expect("remove working file")
+    .rows_affected();
+    assert_eq!(deleted, 1, "working file {path} must exist to be removed");
 }
 
 fn write_op(path: &str, text: &str) -> EditOp {
@@ -685,5 +805,231 @@ async fn settled_aborted_and_upstream_only_state_does_not_protect_clean_work() {
             "workspace {id} must be deleted"
         );
     }
+    db.finish().await;
+}
+
+/// A sparse head revision compares against its resolved tree, not its overlay rows: a clean
+/// workspace behind a sparse pushed head is deleted and a dirty one is kept. Without the
+/// resolver the inherited paths would look missing and the clean workspace would never be
+/// deleted.
+///
+/// @verify=RS-01
+#[tokio::test]
+async fn sparse_head_revision_compares_against_its_resolved_tree() {
+    let db = TestDb::new().await;
+    let files = [("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c0\n")];
+    // Revision 1 is the full base manifest; revision 2 is a sparse delta that changes c.txt and
+    // removes b.txt, leaving a.txt inherited from revision 1.
+    let clean = create_workspace(&db.pool, &files).await;
+    insert_sparse_revision(&db.pool, &clean, 2, 1, &[("c.txt", "c2\n")], &["b.txt"]).await;
+    replace_working_file(&db.pool, &clean, "c.txt", "c2\n").await;
+    remove_working_file(&db.pool, &clean, "b.txt").await;
+    seed_state_and_branch(&db.pool, &clean, Some(SPARSE_HEAD), Some(SPARSE_HEAD)).await;
+    insert_commit(&db.pool, &clean, SPARSE_HEAD, 2, None).await;
+
+    // Same sparse head, but the working tree also modifies the inherited a.txt.
+    let dirty = create_workspace(&db.pool, &files).await;
+    insert_sparse_revision(&db.pool, &dirty, 2, 1, &[("c.txt", "c2\n")], &["b.txt"]).await;
+    replace_working_file(&db.pool, &dirty, "c.txt", "c2\n").await;
+    replace_working_file(&db.pool, &dirty, "a.txt", "a-edited\n").await;
+    remove_working_file(&db.pool, &dirty, "b.txt").await;
+    seed_state_and_branch(&db.pool, &dirty, Some(OTHER_HEAD), Some(OTHER_HEAD)).await;
+    insert_commit(&db.pool, &dirty, OTHER_HEAD, 2, None).await;
+
+    age_workspace(&db.pool, &clean).await;
+    age_workspace(&db.pool, &dirty).await;
+
+    let report = workspace_store::reap_expired_report(&db.pool, WINDOW)
+        .await
+        .expect("reap");
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_kept_with(&report, &dirty, "uncommitted changes");
+    assert!(
+        !reasons_for(&report, &clean)
+            .iter()
+            .any(|reason| reason.contains("uncommitted")),
+        "the clean sparse-head workspace must not be reported: {report:?}"
+    );
+    assert!(
+        !workspace_store::exists(&db.pool, TENANT, &clean)
+            .await
+            .expect("exists"),
+        "the clean sparse-head workspace must be deleted"
+    );
+    assert!(
+        workspace_store::exists(&db.pool, TENANT, &dirty)
+            .await
+            .expect("exists")
+    );
+    db.finish().await;
+}
+
+/// Modifying content, changing a file's mode and removing a file all count as uncommitted
+/// changes against the head commit tree, not just adding a new path.
+///
+/// @verify=RS-02
+#[tokio::test]
+async fn content_mode_and_removal_changes_against_the_head_are_uncommitted() {
+    let db = TestDb::new().await;
+    let files = [
+        ("a.txt", "a\n"),
+        ("b.txt", "b\n"),
+        ("c.txt", "c\n"),
+        ("d.txt", "d\n"),
+    ];
+
+    // Content change: a.txt keeps its path and mode but has a new sha256.
+    let modified = clean_pushed_workspace_with(&db.pool, &files).await;
+    replace_working_file(&db.pool, &modified, "a.txt", "a-modified\n").await;
+
+    // Mode change: b.txt keeps its path and content but becomes executable (420 -> 493).
+    let chmod = clean_pushed_workspace_with(&db.pool, &files).await;
+    sqlx::query(
+        "UPDATE workspace_files SET mode = 493 \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = 'b.txt'",
+    )
+    .bind(TENANT)
+    .bind(&chmod)
+    .execute(&db.pool)
+    .await
+    .expect("chmod working file");
+
+    // Removal: c.txt is gone from the working tree.
+    let removed = clean_pushed_workspace_with(&db.pool, &files).await;
+    remove_working_file(&db.pool, &removed, "c.txt").await;
+
+    for id in [&modified, &chmod, &removed] {
+        age_workspace(&db.pool, id).await;
+    }
+
+    let report = workspace_store::reap_expired_report(&db.pool, WINDOW)
+        .await
+        .expect("reap");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    for id in [&modified, &chmod, &removed] {
+        assert_kept_with(&report, id, "uncommitted changes");
+        assert!(
+            !reasons_for(&report, id)
+                .iter()
+                .any(|reason| reason.contains("unpushed")),
+            "the heads are pushed: {report:?}"
+        );
+        assert!(
+            workspace_store::exists(&db.pool, TENANT, id)
+                .await
+                .expect("exists"),
+            "workspace {id} must be kept"
+        );
+    }
+    db.finish().await;
+}
+
+/// The head commit's tree — not base revision 0 — decides dirtiness: a working tree equal to
+/// revision 0 but behind a later pushed head is uncommitted and kept, while a working tree equal
+/// to that later head (though different from revision 0) is clean and deleted.
+///
+/// @verify=RS-03
+#[tokio::test]
+async fn later_head_commit_not_base_revision_decides_dirtiness() {
+    let db = TestDb::new().await;
+    let base_tree = [("a.txt", "base\n")];
+    let head_ops = [write_op("a.txt", "head\n")];
+    let back_ops = [write_op("a.txt", "base\n")];
+
+    // Working tree equals revision 0 ("base") but the pushed head commit is revision 2 ("head").
+    let behind = create_workspace(&db.pool, &base_tree).await;
+    workspace_store::apply(&db.pool, TENANT, &behind, Some(1), &head_ops)
+        .await
+        .expect("apply head content");
+    workspace_store::apply(&db.pool, TENANT, &behind, Some(2), &back_ops)
+        .await
+        .expect("apply base content back");
+    seed_state_and_branch(&db.pool, &behind, Some(HEAD), Some(HEAD)).await;
+    insert_commit(&db.pool, &behind, HEAD, 2, None).await;
+
+    // Working tree equals the later pushed head revision 2 ("head") while revision 0 is "base".
+    let ahead = create_workspace(&db.pool, &base_tree).await;
+    workspace_store::apply(&db.pool, TENANT, &ahead, Some(1), &head_ops)
+        .await
+        .expect("apply head content");
+    seed_state_and_branch(&db.pool, &ahead, Some(OTHER_HEAD), Some(OTHER_HEAD)).await;
+    insert_commit(&db.pool, &ahead, OTHER_HEAD, 2, None).await;
+
+    age_workspace(&db.pool, &behind).await;
+    age_workspace(&db.pool, &ahead).await;
+
+    let report = workspace_store::reap_expired_report(&db.pool, WINDOW)
+        .await
+        .expect("reap");
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_kept_with(&report, &behind, "uncommitted changes");
+    assert!(
+        !reasons_for(&report, &behind)
+            .iter()
+            .any(|reason| reason.contains("unpushed")),
+        "the head is pushed: {report:?}"
+    );
+    assert!(
+        workspace_store::exists(&db.pool, TENANT, &behind)
+            .await
+            .expect("exists")
+    );
+    assert!(
+        !workspace_store::exists(&db.pool, TENANT, &ahead)
+            .await
+            .expect("exists"),
+        "the workspace equal to its pushed head must be deleted"
+    );
+    db.finish().await;
+}
+
+/// An unpushed commit on a second branch keeps an expired workspace even when the checked-out
+/// branch is clean and pushed: every branch is checked, not only the current one.
+///
+/// @verify=RS-04
+#[tokio::test]
+async fn an_unpushed_second_branch_keeps_an_expired_workspace() {
+    let db = TestDb::new().await;
+    let id = clean_pushed_workspace(&db.pool).await;
+    sqlx::query(
+        "INSERT INTO workspace_git_branches \
+         (tenant_id, workspace_id, name, head_commit, pushed_commit) \
+         VALUES ($1, $2::uuid, 'feature', $3, NULL)",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .bind(FEATURE_HEAD)
+    .execute(&db.pool)
+    .await
+    .expect("insert feature branch");
+    sqlx::query(
+        "INSERT INTO workspace_git_commits \
+         (tenant_id, workspace_id, commit_id, branch, revision, message) \
+         VALUES ($1, $2::uuid, $3, 'feature', 1, 'feature commit')",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .bind(FEATURE_HEAD)
+    .execute(&db.pool)
+    .await
+    .expect("insert feature commit");
+    age_workspace(&db.pool, &id).await;
+
+    let report = workspace_store::reap_expired_report(&db.pool, WINDOW)
+        .await
+        .expect("reap");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_kept_with(&report, &id, "unpushed commits on branch(es): feature");
+    assert!(
+        !reasons_for(&report, &id)
+            .iter()
+            .any(|reason| reason.contains("uncommitted")),
+        "the checked-out branch and working tree are clean: {report:?}"
+    );
+    assert!(
+        workspace_store::exists(&db.pool, TENANT, &id)
+            .await
+            .expect("exists")
+    );
     db.finish().await;
 }

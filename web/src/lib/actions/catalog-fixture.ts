@@ -3495,7 +3495,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Tests and coverage analysis',
 			description:
-				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (skipped, assertion-free, untested change, flaky).',
+				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (untested change, flaky, skipped, and tests that cannot fail: no assertion, empty, always true, searching their own source, not awaited, returning early; BDD scenarios whose steps check nothing, only check absence or have no step definition).',
 			target: 'job',
 			binding: {
 				surface: 'analyze',
@@ -5096,7 +5096,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Composite code validation',
 			description:
-				"Validate a workspace file's syntax, imports and lint, each tri-state; read-incomplete files are not_computed.",
+				"Validate a workspace file's syntax, imports, lint and tests (tests and .feature scenarios that cannot fail), each tri-state; read-incomplete files are not_computed.",
 			target: 'workspace',
 			binding: {
 				surface: 'route',
@@ -5130,7 +5130,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'validation_type',
 					title: 'Validation types',
-					description: 'comma-separated: syntax, imports, lint (or any subset).',
+					description: 'comma-separated: syntax, imports, lint, tests (or any subset).',
 					kind: 'string',
 					required: true,
 				},
@@ -8932,7 +8932,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'github',
 			title: 'Commit file changes',
 			description:
-				'Creates one commit on a non-default branch from a batch of file writes and deletions, then moves the branch. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+				'Creates one commit on a non-default branch from a batch of file writes and deletions, then moves the branch. An optional expected_head_sha (full 40-hex commit sha) is enforced: a moved head answers 409 head_moved with the current head and writes nothing. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
 			target: 'github',
 			binding: {
 				surface: 'gateway',
@@ -8984,6 +8984,17 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 						'Required for commits_create_file_changes: JSON array of FileChange objects {"path", "content"?, "encoding"? (utf8 or base64), "delete"?}; at most 100 changes, 512 KiB per file and 1 MiB total.',
 					kind: 'text',
 					required: true,
+				},
+				{
+					name: 'expected_head_sha',
+					title: 'Expected head SHA',
+					description:
+						'40-character hex commit SHA the pull request head (pulls_update_branch) or the branch head (commits_create_file_changes) must still name.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 40,
+					},
 				},
 			],
 		},
@@ -11205,7 +11216,8 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'expected_head_sha',
 					title: 'Expected head SHA',
-					description: '40-character hex commit SHA the pull request head must still name.',
+					description:
+						'40-character hex commit SHA the pull request head (pulls_update_branch) or the branch head (commits_create_file_changes) must still name.',
 					kind: 'string',
 					required: false,
 					limits: {

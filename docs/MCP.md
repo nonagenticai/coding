@@ -287,7 +287,10 @@ Every action in the static action catalog (`src/action_catalog/`) becomes an MCP
   `validation.function_reference`, `validation.class_reference`,
   `validation.function_consistency`, `validation.class_consistency`,
   `validation.module_consistency` and `validation.code`; `validation.snippet`/`snippets` accept
-  an optional workspace `id` for static import binding), projects and `webhooks.list`.
+  an optional workspace `id` for static import binding; `validation.code` with
+  `validation_type: "tests"` reports the tests in one file, or the scenarios in one `.feature` file, that cannot fail, without
+  a job),
+  projects and `webhooks.list`.
   `POST /api/webhooks/github` is a
   GitHub-to-server signed callback and is deliberately not catalogued (no `webhooks.github.receive`
   tool).

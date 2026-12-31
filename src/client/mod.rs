@@ -470,12 +470,10 @@ fn resolve_token(flag: Option<String>, git_config_value: Option<String>) -> Opti
 /// Read one git config value from `dir`. Any failure is `None`: the token is optional, and a
 /// missing git or a missing key must not turn an unauthenticated call into an error.
 fn git_config(dir: &std::path::Path, key: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["config", "--get", key])
-        .output()
-        .ok()?;
+    let mut command =
+        crate::runner::child_env::std_command("git", crate::runner::child_env::Profile::Client);
+    command.arg("-C").arg(dir).args(["config", "--get", key]);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

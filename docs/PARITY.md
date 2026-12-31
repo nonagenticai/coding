@@ -416,7 +416,7 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   graph, call graph and documentation. Claim verification adds tri-state file/function/class
   references (with dotted module resolution, inheritance/re-export walking and explicit
   blockers), structural description consistency with `semantic: not_computed`, composite
-  `/api/validation/code` (`syntax`/`imports`/`lint`), and static Python snippet import/symbol
+  `/api/validation/code` (`syntax`/`imports`/`lint`/`tests`), and static Python snippet import/symbol
   binding against the workspace tree (no execution). Parse failures and unsupported inputs are
   typed non-valid/`not_computed` results, never passes.
 - **Security and dependencies** — `/api/security/*` and `/api/dependencies/*`

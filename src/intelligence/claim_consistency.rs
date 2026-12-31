@@ -39,6 +39,8 @@ use crate::workspace::{Tree, validate_path};
 use super::snippet_binding::{self, ImportAnalysis, ImportCheck};
 use super::validation::{self, MAX_SYNTAX_ISSUES};
 use super::{MAX_INTELLIGENCE_BYTES, digest_value};
+use crate::runner::result::FamilyFinding;
+use crate::runner::test_quality::{self, bdd, bdd_config};
 
 /// Schema identifier of a consistency-check report.
 pub const CLAIM_CONSISTENCY_SCHEMA: &str = "coding.claim_consistency/1";
@@ -60,7 +62,7 @@ A function whose body contradicts its description is indistinguishable here from
 so only the structural parameter verdict and the documentation-completeness score are computed.";
 
 /// The web validation types this service computes.
-pub const COMPUTABLE_VALIDATION_TYPES: &[&str] = &["syntax", "imports", "lint"];
+pub const COMPUTABLE_VALIDATION_TYPES: &[&str] = &["syntax", "imports", "lint", "tests"];
 
 /// One consistency-check response (structural verdict + documentation completeness).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1463,6 +1465,160 @@ fn lint_type_result(path: &str, code: &str, syntax_status: &str) -> TypeResult {
     }
 }
 
+/// The `tests` result for the findings about the file at `path`. A test that cannot fail makes the file
+/// `invalid`; a `low` finding is listed only. With `not_judged` a file without such a test is
+/// `not_computed`.
+fn tests_verdict(
+    path: &str,
+    findings: &[FamilyFinding],
+    not_judged: Option<String>,
+    note: Option<String>,
+) -> TypeResult {
+    let status = if findings.iter().any(|finding| finding.severity != "low") {
+        "invalid"
+    } else if not_judged.is_some() {
+        "not_computed"
+    } else {
+        "valid"
+    };
+    TypeResult {
+        status: status.to_owned(),
+        reason: not_judged,
+        errors: Vec::new(),
+        syntax_errors: Vec::new(),
+        imports: Vec::new(),
+        unresolved_imports: Vec::new(),
+        import_resolution: None,
+        tool: note.is_some().then(|| "in-process-test-quality".to_owned()),
+        issues: findings
+            .iter()
+            .map(|finding| {
+                // A step definition is in another file than the feature that is judged.
+                let elsewhere = if finding.path == path {
+                    String::new()
+                } else {
+                    format!("{} ", finding.path)
+                };
+                format!(
+                    "{} {}: {} ({elsewhere}line {}). {}",
+                    finding.severity,
+                    finding.rule,
+                    finding.message,
+                    finding.start_line,
+                    finding.hint
+                )
+            })
+            .collect(),
+        note,
+    }
+}
+
+/// Judge the scenarios of one feature file with the step definitions and the step list in
+/// `tree`. `defining` names the files that may define steps, when they were looked for.
+fn feature_type_result(tree: &Tree, path: &str, defining: Option<&BTreeSet<String>>) -> TypeResult {
+    let text = |path: &str| {
+        let file = tree.get(path).filter(|file| !file.symlink)?;
+        std::str::from_utf8(&file.data).ok()
+    };
+    let files: Vec<(&str, Option<&str>)> = tree
+        .iter()
+        .filter(|(path, file)| !file.symlink && bdd::is_wanted(path))
+        .map(|(path, _)| (path.as_str(), text(path)))
+        .collect();
+    let sources: BTreeMap<&str, &str> = files
+        .iter()
+        .filter(|(path, _)| bdd::may_define_steps(path))
+        .filter_map(|(path, text)| Some((*path, (*text)?)))
+        .collect();
+    // Under a name of their own, step functions are not found by looking for the usual ones.
+    let defining = defining.filter(|_| !bdd::renames_steps(&sources));
+    let count = files
+        .iter()
+        .filter(|(path, text)| text.is_none() && bdd::may_define_steps(path))
+        .filter(|(path, _)| defining.is_none_or(|defining| defining.contains(*path)))
+        .count();
+    let unread =
+        (count > 0).then(|| format!("{count} source files that may define steps were not read"));
+    let report = bdd::check(&bdd::Input {
+        features: text(path).map(|text| (path, text)).into_iter().collect(),
+        sources,
+        step_list: tree
+            .get(bdd_config::CONFIG_NAME)
+            .map(|file| {
+                if file.symlink {
+                    Err(format!("{} is not a regular file", bdd_config::CONFIG_NAME))
+                } else {
+                    bdd_config::parse(&file.data)
+                }
+            })
+            .transpose(),
+        verified: BTreeSet::new(),
+        unread: bdd::Unread::of_tree(&files, defining),
+    });
+    let mut note = match report.scenarios_found {
+        0 => "no scenarios were found in this file".to_owned(),
+        found => format!("scenarios found: {found}"),
+    };
+    if let Some(unread) = unread {
+        note = format!("{note}; {unread}");
+    }
+    tests_verdict(path, &report.findings, report.not_judged, Some(note))
+}
+
+/// Judge the tests in one file. Other files in `tree` are read only for the helpers and step
+/// definitions they hold.
+fn tests_type_result(
+    tree: &Tree,
+    path: &str,
+    syntax_status: &str,
+    defining: Option<&BTreeSet<String>>,
+) -> TypeResult {
+    if bdd::is_feature(path) {
+        return feature_type_result(tree, path, defining);
+    }
+    let not_computed = |reason: &str| tests_verdict(path, &[], Some(reason.to_owned()), None);
+    if test_quality::source_lang(path).is_none() {
+        return not_computed(
+            "tests are read in Rust, Python, JavaScript, TypeScript, Go, Java, C#, C, C++ and Gherkin \
+             feature files only",
+        );
+    }
+    if syntax_status == "invalid" {
+        return not_computed("syntax error: tests are not judged in a file that does not parse");
+    }
+    let files: BTreeMap<&str, Option<&str>> = tree
+        .iter()
+        .map(|(path, file)| {
+            let text = std::str::from_utf8(&file.data).ok();
+            (path.as_str(), text.filter(|_| !file.symlink))
+        })
+        .collect();
+    let quality = test_quality::check_one(path, &files);
+    let names: Vec<String> = quality
+        .undecided
+        .iter()
+        .map(|finding| format!("line {}", finding.start_line))
+        .collect();
+    let undecided = (!names.is_empty()).then(|| {
+        format!(
+            "no assertion was found in the tests at {}, but they call functions that may assert \
+             and whose definition was not read; run the `tests` analysis for a verdict",
+            names.join(", ")
+        )
+    });
+    let note = match quality.tests_found {
+        0 => "no tests were found in this file".to_owned(),
+        found => format!("tests found: {found}"),
+    };
+    let note = match quality.scenario_functions {
+        0 => note,
+        bound => format!(
+            "{note}; functions bound to a scenario of a feature file, to be judged there: {bound}"
+        ),
+    };
+    tests_verdict(path, &quality.findings, undecided, Some(note))
+}
+
 /// Run the composite `/api/validation/code` check over a workspace file.
 ///
 /// # Errors
@@ -1474,6 +1630,22 @@ pub fn validate_code(
     id: &str,
     file_path: &str,
     validation_type: &str,
+) -> Result<CodeValidationReport, CodeValidationError> {
+    validate_code_with(tree, id, file_path, validation_type, None)
+}
+
+/// As [`validate_code`], for a tree of which not every file was loaded. `step_files` names every
+/// file that may define BDD steps, so that the other files that were not loaded do not count.
+///
+/// # Errors
+///
+/// As [`validate_code`].
+pub fn validate_code_with(
+    tree: &Tree,
+    id: &str,
+    file_path: &str,
+    validation_type: &str,
+    step_files: Option<&BTreeSet<String>>,
 ) -> Result<CodeValidationReport, CodeValidationError> {
     validate_path(file_path)
         .map_err(|error| CodeValidationError::BadRequest(format!("invalid file_path: {error}")))?;
@@ -1568,6 +1740,10 @@ pub fn validate_code(
     if requested.iter().any(|name| name == "lint") {
         let lint = lint_type_result(file_path, code, &syntax_status);
         results.insert("lint".to_owned(), lint);
+    }
+    if requested.iter().any(|name| name == "tests") {
+        let tests = tests_type_result(tree, file_path, &syntax_status, step_files);
+        results.insert("tests".to_owned(), tests);
     }
     let statuses: Vec<&str> = results
         .values()

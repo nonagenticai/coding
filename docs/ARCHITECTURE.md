@@ -697,6 +697,83 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
   `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
 
+### BDD step lists (`.coding-bdd.json`)
+
+The `tests` family judges Gherkin scenarios by what their steps check. In a tree that holds no source
+code, or only HTML, CSS or shell, it does so when the job names the family. It reads the step
+definitions of `playwright-bdd`, `cucumber-js`, `pytest-bdd`, `behave` and Rust `cucumber`. An
+executor with a fixed step list has none, so the repository describes its steps in
+`.coding-bdd.json` in the tree root:
+
+```json
+{
+  "act": ["I open {string}", "I click {string}"],
+  "check": ["I expect to see {string}"],
+  "checkAbsence": ["I expect not to see {string}"],
+  "checkStatus": ["the response status is {int}"]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `act` | steps that do something and check nothing |
+| `check` | steps that fail when something expected is missing |
+| `checkAbsence` | steps that only say something is not there |
+| `checkStatus` | steps that check a response status, which rules out an error page |
+
+- Every key is optional and holds a list of strings; `$comment` and `$schema` are ignored. A
+  pattern is the whole step without its keyword. `{string}` stands for a quoted text, `{int}` and
+  `{float}` for a number, `{word}` for text without spaces and any other `{name}` for any text. A
+  pattern that starts with `^` is a regular expression.
+- Bounds: 64 KiB, 1,000 patterns, 512 bytes per pattern. The file is parsed, never executed. An
+  unknown key, a bad value or a file over a bound makes the step checks `not_computed` with the
+  reason.
+- When the tree also has step definitions, both apply: a step has a check when either says so.
+- Without step definitions and without this file, `scenario_without_check`, `step_without_check`,
+  `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
+  still reported. A scenario with a step nothing is known about is counted in the check's reason
+  and not judged.
+- `unbound_step` is a `warning` for a step without a definition in a feature file of which another
+  step has one. When no step of a feature file has a definition, that is one `low` finding for the
+  file, and its steps are not judged.
+- `unbound_step` is not computed when the tree defines steps for a runner that is not read, such as
+  Cucumber in Java, Kotlin, Go, C# or Ruby. It is undecided when a step pattern cannot be read, or
+  when a Python `given`, `when` or `then` comes from a module that is neither `pytest_bdd` nor
+  `behave` and is not resolved.
+- Source files that a limit leaves out, and files in `build`, `dist`, `vendor` and similar
+  directories, are searched for `@verify` ids and step definitions as well. Only `node_modules` and
+  minified files are not. A minified file, or a generated file that is too large, is left out. When
+  it defines steps, `unbound_step` is undecided and names it.
+- A file that defines steps can still be unread: it is outside the scope, too large or cannot be
+  read. The steps of the feature files that use the same language, or no known definition, are then
+  not judged, and the checks name the file. When only a possible helper is unread, a step that may
+  check through it is undecided.
+- An undecided step is not reported. The checks are then `unverified`, with the number of such steps
+  and the place of the first.
+- `validation.code` on a `.feature` file searches the whole workspace once for files that define
+  steps, then reads those and what they import, up to 200 files and 4 MiB. When the search takes
+  more than 4 seconds or the search slots are in use, or when more files define steps than are read,
+  the result is `not_computed`. An `analyze` job with the `tests` family has no such limit.
+- In a step definition, a wait that names a condition counts as a check, because it fails without
+  it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
+  `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
+  `expect` and `?` count on a lookup or such a wait, and not on an action. On anything
+  else, such as the plain field `world.result.as_ref()`, a `Then` step is undecided. In a helper a
+  plain field makes the step undecided only when nothing uses its value.
+- `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
+  `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
+- A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
+  file. When that file was not read, the checks say so and name the function.
+- Keywords are read in English and Dutch. A feature file in another language is not judged, and the
+  checks say so, `empty_test` and `skipped_tests` too.
+- `unverified_scenario` is not reported for a scenario whose every step is known: its executor
+  runs it, so the scenario is its own test. `@verify` ids of tests are read in Rust, Python,
+  JavaScript and TypeScript files. When the tree has tests or step definitions in another language
+  the rule is not computed. A tag on a whole file
+  counts as proof but is not named in the findings of its single tests.
+- Tags on an `Examples` block are not read, so `@skip` there is not seen. An outline is reported
+  as without a check only when that holds for every row.
+
 ### Runner tools
 
 The runner image pins every scanner: betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6,
@@ -852,7 +929,7 @@ the JSON body):
   references are tri-state (`valid: true|false|null`) with explicit abstention reasons for
   parse errors, unresolved bases, macros, headers and dynamic assignments; consistency reports
   structural parameter presence plus documentation completeness and always carries
-  `semantic: not_computed`; `/code` reports `syntax`, `imports` and `lint` each tri-state;
+  `semantic: not_computed`; `/code` reports `syntax`, `imports`, `lint` and `tests` (tests that cannot fail; for a `.feature` file its scenarios) each tri-state;
   Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
   `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
   workspace tree is supplied, and never execute code (execution is Pod-only). A scope-aware
@@ -1288,7 +1365,15 @@ A commit message in a list is cut at `MAX_COMMIT_SUMMARY_BYTES` (256) and marked
 (`actions_runs_get` and `pulls_get` return them for one run or pull request). Reads require
 `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, and merge/workflow control
 `CODING_GITHUB_ADMIN_REPOS`. The token is minted per repository owner and never handed to a Pod;
-unknown ops and fields are refused.
+unknown ops and fields are refused. `commits_create_file_changes` accepts an optional
+`expected_head_sha` (full 40-character hex commit sha): when the branch head no longer matches it
+the gateway answers `409 head_moved` with the current head in `details.head_sha` and writes
+nothing (no blob, tree, commit or ref); on success the response echoes `expected_head_sha`. The
+branch move is always conditional (`force: false`, the new commit's parent is the head read), so a
+push landing between the read and the ref update is refused with the same `409 head_moved` and the
+other push stays intact. `GET /api/capabilities` advertises
+`github_gateway_features: ["commits_create_file_changes.expected_head_sha"]` from the same
+constant the op enforces.
 
 ### GitHub App identities
 
@@ -1438,6 +1523,8 @@ storage.
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts; scoped walker and coverage |
 | `runner/duplication_config.rs` | bounded `.jscpd.json` subset reader and per-family exclusion rules |
+| `runner/test_quality/` | tests that cannot fail, one file per language; `bdd.rs` judges Gherkin scenarios by what their step definitions check |
+| `runner/test_quality/bdd_config.rs` | bounded `.coding-bdd.json` reader (see "BDD step lists") |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |

@@ -520,3 +520,63 @@ fn runbook_documents_image_automation_and_rollback() {
         "RUNBOOK documents the runner base image and its digest pin"
     );
 }
+
+// @verify=CC-RB-PGVEC-01
+// @verify=CC-RB-PGVEC-02
+#[test]
+fn runner_base_installs_pgvector_pinned_for_postgres_19() {
+    let dockerfile = repo_file("images/runner-base/Dockerfile");
+    let lines = logical_lines(&dockerfile);
+
+    // The runtime stage stays PostgreSQL 19: pgvector is added for this major, nothing is lifted.
+    let from_postgres = lines
+        .iter()
+        .position(|line| line.starts_with("FROM postgres:19@sha256:"))
+        .expect("base runtime stage is FROM postgres:19 pinned by digest");
+    assert!(
+        lines[from_postgres..]
+            .iter()
+            .any(|line| line == "ARG PGVECTOR_VERSION"),
+        "the runtime stage re-declares ARG PGVECTOR_VERSION so the global default is in scope"
+    );
+
+    // The pgvector package is pinned to PGDG's PostgreSQL 19 build and installed in the
+    // runtime stage from the trixie-pgdg repository the postgres:19 base image already trusts.
+    assert_eq!(
+        arg_default(&dockerfile, "PGVECTOR_VERSION").as_deref(),
+        Some("1.0.0-1.pgdg13+1"),
+        "ARG PGVECTOR_VERSION pins the PGDG build for PostgreSQL 19"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.starts_with("RUN apt-get update")
+                && line.contains("postgresql-19-pgvector=${PGVECTOR_VERSION}")
+        }),
+        "the runtime stage installs the pinned postgresql-19-pgvector package"
+    );
+
+    // The build-time check must run in the image build and really create the extension: a
+    // missing vector extension fails CREATE EXTENSION under ON_ERROR_STOP=1, and every expected
+    // value is compared exactly (version, distance, dimensions).
+    let check = lines
+        .iter()
+        .find(|line| line.starts_with("RUN set -eu") && line.contains("pgvector-check"))
+        .expect("the image build runs a pgvector check");
+    for needle in [
+        "CREATE EXTENSION vector",
+        "extversion FROM pg_extension WHERE extname = 'vector'",
+        "\"1.0.0\"",
+        "'[1,0,0]'::vector <-> '[0,1,0]'::vector",
+        "\"1.4142135623730951\"",
+        "vector_dims('[1,2,3]'::vector)",
+        "\"3\"",
+        "-v ON_ERROR_STOP=1",
+        "gosu postgres /usr/lib/postgresql/19/bin/initdb",
+        "gosu postgres /usr/lib/postgresql/19/bin/pg_ctl",
+    ] {
+        assert!(
+            check.contains(needle),
+            "the image build's pgvector check is missing {needle:?}"
+        );
+    }
+}

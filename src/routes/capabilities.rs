@@ -211,6 +211,8 @@ pub struct Capabilities {
     pub contract_modes: &'static [ContractModeCapability],
     pub sources: SourcesCapability,
     pub presets: &'static [PresetCapability],
+    /// GitHub gateway contract features enforced by this build; callers gate writes on these.
+    pub github_gateway_features: &'static [&'static str],
 }
 
 const PROFILES: &[ProfileCapability] = &[
@@ -796,15 +798,15 @@ const DESIGN_CAPS: &[LimitCapability] = &[
 const TESTS_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 5_000,
+        value: 20_000,
         unit: "files",
         description: "Maximum eligible files read from one tree.",
     },
     LimitCapability {
         name: "max_file_bytes",
-        value: 524_288,
+        value: 1_048_576,
         unit: "bytes",
-        description: "Maximum size of one source file read (512 KiB).",
+        description: "Maximum size of one source file read (1 MiB).",
     },
     LimitCapability {
         name: "max_finding_items",
@@ -925,8 +927,18 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "tests",
         description: "Tri-state coverage threshold gate, patch coverage on changed lines, \
-                      coverage delta against a base report and test-quality rules (skipped, \
-                      assertion-free, untested change, flaky).",
+                      coverage delta against a base report and test-quality rules: untested \
+                      change, flaky, skipped, and tests that cannot fail (assertion_free, \
+                      empty_test, tautological_assertion, silent_return for Rust, Python, \
+                      JavaScript, TypeScript, Go, Java, C#, C and C++; self_referential_source \
+                      for Rust, Python, JavaScript and TypeScript; unawaited_assertion for \
+                      JavaScript and TypeScript). Gherkin feature files: \
+                      scenario_without_check, step_without_check, absence_only, unbound_step \
+                      (step definitions of playwright-bdd, cucumber-js, pytest-bdd, behave and \
+                      Rust cucumber, or a .coding-bdd.json step list) and unverified_scenario \
+                      (@verify ids in Rust, Python, JavaScript and TypeScript tests; not in Go, \
+                      Java, C#, C, C++ or Svelte files). Keywords are read in English and Dutch; \
+                      tags on an Examples block are not read.",
         result_key: "tests",
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],
@@ -1093,6 +1105,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
         contract_modes: CONTRACT_MODES,
         sources: sources_capability(source_repos),
         presets: PRESETS,
+        github_gateway_features: crate::github_gateway::GITHUB_GATEWAY_FEATURES,
     }
 }
 
@@ -1139,6 +1152,43 @@ mod tests {
             .iter()
             .find(|limit| limit.name == name)
             .unwrap_or_else(|| panic!("limit {name}"))
+    }
+
+    #[test]
+    fn github_gateway_features_are_advertised_and_tied_to_enforcement() {
+        let doc = capabilities_doc(&[]);
+        assert_eq!(
+            doc.github_gateway_features,
+            &["commits_create_file_changes.expected_head_sha"]
+        );
+        assert_eq!(
+            doc.github_gateway_features,
+            crate::github_gateway::GITHUB_GATEWAY_FEATURES
+        );
+        let token = crate::github_gateway::FEATURE_COMMITS_CREATE_FILE_CHANGES_EXPECTED_HEAD_SHA;
+        let (op, field) = token.split_once('.').expect("op.field");
+        assert_eq!(
+            op,
+            crate::github_gateway::GithubOp::CommitsCreateFileChanges.as_str()
+        );
+        assert_eq!(field, crate::github_gateway::FIELD_EXPECTED_HEAD_SHA);
+        // Enforcement validates the same field: a request naming it with a non-40-hex value is
+        // refused before any GitHub call.
+        let mut body = serde_json::json!({
+            "op": op,
+            "repo": "o/r",
+            "branch": "feature/x",
+            "message": "m",
+            "changes": [{"path": "a.txt", "content": "x"}],
+        });
+        body[field] = serde_json::json!("not-a-sha");
+        let request: crate::github_gateway::GithubRequest =
+            serde_json::from_value(body).expect("request parses");
+        let error = request.validate().expect_err("malformed sha is refused");
+        assert!(
+            error.to_string().contains(field),
+            "error names the enforced field: {error}"
+        );
     }
 
     #[test]
@@ -1326,6 +1376,10 @@ mod tests {
         assert_eq!(
             limit(tests.caps, "max_files").value,
             u64::try_from(crate::runner::tests::MAX_TESTS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(tests.caps, "max_file_bytes").value,
+            crate::runner::tests::MAX_TESTS_FILE_BYTES
         );
         assert_eq!(
             limit(tests.caps, "max_coverage_report_bytes").value,
