@@ -155,7 +155,7 @@ async fn install_failing_commit_trigger(bench: &Bench) {
 }
 
 /// @verify=GF-1
-/// Fetching the already-recorded base ref of a 30k-file tree is a fast no-op: up_to_date, the
+/// Fetching the already-recorded base ref of a 30k-file tree is a fast no-op: `up_to_date`, the
 /// workspace revision and its revision rows do not move, and no tarball, tree, blob or compare
 /// request is sent.
 #[tokio::test]
@@ -593,7 +593,7 @@ async fn gf_3_a_failed_diverged_fetch_leaves_no_merge_base_snapshot() {
     .fetch_all(&bench.state.pool)
     .await
     .expect("remote heads before");
-    assert!(commit_ids(&bench, &workspace).await.is_empty());
+    assert_eq!(commit_ids(&bench, &workspace).await, Vec::<String>::new());
 
     install_failing_commit_trigger(&bench).await;
     let (status, failed) = bench
@@ -918,7 +918,7 @@ async fn sparse_revisions_resolve_across_readers() {
         tree.get("src/new.txt").map(|file| file.data.as_slice()),
         Some(b"new\n".as_slice())
     );
-    assert!(tree.get("src/removed.txt").is_none());
+    assert!(!tree.contains_key("src/removed.txt"));
 
     // The evidence bundle pinned to the sparse revision loads its tree.
     let hunt = bench
