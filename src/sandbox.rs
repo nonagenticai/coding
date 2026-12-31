@@ -131,8 +131,8 @@ pub const JAVA_ENV: &str = "CODING_RUNNER_JAVA";
 pub const CSHARP_ENV: &str = "CODING_RUNNER_CSHARP";
 /// `CODING_KATA_RUNTIME_CLASS`: the `RuntimeClass` that puts the Pod on the kata runtime.
 pub const RUNTIME_CLASS_ENV: &str = "CODING_KATA_RUNTIME_CLASS";
-/// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the compile kinds (`build`,
-/// `test`, `check`) and `lint`, whose VMs must boot with more memory than the default profile.
+/// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the heavy
+/// tier, whose VMs must boot with more memory than the default profile.
 /// Absent falls back to [`RUNTIME_CLASS_ENV`], so a deployment that has not been told about the
 /// large profile keeps its previous behaviour instead of naming a class the node does not have.
 pub const RUNTIME_CLASS_LARGE_ENV: &str = "CODING_KATA_RUNTIME_CLASS_LARGE";
@@ -613,7 +613,8 @@ pub struct SandboxConfig {
     pub csharp: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
-    /// The `RuntimeClass` for the heavy tier, whose VMs must boot with that tier's memory. `None` means "use [`Self::runtime_class`]" — see [`RUNTIME_CLASS_LARGE_ENV`].
+    /// The `RuntimeClass` for the heavy tier, whose VMs must boot with that tier's
+    /// memory. `None` means "use [`Self::runtime_class`]" — see [`RUNTIME_CLASS_LARGE_ENV`].
     pub runtime_class_large: Option<String>,
     /// The API server base URL, e.g. `https://10.43.0.1:443`.
     pub api_url: String,

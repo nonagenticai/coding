@@ -1072,7 +1072,8 @@ pub async fn lapsed_to_end(pool: &PgPool) -> Result<Vec<(String, String)>, AppEr
     .await?)
 }
 
-/// Requeue jobs whose lease expired with attempts left, or whose worker was shut down; fail the rest. Returns (requeued, failed).
+/// Requeue jobs whose lease expired with attempts left, or whose worker was shut down; fail
+/// the rest. Returns (requeued, failed).
 ///
 /// With `pod_gone`, only the jobs it names are failed: the others stay `running`, and count under
 /// the heavy cap, until their Pod is deleted.
