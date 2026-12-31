@@ -812,6 +812,8 @@ async fn settled_aborted_and_upstream_only_state_does_not_protect_clean_work() {
 /// workspace behind a sparse pushed head is deleted and a dirty one is kept. Without the
 /// resolver the inherited paths would look missing and the clean workspace would never be
 /// deleted.
+///
+/// @verify=RS-01
 #[tokio::test]
 async fn sparse_head_revision_compares_against_its_resolved_tree() {
     let db = TestDb::new().await;
@@ -864,6 +866,8 @@ async fn sparse_head_revision_compares_against_its_resolved_tree() {
 
 /// Modifying content, changing a file's mode and removing a file all count as uncommitted
 /// changes against the head commit tree, not just adding a new path.
+///
+/// @verify=RS-02
 #[tokio::test]
 async fn content_mode_and_removal_changes_against_the_head_are_uncommitted() {
     let db = TestDb::new().await;
@@ -923,6 +927,8 @@ async fn content_mode_and_removal_changes_against_the_head_are_uncommitted() {
 /// The head commit's tree — not base revision 0 — decides dirtiness: a working tree equal to
 /// revision 0 but behind a later pushed head is uncommitted and kept, while a working tree equal
 /// to that later head (though different from revision 0) is clean and deleted.
+///
+/// @verify=RS-03
 #[tokio::test]
 async fn later_head_commit_not_base_revision_decides_dirtiness() {
     let db = TestDb::new().await;
@@ -979,6 +985,8 @@ async fn later_head_commit_not_base_revision_decides_dirtiness() {
 
 /// An unpushed commit on a second branch keeps an expired workspace even when the checked-out
 /// branch is clean and pushed: every branch is checked, not only the current one.
+///
+/// @verify=RS-04
 #[tokio::test]
 async fn an_unpushed_second_branch_keeps_an_expired_workspace() {
     let db = TestDb::new().await;
