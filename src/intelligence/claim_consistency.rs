@@ -1532,9 +1532,12 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
             unread += 1;
         }
     }
-    let unread = (unread > 0).then(|| {
-        format!("{unread} source files that may define steps were not read, so no step is called unbound")
-    });
+    let unread =
+        (unread > 0).then(|| format!("{unread} source files that may define steps were not read"));
+    let mut missing = bdd::Unread::default();
+    if let Some(reason) = &unread {
+        missing.add_sources(reason);
+    }
     let report = bdd::check(&bdd::Input {
         features: text(path).map(|text| (path, text)).into_iter().collect(),
         sources,
@@ -1548,7 +1551,8 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
                 }
             })
             .transpose(),
-        unread: unread.clone(),
+        verified: BTreeSet::new(),
+        unread: missing,
     });
     let mut note = match report.scenarios_found {
         0 => "no scenarios were found in this file".to_owned(),

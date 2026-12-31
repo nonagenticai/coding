@@ -643,7 +643,11 @@ pub(crate) fn analyze(
     changed: Option<&ChangedSpec>,
 ) -> Result<(TestsReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
-    let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    let (mut paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    // Stable, so equal ranks stay in path order.
+    paths.sort_by_key(|path| bdd::reading_order(path));
+    let mut left_out: Vec<String> = Vec::new();
+    let mut sources_outside_scope = 0_usize;
     let mut partition = FamilyCoveragePartition::default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let mut features: BTreeMap<String, String> = BTreeMap::new();
@@ -653,6 +657,7 @@ pub(crate) fn analyze(
         partition.files_walked = partition.files_walked.saturating_add(1);
         if !filter.in_scope(&relative) {
             partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
+            sources_outside_scope += usize::from(bdd::may_define_steps(&relative));
             continue;
         }
         partition.files_eligible = partition.files_eligible.saturating_add(1);
@@ -666,25 +671,30 @@ pub(crate) fn analyze(
         }
         if usize::try_from(partition.files_analyzed).unwrap_or(usize::MAX) >= MAX_TESTS_FILES {
             partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
+            left_out.push(relative);
             continue;
         }
         let path = dir.join(&relative);
         let Ok(metadata) = std::fs::metadata(&path) else {
             partition.files_skipped.unreadable =
                 partition.files_skipped.unreadable.saturating_add(1);
+            left_out.push(relative);
             continue;
         };
         if metadata.len() > file_byte_cap {
             partition.files_skipped.too_large = partition.files_skipped.too_large.saturating_add(1);
+            left_out.push(relative);
             continue;
         }
         if bytes_read.saturating_add(metadata.len()) > MAX_TESTS_BYTES {
             partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
+            left_out.push(relative);
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
             partition.files_skipped.unreadable =
                 partition.files_skipped.unreadable.saturating_add(1);
+            left_out.push(relative);
             continue;
         };
         bytes_read = bytes_read.saturating_add(metadata.len());
@@ -725,6 +735,22 @@ pub(crate) fn analyze(
             .map(|(path, text)| (path.as_str(), text.as_str())),
         None,
     );
+    let mut left_out = if features.is_empty() && !left_out.iter().any(|path| bdd::is_feature(path))
+    {
+        bdd::LeftOut::default()
+    } else {
+        bdd::LeftOut::read(dir, &left_out)
+    };
+    if walk_truncated {
+        let reason = "the tree has more files than one run walks";
+        left_out.unread.features = Some(reason.to_owned());
+        left_out.unread.add_sources(reason);
+    }
+    if sources_outside_scope > 0 {
+        left_out.unread.add_sources(&format!(
+            "source files outside the requested scope: {sources_outside_scope}"
+        ));
+    }
     let scenarios = bdd::check(&bdd::Input {
         features: features
             .iter()
@@ -732,17 +758,12 @@ pub(crate) fn analyze(
             .collect(),
         sources: files
             .iter()
+            .chain(&left_out.definitions)
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect(),
         step_list: bdd_config::read(dir),
-        unread: scan_reason.clone().or_else(|| {
-            (partition.files_outside_scope > 0).then(|| {
-                format!(
-                    "{} files outside the requested scope were not read",
-                    partition.files_outside_scope
-                )
-            })
-        }),
+        verified: left_out.verified,
+        unread: left_out.unread,
     });
     let mut findings: Vec<FamilyFinding> = quality.findings;
     let mut metrics = TestsMetrics {

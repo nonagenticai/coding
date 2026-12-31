@@ -48,6 +48,10 @@ impl StepList {
         self.patterns.is_empty()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.patterns.len()
+    }
+
     /// What each pattern that matches `step` says about it.
     pub(crate) fn matching(&self, step: &str) -> Vec<StepChecks> {
         self.patterns

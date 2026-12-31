@@ -23,8 +23,9 @@ use crate::intelligence::gherkin::StepRole;
 use absence::called_name;
 use pattern::{Matcher, Parameters, Written};
 
-/// Most step definitions that are read; more count as unread patterns.
-const MAX_DEFINITIONS: usize = 20_000;
+/// Most step definitions that are read; more count as unread patterns. Each keeps a compiled
+/// pattern in memory.
+const MAX_DEFINITIONS: usize = 5_000;
 /// How many levels of `+` or constant are followed to read one pattern.
 const MAX_LITERAL_PARTS: usize = 16;
 /// How many levels of helper-calls-helper are followed for a status check.
@@ -220,6 +221,19 @@ impl StepIndex {
     /// Whether the tree has no step definitions, so nothing can be said about its steps.
     pub(crate) fn is_empty(&self) -> bool {
         self.definitions.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.definitions.len()
+    }
+
+    /// The language families the definitions are written in.
+    pub(crate) fn families(&self) -> BTreeSet<&'static str> {
+        self.definitions
+            .iter()
+            .filter_map(|definition| source_lang(&definition.path))
+            .map(TestLang::family)
+            .collect()
     }
 
     /// Whether some definition's pattern could not be read. An unmatched step is then not

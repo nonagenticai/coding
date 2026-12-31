@@ -700,8 +700,14 @@ executor with a fixed step list has none, so the repository describes its steps 
   `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
   still reported. A scenario with a step nothing is known about is counted in the check's reason
   and not judged.
-- `unbound_step` is reported only when the tree has step definitions, every pattern was read and
-  no file was left out by a scope or a bound.
+- `unbound_step` is reported only when the tree has step definitions and every pattern was read.
+- In a tree over the family's file or byte bound, feature files are read first, then files named
+  after steps, tests and test support. The files left out are still searched, one at a time, for
+  `@verify` ids and step definitions. When a definition, or a file that may hold a helper of one, is
+  still unread, `step_without_check`, `absence_only`, `unbound_step` and `unverified_scenario` are
+  `not_computed` with the reason, and `scenario_without_check` is `unverified` and reports only
+  scenarios without a `Then` step. Steps known only from `.coding-bdd.json` do not depend on those
+  files.
 - Keywords are read in English and Dutch. A feature file in another language is not judged, and the
   checks say so.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor

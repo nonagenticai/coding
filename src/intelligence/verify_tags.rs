@@ -641,10 +641,8 @@ pub(crate) fn owners(path: &str, text: &str, tests: &[(u32, u32)]) -> Vec<(Strin
     }
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     tags.into_iter()
-        .filter_map(|placed| {
-            let test = owner(&placed, &lines, tests)?;
-            Some((placed.tag.id, test))
-        })
+        .filter_map(|placed| Some((owner(&placed, &lines, tests)?, placed.tag.id)))
+        .map(|(test, id)| (id, test))
         .collect()
 }
 
