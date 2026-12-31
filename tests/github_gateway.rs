@@ -46,6 +46,8 @@ const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
 const SHA_BASE: &str = "1111111111111111111111111111111111111111";
 const SHA_MAIN: &str = "2222222222222222222222222222222222222222";
 const SHA_NEW: &str = "3333333333333333333333333333333333333333";
+const SHA_COMMIT_NEW: &str = "4444444444444444444444444444444444444444";
+const SHA_RACE: &str = "5555555555555555555555555555555555555555";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Stateful fake GitHub API
@@ -105,6 +107,11 @@ struct FakeState {
     no_auto_repo_meta: Value,
     update_branch_conflict: bool,
     graphql_rate_limit: bool,
+    git_blobs: Vec<Value>,
+    git_trees: Vec<Value>,
+    git_commits: HashMap<String, Value>,
+    git_ref_updates: Vec<Value>,
+    race_push: Option<(String, String)>,
 }
 
 impl Default for FakeState {
@@ -144,6 +151,11 @@ impl Default for FakeState {
             no_auto_repo_meta: no_auto_repo_meta(),
             update_branch_conflict: false,
             graphql_rate_limit: false,
+            git_blobs: Vec::new(),
+            git_trees: Vec::new(),
+            git_commits: HashMap::new(),
+            git_ref_updates: Vec::new(),
+            race_push: None,
         }
     }
 }
@@ -817,6 +829,99 @@ fn handle(
     }
     if method == "GET" && path == format!("/repos/{REPO}/branches/main/protection") {
         return json_reply(200, state.branch_protection.clone());
+    }
+    if method == "POST" && path == format!("/repos/{REPO}/git/blobs") {
+        state.git_blobs.push(body.clone());
+        return json_reply(
+            201,
+            json!({"sha": format!("blob{}", state.git_blobs.len())}),
+        );
+    }
+    if method == "POST" && path == format!("/repos/{REPO}/git/trees") {
+        state.git_trees.push(body.clone());
+        return json_reply(
+            201,
+            json!({"sha": format!("tree{}", state.git_trees.len())}),
+        );
+    }
+    let git_commit_read_prefix = format!("/repos/{REPO}/git/commits/");
+    if method == "GET"
+        && let Some(sha) = path.strip_prefix(git_commit_read_prefix.as_str())
+        && !sha.contains('/')
+    {
+        if let Some(commit) = state.git_commits.get(sha) {
+            return json_reply(200, commit.clone());
+        }
+        return json_reply(404, json!({"message": "Not Found"}));
+    }
+    if method == "POST" && path == format!("/repos/{REPO}/git/commits") {
+        let commit = json!({
+            "sha": SHA_COMMIT_NEW,
+            "message": body.get("message").cloned().unwrap_or(Value::Null),
+            "tree": {"sha": body.get("tree").cloned().unwrap_or(Value::Null)},
+            "parents": body.get("parents").cloned().unwrap_or(json!([])),
+        });
+        state
+            .git_commits
+            .insert(SHA_COMMIT_NEW.to_owned(), commit.clone());
+        return json_reply(201, commit);
+    }
+    let refs_update_prefix = format!("/repos/{REPO}/git/refs/heads/");
+    if method == "PATCH"
+        && let Some(branch) = path.strip_prefix(refs_update_prefix.as_str())
+    {
+        let reference = format!("refs/heads/{branch}");
+        if let Some((race_ref, race_sha)) = state.race_push.clone()
+            && race_ref == reference
+        {
+            state.race_push = None;
+            state.refs.insert(
+                reference.clone(),
+                json!({
+                    "ref": reference,
+                    "object": {"sha": race_sha, "type": "commit"},
+                }),
+            );
+        }
+        let new_sha = body
+            .get("sha")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let current = state
+            .refs
+            .get(&reference)
+            .and_then(|object| object.pointer("/object/sha"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let fast_forward = current.as_deref().is_some_and(|head| {
+            force
+                || state
+                    .git_commits
+                    .get(&new_sha)
+                    .and_then(|commit| commit.get("parents"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|parents| {
+                        parents.iter().any(|parent| parent.as_str() == Some(head))
+                    })
+        });
+        if !fast_forward {
+            return json_reply(
+                422,
+                json!({
+                    "message": "Reference does not match",
+                    "errors": [{"resource": "Reference", "field": "sha", "code": "fast_forward"}],
+                }),
+            );
+        }
+        let object = json!({
+            "ref": reference,
+            "object": {"sha": new_sha, "type": "commit"},
+        });
+        state.refs.insert(reference, object.clone());
+        state.git_ref_updates.push(body.clone());
+        return json_reply(200, object);
     }
     state.unexpected += 1;
     json_reply(404, json!({"message": "Not Found"}))
@@ -2850,5 +2955,167 @@ async fn repos_list_global_wildcard_is_tenant_scoped_and_keeps_filtering() {
     assert_eq!(value["error"]["code"], "github_permission_denied");
 
     let _ = fake.take_requests();
+    assert_eq!(fake.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn commits_create_file_changes_expected_head_sha_matches_and_moves_ref() {
+    let fake = Fake::new();
+    fake.with(|state| {
+        state.git_commits.insert(
+            SHA_BASE.to_owned(),
+            json!({"sha": SHA_BASE, "tree": {"sha": "tree0"}, "parents": []}),
+        );
+        state.refs.insert(
+            "refs/heads/feature/x".to_owned(),
+            json!({
+                "ref": "refs/heads/feature/x",
+                "object": {"sha": SHA_BASE, "type": "commit"},
+            }),
+        );
+    });
+    let base = serve(fake.clone()).await;
+    let value = invoke(
+        &base,
+        json!({
+            "op": "commits_create_file_changes",
+            "repo": REPO,
+            "branch": "feature/x",
+            "message": "update a.txt",
+            "expected_head_sha": SHA_BASE,
+            "changes": [{"path": "a.txt", "content": "hello\n"}]
+        }),
+    )
+    .await
+    .expect("matching expected head commits");
+    let requests = api_requests(&fake.take_requests());
+    assert_eq!(value["expected_head_sha"], SHA_BASE);
+    assert_eq!(value["commit"]["sha"], SHA_COMMIT_NEW);
+    assert_eq!(value["ref"]["object"]["sha"], SHA_COMMIT_NEW);
+    assert_eq!(requests.len(), 7);
+    assert_request(
+        &requests[1],
+        "GET",
+        &format!("/repos/{REPO}/git/ref/heads/feature/x"),
+    );
+    assert_request(&requests[5], "POST", &format!("/repos/{REPO}/git/commits"));
+    assert_body(
+        &requests[5],
+        json!({"message": "update a.txt", "tree": "tree1", "parents": [SHA_BASE]}),
+    );
+    assert_request(
+        &requests[6],
+        "PATCH",
+        &format!("/repos/{REPO}/git/refs/heads/feature/x"),
+    );
+    assert_body(&requests[6], json!({"sha": SHA_COMMIT_NEW, "force": false}));
+    fake.with(|state| {
+        assert_eq!(state.git_ref_updates.len(), 1);
+        assert_eq!(
+            state
+                .refs
+                .get("refs/heads/feature/x")
+                .and_then(|object| object.pointer("/object/sha"))
+                .and_then(Value::as_str),
+            Some(SHA_COMMIT_NEW)
+        );
+    });
+    assert_eq!(fake.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn commits_create_file_changes_ref_update_race_is_a_409_and_keeps_the_other_push() {
+    let fake = Fake::new();
+    fake.with(|state| {
+        state.git_commits.insert(
+            SHA_BASE.to_owned(),
+            json!({"sha": SHA_BASE, "tree": {"sha": "tree0"}, "parents": []}),
+        );
+        state.git_commits.insert(
+            SHA_RACE.to_owned(),
+            json!({"sha": SHA_RACE, "tree": {"sha": "tree0"}, "parents": [SHA_BASE]}),
+        );
+        state.refs.insert(
+            "refs/heads/feature/x".to_owned(),
+            json!({
+                "ref": "refs/heads/feature/x",
+                "object": {"sha": SHA_BASE, "type": "commit"},
+            }),
+        );
+        state.race_push = Some(("refs/heads/feature/x".to_owned(), SHA_RACE.to_owned()));
+    });
+    let base = serve(fake.clone()).await;
+    let error = invoke(
+        &base,
+        json!({
+            "op": "commits_create_file_changes",
+            "repo": REPO,
+            "branch": "feature/x",
+            "message": "update a.txt",
+            "expected_head_sha": SHA_BASE,
+            "changes": [{"path": "a.txt", "content": "ours"}]
+        }),
+    )
+    .await
+    .expect_err("a ref that moved before the update is refused");
+    match error {
+        AppError::Coded {
+            status,
+            code,
+            details,
+            retryable,
+            ..
+        } => {
+            assert_eq!(status, StatusCode::CONFLICT, "status");
+            assert_eq!(code, "head_moved", "code");
+            assert!(!retryable, "not retryable");
+            let details = details.expect("details");
+            assert_eq!(details["expected_head_sha"], SHA_BASE);
+            assert_eq!(details["head_sha"], SHA_RACE);
+        }
+        other => panic!("expected coded error, got {other:?}"),
+    }
+    let requests = api_requests(&fake.take_requests());
+    let patch = requests
+        .iter()
+        .find(|request| request.method == "PATCH")
+        .expect("ref update attempt");
+    assert_eq!(
+        patch.body.as_ref().and_then(|body| body.get("sha")),
+        Some(&json!(SHA_COMMIT_NEW))
+    );
+    assert_eq!(
+        patch.body.as_ref().and_then(|body| body.get("force")),
+        Some(&json!(false))
+    );
+    let last = requests.last().expect("last request");
+    assert_request(
+        last,
+        "GET",
+        &format!("/repos/{REPO}/git/ref/heads/feature/x"),
+    );
+    fake.with(|state| {
+        assert!(state.race_push.is_none(), "the racing push was applied");
+        assert_eq!(state.git_ref_updates.len(), 0, "our ref move was refused");
+        let head = state
+            .refs
+            .get("refs/heads/feature/x")
+            .and_then(|object| object.pointer("/object/sha"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        assert_eq!(head.as_deref(), Some(SHA_RACE), "other push intact");
+        let parents = state
+            .git_commits
+            .get(SHA_COMMIT_NEW)
+            .and_then(|commit| commit.get("parents"))
+            .cloned();
+        assert_eq!(
+            parents,
+            Some(json!([SHA_BASE])),
+            "commit built on the expected head, not the racing push"
+        );
+        assert_eq!(state.git_blobs.len(), 1);
+        assert_eq!(state.git_trees.len(), 1);
+    });
     assert_eq!(fake.unexpected(), 0);
 }

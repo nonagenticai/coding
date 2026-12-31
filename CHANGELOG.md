@@ -36,6 +36,14 @@ All notable changes to this project are documented here. The format follows
 - The `tests` family reads files with tests first, then test support files, then other source, and
   up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
   still reached the checks say how many files of each group were not read (#331).
+- `commits_create_file_changes` accepts an optional `expected_head_sha` (full 40-hex commit sha):
+  a branch head that differs answers `409 head_moved` with the current head in
+  `details.head_sha` and writes no blob, tree, commit or ref; on success the response echoes
+  `expected_head_sha`. A malformed value is `400 invalid_request`. The ref move stays
+  conditional (`force: false`, the new commit's parent is the head read), and a refusal because
+  the ref moved maps to the same `409 head_moved` with the current head. `GET /api/capabilities`
+  advertises `github_gateway_features: ["commits_create_file_changes.expected_head_sha"]` from
+  the enforced constant.
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on
