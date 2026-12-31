@@ -147,17 +147,17 @@ fn may_compile_rust(input: &Value) -> bool {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let [program, args @ ..] = argv.as_slice() else {
+    let [program, rest @ ..] = argv.as_slice() else {
         return true;
     };
-    let subcommand = args.first().copied().unwrap_or_default();
+    let subcommand = rest.first().copied().unwrap_or_default();
     match *program {
         "ruff" | "python" | "python3" | "pytest" | "node" | "java" | "rustfmt" | "clang-format" => {
             false
         }
         "uv" => {
             subcommand == "run"
-                && args.iter().any(|arg| {
+                && rest.iter().any(|arg| {
                     let name = arg.rsplit('/').next().unwrap_or(arg);
                     COMPILERS_AND_DRIVERS.contains(&name)
                         || std::path::Path::new(name)
