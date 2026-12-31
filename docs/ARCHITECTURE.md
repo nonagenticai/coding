@@ -238,6 +238,38 @@ cancellation within one 200 ms cancel poll.
   `partition` and in the summary. `test_threads` (1..=8) replaces the runner's cap of 4 concurrent
   test processes. Without them the argv is unchanged. Gated on the runner image's
   `CODING_RUNNER_TEST_RUN_OPTIONS` flag.
+- `input.options.packages`, `features` and `test_targets` (`rust` profile only, one source; each at
+  most 32 plain names of at most 128 bytes): limit what is **built**. `test_filter` limits only
+  what runs, so on a large workspace a filtered run still compiles everything; a package run does
+  not. `packages` and `features` apply to `test`, `lint`, `check` and `build` (and to an `evaluate`
+  of those kinds); `test_targets` (files in `tests/`, by name) to `test` alone. They reach cargo as
+  one `--package=<name>`, `--features=<a,b>` or `--test=<name>` argument each; a flag, path, glob,
+  version or package URL is refused, as is a selection for any other kind or profile.
+  - *Combination:* `test_filter`, `partition`, `coverage` and `list_tests` apply inside the
+    selection. With a named source's `root`, cargo runs in that directory and `packages` selects
+    from its workspace. Prefer `packages` at the workspace root over `root`: it keeps the
+    dependency cache, which a `root` job does not have.
+  - *Steps:* the formatter takes only the packages. `test_targets` leaves the doctests out, because
+    cargo cannot combine them. A selection without any library has no doctests: that check is
+    `unavailable` with the reason, and the suite decides the verdict.
+  - *Result:* `result.build_scope {packages?, features?, test_targets?, roots?, partial, note?}` and
+    the start of `summary` name what was built. **Crates that depend on the selected ones are not
+    built or tested**, so a package run is never a pass for the workspace: finish with a run
+    without a selection, or CI. A run limited by `root` reports its scope the same way.
+  - *Names:* every package must be a member of the workspace, and every feature must belong to a
+    selected package. The runner asks `cargo metadata` before the plan starts and otherwise ends
+    `invalid_spec`, naming the unknown names and close matches: cargo itself would build a
+    dependency by name and pass without compiling any of the workspace. A package that no
+    `Cargo.toml` of a workspace or inline source defines is already refused at submission
+    (`400 unknown_package`).
+  - *Stored numbers:* a test run in the history carries `partial` and `build_scope`. Coverage of a
+    job limited to packages or test targets is left out of the coverage metrics, and `quality/check`
+    uses such a lint or test job only when the request names it; the evidence then says so. When it
+    passes over a newer one, the evidence names that job as `skipped_partial`. A newer lint job
+    that ended before any check is named the same way as `skipped_unchecked`.
+  - Gated on `CODING_RUNNER_BUILD_SELECTION`, set on the API and on the worker. While the API's is
+    off, `runner_capabilities.build_selection` is `false` and such a job is refused at submission
+    with `400 sandbox_not_configured`.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
   with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B
@@ -673,6 +705,83 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
   `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
 
+### BDD step lists (`.coding-bdd.json`)
+
+The `tests` family judges Gherkin scenarios by what their steps check. In a tree that holds no source
+code, or only HTML, CSS or shell, it does so when the job names the family. It reads the step
+definitions of `playwright-bdd`, `cucumber-js`, `pytest-bdd`, `behave` and Rust `cucumber`. An
+executor with a fixed step list has none, so the repository describes its steps in
+`.coding-bdd.json` in the tree root:
+
+```json
+{
+  "act": ["I open {string}", "I click {string}"],
+  "check": ["I expect to see {string}"],
+  "checkAbsence": ["I expect not to see {string}"],
+  "checkStatus": ["the response status is {int}"]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `act` | steps that do something and check nothing |
+| `check` | steps that fail when something expected is missing |
+| `checkAbsence` | steps that only say something is not there |
+| `checkStatus` | steps that check a response status, which rules out an error page |
+
+- Every key is optional and holds a list of strings; `$comment` and `$schema` are ignored. A
+  pattern is the whole step without its keyword. `{string}` stands for a quoted text, `{int}` and
+  `{float}` for a number, `{word}` for text without spaces and any other `{name}` for any text. A
+  pattern that starts with `^` is a regular expression.
+- Bounds: 64 KiB, 1,000 patterns, 512 bytes per pattern. The file is parsed, never executed. An
+  unknown key, a bad value or a file over a bound makes the step checks `not_computed` with the
+  reason.
+- When the tree also has step definitions, both apply: a step has a check when either says so.
+- Without step definitions and without this file, `scenario_without_check`, `step_without_check`,
+  `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
+  still reported. A scenario with a step nothing is known about is counted in the check's reason
+  and not judged.
+- `unbound_step` is a `warning` for a step without a definition in a feature file of which another
+  step has one. When no step of a feature file has a definition, that is one `low` finding for the
+  file, and its steps are not judged.
+- `unbound_step` is not computed when the tree defines steps for a runner that is not read, such as
+  Cucumber in Java, Kotlin, Go, C# or Ruby. It is undecided when a step pattern cannot be read, or
+  when a Python `given`, `when` or `then` comes from a module that is neither `pytest_bdd` nor
+  `behave` and is not resolved.
+- Source files that a limit leaves out, and files in `build`, `dist`, `vendor` and similar
+  directories, are searched for `@verify` ids and step definitions as well. Only `node_modules` and
+  minified files are not. A minified file, or a generated file that is too large, is left out. When
+  it defines steps, `unbound_step` is undecided and names it.
+- A file that defines steps can still be unread: it is outside the scope, too large or cannot be
+  read. The steps of the feature files that use the same language, or no known definition, are then
+  not judged, and the checks name the file. When only a possible helper is unread, a step that may
+  check through it is undecided.
+- An undecided step is not reported. The checks are then `unverified`, with the number of such steps
+  and the place of the first.
+- `validation.code` on a `.feature` file searches the whole workspace once for files that define
+  steps, then reads those and what they import, up to 200 files and 4 MiB. When the search takes
+  more than 4 seconds or the search slots are in use, or when more files define steps than are read,
+  the result is `not_computed`. An `analyze` job with the `tests` family has no such limit.
+- In a step definition, a wait that names a condition counts as a check, because it fails without
+  it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
+  `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
+  `expect` and `?` count on a lookup or such a wait, and not on an action. On anything
+  else, such as the plain field `world.result.as_ref()`, a `Then` step is undecided. In a helper a
+  plain field makes the step undecided only when nothing uses its value.
+- `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
+  `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
+- A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
+  file. When that file was not read, the checks say so and name the function.
+- Keywords are read in English and Dutch. A feature file in another language is not judged, and the
+  checks say so, `empty_test` and `skipped_tests` too.
+- `unverified_scenario` is not reported for a scenario whose every step is known: its executor
+  runs it, so the scenario is its own test. `@verify` ids of tests are read in Rust, Python,
+  JavaScript and TypeScript files. When the tree has tests or step definitions in another language
+  the rule is not computed. A tag on a whole file
+  counts as proof but is not named in the findings of its single tests.
+- Tags on an `Examples` block are not read, so `@skip` there is not seen. An outline is reported
+  as without a check only when that holds for every row.
+
 ### Runner tools
 
 The runner image pins every scanner: betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6,
@@ -827,7 +936,7 @@ the JSON body):
   references are tri-state (`valid: true|false|null`) with explicit abstention reasons for
   parse errors, unresolved bases, macros, headers and dynamic assignments; consistency reports
   structural parameter presence plus documentation completeness and always carries
-  `semantic: not_computed`; `/code` reports `syntax`, `imports` and `lint` each tri-state;
+  `semantic: not_computed`; `/code` reports `syntax`, `imports`, `lint` and `tests` (tests that cannot fail; for a `.feature` file its scenarios) each tri-state;
   Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
   `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
   workspace tree is supplied, and never execute code (execution is Pod-only). A scope-aware
@@ -1101,8 +1210,10 @@ engine cannot template a path and sends no body on a GET.
 
 ### Jobs on a workspace
 
-A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace at **claim time**:
-the worker pins the current revision, packs it as a gzip tar, and fills the fetch URL/token/hash
+A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace when it is
+**submitted**: a job that only reads (every kind except those below) records the current revision
+and runs on exactly that one, however long it waits and whatever is edited meanwhile. Revisions are
+immutable and are not pruned, so it is still there. The worker pins that revision, packs it as a gzip tar, and fills the fetch URL/token/hash
 exactly like a client upload. The pin (`src/workspace_transfer.rs`) is a row lock on the immutable
 revision manifest: a workspace delete waits for it, edits and the blob GC do not. Blob contents come
 from a size-bounded disk cache on the worker (`src/blob_cache.rs`, per tenant, hash verified on every
@@ -1120,6 +1231,24 @@ source, on every `input.sources[]` slice of `evaluate`, and on `github_op` works
 worker checks the pin at claim time **before** creating the upload snapshot or Pod and refuses a
 moved workspace with `revision_conflict` (`details.current_revision`), so checks, format,
 tests, evaluation and delivery validate the exact revision the caller inspected.
+
+What submission settles (`src/submission.rs`), before a job row exists:
+
+- **A stale pin** (`revision`, or `evaluate.expected_revision`) is refused with
+  `409 revision_conflict` and `details.current_revision`. A repeated idempotency key still returns
+  the job it created earlier.
+- **Kinds whose result goes back to the workspace** — `format`, `lock`, `dependency_upgrade` with
+  `apply`, a `command` with `mutates`, and `github_op` — do not record a revision, because changes
+  computed from an old tree must not be applied to a newer one. Unpinned, they run on the workspace
+  as it is when they start. Pinned, they fail with `revision_conflict` as soon as the workspace
+  moves: the worker's reaper checks the queue on every tick (`store::fail_moved_pins`), so the
+  caller does not wait for a turn that cannot succeed.
+- **A missing profile marker** (`Cargo.toml` for `rust`, and so on) is refused with
+  `400 profile_marker_missing` for `test`, `lint`, `check`, `build` and `evaluate` on a workspace,
+  inline or uploaded source. `details` names the `expected_files`, the `matching_profiles` of the
+  tree and up to ten `candidate_roots`. A git source, an upload stored before its marker files were
+  recorded (`sources.landmarks`), a root behind a symlink and an `evaluate` without a profile are
+  not judged at submission; the runner answers `unsupported` for them as before.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
@@ -1403,6 +1532,8 @@ storage.
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts; scoped walker and coverage |
 | `runner/duplication_config.rs` | bounded `.jscpd.json` subset reader and per-family exclusion rules |
+| `runner/test_quality/` | tests that cannot fail, one file per language; `bdd.rs` judges Gherkin scenarios by what their step definitions check |
+| `runner/test_quality/bdd_config.rs` | bounded `.coding-bdd.json` reader (see "BDD step lists") |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |

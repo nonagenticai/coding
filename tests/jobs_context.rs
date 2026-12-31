@@ -314,7 +314,7 @@ fn single_field(key: &str, value: Value) -> Value {
 fn job_body(context: Option<Value>) -> Value {
     let mut body = json!({
         "kind": "test",
-        "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]}}
+        "input": {"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}}
     });
     if let Some(context) = context {
         body["context"] = context;

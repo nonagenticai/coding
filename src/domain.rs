@@ -399,6 +399,15 @@ const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
 /// its own (matching the workspace apply request cap) instead of the 52 KiB transport cap.
 const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
+/// How many `input.options.packages` one job may name.
+pub const MAX_BUILD_PACKAGES: usize = 32;
+/// How many `input.options.features` one job may name.
+pub const MAX_BUILD_FEATURES: usize = 32;
+/// How many `input.options.test_targets` one job may name.
+pub const MAX_TEST_TARGETS: usize = 32;
+/// The longest package, feature or test target name accepted.
+pub const MAX_BUILD_NAME_BYTES: usize = 128;
+
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
 /// The most shards `input.options.partition` may split a suite into.
@@ -522,6 +531,48 @@ pub struct JobOptions {
     /// `rust` profile may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_threads: Option<u32>,
+    /// Build only these packages of the Rust workspace, and what they depend on: `cargo -p` on
+    /// every step, the formatter included. `test_filter` alone limits what runs, not what is
+    /// built. Packages that depend on the named ones are not built or tested. Exact names, at
+    /// most 32; only `test`, `lint`, `check` and `build` plans with one `rust` source. A name is
+    /// looked up in the whole workspace, also when the source has a `root`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    /// Cargo features to enable, `<feature>` or `<package>/<feature>`, at most 32. The same kinds
+    /// and profile as `packages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Build and run only these integration test targets (`cargo --test <name>`), at most 32.
+    /// Unit tests and doctests are then left out. Only `test` plans on the `rust` profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_targets: Vec<String>,
+}
+
+/// Whether `name` is one plain cargo name: ASCII letters, digits, `_`, `-` and the bytes in
+/// `extra`, starting with a letter, a digit or `_`. A flag, path, glob, package id or list of
+/// names is none of these.
+fn plain_cargo_name(name: &str, extra: &[u8]) -> bool {
+    name.len() <= MAX_BUILD_NAME_BYTES
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric() || first == b'_')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') || extra.contains(&byte)
+        })
+}
+
+/// Whether `name` is a feature as cargo's command line takes it: `<feature>` or
+/// `<package>/<feature>`.
+fn plain_feature_name(name: &str) -> bool {
+    match name.split_once('/') {
+        Some((package, feature)) => {
+            name.len() <= MAX_BUILD_NAME_BYTES
+                && plain_cargo_name(package, b"")
+                && plain_cargo_name(feature, b"+.")
+        }
+        None => plain_cargo_name(name, b"+."),
+    }
 }
 
 /// The `(shard, shards)` pair of a `count:M/N` or `hash:M/N` partition, or `None` when the text
@@ -547,6 +598,12 @@ impl JobOptions {
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether the job names packages, features or test targets.
+    #[must_use]
+    pub fn selects_build(&self) -> bool {
+        !(self.packages.is_empty() && self.features.is_empty() && self.test_targets.is_empty())
     }
 }
 
@@ -3116,8 +3173,11 @@ pub enum Source {
     ///
     /// A request names `id` and optionally `revision`: the worker snapshots the workspace's
     /// tree into the ordinary upload transport at claim time, so the runner never learns about
-    /// workspaces. When `revision` is set, the worker refuses a workspace that has moved with
-    /// `revision_conflict` before creating any snapshot or Pod.
+    /// workspaces. When `revision` is set, a job for a workspace that has moved is refused with
+    /// `revision_conflict` when it is submitted. A job that only reads then runs on the revision
+    /// it was submitted with, also when the workspace is edited while it waits. A job that returns
+    /// changed files or delivers the tree runs on the workspace as it is at the start, and ends
+    /// in `revision_conflict` when that is no longer `revision`.
     Workspace {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3755,6 +3815,7 @@ impl JobInput {
             )));
         }
         self.validate_test_run_options(effective_kind, &profiles)?;
+        self.validate_build_selection(effective_kind, &profiles)?;
         if let Some(paths) = &self.options.paths {
             if let Some(prefix) = &paths.prefix {
                 let trimmed = prefix.trim_end_matches('/');
@@ -3823,6 +3884,98 @@ impl JobInput {
             }
             crate::runner::command::validate_build_args(&profiles, &self.options.build_args)
                 .map_err(InputError::new)?;
+        }
+        Ok(())
+    }
+
+    /// `packages`, `features` and `test_targets`: each name becomes part of one cargo argument, so
+    /// only plain names pass, and a job that would ignore them is refused.
+    fn validate_build_selection(
+        &self,
+        effective_kind: JobKind,
+        profiles: &[Profile],
+    ) -> Result<(), InputError> {
+        type NameRule = fn(&str) -> bool;
+        let options = &self.options;
+        let fields: [(&str, &[String], usize, NameRule, &str); 3] = [
+            (
+                "packages",
+                &options.packages,
+                MAX_BUILD_PACKAGES,
+                |name| plain_cargo_name(name, b""),
+                "an exact package name (letters, digits, _ and -)",
+            ),
+            (
+                "features",
+                &options.features,
+                MAX_BUILD_FEATURES,
+                plain_feature_name,
+                "one feature name, <feature> or <package>/<feature>",
+            ),
+            (
+                "test_targets",
+                &options.test_targets,
+                MAX_TEST_TARGETS,
+                |name| plain_cargo_name(name, b"."),
+                "an exact integration test target name, without a path or .rs",
+            ),
+        ];
+        for (field, names, cap, valid, rule) in fields {
+            if names.is_empty() {
+                continue;
+            }
+            let test_only = field == "test_targets";
+            let runnable = if test_only {
+                effective_kind == JobKind::Test
+            } else {
+                matches!(
+                    effective_kind,
+                    JobKind::Test | JobKind::Lint | JobKind::Check | JobKind::Build
+                )
+            };
+            if !runnable {
+                return Err(InputError::new(format!(
+                    "input.options.{field} is only valid for kind {}, not {}",
+                    if test_only {
+                        "test"
+                    } else {
+                        "test, lint, check or build"
+                    },
+                    effective_kind.as_str()
+                )));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| **profile != Profile::Rust) {
+                return Err(InputError::new(format!(
+                    "input.options.{field} is only valid for profile rust, not {}",
+                    profile.as_str()
+                )));
+            }
+            if self.sources.len() > 1 {
+                return Err(InputError::new(format!(
+                    "input.options.{field} needs a job with one source: the names belong to one \
+                     workspace, and this job has {}",
+                    self.sources.len()
+                )));
+            }
+            if names.len() > cap {
+                return Err(InputError::new(format!(
+                    "input.options.{field} carries {} names, over the cap of {cap}",
+                    names.len()
+                )));
+            }
+            for (index, name) in names.iter().enumerate() {
+                if !valid(name) {
+                    return Err(InputError::new(format!(
+                        "input.options.{field} entry {name:?} must be {rule}, at most \
+                         {MAX_BUILD_NAME_BYTES} bytes"
+                    )));
+                }
+                if names[..index].contains(name) {
+                    return Err(InputError::new(format!(
+                        "input.options.{field} names {name:?} twice"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -5530,6 +5683,137 @@ mod tests {
             ..JobOptions::default()
         };
         assert!(rust_input(check).validate(JobKind::Check).is_ok());
+    }
+
+    fn selecting(field: &str, names: &[&str]) -> JobInput {
+        rust_input(
+            serde_json::from_value(serde_json::json!({ field: names })).expect("known option"),
+        )
+    }
+
+    #[test]
+    fn ps2_plain_names_are_accepted_and_absent_ones_stay_off_the_wire() {
+        let json = serde_json::to_string(&rust_input(JobOptions::default())).expect("json");
+        for field in ["packages", "features", "test_targets"] {
+            assert!(!json.contains(field), "{field} leaked into {json}");
+        }
+        for kind in [JobKind::Test, JobKind::Lint, JobKind::Check, JobKind::Build] {
+            for (field, names) in [
+                ("packages", &["alpha", "beta_2-x", "_c"][..]),
+                ("features", &["tls", "alpha/tls", "c++20", "v1.2"][..]),
+            ] {
+                let validated = selecting(field, names).validate(kind);
+                assert!(
+                    validated.is_ok(),
+                    "{field} on {}: {validated:?}",
+                    kind.as_str()
+                );
+            }
+        }
+        assert!(
+            selecting("test_targets", &["http_routes", "smoke-2"])
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        let mut listing = selecting("packages", &["alpha"]);
+        listing.options.list_tests = true;
+        let validated = listing.validate(JobKind::Test);
+        assert!(validated.is_ok(), "{validated:?}");
+        let mut filtered = selecting("packages", &["alpha"]);
+        filtered.options.test_filter = Some("test(x)".to_owned());
+        let validated = filtered.validate(JobKind::Test);
+        assert!(validated.is_ok(), "{validated:?}");
+    }
+
+    #[test]
+    fn ps2_names_that_are_not_plain_are_refused() {
+        let long = "a".repeat(MAX_BUILD_NAME_BYTES + 1);
+        for bad in [
+            "",
+            "-p",
+            "--config=x",
+            "../alpha",
+            "crates/alpha/x",
+            "al*",
+            "alpha beta",
+            "alpha,beta",
+            "alpha@1.0.0",
+            "path+file:///x#alpha",
+            "alpha\n",
+            "alph\u{e4}",
+            long.as_str(),
+        ] {
+            for field in ["packages", "features", "test_targets"] {
+                let error = selecting(field, &[bad])
+                    .validate(JobKind::Test)
+                    .expect_err(bad);
+                assert!(error.message.contains(field), "{field} {bad:?}: {error:?}");
+            }
+        }
+        for (field, bad) in [
+            ("packages", "alpha/tls"),
+            ("packages", "alpha.x"),
+            ("features", "alpha/"),
+            ("features", "/tls"),
+            ("test_targets", "tests/smoke"),
+        ] {
+            assert!(
+                selecting(field, &[bad]).validate(JobKind::Test).is_err(),
+                "{field} {bad:?}"
+            );
+        }
+        for field in ["packages", "features", "test_targets"] {
+            let error = selecting(field, &["same", "same"])
+                .validate(JobKind::Test)
+                .expect_err("repeated");
+            assert!(error.message.contains("twice"), "{error:?}");
+            let many: Vec<String> = (0..=MAX_BUILD_PACKAGES).map(|n| format!("p{n}")).collect();
+            let many: Vec<&str> = many.iter().map(String::as_str).collect();
+            let error = selecting(field, &many)
+                .validate(JobKind::Test)
+                .expect_err("too many");
+            assert!(error.message.contains("cap of 32"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn ps2_a_selection_is_refused_where_it_would_be_ignored() {
+        for field in ["packages", "features", "test_targets"] {
+            let mut python = selecting(field, &["alpha"]);
+            python.profile = Profile::Python;
+            let error = python.validate(JobKind::Test).expect_err("python");
+            assert!(error.message.contains("profile rust"), "{error:?}");
+            for kind in [JobKind::Format, JobKind::Lock, JobKind::Scan] {
+                assert!(
+                    selecting(field, &["alpha"]).validate(kind).is_err(),
+                    "{field} on {}",
+                    kind.as_str()
+                );
+            }
+            let single = selecting(field, &["alpha"]);
+            let named = |name: &str| NamedSource {
+                name: name.to_owned(),
+                profile: Profile::Rust,
+                source: single.source.clone().expect("a source"),
+                root: Some("crates/alpha".to_owned()),
+            };
+            let mut one = single.clone();
+            one.source = None;
+            one.sources = vec![named("target")];
+            assert!(one.validate(JobKind::Test).is_ok(), "{field} with a root");
+            one.sources.push(named("other"));
+            let error = one.validate(JobKind::Test).expect_err("two sources");
+            assert!(error.message.contains("one source"), "{error:?}");
+        }
+        for kind in [JobKind::Check, JobKind::Lint, JobKind::Build] {
+            let error = selecting("test_targets", &["smoke"])
+                .validate(kind)
+                .expect_err("test targets");
+            assert!(
+                error.message.contains("only valid for kind test"),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

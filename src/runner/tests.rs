@@ -3,23 +3,21 @@
 //! Evaluates a tri-state coverage threshold gate (lines/functions/branches, advisory by default),
 //! patch coverage on the shared `changed.changed_lines` ranges over the bounded per-file
 //! line-hit maps the coverage parsers retain, a read-time coverage delta against a base report,
-//! and test-quality rules (skipped/ignored/xfail tests, assertion-free tests, changed source
-//! files with no mapped test and caller-supplied flaky test names). Missing inputs are
+//! and test-quality rules: tests that are skipped or cannot fail (see [`super::test_quality`]),
+//! BDD scenarios whose steps check nothing (see [`super::test_quality::bdd`]),
+//! changed source files with no mapped test and caller-supplied flaky test names. Missing inputs are
 //! `indeterminate`/`not_computed` with a reason — the runner Pod has no service database.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::LazyLock;
-
-use regex::Regex;
-use tree_sitter::{Language, Node, Parser};
 
 use crate::domain::{
     AnalyzeScope, ChangedLineRange, ChangedSpec, CoverageFormat, CoverageInput, TestsOptions,
 };
 use crate::intelligence::{EdgeKind, NodeKind, graph};
 use crate::runner::analysis::{
-    MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
+    MAX_ANALYSIS_WALK_FILES, ScopeFilter, collect_build_files, collect_source_files,
 };
 use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::coverage::{
@@ -30,98 +28,34 @@ use crate::runner::result::{
     ReportArtifact, TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta,
     TestsEngine, TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
+use crate::runner::test_quality::{
+    self, ReadGroup, TestLang, bdd, clamp_evidence, is_test_path, source_lang,
+};
 use crate::workspace::Tree;
 
 /// Maximum eligible files the tests family reads from one tree.
-pub const MAX_TESTS_FILES: usize = 5_000;
+pub const MAX_TESTS_FILES: usize = 20_000;
 /// Maximum findings returned in one tests report.
 pub const MAX_TESTS_FINDINGS: usize = 100;
 /// Maximum changed lines inspected for patch coverage before reporting `indeterminate`.
 const MAX_PATCH_LINES: u64 = 20_000;
 /// Maximum source bytes the family reads from one tree.
-const MAX_TESTS_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum evidence characters kept on one finding.
-const MAX_EVIDENCE_CHARS: usize = 160;
+const MAX_TESTS_BYTES: u64 = 128 * 1024 * 1024;
+/// The largest source file the tests family reads.
+pub const MAX_TESTS_FILE_BYTES: u64 = 1024 * 1024;
 
-static PY_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^@(?:pytest\.mark\.(?:skip|skipif|xfail)\b|unittest\.skip(?:If)?\b|skip\b)")
-        .expect("py skip")
-});
-static PY_SKIP_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:pytest\.(?:skip|xfail)|unittest\.skipTest|self\.skipTest)\s*\(")
-        .expect("py skip call")
-});
-static C_TEST_MACRO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\s*(TEST_F|TEST_P|TEST_CASE_METHOD|TEST_CASE|SCENARIO|BOOST_FIXTURE_TEST_CASE|BOOST_AUTO_TEST_CASE|TYPED_TEST_P|TYPED_TEST|START_TEST|TEST)\s*\(",
-    )
-    .expect("c test macro")
-});
-
-const ASSERTION_TOKENS: &[&str] = &[
-    "assert",
-    "expect(",
-    "assert_eq!",
-    "assert_ne!",
-    "assert!",
-    "panic!",
-    "t.Error",
-    "t.Fatal",
-    "t.Fail",
-    "should",
-    "require.",
-    "Assert.",
-    "EXPECT_",
-    "ASSERT_",
-    "REQUIRE(",
-    "REQUIRE_FALSE",
-    "CHECK(",
-    "CHECK_FALSE",
-    "BOOST_CHECK",
-    "BOOST_REQUIRE",
-    "Should(",
-    "verify(",
-    "fail(",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TestLang {
-    Rust,
-    Python,
-    JavaScript,
-    TypeScript,
-    Tsx,
-    Go,
-    C,
-    Cpp,
-    Java,
-    CSharp,
+/// How much of a tree is read.
+struct Limits {
+    files: usize,
+    bytes: u64,
+    file_bytes: u64,
 }
 
-fn source_lang(path: &str) -> Option<TestLang> {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let extension = name
-        .rsplit_once('.')
-        .map_or("", |(_, ext)| ext)
-        .to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "rs" => TestLang::Rust,
-        "py" => TestLang::Python,
-        "js" | "jsx" | "mjs" | "cjs" => TestLang::JavaScript,
-        "ts" | "mts" | "cts" => TestLang::TypeScript,
-        "tsx" => TestLang::Tsx,
-        "go" => TestLang::Go,
-        "c" | "h" => TestLang::C,
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => TestLang::Cpp,
-        "java" => TestLang::Java,
-        "cs" => TestLang::CSharp,
-        _ => return None,
-    })
-}
-
-fn clamp_evidence(text: &str) -> String {
-    text.chars().take(MAX_EVIDENCE_CHARS).collect()
-}
+const LIMITS: Limits = Limits {
+    files: MAX_TESTS_FILES,
+    bytes: MAX_TESTS_BYTES,
+    file_bytes: MAX_TESTS_FILE_BYTES,
+};
 
 #[allow(clippy::too_many_arguments)] // reason: one constructor for the shared finding record.
 fn finding(
@@ -144,6 +78,7 @@ fn finding(
         evidence: evidence.map(|text| clamp_evidence(&text)),
         heuristic: false,
         hint,
+        verify_ids: Vec::new(),
     }
 }
 
@@ -682,23 +617,6 @@ fn evaluate_delta(
     }
 }
 
-fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let segments: Vec<&str> = lower.split('/').collect();
-    let directory = segments.len() > 1
-        && segments[..segments.len() - 1]
-            .iter()
-            .any(|segment| matches!(*segment, "tests" | "test" | "__tests__"));
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    directory
-        || name.starts_with("test_")
-        || name.contains("_test.")
-        || name.contains(".test.")
-        || name.contains(".spec.")
-        || name.ends_with("_test.rs")
-        || name.ends_with("_test.go")
-}
-
 fn stem_of(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
     let mut stem = base.split('.').next().unwrap_or(base).to_ascii_lowercase();
@@ -714,738 +632,213 @@ fn stem_of(path: &str) -> String {
     stem
 }
 
-struct TestUnit {
-    name: String,
-    start_line: u32,
-    end_line: u32,
-    body: String,
-    line_count: u32,
-    skipped: bool,
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "error" => 0,
+        "warning" => 1,
+        _ => 2,
+    }
 }
 
-struct SkippedMarker {
-    line: u32,
-    snippet: String,
+/// What was read of the tree's source.
+struct SourceTree {
+    partition: FamilyCoveragePartition,
+    /// Every source file read, with its text when that is needed after the scan.
+    files: BTreeMap<String, String>,
+    quality: test_quality::Quality,
+    scenarios: bdd::Report,
+    /// How many files in scope were not read, by group.
+    unread: BTreeMap<ReadGroup, u64>,
 }
 
-#[derive(Default)]
-struct TestScan {
-    units: Vec<TestUnit>,
-    skipped: Vec<SkippedMarker>,
-    skip_ranges: Vec<(u32, u32)>,
-}
-
-impl TestScan {
-    fn marker(&mut self, line: u32, snippet: String) {
-        if self.skipped.iter().all(|existing| existing.line != line) {
-            self.skipped.push(SkippedMarker { line, snippet });
+/// Read and scan the source in `paths`, files with tests first, until a limit is reached.
+fn read_tree(
+    dir: &Path,
+    paths: Vec<String>,
+    filter: &ScopeFilter,
+    limits: &Limits,
+    listed: bool,
+    keep_text: bool,
+) -> SourceTree {
+    let mut partition = FamilyCoveragePartition::default();
+    let mut selected: Vec<(ReadGroup, String)> = Vec::new();
+    let mut outside: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let size_of = |path: &str| std::fs::metadata(dir.join(path)).map(|metadata| metadata.len());
+    for path in paths {
+        partition.files_walked = partition.files_walked.saturating_add(1);
+        if !filter.in_scope(&path) {
+            partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
+            outside.push(path);
+            continue;
         }
-    }
-
-    fn skip_range(&mut self, start_line: u32, end_line: u32) {
-        self.skip_ranges.push((start_line, end_line));
-    }
-
-    fn push_unit(
-        &mut self,
-        name: String,
-        start_line: u32,
-        end_line: u32,
-        body: String,
-        skipped: bool,
-    ) {
-        let line_count = end_line.saturating_sub(start_line).saturating_add(1);
-        self.units.push(TestUnit {
-            name,
-            start_line,
-            end_line,
-            body,
-            line_count,
-            skipped,
-        });
-    }
-}
-
-fn row_line(row: usize) -> u32 {
-    u32::try_from(row).unwrap_or(u32::MAX - 1).saturating_add(1)
-}
-
-fn node_start_line(node: Node<'_>) -> u32 {
-    row_line(node.start_position().row)
-}
-
-fn node_end_line(node: Node<'_>) -> u32 {
-    row_line(node.end_position().row)
-}
-
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
-    node.utf8_text(source.as_bytes()).unwrap_or("")
-}
-
-fn field_text<'a>(node: Node<'_>, source: &'a str, field: &str) -> &'a str {
-    node.child_by_field_name(field)
-        .map_or("", |child| node_text(child, source))
-}
-
-fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    let count = u32::try_from(node.named_child_count()).unwrap_or(u32::MAX);
-    (0..count).filter_map(move |index| node.named_child(index))
-}
-
-fn trimmed_line(lines: &[&str], line: u32) -> String {
-    usize::try_from(line.saturating_sub(1))
-        .ok()
-        .and_then(|index| lines.get(index))
-        .map_or_else(String::new, |text| (*text).trim().to_owned())
-}
-
-fn ts_language(lang: TestLang) -> Language {
-    match lang {
-        TestLang::Rust => Language::new(tree_sitter_rust::LANGUAGE),
-        TestLang::Python => Language::new(tree_sitter_python::LANGUAGE),
-        TestLang::JavaScript => Language::new(tree_sitter_javascript::LANGUAGE),
-        TestLang::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
-        TestLang::Tsx => Language::new(tree_sitter_typescript::LANGUAGE_TSX),
-        TestLang::Go => Language::new(tree_sitter_go::LANGUAGE),
-        TestLang::C => Language::new(tree_sitter_c::LANGUAGE),
-        TestLang::Cpp => Language::new(tree_sitter_cpp::LANGUAGE),
-        TestLang::Java => Language::new(tree_sitter_java::LANGUAGE),
-        TestLang::CSharp => Language::new(tree_sitter_c_sharp::LANGUAGE),
-    }
-}
-
-fn parse_test_tree(lang: TestLang, text: &str) -> Option<tree_sitter::Tree> {
-    let mut parser = Parser::new();
-    if parser.set_language(&ts_language(lang)).is_err() {
-        return None;
-    }
-    parser.parse(text, None)
-}
-
-fn walk_python(
-    node: Node<'_>,
-    source: &str,
-    lines: &[&str],
-    scan: &mut TestScan,
-    inside_function: bool,
-) {
-    match node.kind() {
-        "decorator" => {
-            let text = node_text(node, source).trim();
-            if PY_SKIP_RE.is_match(text) {
-                let line = node_start_line(node);
-                scan.marker(line, trimmed_line(lines, line));
-            }
-        }
-        "call" => {
-            if PY_SKIP_CALL_RE.is_match(node_text(node, source)) {
-                let line = node_start_line(node);
-                scan.marker(line, trimmed_line(lines, line));
-            }
-        }
-        "function_definition" | "async_function_definition" => {
-            if !inside_function {
-                let name = field_text(node, source, "name");
-                if name.starts_with("test_") || name == "test" {
-                    let mut skipped = false;
-                    if let Some(parent) = node.parent()
-                        && parent.kind() == "decorated_definition"
-                    {
-                        for child in named_children(parent) {
-                            if child.kind() == "decorator"
-                                && PY_SKIP_RE.is_match(node_text(child, source).trim())
-                            {
-                                skipped = true;
-                            }
-                        }
-                    }
-                    let body = field_text(node, source, "body");
-                    scan.push_unit(
-                        name.to_owned(),
-                        node_start_line(node),
-                        node_end_line(node),
-                        body.to_owned(),
-                        skipped,
-                    );
-                }
-            }
-            for child in named_children(node) {
-                walk_python(child, source, lines, scan, true);
-            }
-            return;
-        }
-        _ => {}
-    }
-    for child in named_children(node) {
-        walk_python(child, source, lines, scan, inside_function);
-    }
-}
-
-fn rust_attribute_inner(text: &str) -> &str {
-    let inner = text
-        .strip_prefix("#![")
-        .or_else(|| text.strip_prefix("#["))
-        .unwrap_or(text);
-    inner.strip_suffix(']').unwrap_or(inner).trim()
-}
-
-fn rust_attribute_is(inner: &str, name: &str) -> bool {
-    let head = inner
-        .split(['(', '=', ' ', '\t', '\n'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    head == name
-        || head
-            .strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with("::"))
-}
-
-fn walk_rust(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
-    if node.kind() == "attribute_item" {
-        let inner = rust_attribute_inner(node_text(node, source).trim());
-        if rust_attribute_is(inner, "ignore") {
-            let line = node_start_line(node);
-            scan.marker(line, trimmed_line(lines, line));
-        }
-    }
-    if node.kind() == "function_item" {
-        let mut is_test = false;
-        let mut skipped = false;
-        let mut sibling = node.prev_named_sibling();
-        while let Some(previous) = sibling {
-            match previous.kind() {
-                "attribute_item" => {
-                    let inner = rust_attribute_inner(node_text(previous, source).trim());
-                    if rust_attribute_is(inner, "test") || rust_attribute_is(inner, "rstest") {
-                        is_test = true;
-                    }
-                    if rust_attribute_is(inner, "ignore") {
-                        skipped = true;
-                    }
-                    sibling = previous.prev_named_sibling();
-                }
-                "line_comment" | "block_comment" => {
-                    sibling = previous.prev_named_sibling();
-                }
-                _ => break,
-            }
-        }
-        if is_test {
-            let body = field_text(node, source, "body");
-            scan.push_unit(
-                field_text(node, source, "name").to_owned(),
-                node_start_line(node),
-                node_end_line(node),
-                body.to_owned(),
-                skipped,
-            );
-        }
-    }
-    for child in named_children(node) {
-        walk_rust(child, source, lines, scan);
-    }
-}
-
-fn walk_go(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
-    match node.kind() {
-        "function_declaration" => {
-            let name = field_text(node, source, "name");
-            if name.starts_with("Test") {
-                let body = field_text(node, source, "body");
-                scan.push_unit(
-                    name.to_owned(),
-                    node_start_line(node),
-                    node_end_line(node),
-                    body.to_owned(),
-                    false,
-                );
-            }
-        }
-        "call_expression" => {
-            if let Some(function) = node.child_by_field_name("function")
-                && function.kind() == "selector_expression"
-            {
-                let field = field_text(function, source, "field");
-                if matches!(field, "Skip" | "Skipf" | "SkipNow") {
-                    let line = node_start_line(node);
-                    scan.marker(line, trimmed_line(lines, line));
-                }
-            }
-        }
-        _ => {}
-    }
-    for child in named_children(node) {
-        walk_go(child, source, lines, scan);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JsCallRole {
-    Test,
-    SkippedTest,
-    SkippedSuite,
-    Other,
-}
-
-fn js_callee(node: Node<'_>, source: &str) -> String {
-    node.child_by_field_name("function")
-        .map_or_else(String::new, |function| {
-            node_text(function, source)
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect()
-        })
-}
-
-fn js_call_role(callee: &str) -> JsCallRole {
-    if matches!(callee, "xdescribe" | "xcontext" | "xsuite") {
-        return JsCallRole::SkippedSuite;
-    }
-    if matches!(callee, "xit" | "xtest") {
-        return JsCallRole::SkippedTest;
-    }
-    let parts: Vec<&str> = callee.split('.').collect();
-    let base = parts.first().copied().unwrap_or("");
-    let last = parts.last().copied().unwrap_or("");
-    if parts.iter().any(|part| matches!(*part, "skip" | "todo")) {
-        return if matches!(base, "describe" | "suite" | "context") {
-            JsCallRole::SkippedSuite
-        } else {
-            JsCallRole::SkippedTest
+        partition.files_eligible = partition.files_eligible.saturating_add(1);
+        let text = || {
+            size_of(&path)
+                .ok()
+                .filter(|size| *size <= limits.file_bytes)
+                .and_then(|_| std::fs::read_to_string(dir.join(&path)).ok())
+                .unwrap_or_default()
         };
-    }
-    if matches!(base, "test" | "it")
-        && matches!(
-            last,
-            "test" | "it" | "only" | "concurrent" | "sequential" | "fails" | "each"
-        )
-    {
-        return JsCallRole::Test;
-    }
-    JsCallRole::Other
-}
-
-fn js_string_literal(text: &str) -> String {
-    text.trim()
-        .trim_matches(|ch| matches!(ch, '\'' | '"' | '`'))
-        .to_owned()
-}
-
-fn js_in_skipped_suite(node: Node<'_>, source: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(ancestor) = current {
-        if ancestor.kind() == "call_expression"
-            && js_call_role(&js_callee(ancestor, source)) == JsCallRole::SkippedSuite
-        {
-            return true;
-        }
-        current = ancestor.parent();
-    }
-    false
-}
-
-fn walk_js(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
-    if node.kind() == "call_expression" {
-        let callee = js_callee(node, source);
-        match js_call_role(&callee) {
-            JsCallRole::SkippedTest => {
-                let line = node_start_line(node);
-                scan.marker(line, trimmed_line(lines, line));
-            }
-            JsCallRole::SkippedSuite => {
-                let start = node_start_line(node);
-                scan.marker(start, trimmed_line(lines, start));
-                scan.skip_range(start, node_end_line(node));
-            }
-            JsCallRole::Test => {
-                if let Some(arguments) = node.child_by_field_name("arguments") {
-                    let mut name = String::from("<anonymous>");
-                    let mut callback: Option<Node<'_>> = None;
-                    for argument in named_children(arguments) {
-                        if matches!(argument.kind(), "string" | "template_string") {
-                            if name == "<anonymous>" {
-                                name = js_string_literal(node_text(argument, source));
-                            }
-                        } else if callback.is_none()
-                            && matches!(
-                                argument.kind(),
-                                "arrow_function"
-                                    | "function_expression"
-                                    | "function"
-                                    | "generator_function"
-                            )
-                        {
-                            callback = Some(argument);
-                        }
-                    }
-                    if let Some(callback) = callback {
-                        let body = node_text(callback, source);
-                        scan.push_unit(
-                            name,
-                            node_start_line(node),
-                            node_end_line(callback),
-                            body.to_owned(),
-                            js_in_skipped_suite(node, source),
-                        );
-                    }
-                }
-            }
-            JsCallRole::Other => {}
+        if let Some(group) = test_quality::read_group(&path, text) {
+            selected.push((group, path));
+        } else {
+            let count = &mut partition.files_skipped.unsupported_language;
+            *count = count.saturating_add(1);
+            unsupported.push(path);
         }
     }
-    for child in named_children(node) {
-        walk_js(child, source, lines, scan);
-    }
-}
+    selected.sort_by_cached_key(|(group, path)| (*group, !bdd::is_feature(path), path.clone()));
 
-fn collect_java_annotations(node: Node<'_>, source: &str, out: &mut Vec<(String, u32)>) {
-    match node.kind() {
-        "annotation" | "marker_annotation" => {
-            let name = field_text(node, source, "name");
-            let last = name.rsplit('.').next().unwrap_or(name).trim().to_owned();
-            out.push((last, node_start_line(node)));
-        }
-        _ => {
-            for child in named_children(node) {
-                collect_java_annotations(child, source, out);
-            }
-        }
-    }
-}
-
-fn java_annotations(node: Node<'_>, source: &str) -> Vec<(String, u32)> {
-    let mut out = Vec::new();
-    for child in named_children(node) {
-        if child.kind() == "modifiers" || matches!(child.kind(), "annotation" | "marker_annotation")
-        {
-            collect_java_annotations(child, source, &mut out);
-        }
-    }
-    out
-}
-
-fn java_is_test_annotation(name: &str) -> bool {
-    matches!(
-        name,
-        "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory" | "TestTemplate"
-    )
-}
-
-fn walk_java(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
-    match node.kind() {
-        "method_declaration" => {
-            let annotations = java_annotations(node, source);
-            let mut is_test = false;
-            let mut skipped = false;
-            for (name, line) in &annotations {
-                if java_is_test_annotation(name) {
-                    is_test = true;
-                }
-                if matches!(name.as_str(), "Disabled" | "Ignore") {
-                    skipped = true;
-                    scan.marker(*line, trimmed_line(lines, *line));
-                }
-            }
-            if is_test && let Some(body) = node.child_by_field_name("body") {
-                let start = node
-                    .child_by_field_name("name")
-                    .map_or_else(|| node_start_line(node), node_start_line);
-                scan.push_unit(
-                    field_text(node, source, "name").to_owned(),
-                    start,
-                    node_end_line(node),
-                    node_text(body, source).to_owned(),
-                    skipped,
-                );
-            }
-        }
-        "class_declaration"
-        | "interface_declaration"
-        | "enum_declaration"
-        | "record_declaration" => {
-            for (name, line) in java_annotations(node, source) {
-                if matches!(name.as_str(), "Disabled" | "Ignore") {
-                    scan.marker(line, trimmed_line(lines, line));
-                    scan.skip_range(node_start_line(node), node_end_line(node));
-                }
-            }
-        }
-        _ => {}
-    }
-    for child in named_children(node) {
-        walk_java(child, source, lines, scan);
-    }
-}
-
-fn contains_word(text: &str, word: &str) -> bool {
-    let mut search = text;
-    while let Some(index) = search.find(word) {
-        let before = search[..index].chars().next_back();
-        let after = search[index + word.len()..].chars().next();
-        let boundary_before = before.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
-        let boundary_after = after.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
-        if boundary_before && boundary_after {
-            return true;
-        }
-        search = &search[index + word.len()..];
-    }
-    false
-}
-
-fn walk_csharp(node: Node<'_>, source: &str, lines: &[&str], scan: &mut TestScan) {
-    if node.kind() == "method_declaration" {
-        let mut is_test = false;
-        let mut skipped = false;
-        for child in named_children(node) {
-            if child.kind() != "attribute_list" {
-                continue;
-            }
-            let text = node_text(child, source);
-            if [
-                "Fact",
-                "Theory",
-                "Test",
-                "TestCase",
-                "TestMethod",
-                "DataTestMethod",
-            ]
-            .iter()
-            .any(|name| contains_word(text, name))
+    let mut files = BTreeMap::new();
+    let mut unread: BTreeMap<ReadGroup, u64> = BTreeMap::new();
+    let mut unread_paths: Vec<&str> = outside
+        .iter()
+        .map(String::as_str)
+        .filter(|path| source_lang(path).is_some())
+        .collect();
+    let mut scanner = test_quality::Scanner::default();
+    let mut scenarios = bdd::Collector::new(selected.iter().any(|(_, path)| bdd::is_feature(path)));
+    let mut bytes_read: u64 = 0;
+    for (group, path) in &selected {
+        let skipped = &mut partition.files_skipped;
+        let read = match size_of(path) {
+            Err(_) => Err(&mut skipped.unreadable),
+            Ok(size) if size > limits.file_bytes => Err(&mut skipped.too_large),
+            Ok(size)
+                if files.len() >= limits.files
+                    || bytes_read.saturating_add(size) > limits.bytes =>
             {
-                is_test = true;
+                Err(&mut skipped.cap)
             }
-            if contains_word(text, "Ignore") || contains_word(text, "Skip") {
-                skipped = true;
-                let line = node_start_line(child);
-                scan.marker(line, trimmed_line(lines, line));
-            }
-        }
-        if is_test && let Some(body) = node.child_by_field_name("body") {
-            let start = node
-                .child_by_field_name("name")
-                .map_or_else(|| node_start_line(node), node_start_line);
-            scan.push_unit(
-                field_text(node, source, "name").to_owned(),
-                start,
-                node_end_line(node),
-                node_text(body, source).to_owned(),
-                skipped,
-            );
-        }
-    }
-    for child in named_children(node) {
-        walk_csharp(child, source, lines, scan);
-    }
-}
-
-fn c_test_name(macro_name: &str, args: &str) -> String {
-    let trimmed = args.trim();
-    if matches!(
-        macro_name,
-        "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P"
-    ) && let Some((_, name)) = trimmed.split_once(',')
-    {
-        return name.trim().trim_matches('"').to_owned();
-    }
-    if let Some(start) = trimmed.find('"')
-        && let Some(relative_end) = trimmed[start + 1..].find('"')
-    {
-        return trimmed[start + 1..start + 1 + relative_end].to_owned();
-    }
-    trimmed.trim_matches('"').to_owned()
-}
-
-fn c_block_bounds(lines: &[&str], start_idx: usize, after_col: usize) -> Option<(usize, usize)> {
-    let mut depth: i32 = 0;
-    let mut started = false;
-    let mut first_line = start_idx;
-    let mut in_block_comment = false;
-    for (offset, raw) in lines[start_idx..].iter().enumerate() {
-        let index = start_idx + offset;
-        let bytes = raw.as_bytes();
-        let begin = if offset == 0 { after_col } else { 0 };
-        let mut position = begin;
-        let mut quote: Option<u8> = None;
-        while position < bytes.len() {
-            let byte = bytes[position];
-            if in_block_comment {
-                if byte == b'*' && bytes.get(position + 1) == Some(&b'/') {
-                    in_block_comment = false;
-                    position += 2;
+            Ok(size) => match std::fs::read_to_string(dir.join(path)) {
+                Ok(text) => Ok((size, text)),
+                Err(_) => Err(&mut skipped.unreadable),
+            },
+        };
+        match read {
+            Ok((size, text)) => {
+                bytes_read = bytes_read.saturating_add(size);
+                partition.files_analyzed = partition.files_analyzed.saturating_add(1);
+                scenarios.add(path, &text);
+                if bdd::is_feature(path) {
                     continue;
                 }
-                position += 1;
-                continue;
+                scanner.add(path, &text);
+                files.insert(path.clone(), if keep_text { text } else { String::new() });
             }
-            if let Some(delimiter) = quote {
-                if byte == b'\\' {
-                    position += 2;
-                    continue;
-                }
-                if byte == delimiter {
-                    quote = None;
-                }
-                position += 1;
-                continue;
-            }
-            if byte == b'/' && bytes.get(position + 1) == Some(&b'/') {
-                break;
-            }
-            if byte == b'/' && bytes.get(position + 1) == Some(&b'*') {
-                in_block_comment = true;
-                position += 2;
-                continue;
-            }
-            if byte == b'"' || byte == b'\'' {
-                quote = Some(byte);
-                position += 1;
-                continue;
-            }
-            if byte == b'{' {
-                if !started {
-                    started = true;
-                    first_line = index;
-                }
-                depth += 1;
-            } else if byte == b'}' && started {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((first_line, index));
+            Err(count) => {
+                *count = count.saturating_add(1);
+                *unread.entry(*group).or_default() += 1;
+                scenarios.add_left_out(dir, path);
+                if !bdd::is_feature(path) {
+                    unread_paths.push(path);
                 }
             }
-            position += 1;
         }
     }
-    None
-}
-
-#[allow(clippy::too_many_lines)] // reason: one structural scan of macro-based C/C++ test blocks.
-fn scan_c_family(lines: &[&str], scan: &mut TestScan) {
-    let mut index = 0usize;
-    while index < lines.len() {
-        let raw_line = lines[index];
-        if let Some(captures) = C_TEST_MACRO_RE.captures(raw_line)
-            && let Some(open) = raw_line.find('(')
-            && let Some(close) = raw_line[open + 1..]
-                .find(')')
-                .map(|offset| open + 1 + offset)
-        {
-            let macro_name = captures.get(1).map_or("", |matched| matched.as_str());
-            let args = &raw_line[open + 1..close];
-            let name = c_test_name(macro_name, args);
-            if let Some((body_start, body_end)) = c_block_bounds(lines, index, close) {
-                let macro_line = row_line(index);
-                let end_line = row_line(body_end);
-                let disabled = name.starts_with("DISABLED_") || args.contains("[.]");
-                let mut skipped = disabled;
-                if disabled {
-                    scan.marker(macro_line, trimmed_line(lines, macro_line));
-                }
-                for (offset, body_line) in lines
-                    .iter()
-                    .enumerate()
-                    .take(body_end.saturating_add(1))
-                    .skip(body_start)
-                {
-                    if body_line.contains("GTEST_SKIP(") || body_line.contains("SKIP(") {
-                        let line = row_line(offset);
-                        scan.marker(line, body_line.trim().to_owned());
-                        skipped = true;
-                    }
-                }
-                let body = if body_start == index {
-                    let offset = raw_line.find('{').map_or(0, |position| position + 1);
-                    let mut text = String::from(raw_line.get(offset..).unwrap_or(""));
-                    for line in &lines[index + 1..=body_end] {
-                        text.push('\n');
-                        text.push_str(line);
-                    }
-                    text
-                } else {
-                    lines[body_start..=body_end].join("\n")
-                };
-                scan.push_unit(name, macro_line, end_line, body, skipped);
-                index = body_end + 1;
-                continue;
-            }
-        }
-        index += 1;
+    let quality = scanner.finish(&unread_paths, listed);
+    for path in &unsupported {
+        scenarios.add_left_out(dir, path);
+    }
+    SourceTree {
+        partition,
+        files,
+        scenarios: judge_scenarios(dir, scenarios, outside, filter, listed, &quality),
+        quality,
+        unread,
     }
 }
 
-fn scan_test_quality(
-    path: &str,
-    lang: TestLang,
-    text: &str,
-    lines: &[&str],
-    findings: &mut Vec<FamilyFinding>,
-    metrics: &mut TestsMetrics,
-) {
-    let mut scan = TestScan::default();
-    if matches!(lang, TestLang::C | TestLang::Cpp) {
-        scan_c_family(lines, &mut scan);
-    } else if let Some(tree) = parse_test_tree(lang, text) {
-        let root = tree.root_node();
-        match lang {
-            TestLang::Python => walk_python(root, text, lines, &mut scan, false),
-            TestLang::Rust => walk_rust(root, text, lines, &mut scan),
-            TestLang::Go => walk_go(root, text, lines, &mut scan),
-            TestLang::JavaScript | TestLang::TypeScript | TestLang::Tsx => {
-                walk_js(root, text, lines, &mut scan);
+/// Judge the feature files, also with the step definitions in build directories, which the other
+/// rules do not read. `outside` lists the files outside the scope.
+fn judge_scenarios(
+    dir: &Path,
+    mut scenarios: bdd::Collector,
+    mut outside: Vec<String>,
+    filter: &ScopeFilter,
+    mut listed: bool,
+    quality: &test_quality::Quality,
+) -> bdd::Report {
+    if scenarios.is_active() {
+        let (paths, truncated) = collect_build_files(dir, MAX_ANALYSIS_WALK_FILES);
+        listed &= !truncated;
+        for path in paths.into_iter().filter(|path| !bdd::is_feature(path)) {
+            if filter.in_scope(&path) {
+                scenarios.add_left_out(dir, &path);
+            } else {
+                outside.push(path);
             }
-            TestLang::Java => walk_java(root, text, lines, &mut scan),
-            TestLang::CSharp => walk_csharp(root, text, lines, &mut scan),
-            TestLang::C | TestLang::Cpp => {}
         }
     }
-    for marker in &scan.skipped {
-        metrics.skipped_tests = metrics.skipped_tests.saturating_add(1);
-        findings.push(finding(
-            "skipped_test",
-            "warning",
-            format!(
-                "Test is skipped or ignored ({})",
-                marker.snippet.chars().take(60).collect::<String>()
-            ),
-            path,
-            marker.line,
-            marker.line,
-            Some(marker.snippet.clone()),
-            "Enable the test or delete it with a reason instead of skipping.".to_owned(),
-        ));
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+    scenarios.finish(dir, &outside, listed, &quality.scenario_functions)
+}
+
+fn status_of(complete: bool) -> FamilyCheckStatus {
+    if complete {
+        FamilyCheckStatus::Computed
+    } else {
+        FamilyCheckStatus::Unverified
     }
-    for unit in &scan.units {
-        let skipped = unit.skipped
-            || scan
-                .skipped
-                .iter()
-                .any(|marker| marker.line >= unit.start_line && marker.line <= unit.end_line)
-            || scan
-                .skip_ranges
-                .iter()
-                .any(|(start, end)| unit.start_line >= *start && unit.start_line <= *end);
-        if skipped {
-            continue;
-        }
-        if ASSERTION_TOKENS
-            .iter()
-            .any(|token| unit.body.contains(token))
-        {
-            continue;
-        }
-        metrics.assertion_free_tests = metrics.assertion_free_tests.saturating_add(1);
-        findings.push(finding(
-            "assertion_free",
-            "warning",
-            format!("Test function `{}` makes no assertion", unit.name),
-            path,
-            unit.start_line,
-            unit.end_line,
-            Some(format!("{}: {} lines", unit.name, unit.line_count)),
-            format!("Add an assertion to `{}` so the test can fail.", unit.name),
-        ));
+}
+
+/// Says how much of the tree's source was not read and why.
+fn incomplete_reason(
+    partition: &FamilyCoveragePartition,
+    unread: &BTreeMap<ReadGroup, u64>,
+    limits: &Limits,
+    walk_truncated: bool,
+) -> String {
+    let skipped = &partition.files_skipped;
+    let source = partition
+        .files_eligible
+        .saturating_sub(skipped.unsupported_language);
+    let groups: Vec<String> = ReadGroup::ALL
+        .iter()
+        .map(|group| {
+            let count = unread.get(group).copied().unwrap_or(0);
+            format!("{count} {}", group.label())
+        })
+        .collect();
+    let mut reason = format!(
+        "coverage incomplete: {} of {source} source files were read; not read: {} ({} over the \
+         limit of {} files or {} KiB, {} larger than {} KiB, {} unreadable)",
+        partition.files_analyzed,
+        groups.join(", "),
+        skipped.cap,
+        limits.files,
+        limits.bytes / 1024,
+        skipped.too_large,
+        limits.file_bytes / 1024,
+        skipped.unreadable,
+    );
+    if walk_truncated {
+        let _ = write!(
+            reason,
+            "; the tree has more than {MAX_ANALYSIS_WALK_FILES} files and was not listed completely"
+        );
     }
+    reason
+}
+
+/// Says which tests have no verdict because a function they call was not read.
+fn undecided_reason(undecided: &[FamilyFinding]) -> Option<String> {
+    let first = undecided.first()?;
+    Some(format!(
+        "{} tests without an assertion of their own may assert in a file that was not read; the \
+         first is {}:{}",
+        undecided.len(),
+        first.path,
+        first.start_line
+    ))
+}
+
+/// Says which languages in this tree the own-source rule does not cover, so that a missing
+/// finding does not read as a clean result.
+fn own_source_gap(languages: &BTreeSet<&'static str>) -> Option<String> {
+    let names: Vec<&str> = languages.iter().copied().collect();
+    (!names.is_empty()).then(|| format!("not checked for {} tests", names.join(", ")))
 }
 
 /// Run the `tests` family over one materialised tree.
@@ -1453,97 +846,52 @@ fn scan_test_quality(
 /// # Errors
 ///
 /// A message when the request's analyze scope globs fail to compile.
-#[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear scan, coverage evaluation and report assembly.
 pub(crate) fn analyze(
     dir: &Path,
     scope: &AnalyzeScope,
     options: &TestsOptions,
     changed: Option<&ChangedSpec>,
 ) -> Result<(TestsReport, Option<ReportArtifact>), String> {
+    analyze_within(dir, scope, options, changed, &LIMITS)
+}
+
+#[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear scan, coverage evaluation and report assembly.
+fn analyze_within(
+    dir: &Path,
+    scope: &AnalyzeScope,
+    options: &TestsOptions,
+    changed: Option<&ChangedSpec>,
+    limits: &Limits,
+) -> Result<(TestsReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
-    let mut partition = FamilyCoveragePartition::default();
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
-    let mut bytes_read: u64 = 0;
-    let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
-    for relative in paths {
-        partition.files_walked = partition.files_walked.saturating_add(1);
-        if !filter.in_scope(&relative) {
-            partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
-            continue;
-        }
-        partition.files_eligible = partition.files_eligible.saturating_add(1);
-        if source_lang(&relative).is_none() {
-            partition.files_skipped.unsupported_language = partition
-                .files_skipped
-                .unsupported_language
-                .saturating_add(1);
-            continue;
-        }
-        if usize::try_from(partition.files_analyzed).unwrap_or(usize::MAX) >= MAX_TESTS_FILES {
-            partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
-            continue;
-        }
-        let path = dir.join(&relative);
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            partition.files_skipped.unreadable =
-                partition.files_skipped.unreadable.saturating_add(1);
-            continue;
-        };
-        if metadata.len() > file_byte_cap {
-            partition.files_skipped.too_large = partition.files_skipped.too_large.saturating_add(1);
-            continue;
-        }
-        if bytes_read.saturating_add(metadata.len()) > MAX_TESTS_BYTES {
-            partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            partition.files_skipped.unreadable =
-                partition.files_skipped.unreadable.saturating_add(1);
-            continue;
-        };
-        bytes_read = bytes_read.saturating_add(metadata.len());
-        partition.files_analyzed = partition.files_analyzed.saturating_add(1);
-        files.insert(relative, text);
-    }
+    // Only these two need the source again after the scan.
+    let keep_text = changed.is_some() || !options.flaky_tests.is_empty();
+    let SourceTree {
+        partition,
+        files,
+        quality,
+        scenarios,
+        unread,
+    } = read_tree(dir, paths, &filter, limits, !walk_truncated, keep_text);
     debug_assert!(
         partition.partition_valid(),
         "tests coverage partition invariant violated: {partition:?}"
     );
-    let scan_complete = partition.files_skipped.cap == 0
-        && partition.files_skipped.unreadable == 0
-        && partition.files_skipped.too_large == 0
-        && !walk_truncated;
-    let scan_status = if scan_complete {
-        FamilyCheckStatus::Computed
-    } else {
-        FamilyCheckStatus::Unverified
-    };
-    let scan_reason = if scan_complete {
-        None
-    } else {
-        Some(format!(
-            "coverage incomplete: {} of {} eligible files were not analyzed",
-            partition.files_skipped.total(),
-            partition.files_eligible
-        ))
-    };
-
-    let mut findings: Vec<FamilyFinding> = Vec::new();
+    let scan_complete = unread.is_empty() && !walk_truncated;
+    let scan_status = status_of(scan_complete);
+    let scan_reason =
+        (!scan_complete).then(|| incomplete_reason(&partition, &unread, limits, walk_truncated));
+    // Other source holds no tests, so these rules saw every test without it.
+    let rules_status = status_of(!walk_truncated && unread.keys().all(|g| *g == ReadGroup::Other));
+    let undecided = undecided_reason(&quality.undecided);
+    let mut findings: Vec<FamilyFinding> = quality.findings;
     let mut metrics = TestsMetrics {
         files_analyzed: partition.files_analyzed,
-        ..TestsMetrics::default()
+        ..quality.metrics
     };
-
-    // Test-quality scanning over the tree.
-    for (path, text) in &files {
-        let Some(lang) = source_lang(path) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        scan_test_quality(path, lang, text, &lines, &mut findings, &mut metrics);
-    }
+    scenarios.add_to(&mut metrics);
+    findings.extend(scenarios.findings);
 
     // Coverage gate, patch coverage and delta.
     let eval = match &options.coverage {
@@ -1723,14 +1071,16 @@ pub(crate) fn analyze(
             }
             FamilyCheck {
                 name: "untested_change".to_owned(),
-                status: FamilyCheckStatus::Computed,
-                reason: None,
+                status: scan_status,
+                reason: scan_reason.clone(),
             }
         }
     };
 
+    // The most serious findings come first, so the inline bound cuts the least serious ones.
     findings.sort_by(|left, right| {
         (
+            severity_rank(&left.severity),
             left.path.as_str(),
             left.start_line,
             left.end_line,
@@ -1738,6 +1088,7 @@ pub(crate) fn analyze(
             left.message.as_str(),
         )
             .cmp(&(
+                severity_rank(&right.severity),
                 right.path.as_str(),
                 right.start_line,
                 right.end_line,
@@ -1787,23 +1138,52 @@ pub(crate) fn analyze(
         },
         reason: coverage_delta.reason.clone(),
     };
-    let checks = vec![
-        gate_check,
-        patch_check,
-        delta_check,
-        FamilyCheck {
-            name: "skipped_tests".to_owned(),
-            status: scan_status,
+    let mut checks = vec![gate_check, patch_check, delta_check];
+    checks.extend(
+        [
+            "skipped_tests",
+            "empty_test",
+            "tautological_assertion",
+            "unawaited_assertion",
+            "silent_return",
+        ]
+        .map(|name| FamilyCheck {
+            name: name.to_owned(),
+            status: rules_status,
             reason: scan_reason.clone(),
+        }),
+    );
+    // These two rules read feature files as well.
+    if let Some(unread) = &scenarios.unread_features {
+        for check in &mut checks {
+            if matches!(check.name.as_str(), "skipped_tests" | "empty_test") {
+                check.status = FamilyCheckStatus::Unverified;
+                check.reason = Some(match check.reason.take() {
+                    Some(reason) => format!("{reason}; {unread}"),
+                    None => unread.clone(),
+                });
+            }
+        }
+    }
+    checks.push(FamilyCheck {
+        name: "assertion_free".to_owned(),
+        status: if undecided.is_some() {
+            FamilyCheckStatus::Unverified
+        } else {
+            rules_status
         },
-        FamilyCheck {
-            name: "assertion_free".to_owned(),
-            status: scan_status,
-            reason: scan_reason,
+        reason: match (&scan_reason, undecided) {
+            (Some(scan), Some(undecided)) => Some(format!("{scan}; {undecided}")),
+            (scan, undecided) => undecided.or_else(|| scan.clone()),
         },
-        flaky_check,
-        untested_check,
-    ];
+    });
+    checks.push(FamilyCheck {
+        name: "self_referential_source".to_owned(),
+        status: rules_status,
+        reason: scan_reason.or_else(|| own_source_gap(&quality.own_source_unchecked)),
+    });
+    checks.extend(scenarios.checks);
+    checks.extend([flaky_check, untested_check]);
 
     Ok((
         TestsReport {
@@ -1829,4 +1209,223 @@ pub(crate) fn analyze(
         },
         artifact,
     ))
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    const EMPTY_TEST: &str = "#[test]\nfn empty() {}\n";
+    const TREE: &[(&str, &str)] = &[
+        (
+            "a/util.rs",
+            "pub fn equals(left: u32) {\n    assert_eq!(left, 3);\n}\n",
+        ),
+        ("b/helpers/page.ts", "export const open = () => 1;\n"),
+        (
+            "c/inline.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn empty() {}\n}\n",
+        ),
+        (
+            "d/tests/called.rs",
+            "use a::util::equals;\n\n#[test]\nfn called() {\n    equals(2 + 1);\n}\n",
+        ),
+        ("e/tests/late.rs", EMPTY_TEST),
+    ];
+
+    fn run(name: &str, files: usize) -> TestsReport {
+        run_tree(name, TREE, files, &AnalyzeScope::default())
+    }
+
+    fn run_tree(
+        name: &str,
+        tree: &[(&str, &str)],
+        files: usize,
+        scope: &AnalyzeScope,
+    ) -> TestsReport {
+        let dir = std::env::temp_dir().join(format!("coding-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in tree {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            std::fs::write(path, text).expect("file");
+        }
+        let limits = Limits { files, ..LIMITS };
+        let report = analyze_within(&dir, scope, &TestsOptions::default(), None, &limits);
+        let _ = std::fs::remove_dir_all(&dir);
+        report.expect("report").0
+    }
+
+    fn check<'a>(report: &'a TestsReport, name: &str) -> (FamilyCheckStatus, &'a str) {
+        let check = report.checks.iter().find(|check| check.name == name);
+        let check = check.expect("the report lists the check");
+        (check.status, check.reason.as_deref().unwrap_or(""))
+    }
+
+    fn found(report: &TestsReport) -> Vec<(&str, &str)> {
+        let findings = report.findings.iter();
+        findings
+            .map(|finding| (finding.path.as_str(), finding.rule.as_str()))
+            .collect()
+    }
+
+    /// @verify=VB-07
+    #[test]
+    fn scenarios_are_judged_with_the_files_a_limit_leaves_out() {
+        let tree = [
+            (
+                "proof/cart.feature",
+                "Feature: cart\n  @verify=CART-1\n  Scenario: proved\n    Then it is right\n\n  \
+                 @verify=CART-2\n  Scenario: not proved\n    Then it is right\n",
+            ),
+            (
+                "walk/start.feature",
+                "Feature: walk\n  Scenario: acts\n    Then I open \"/\"\n",
+            ),
+            (
+                ".coding-bdd.json",
+                r#"{"act": ["I open {string}"], "check": ["I see {string}"]}"#,
+            ),
+            ("src/a.rs", EMPTY_TEST),
+            (
+                "src/total.rs",
+                "/// @verify=CART-1\n#[test]\nfn total() {\n    assert_eq!(sum(), 1);\n}\n",
+            ),
+        ];
+        let all = AnalyzeScope::default();
+        let report = run_tree("scenarios", &tree, 1, &all);
+        assert!(!report.coverage.complete);
+        let expected = [
+            ("proof/cart.feature", "unverified_scenario"),
+            ("src/a.rs", "empty_test"),
+            ("walk/start.feature", "scenario_without_check"),
+            ("walk/start.feature", "step_without_check"),
+        ];
+        let sorted = |report: &TestsReport| {
+            let mut found: Vec<(String, String)> = found(report)
+                .into_iter()
+                .map(|(path, rule)| (path.to_owned(), rule.to_owned()))
+                .collect();
+            found.sort();
+            found
+        };
+        let owned = expected.map(|(path, rule)| (path.to_owned(), rule.to_owned()));
+        assert_eq!(sorted(&report), owned);
+        // None of the steps of the other feature is known.
+        let (status, reason) = check(&report, "step_without_check");
+        assert_eq!(status, FamilyCheckStatus::Unverified);
+        assert!(
+            reason.ends_with("1; the first is proof/cart.feature"),
+            "{reason}"
+        );
+
+        // Step definitions and their helpers are found behind the limit as well.
+        let mut steps = tree.to_vec();
+        steps[2] = (
+            "src/world.rs",
+            "#[then(expr = \"I open {string}\")]\nfn open(world: &mut World) {\n    \
+             world.go();\n}\n",
+        );
+        let report = run_tree("scenario-steps", &steps, 1, &all);
+        let found = sorted(&report);
+        assert!(
+            found.contains(&("src/world.rs".to_owned(), "step_without_check".to_owned())),
+            "{found:?}"
+        );
+
+        // A file outside the scope that defines steps may define the same one with a check.
+        steps[4].1 = "/// @verify=CART-1\n#[then(expr = \"it is right\")]\nfn total() {\n    \
+                      assert_eq!(sum(), 1);\n}\n";
+        let scope = AnalyzeScope {
+            exclude: vec!["src/total.rs".to_owned()],
+            ..AnalyzeScope::default()
+        };
+        let report = run_tree("scenario-scope", &steps, 9, &scope);
+        assert_eq!(sorted(&report), [owned[1].clone()]);
+        for rule in ["step_without_check", "unbound_step", "unverified_scenario"] {
+            let (status, reason) = check(&report, rule);
+            assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
+            assert!(reason.contains("scope"), "{rule}: {reason}");
+            assert!(reason.contains("src/total.rs"), "{rule}: {reason}");
+        }
+    }
+
+    /// @verify=VB-07
+    #[test]
+    fn rules_that_read_features_say_which_were_not_read() {
+        let tree = [
+            ("a/one.feature", "Feature: one\n  Scenario: empty\n"),
+            (
+                "a/zwei.feature",
+                "# language: de\nFunktionalit\u{e4}t: zwei\n  Szenario: leer\n",
+            ),
+            ("src/a.rs", EMPTY_TEST),
+        ];
+        let all = AnalyzeScope::default();
+        let report = run_tree("languages", &tree, 9, &all);
+        assert_eq!(
+            found(&report),
+            [("a/one.feature", "empty_test"), ("src/a.rs", "empty_test")]
+        );
+        for rule in ["empty_test", "skipped_tests"] {
+            let (status, reason) = check(&report, rule);
+            assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
+            assert!(reason.contains("English or Dutch: 1"), "{rule}: {reason}");
+        }
+        assert_eq!(
+            check(&report, "silent_return"),
+            (FamilyCheckStatus::Computed, "")
+        );
+        let report = run_tree("one-language", &tree[..1], 9, &all);
+        assert_eq!(
+            check(&report, "empty_test"),
+            (FamilyCheckStatus::Computed, "")
+        );
+    }
+
+    /// @verify=VT-11
+    #[test]
+    fn a_cut_keeps_the_tests_and_names_what_was_left_out() {
+        let empty = [
+            ("c/inline.rs", "empty_test"),
+            ("e/tests/late.rs", "empty_test"),
+        ];
+
+        let whole = run("whole", 5);
+        assert!(whole.coverage.complete);
+        assert_eq!(found(&whole), empty);
+        assert_eq!(
+            check(&whole, "assertion_free"),
+            (FamilyCheckStatus::Computed, "")
+        );
+
+        // Only other source is left out: every test was seen, but one calls into that source.
+        let other = run("other", 4);
+        assert!(!other.coverage.complete);
+        assert_eq!(found(&other), empty);
+        let (status, reason) = check(&other, "empty_test");
+        assert_eq!(status, FamilyCheckStatus::Computed);
+        assert!(
+            reason.contains("0 files with tests, 0 test support files, 1 other source files"),
+            "{reason}"
+        );
+        let (status, reason) = check(&other, "assertion_free");
+        assert_eq!(status, FamilyCheckStatus::Unverified);
+        assert!(
+            reason.contains("the first is d/tests/called.rs:4"),
+            "{reason}"
+        );
+
+        let support = run("support", 3);
+        assert_eq!(found(&support), empty);
+        let (status, reason) = check(&support, "empty_test");
+        assert_eq!(status, FamilyCheckStatus::Unverified);
+        assert!(reason.contains("1 test support files"), "{reason}");
+
+        let tests = run("tests", 2);
+        assert_eq!(found(&tests), empty[..1]);
+        let (status, reason) = check(&tests, "empty_test");
+        assert_eq!(status, FamilyCheckStatus::Unverified);
+        assert!(reason.contains("1 files with tests"), "{reason}");
+    }
 }

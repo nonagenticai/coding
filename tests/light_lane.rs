@@ -138,10 +138,16 @@ async fn post_job(pool: &PgPool, body: &Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).expect("json body"))
 }
 
-/// An inline tree, with `extra` merged into the input.
+/// An inline tree with the marker files of the profiles used here, and `extra` merged into the input.
 fn input(extra: &Value) -> Value {
     let mut input = json!({
-        "source": { "kind": "inline", "files": [{ "path": "scripts/ci/x.py", "text": "x = 1\n" }] },
+        "source": { "kind": "inline", "files": [
+            { "path": "scripts/ci/x.py", "text": "x = 1\n" },
+            { "path": "Cargo.toml", "text": "[package]\nname = \"alpha\"\n" },
+            { "path": "pyproject.toml", "text": "" },
+            { "path": "package.json", "text": "{}" },
+            { "path": "go.mod", "text": "module x\n" },
+        ] },
     });
     for (key, value) in extra.as_object().expect("an object") {
         input[key] = value.clone();
@@ -402,6 +408,34 @@ async fn light_lane_routes_non_rust_kinds_and_keeps_rust_compile_heavy() {
                 .await
                 .expect("clear the queue");
         }
+    }
+    // Building only some packages is still a Rust compile. Not over HTTP: there a selection needs a
+    // setting of the process.
+    for (kind, options) in [
+        (JobKind::Test, json!({ "packages": ["alpha"] })),
+        (JobKind::Test, json!({ "test_targets": ["smoke"] })),
+        (JobKind::Lint, json!({ "packages": ["alpha"] })),
+        (JobKind::Check, json!({ "packages": ["alpha"] })),
+        (JobKind::Check, json!({ "features": ["tls"] })),
+        (JobKind::Build, json!({ "packages": ["alpha"] })),
+    ] {
+        let input = input(&json!({ "options": options }));
+        assert!(
+            JobTier::resolve(kind, &input, Some(JobTier::Light)).is_err(),
+            "{kind:?} {options}"
+        );
+        let id = enqueue(&db.pool, kind, &input).await;
+        assert_eq!(
+            claimed_id(&db.pool, LIGHT_SLOT).await,
+            None,
+            "{kind:?} {options}"
+        );
+        let claim = claim(&db.pool, GENERAL_SLOT).await.expect("a claim");
+        assert_eq!((claim.id, claim.tier), (id, JobTier::Heavy));
+        sqlx::query("DELETE FROM jobs")
+            .execute(&db.pool)
+            .await
+            .expect("clear the queue");
     }
     // One Rust tree among several makes the whole job heavy.
     let sources =

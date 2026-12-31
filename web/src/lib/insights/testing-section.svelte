@@ -193,6 +193,9 @@
 													</td>
 													<td>
 														{run.label || run.source || '—'}
+														{#if run.partial}
+															<span class="cell-sub">partial run</span>
+														{/if}
 														{#if run.job_id}
 															<span class="cell-sub">
 																<a href={`/jobs/${encodeURIComponent(run.job_id)}`}>job {run.job_id}</a>

@@ -34,9 +34,13 @@ use crate::workspace_store;
     request_body = CreateJobRequest,
     responses(
         (status = 202, description = "Job accepted", body = Job),
-        (status = 400, description = "Invalid request"),
+        (status = 400, description = "Invalid request, or `profile_marker_missing`: a source has no \
+                                      marker file for its profile"),
         (status = 401, description = "Missing or invalid tenant"),
         (status = 404, description = "Referenced source or workspace not found"),
+        (status = 409, description = "`revision_conflict`: a pinned workspace has moved, with \
+                                      `details.current_revision`; `idempotency_conflict` or \
+                                      `workspace_not_ready`"),
     )
 )]
 #[allow(clippy::too_many_lines)] // reason: one linear validation sequence; the order is the contract.
@@ -141,20 +145,17 @@ pub async fn create_job(
     // Context is display metadata, so it is not part of the idempotency request hash: a replay
     // with the same key returns the original job and its original context.
     let context = req.context.unwrap_or_default();
-    match store::create_job_with_context(
-        &state.pool,
-        tenant.as_str(),
-        req.kind,
-        workspace_id.as_deref(),
-        &input,
-        &context,
-        req.tier,
-        req.idempotency_key.as_deref(),
-        req.timeout_seconds,
-        &request_hash,
-    )
-    .await
-    {
+    let job = store::NewJob {
+        kind: req.kind,
+        workspace_id: workspace_id.as_deref(),
+        input: &input,
+        context: &context,
+        tier: req.tier,
+        idempotency_key: req.idempotency_key.as_deref(),
+        timeout_seconds: req.timeout_seconds,
+        request_hash: &request_hash,
+    };
+    match store::submit_job(&state.pool, tenant.as_str(), &job, &req.input).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
         Err(error) => error.into_response(),
     }

@@ -222,6 +222,10 @@ omitted from the request for it, so a Rust job sends exactly the body it sent be
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.
 
+On a large Rust workspace, limit what is built: `coding check --gates test --package alpha
+--features tls` builds and tests `alpha` alone (`--package` and `--test-target` repeat). Crates that
+depend on it are not tested, and the result says so.
+
 The Python plan mirrors the estate's Python CI command for command — including `ty check src`, the
 archetype's scope: checking the whole project reports diagnostics in `tests/` that CI never sees,
 and a gate stricter than CI blocks a push CI would accept. Two limits today: the image carries

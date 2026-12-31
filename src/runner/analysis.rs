@@ -232,6 +232,21 @@ impl AnalyzeEcosystem {
     }
 }
 
+/// Whether the tests of a tree without a test language are its Gherkin feature files, which the
+/// `tests` family then judges when the job asks for it.
+fn only_features_hold_tests(ecosystem: AnalyzeEcosystem, dir: &Path) -> bool {
+    matches!(
+        ecosystem,
+        AnalyzeEcosystem::Html
+            | AnalyzeEcosystem::Css
+            | AnalyzeEcosystem::Shell
+            | AnalyzeEcosystem::Unknown
+    ) && collect_source_files(dir, MAX_ANALYSIS_WALK_FILES)
+        .0
+        .iter()
+        .any(|path| crate::runner::test_quality::bdd::is_feature(path))
+}
+
 fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     if dir.join("Cargo.toml").is_file() || dir.join("Cargo.lock").is_file() {
         return AnalyzeEcosystem::Rust;
@@ -479,7 +494,9 @@ pub async fn run_with_base(
     let mut artifacts: Vec<ReportArtifact> = Vec::new();
     for family in families {
         let started = Instant::now();
-        let run = if ecosystem.supports(family) {
+        let supported = ecosystem.supports(family)
+            || family == AnalyzeFamily::Tests && only_features_hold_tests(ecosystem, dir);
+        let run = if supported {
             match run_family(
                 tools, family, ecosystem, dir, source, target_dir, spec, base_dir, deadline, cancel,
             )
@@ -1016,29 +1033,47 @@ async fn run_data_architecture(
 
 // ── file walking ───────────────────────────────────────────────────────────────────────────
 
+/// Skipped directories that may also hold written source.
+const BUILD_DIRECTORIES: &[&str] = &["build", "coverage", "dist", "obj", "vendor"];
+
 fn skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".worktrees"
-            | "target"
-            | "node_modules"
-            | ".venv"
-            | "venv"
-            | "dist"
-            | "build"
-            | "vendor"
-            | ".next"
-            | ".cache"
-            | "coverage"
-            | "__pycache__"
-            | ".gradle"
-            | "obj"
-    )
+    BUILD_DIRECTORIES.contains(&name)
+        || matches!(
+            name,
+            ".git"
+                | ".worktrees"
+                | "target"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | ".next"
+                | ".cache"
+                | "__pycache__"
+                | ".gradle"
+        )
 }
 
 /// The tree's relative file paths, sorted and bounded at `max_files` (raw walk; caller filters).
 pub(crate) fn collect_source_files(dir: &Path, max_files: usize) -> (Vec<String>, bool) {
+    collect_files(dir, max_files, skip_dir)
+}
+
+/// The files in [`BUILD_DIRECTORIES`], which [`collect_source_files`] leaves out.
+pub(crate) fn collect_build_files(dir: &Path, max_files: usize) -> (Vec<String>, bool) {
+    let (mut files, truncated) = collect_files(dir, max_files, |name| {
+        skip_dir(name) && !BUILD_DIRECTORIES.contains(&name)
+    });
+    files.retain(|path| {
+        path.rsplit_once('/').is_some_and(|(directory, _)| {
+            directory
+                .split('/')
+                .any(|part| BUILD_DIRECTORIES.contains(&part))
+        })
+    });
+    (files, truncated)
+}
+
+fn collect_files(dir: &Path, max_files: usize, skip: impl Fn(&str) -> bool) -> (Vec<String>, bool) {
     let mut stack = vec![dir.to_path_buf()];
     let mut files = Vec::new();
     let mut truncated = false;
@@ -1061,7 +1096,7 @@ pub(crate) fn collect_source_files(dir: &Path, max_files: usize) -> (Vec<String>
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("");
-                if skip_dir(name) {
+                if skip(name) {
                     continue;
                 }
                 stack.push(path);

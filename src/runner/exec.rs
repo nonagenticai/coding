@@ -27,10 +27,10 @@ use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
-    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
-    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES,
-    MAX_FIRST_ERROR_BYTES, OUT_OF_MEMORY, ReportArtifact, RunnerResult, SOURCE_UNAVAILABLE,
-    SourceInfo, Status, failed_output_tail,
+    BuildScope, CacheStats, Check, CheckStatus, DuplicationArtifactManifest,
+    DuplicationTruncationReason, FamilyReport, FamilyStatus, FindingsArtifactManifest,
+    MAX_CHECK_OUTPUT_BYTES, MAX_FIRST_ERROR_BYTES, OUT_OF_MEMORY, ReportArtifact, RunnerResult,
+    SOURCE_UNAVAILABLE, SourceInfo, Status, failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -201,17 +201,27 @@ impl Drop for ScopedFile {
 /// Run a job in `work_dir` ([`WORK_DIR`] in a Pod) with the image's scanner binaries. Its `src` is
 /// emptied first. Always returns a result; a crash is the only way to get no result line.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
-    let oom_before = postgres::cgroup_oom_kills();
-    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
-    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
-    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
-    let mut result = Box::pin(run_in_with(
+    run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
-    ))
-    .await;
+    )
+    .await
+}
+
+/// [`run_in`] with the given scanner binaries.
+pub async fn run_in_with(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    cancel: &mut Cancellation,
+    work_dir: &Path,
+) -> RunnerResult {
+    let oom_before = postgres::cgroup_oom_kills();
+    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
+    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
+    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
+    let mut result = Box::pin(run_units(tools, spec, cancel, work_dir)).await;
     // Not every kind runs its tools as plan steps, which look at this counter themselves.
     if result.status == Status::Failed
         && result.error_code.is_none()
@@ -229,7 +239,96 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
         result.summary = format!("partition {partition} only: {}", result.summary);
         result.partition = Some(partition.clone());
     }
+    // A refused selection covered nothing, so it has no scope.
+    if result.status != Status::InvalidSpec
+        && let Some(scope) = BuildScope::of(spec.kind, &spec.input)
+    {
+        result.summary = format!("{}: {}", scope.label(), result.summary);
+        result.build_scope = Some(scope);
+    }
     result
+}
+
+/// The end of a job that stopped during the selection check, or `None` when it may go on. A child
+/// is only stopped by the job's own deadline or by SIGTERM; both are the end of the job.
+fn stopped_in_selection(stop: Stop) -> Option<(Status, String)> {
+    let (status, what) = match stop {
+        Stop::Exited { .. } => return None,
+        Stop::TimedOut => (Status::Timeout, "the job deadline was exceeded"),
+        Stop::Cancelled => (Status::Cancelled, "the job was cancelled"),
+    };
+    let summary = format!("{what} while checking the selected packages and features");
+    Some((status, summary))
+}
+
+/// Refuse a build selection that names what the workspace does not have: `None` lets the plan run.
+///
+/// Cargo builds any dependency by name and passes without compiling a line of the workspace. When
+/// `cargo metadata` itself fails the plan runs, and fails for the same reason with its own output.
+async fn refused_selection(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    units: &[Unit<'_>],
+    deadline: TokioInstant,
+    cancel: &mut Cancellation,
+) -> Option<(Status, String)> {
+    let options = &spec.input.options;
+    if options.packages.is_empty() && options.features.is_empty() {
+        return None;
+    }
+    for unit in units.iter().filter(|unit| unit.profile == Profile::Rust) {
+        let dir = unit_plan_dir(unit);
+        let outcome = run_child(
+            Mode::Report,
+            tools.program("cargo"),
+            &["metadata", "--no-deps", "--format-version", "1"],
+            &ChildCtx {
+                dir: &dir,
+                target_dir: &target_dir_for(&dir),
+                env: &[],
+                no_cache: false,
+            },
+            deadline,
+            cancel,
+        )
+        .await;
+        let Ok(outcome) = outcome else { continue };
+        if let Some(end) = stopped_in_selection(outcome.stop) {
+            return Some(end);
+        }
+        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+            continue;
+        }
+        let place = unit
+            .name
+            .map_or_default(|name| format!("source {name:?}: "));
+        let metadata: crate::runner::selection::Metadata =
+            match serde_json::from_str(&outcome.stdout) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return Some((
+                        Status::Failed,
+                        format!("{place}the output of cargo metadata could not be read: {error}"),
+                    ));
+                }
+            };
+        if let Err(problem) = crate::runner::selection::check(options, &metadata) {
+            return Some((Status::InvalidSpec, format!("{place}{problem}")));
+        }
+    }
+    None
+}
+
+/// Whether the doctest step failed only because no selected package has a library. That says
+/// nothing about the code: cargo refuses `--doc` for a package with only binaries.
+fn doctests_have_no_library(
+    step: &crate::runner::Planned,
+    tail: &str,
+    first_error: Option<&str>,
+) -> bool {
+    const REFUSAL: &str = "error: no library targets found in package";
+    step.name == crate::runner::RUST_DOCTEST.name
+        && (tail.contains(REFUSAL) || first_error.is_some_and(|text| text.contains(REFUSAL)))
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -451,7 +550,9 @@ async fn run_test_discovery(
                 env
             };
             let started = TokioInstant::now();
-            let argv_refs: Vec<&str> = step.args.to_vec();
+            let mut argv = crate::runner::step_argv(step, None);
+            crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let outcome = run_child(
                 Mode::StreamCapture,
                 tools.program(step.program),
@@ -617,10 +718,10 @@ async fn run_test_discovery(
     result
 }
 
-/// [`run_in`] with the given scanner binaries.
+/// The whole job, before its result says which part of the tree it covered.
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
-pub async fn run_in_with(
+async fn run_units(
     tools: &crate::runner::security::Tools,
     spec: &RunnerSpec,
     cancel: &mut Cancellation,
@@ -1218,6 +1319,13 @@ pub async fn run_in_with(
         }
     }
 
+    if let Some((status, problem)) = refused_selection(tools, spec, &units, deadline, cancel).await
+    {
+        let stopped = matches!(status, Status::Timeout | Status::Cancelled);
+        let error = (!stopped).then(|| problem.clone());
+        return command_failed(result, status, problem, error);
+    }
+
     // `list_tests` discovers test names without running the suite and without a database or
     // Redis; profiles with no bounded lister answer an explicit `unsupported`.
     if spec.kind == JobKind::Test && spec.input.options.list_tests {
@@ -1643,6 +1751,7 @@ pub async fn run_in_with(
                     spec.input.options.race,
                 );
                 crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
+                crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a
@@ -2070,7 +2179,22 @@ pub async fn run_in_with(
                                 result.tests.push(report);
                             }
                         }
-                        let status = test_step_status(failed, saw_test_report, executed_tests);
+                        let no_library = failed
+                            && doctests_have_no_library(
+                                step,
+                                &outcome.tail,
+                                outcome.first_error.as_deref(),
+                            );
+                        let status = if no_library {
+                            test_reason = Some(
+                                "no selected package has a library, so there are no doctests to \
+                                 run"
+                                .to_owned(),
+                            );
+                            CheckStatus::Unavailable
+                        } else {
+                            test_step_status(failed, saw_test_report, executed_tests)
+                        };
                         if !failed && saw_test_report && executed_tests == 0 {
                             test_reason = Some(
                                 "the test step executed zero tests; a run that executed nothing is not a pass"
@@ -2084,7 +2208,7 @@ pub async fn run_in_with(
                             exit_code: code,
                             signal,
                             duration_ms,
-                            output_tail: if failed {
+                            output_tail: if failed && !no_library {
                                 failed_output_tail(
                                     &outcome.tail,
                                     outcome.tail_truncated,
@@ -4805,6 +4929,18 @@ mod tests {
             assert_eq!(kept, output.chars().take(3).collect::<String>());
             assert_eq!(truncated, output.len() > 3);
         }
+    }
+
+    #[test]
+    fn ps2_a_job_that_stops_during_the_selection_check_does_not_run_its_plan() {
+        let status = |stop| stopped_in_selection(stop).map(|(status, _)| status);
+        assert_eq!(status(Stop::Cancelled), Some(Status::Cancelled));
+        assert_eq!(status(Stop::TimedOut), Some(Status::Timeout));
+        let failed = Stop::Exited {
+            code: Some(101),
+            signal: None,
+        };
+        assert_eq!(status(failed), None, "the plan reports it");
     }
 
     #[test]

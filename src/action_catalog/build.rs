@@ -495,6 +495,32 @@ pub fn test_run_fields(partition: bool) -> Vec<FieldDescriptor> {
     fields
 }
 
+/// What a Rust gate builds. `test_targets` is for kinds that only run tests.
+#[must_use]
+pub fn build_selection_fields(test_targets: bool) -> Vec<FieldDescriptor> {
+    let mut fields = vec![
+        FieldDescriptor::list(
+            "packages",
+            "Packages",
+            "Rust only: build, lint and test just these packages. Packages that depend on them \
+             are not tested.",
+        ),
+        FieldDescriptor::list(
+            "features",
+            "Features",
+            "Rust only: cargo features to enable, <feature> or <package>/<feature>.",
+        ),
+    ];
+    if test_targets {
+        fields.push(FieldDescriptor::list(
+            "test_targets",
+            "Test targets",
+            "Rust test only: build and run just these integration test targets.",
+        ));
+    }
+    fields
+}
+
 /// Build a typed `POST /api/jobs` request from catalog fields, letting `customize` set the
 /// kind-specific typed spec on [`JobInput`].
 ///
@@ -542,6 +568,9 @@ pub fn job_request(
     }
     options.partition = string(values, "partition");
     options.test_threads = u32_field(values, "test_threads")?;
+    options.packages = string_list(values, "packages");
+    options.features = string_list(values, "features");
+    options.test_targets = string_list(values, "test_targets");
     if !options.is_default() {
         input.options = options;
     }

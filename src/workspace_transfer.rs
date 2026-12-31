@@ -358,6 +358,7 @@ impl PinnedRevision {
         if state != "ready" {
             return Err(workspace_store::workspace_not_ready(id, &state));
         }
+        let requested = revision;
         let revision = revision.unwrap_or(current);
         let pinned = sqlx::query(
             r"
@@ -375,6 +376,14 @@ impl PinnedRevision {
         if pinned.is_none() && !workspace_store::exists(pool, tenant, id).await? {
             // Not an empty workspace: a delete committed while this waited for the row.
             return Err(workspace_store::workspace_not_found(id));
+        }
+        if pinned.is_none() && requested.is_some() {
+            // Without its row a revision reads as an empty tree.
+            return Err(AppError::coded(
+                axum::http::StatusCode::NOT_FOUND,
+                "revision_not_found",
+                format!("workspace {id} has no revision {revision}"),
+            ));
         }
         let mut files: Vec<FileMeta> = sqlx::query_as(
             r#"

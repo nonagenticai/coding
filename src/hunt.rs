@@ -23,9 +23,8 @@ use crate::github_app::GitHubApp;
 use crate::intelligence::{MAX_INTELLIGENCE_BYTES, Scope, digest_value};
 use crate::source_archive;
 use crate::store::{self, JobClaim};
-use crate::worker::{app_to_job, check_revision_pin, invalid_spec};
+use crate::worker::{app_to_job, invalid_spec, load_job_workspace};
 use crate::workspace::{Tree, TreeFile, sha256_hex, validate_path};
-use crate::workspace_store;
 
 /// Schema identifier of a hunt result document.
 pub const HUNT_SCHEMA: &str = "coding.hunt/1";
@@ -734,13 +733,10 @@ pub(crate) async fn materialize(
             })
         }
         Source::Workspace { id, revision } => {
-            let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
-                .await
-                .map_err(app_to_job)?;
-            check_revision_pin(id, meta.revision, *revision)?;
+            let (current, tree) = load_job_workspace(pool, claim, id, *revision).await?;
             Ok(Materialized {
                 tree,
-                workspaces: vec![serde_json::json!({"id": id, "revision": meta.revision})],
+                workspaces: vec![serde_json::json!({"id": id, "revision": current})],
                 commit: None,
             })
         }

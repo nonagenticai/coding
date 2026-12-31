@@ -98,19 +98,17 @@ pub(crate) async fn create_execution_job(
     };
     let request_hash = crate::routes::jobs::request_hash(req, &input);
     let context: JobContext = req.context.clone().unwrap_or_default();
-    store::create_job_with_context(
-        &state.pool,
-        tenant.as_str(),
-        req.kind,
-        workspace_id.as_deref(),
-        &input,
-        &context,
-        req.tier,
-        req.idempotency_key.as_deref(),
-        req.timeout_seconds,
-        &request_hash,
-    )
-    .await
+    let job = store::NewJob {
+        kind: req.kind,
+        workspace_id: workspace_id.as_deref(),
+        input: &input,
+        context: &context,
+        tier: req.tier,
+        idempotency_key: req.idempotency_key.as_deref(),
+        timeout_seconds: req.timeout_seconds,
+        request_hash: &request_hash,
+    };
+    store::submit_job(&state.pool, tenant.as_str(), &job, &req.input).await
 }
 
 /// One batch test request: the same typed source and plan options, one job per filter.

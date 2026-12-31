@@ -54,7 +54,7 @@ light job, a lighter tier than the classified one is `400 invalid_job_input`.
 | tier | jobs | slots | Pod |
 |---|---|---|---|
 | `light` | `format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`, GitHub reads and writes; `test`, `lint`, `check` and `command` with a profile other than Rust (a `command` that runs `cargo` stays heavy); `analyze` with `scope.path_prefix`, and under the Rust profile only without the `quality` and `hunts` families, because those run clippy over the whole workspace | light | 1 CPU / 2 GiB, `CODING_KATA_RUNTIME_CLASS` |
-| `heavy` | everything else, also every job with an omitted profile (that is Rust) of the four kinds above, and `build` for any profile | general | 4 CPU / 19 GiB, `CODING_KATA_RUNTIME_CLASS_LARGE` |
+| `heavy` | everything else, also every job with an omitted profile (that is Rust) of the four kinds above, a Rust job limited to some `packages`, and `build` for any profile | general | 4 CPU / 19 GiB, `CODING_KATA_RUNTIME_CLASS_LARGE` |
 | `wait` | `ci_wait` | four of its own; it holds no general or light slot | none |
 
 Rust is not compiled in a light Pod: the compile verdict of a Rust repository stays its
@@ -141,6 +141,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_TEST_RUN_OPTIONS` | worker | `1` enables `input.options.no_fail_fast`, `partition` and `test_threads`. Raise it only together with a runner image that has them: an older runner refuses the unknown fields |
+| `CODING_RUNNER_BUILD_SELECTION` | api, worker | `1` enables `input.options.packages`, `features` and `test_targets`. Set it on both together, and only with a runner image that has them: an older runner refuses the unknown fields. The API reports its value as `runner_capabilities.build_selection` and, while it is off, refuses such a job at submission with `400 sandbox_not_configured`. With only the API's set, the job waits its turn and then fails with that code; with only the worker's set, nobody can submit one |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA`, `CODING_RUNNER_CSHARP` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format, `java` jdk/mvn/gradle/google-java-format, `csharp` dotnet SDK); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`) for every profile including `js`/`go`/`c`; off by default |
@@ -294,9 +295,13 @@ run.
   revision. `POST /api/workspaces/checkpoint` labels a revision (`label` or `name`, default the
   current revision) without moving it.
 - A job source `{"kind": "workspace", "id": …}` (and every workspace slice in `evaluate.sources`,
-  plus `github_op` workspace delivery) may pin `revision: N`. The worker checks the pin at claim
-  time before snapshot/Pod; a stale pin fails the job with `revision_conflict` naming
-  `details.current_revision`.
+  plus `github_op` workspace delivery) may pin `revision: N`. A pin that is already stale is
+  refused at submission with `409 revision_conflict` naming `details.current_revision`. A reading
+  job then runs on the revision it was submitted with; a queued `format`, `lock`, applied
+  `dependency_upgrade`, mutating `command` or `github_op` with a pin fails with the same code as
+  soon as the workspace moves.
+- A gate on a workspace, inline or uploaded tree without the profile's marker file is refused with
+  `400 profile_marker_missing`; `details` names the matching profiles and usable directories.
 - `POST /api/jobs/cancel` and `POST /api/jobs/events` are static-POST twins of the path-templated
   job routes, so callers without path templating can cancel and follow a job. `POST /api/jobs/list`
   lists a tenant's jobs (id cursor, optional kind/status filters).
