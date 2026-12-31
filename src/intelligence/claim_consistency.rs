@@ -39,6 +39,7 @@ use crate::workspace::{Tree, validate_path};
 use super::snippet_binding::{self, ImportAnalysis, ImportCheck};
 use super::validation::{self, MAX_SYNTAX_ISSUES};
 use super::{MAX_INTELLIGENCE_BYTES, digest_value};
+use crate::runner::test_quality;
 
 /// Schema identifier of a consistency-check report.
 pub const CLAIM_CONSISTENCY_SCHEMA: &str = "coding.claim_consistency/1";
@@ -60,7 +61,7 @@ A function whose body contradicts its description is indistinguishable here from
 so only the structural parameter verdict and the documentation-completeness score are computed.";
 
 /// The web validation types this service computes.
-pub const COMPUTABLE_VALIDATION_TYPES: &[&str] = &["syntax", "imports", "lint"];
+pub const COMPUTABLE_VALIDATION_TYPES: &[&str] = &["syntax", "imports", "lint", "tests"];
 
 /// One consistency-check response (structural verdict + documentation completeness).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1463,6 +1464,67 @@ fn lint_type_result(path: &str, code: &str, syntax_status: &str) -> TypeResult {
     }
 }
 
+/// Judge the tests in one file. Other files in `tree` are read only for the helpers they define.
+/// A test that cannot fail makes the file `invalid`; a `low` finding is listed only.
+fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult {
+    let not_computed = |reason: &str| TypeResult {
+        status: "not_computed".to_owned(),
+        reason: Some(reason.to_owned()),
+        errors: Vec::new(),
+        syntax_errors: Vec::new(),
+        imports: Vec::new(),
+        unresolved_imports: Vec::new(),
+        import_resolution: None,
+        tool: None,
+        issues: Vec::new(),
+        note: None,
+    };
+    if test_quality::source_lang(path).is_none() {
+        return not_computed(
+            "tests are read in Rust, Python, JavaScript, TypeScript, Go, Java, C#, C and C++ only",
+        );
+    }
+    if syntax_status == "invalid" {
+        return not_computed("syntax error: tests are not judged in a file that does not parse");
+    }
+    let quality = test_quality::check(
+        tree.iter()
+            .filter(|(_, file)| !file.symlink)
+            .filter_map(|(path, file)| {
+                Some((path.as_str(), std::str::from_utf8(&file.data).ok()?))
+            }),
+        Some(path),
+    );
+    let cannot_fail = quality
+        .findings
+        .iter()
+        .any(|finding| finding.severity != "low");
+    TypeResult {
+        status: if cannot_fail { "invalid" } else { "valid" }.to_owned(),
+        tool: Some("in-process-test-quality".to_owned()),
+        issues: quality
+            .findings
+            .iter()
+            .map(|finding| {
+                format!(
+                    "{} {}: {} (line {}). {}",
+                    finding.severity,
+                    finding.rule,
+                    finding.message,
+                    finding.start_line,
+                    finding.hint
+                )
+            })
+            .collect(),
+        note: Some(match quality.metrics.tests_found {
+            0 => "no tests were found in this file".to_owned(),
+            found => format!("tests found: {found}"),
+        }),
+        reason: None,
+        ..not_computed("")
+    }
+}
+
 /// Run the composite `/api/validation/code` check over a workspace file.
 ///
 /// # Errors
@@ -1568,6 +1630,10 @@ pub fn validate_code(
     if requested.iter().any(|name| name == "lint") {
         let lint = lint_type_result(file_path, code, &syntax_status);
         results.insert("lint".to_owned(), lint);
+    }
+    if requested.iter().any(|name| name == "tests") {
+        let tests = tests_type_result(tree, file_path, &syntax_status);
+        results.insert("tests".to_owned(), tests);
     }
     let statuses: Vec<&str> = results
         .values()

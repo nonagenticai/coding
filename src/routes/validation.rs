@@ -25,10 +25,16 @@ use crate::intelligence::snippet_binding;
 use crate::intelligence::stats;
 use crate::intelligence::validation::{self, SnippetItem, SnippetMode};
 use crate::intelligence::{Scope, build_graph};
+use crate::runner::test_quality;
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{Tree, validate_path};
 use crate::workspace_store::FileMeta;
 use crate::workspace_view::{self, NotText};
+
+/// Most support files read beside a file whose tests are judged (`validation_type: "tests"`).
+const MAX_TEST_HELPER_FILES: usize = 200;
+/// Most bytes of support files read beside a file whose tests are judged.
+const MAX_TEST_HELPER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Parse a JSON body, turning rejection details into the service's error envelope.
 fn parse_body<T: serde::de::DeserializeOwned>(
@@ -411,7 +417,7 @@ pub struct CodeValidationRequest {
     pub id: String,
     /// Workspace-relative file path.
     pub file_path: String,
-    /// `syntax`, `imports`, `lint` or a comma-separated list of them.
+    /// `syntax`, `imports`, `lint`, `tests` or a comma-separated list of them.
     pub validation_type: String,
 }
 
@@ -825,10 +831,26 @@ pub async fn validation_code(
         .file_path
         .rsplit_once('.')
         .is_some_and(|(_, extension)| snippet_binding::is_python_language(extension));
+    let judges_tests = req
+        .validation_type
+        .split(',')
+        .any(|name| name.trim() == "tests");
     let tree = load_planned(&state, &tenant, &req.id, |files, _| {
-        workspace_view::paths_where(files, |path| {
+        let mut planned = workspace_view::paths_where(files, |path| {
             path == req.file_path || (python && snippet_binding::may_read_for_python_imports(path))
-        })
+        });
+        if judges_tests {
+            planned.extend(test_quality::helper_paths(
+                &req.file_path,
+                files.iter().map(|file| {
+                    let size = u64::try_from(file.size).unwrap_or(u64::MAX);
+                    (file.path.as_str(), size)
+                }),
+                MAX_TEST_HELPER_FILES,
+                MAX_TEST_HELPER_BYTES,
+            ));
+        }
+        planned
     })
     .await?;
     if !tree.contains_key(&req.file_path) {

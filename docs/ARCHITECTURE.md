@@ -820,7 +820,7 @@ the JSON body):
   references are tri-state (`valid: true|false|null`) with explicit abstention reasons for
   parse errors, unresolved bases, macros, headers and dynamic assignments; consistency reports
   structural parameter presence plus documentation completeness and always carries
-  `semantic: not_computed`; `/code` reports `syntax`, `imports` and `lint` each tri-state;
+  `semantic: not_computed`; `/code` reports `syntax`, `imports`, `lint` and `tests` (tests that cannot fail) each tri-state;
   Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
   `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
   workspace tree is supplied, and never execute code (execution is Pod-only). A scope-aware

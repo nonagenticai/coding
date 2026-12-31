@@ -1315,6 +1315,20 @@ fn merge_tests_metrics(existing: &mut TestsMetrics, incoming: &TestsMetrics) {
     existing.assertion_free_tests = existing
         .assertion_free_tests
         .saturating_add(incoming.assertion_free_tests);
+    existing.tests_found = existing.tests_found.saturating_add(incoming.tests_found);
+    existing.empty_tests = existing.empty_tests.saturating_add(incoming.empty_tests);
+    existing.tautological_tests = existing
+        .tautological_tests
+        .saturating_add(incoming.tautological_tests);
+    existing.self_referential_tests = existing
+        .self_referential_tests
+        .saturating_add(incoming.self_referential_tests);
+    existing.unawaited_tests = existing
+        .unawaited_tests
+        .saturating_add(incoming.unawaited_tests);
+    existing.silent_return_tests = existing
+        .silent_return_tests
+        .saturating_add(incoming.silent_return_tests);
     existing.flaky_tests = existing.flaky_tests.saturating_add(incoming.flaky_tests);
     existing.patch_covered_lines = existing
         .patch_covered_lines

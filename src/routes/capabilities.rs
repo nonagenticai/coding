@@ -919,8 +919,12 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "tests",
         description: "Tri-state coverage threshold gate, patch coverage on changed lines, \
-                      coverage delta against a base report and test-quality rules (skipped, \
-                      assertion-free, untested change, flaky).",
+                      coverage delta against a base report and test-quality rules: untested \
+                      change, flaky, skipped, and tests that cannot fail (assertion_free, \
+                      empty_test, tautological_assertion, silent_return for Rust, Python, \
+                      JavaScript, TypeScript, Go, Java, C#, C and C++; self_referential_source \
+                      for Rust, Python, JavaScript and TypeScript; unawaited_assertion for \
+                      JavaScript and TypeScript).",
         result_key: "tests",
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],

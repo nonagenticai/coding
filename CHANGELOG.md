@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The `tests` analysis family reports tests that cannot fail, with a separate implementation per
+  language (#331): new rules `empty_test`, `tautological_assertion`, `self_referential_source`
+  (Rust, Python, JavaScript, TypeScript), `unawaited_assertion` (JavaScript, TypeScript) and
+  `silent_return`. A test gets at most one of these; it is a `warning` when nothing in the test
+  can fail and `low` when it also makes a real check. New metrics `tests_found`, `empty_tests`,
+  `tautological_tests`, `self_referential_tests`, `unawaited_tests` and `silent_return_tests`.
+  The contract stays `coding.tests/1`; the engine is 1.1.0.
+- `POST /api/validation/code` (`validation.code`) accepts `validation_type: "tests"` and judges the
+  tests of one workspace file without a job, following helpers in nearby test support files.
 - MCP tool scoping accepts exact catalog action tokens in `CODING_MCP_TOOLS` /
   `X-Coding-Mcp-Tools` — `<action.id>` bare (`git.push`) or `action:<action.id>` — beside
   `fixed` and the 13 action groups. An action id not in the catalog is refused (`400 -32602` on

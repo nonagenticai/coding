@@ -36,6 +36,7 @@ pub mod reports;
 pub mod result;
 pub mod security;
 pub mod spec;
+pub(crate) mod test_quality;
 pub mod tests;
 pub mod upgrade;
 

@@ -1,0 +1,765 @@
+//! JavaScript and TypeScript tests: Vitest, Jest, Playwright, Bun, `node:test`, Mocha and Cypress.
+
+use tree_sitter::Node;
+
+use super::{
+    Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, belongs_to, children, compact,
+    field_text, looks_asserting, node_end_line, node_start_line, node_text, resolve_beside,
+    same_operand, visit,
+};
+
+const FUNCTIONS: &[&str] = &[
+    "arrow_function",
+    "function_expression",
+    "function_declaration",
+    "generator_function",
+    "generator_function_declaration",
+    "method_definition",
+];
+const EQUALITY_MATCHERS: &[&str] = &[
+    "toBe",
+    "toEqual",
+    "toStrictEqual",
+    "toMatchObject",
+    "equal",
+    "equals",
+    "eq",
+    "eql",
+    "eqls",
+    "strictEqual",
+    "deepEqual",
+    "deepStrictEqual",
+];
+/// Equality by identity: two object literals are never identical.
+const IDENTITY_MATCHERS: &[&str] = &["toBe", "equal", "equals", "eq", "strictEqual"];
+/// chai assertions that are properties, not calls.
+const PROPERTY_CHECKS: &[&str] = &[
+    "true",
+    "false",
+    "ok",
+    "null",
+    "undefined",
+    "exist",
+    "empty",
+    "NaN",
+    "called",
+    "calledOnce",
+    "notCalled",
+    "fulfilled",
+    "rejected",
+    "extensible",
+    "sealed",
+    "frozen",
+    "finite",
+    "arguments",
+];
+/// `node:assert` functions that are often imported by name.
+const NODE_ASSERTS: &[&str] = &[
+    "strictEqual",
+    "notStrictEqual",
+    "deepStrictEqual",
+    "notDeepStrictEqual",
+    "deepEqual",
+    "notDeepEqual",
+    "equal",
+    "notEqual",
+    "throws",
+    "doesNotThrow",
+    "rejects",
+    "doesNotReject",
+    "ifError",
+    "fail",
+];
+/// Checks on the test handle of ava, tap and `node:test`.
+const HANDLE_CHECKS: &[&str] = &[
+    "is",
+    "not",
+    "true",
+    "false",
+    "truthy",
+    "falsy",
+    "pass",
+    "ok",
+    "notOk",
+    "equal",
+    "notEqual",
+    "same",
+    "strictSame",
+    "match",
+    "regex",
+    "like",
+    "snapshot",
+    "throws",
+    "throwsAsync",
+    "deepEqual",
+    "notDeepEqual",
+    "rejects",
+];
+
+struct Context<'a> {
+    path: &'a str,
+    source: &'a str,
+    module_names: OwnNames,
+}
+
+pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan) {
+    let mut context = Context {
+        path,
+        source,
+        module_names: OwnNames::default(),
+    };
+    let mut names = OwnNames::default();
+    visit(root, &mut |node| {
+        track_name(node, &context, &mut names);
+        !FUNCTIONS.contains(&node.kind())
+    });
+    context.module_names = names;
+    visit(root, &mut |node| {
+        match node.kind() {
+            "call_expression" => test_call(node, &context, scan),
+            "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                helper(field_text(node, source, "name"), node, &context, scan);
+            }
+            "variable_declarator" => {
+                named_function(node, "name", "value", &context, scan);
+            }
+            "pair" => named_function(node, "key", "value", &context, scan),
+            "field_definition" => named_function(node, "property", "value", &context, scan),
+            "public_field_definition" => named_function(node, "name", "value", &context, scan),
+            _ => {}
+        }
+        true
+    });
+}
+
+fn named_function(
+    node: Node<'_>,
+    name: &str,
+    value: &str,
+    context: &Context<'_>,
+    scan: &mut FileScan,
+) {
+    if let Some(function) = node.child_by_field_name(value).and_then(find_callback) {
+        helper(
+            field_text(node, context.source, name),
+            function,
+            context,
+            scan,
+        );
+    }
+}
+
+fn helper(name: &str, function: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
+    scan.helpers.push(Helper {
+        name: name.to_owned(),
+        checks: checks(function, context),
+    });
+}
+
+// ── Finding tests ───────────────────────────────────────────────────────────────────────────
+
+/// The dotted name of an expression, looking through TypeScript's `!` and parentheses.
+fn chain<'a>(node: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
+    match node.kind() {
+        "identifier" | "this" => Some(vec![node_text(node, source)]),
+        "member_expression" => {
+            let mut parts = chain(node.child_by_field_name("object")?, source)?;
+            parts.push(field_text(node, source, "property"));
+            Some(parts)
+        }
+        "non_null_expression" | "parenthesized_expression" => {
+            chain(*children(node).first()?, source)
+        }
+        _ => None,
+    }
+}
+
+fn function_chain<'a>(call: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
+    chain(call.child_by_field_name("function")?, source)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Test,
+    SkippedTest,
+    SkippedSuite,
+    Other,
+}
+
+fn role(parts: &[&str]) -> Role {
+    let base = parts.first().copied().unwrap_or("");
+    let last = parts.last().copied().unwrap_or("");
+    let suite = matches!(base, "describe" | "suite" | "context") || parts.contains(&"describe");
+    if matches!(base, "xdescribe" | "xcontext" | "xsuite") {
+        return Role::SkippedSuite;
+    }
+    if matches!(base, "xit" | "xtest") {
+        return Role::SkippedTest;
+    }
+    if !suite && !matches!(base, "test" | "it" | "Deno" | "fc") {
+        return Role::Other;
+    }
+    if parts
+        .iter()
+        .any(|part| matches!(*part, "skip" | "todo" | "fixme"))
+    {
+        return if suite {
+            Role::SkippedSuite
+        } else {
+            Role::SkippedTest
+        };
+    }
+    let is_test = matches!(
+        last,
+        "test"
+            | "it"
+            | "only"
+            | "concurrent"
+            | "sequential"
+            | "fails"
+            | "each"
+            | "for"
+            | "prop"
+            | "skipIf"
+            | "runIf"
+    );
+    if is_test && !suite {
+        Role::Test
+    } else {
+        Role::Other
+    }
+}
+
+/// The dotted name of a test call: `test(...)`, or the inner call of `test.each(table)(...)`.
+fn test_chain<'a>(call: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "call_expression" {
+        return chain(function, source);
+    }
+    test_chain(function, source).filter(|parts| {
+        parts
+            .last()
+            .is_some_and(|last| matches!(*last, "each" | "for" | "prop" | "skipIf" | "runIf"))
+    })
+}
+
+fn test_call(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
+    let source = context.source;
+    let is_inner = node.parent().is_some_and(|parent| {
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node)
+    });
+    // `test.each(table)` alone defines no test; the call around it does.
+    let Some(parts) = test_chain(node, source).filter(|_| !is_inner) else {
+        return;
+    };
+    match role(&parts) {
+        Role::Other => {}
+        Role::SkippedTest => scan.marker(node_start_line(node), source),
+        Role::SkippedSuite => {
+            scan.marker(node_start_line(node), source);
+            scan.skip_range(node);
+        }
+        Role::Test => {
+            let arguments = arguments(node);
+            let title = arguments
+                .iter()
+                .find(|argument| matches!(argument.kind(), "string" | "template_string"));
+            let Some(callback) = arguments
+                .iter()
+                .find_map(|argument| find_callback(*argument))
+            else {
+                return;
+            };
+            let empty = callback.child_by_field_name("body").is_some_and(|body| {
+                body.kind() == "statement_block"
+                    && children(body)
+                        .iter()
+                        .all(|statement| statement.kind() == "empty_statement")
+            });
+            scan.tests.push(TestCase {
+                name: title.map_or_else(
+                    || "<anonymous>".to_owned(),
+                    |title| {
+                        node_text(*title, source)
+                            .trim_matches(['\'', '"', '`'])
+                            .to_owned()
+                    },
+                ),
+                start_line: node_start_line(node),
+                end_line: node_end_line(callback),
+                skipped: false,
+                empty,
+                checks: checks(callback, context),
+            });
+        }
+    }
+}
+
+fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
+    call.child_by_field_name("arguments")
+        .filter(|arguments| arguments.kind() == "arguments")
+        .map(children)
+        .unwrap_or_default()
+}
+
+/// The function in an argument, also inside a cast or a wrapper call such as `withDb(async ...)`.
+fn find_callback(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "arrow_function" | "function_expression" | "generator_function" => Some(node),
+        "call_expression" => arguments(node).into_iter().find_map(find_callback),
+        _ if strip(node) != node => find_callback(strip(node)),
+        _ => None,
+    }
+}
+
+/// `node` without parentheses and TypeScript's `as`, `satisfies` and `!`.
+fn strip(node: Node<'_>) -> Node<'_> {
+    if matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) && let Some(inner) = children(node).first()
+    {
+        return strip(*inner);
+    }
+    node
+}
+
+// ── Classifying checks ──────────────────────────────────────────────────────────────────────
+
+fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
+    let source = context.source;
+    let mut checks = Checks::default();
+    let mut names = context.module_names.clone();
+    let done = callback
+        .child_by_field_name("parameters")
+        .or_else(|| callback.child_by_field_name("parameter"))
+        .is_some_and(|parameters| node_text(parameters, source).contains("done"));
+    let Some(body) = callback.child_by_field_name("body") else {
+        return checks;
+    };
+    visit(body, &mut |node| {
+        track_name(node, context, &mut names);
+        match node.kind() {
+            "call_expression" => call(node, context, &names, &mut checks),
+            "member_expression" if field_text(node, source, "property") == "should" => {
+                checks.push(Kind::Real, node, source);
+            }
+            // A throw inside a nested function is usually a mock, not a check.
+            "throw_statement" if belongs_to(node, callback, FUNCTIONS) => {
+                checks.push(Kind::Real, node, source);
+            }
+            "return_statement" if belongs_to(node, callback, FUNCTIONS) => {
+                if children(node)
+                    .iter()
+                    .all(|value| matches!(node_text(*value, source), "undefined" | "null"))
+                {
+                    checks
+                        .returns
+                        .push((node.start_byte(), node_start_line(node)));
+                }
+            }
+            "identifier" if done && node_text(node, source) == "done" => {
+                // A callback-style test fails when `done` is never reached.
+                checks.push(Kind::Implicit, node, source);
+            }
+            _ => {}
+        }
+        true
+    });
+    checks
+}
+
+fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Checks) {
+    let source = context.source;
+    let args = arguments(node);
+    for argument in &args {
+        if argument.kind() == "identifier" {
+            checks.call(node_text(*argument, source), node.start_byte(), false);
+        }
+    }
+    let Some(function) = node.child_by_field_name("function") else {
+        return;
+    };
+    let configured = function.kind() == "call_expression"
+        && function_chain(function, source).is_some_and(|parts| parts == ["expect", "configure"]);
+    let parts = chain(function, source).unwrap_or_default();
+    if configured || matches!(parts[..], ["expect"] | ["expect", "soft" | "poll"]) {
+        expect(node, &parts, context, names, checks);
+        return;
+    }
+    let last = match parts.last() {
+        Some(last) => *last,
+        None => field_text(function, source, "property"),
+    };
+    match parts[..] {
+        ["expect", "assertions"] => {
+            if args
+                .first()
+                .is_some_and(|count| node_text(*count, source) != "0")
+            {
+                checks.push(Kind::Real, node, source);
+            }
+        }
+        ["expect", "hasAssertions" | "unreachable" | "fail"] => {
+            checks.push(Kind::Real, node, source);
+        }
+        // `expect.any(...)`, `expect.extend(...)` and similar build values; they check nothing.
+        ["expect", ..] => {}
+        [name] if NODE_ASSERTS.contains(&name) => {
+            node_assert(node, name, &args, context, names, checks);
+        }
+        _ if parts.contains(&"assert") => node_assert(node, last, &args, context, names, checks),
+        ["t", name] if HANDLE_CHECKS.contains(&name) => checks.push(Kind::Real, node, source),
+        ["cy", "contains"] => checks.push(Kind::Real, node, source),
+        ["screen", name] if name.starts_with("getBy") || name.starts_with("findBy") => {
+            // Testing Library throws when the element is missing.
+            checks.push(Kind::Implicit, node, source);
+        }
+        _ if last.starts_with("waitFor") && last != "waitForTimeout" => {
+            checks.push(Kind::Implicit, node, source);
+        }
+        // supertest: `request(app).get('/').expect(200)`.
+        _ if last == "expect" => checks.push(Kind::Real, node, source),
+        _ if looks_asserting(last) || (1..=2).contains(&parts.len()) => {
+            checks.call(last, node.start_byte(), looks_asserting(last));
+        }
+        _ => {}
+    }
+}
+
+/// `expect(value)` with the modifiers and matcher that follow it.
+struct Expectation<'t, 'a> {
+    /// The whole chain, up to the last matcher call.
+    top: Node<'t>,
+    modifiers: Vec<&'a str>,
+    matcher: &'a str,
+    /// The matcher's arguments; `None` for a chai property such as `.to.be.true`.
+    expected: Option<Vec<Node<'t>>>,
+}
+
+fn expectation<'t, 'a>(call: Node<'t>, source: &'a str) -> Option<Expectation<'t, 'a>> {
+    let mut top = call;
+    let mut names = Vec::new();
+    let mut matched: Option<(usize, Vec<Node<'t>>)> = None;
+    while let Some(parent) = top.parent() {
+        match parent.kind() {
+            "member_expression" if parent.child_by_field_name("object") == Some(top) => {
+                names.push(field_text(parent, source, "property"));
+            }
+            "call_expression" if parent.child_by_field_name("function") == Some(top) => {
+                if matched.is_none() && !names.is_empty() {
+                    matched = Some((names.len() - 1, arguments(parent)));
+                }
+            }
+            "non_null_expression" => {}
+            _ => break,
+        }
+        top = parent;
+    }
+    let (index, expected) = match matched {
+        Some((index, expected)) => (index, Some(expected)),
+        None => (names.len().checked_sub(1)?, None),
+    };
+    if expected.is_none() && !PROPERTY_CHECKS.contains(&names[index]) {
+        return None;
+    }
+    Some(Expectation {
+        top,
+        matcher: names[index],
+        modifiers: names[..index].to_vec(),
+        expected,
+    })
+}
+
+fn expect(
+    node: Node<'_>,
+    parts: &[&str],
+    context: &Context<'_>,
+    names: &OwnNames,
+    checks: &mut Checks,
+) {
+    let source = context.source;
+    // Without a matcher nothing is checked.
+    let Some(expectation) = expectation(node, source) else {
+        return;
+    };
+    let is_promise = parts.last() == Some(&"poll")
+        || expectation
+            .modifiers
+            .iter()
+            .any(|name| matches!(*name, "resolves" | "rejects"));
+    let kind = if is_promise && is_dropped(expectation.top) {
+        Kind::Unawaited
+    } else if let Some(value) = arguments(node).first()
+        && !expectation.modifiers.contains(&"not")
+        && !is_promise
+    {
+        matcher_kind(strip(*value), &expectation, context, names)
+    } else {
+        Kind::Real
+    };
+    checks.push(kind, expectation.top, source);
+}
+
+/// Whether nothing uses an expression's value, so nothing waits for its promise.
+fn is_dropped(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "expression_statement"
+            || parent.kind() == "unary_expression"
+                && parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| operator.kind() == "void")
+    })
+}
+
+fn matcher_kind(
+    value: Node<'_>,
+    expectation: &Expectation<'_, '_>,
+    context: &Context<'_>,
+    names: &OwnNames,
+) -> Kind {
+    let source = context.source;
+    let matcher = expectation.matcher;
+    let expected = expectation
+        .expected
+        .as_ref()
+        .and_then(|arguments| arguments.first())
+        .map(|argument| strip(*argument));
+    let expects_true = matches!(matcher, "toBeTruthy" | "ok" | "true")
+        || expected.is_some_and(|expected| expected.kind() == "true");
+    let always = match matcher {
+        _ if EQUALITY_MATCHERS.contains(&matcher) => expected.is_some_and(|expected| {
+            let new_object = matches!(
+                value.kind(),
+                "object" | "array" | "regex" | "arrow_function"
+            );
+            same(value, expected, source) && !(new_object && IDENTITY_MATCHERS.contains(&matcher))
+                || expected.kind() == "true" && is_true(value, source)
+        }),
+        "true" => is_true(value, source),
+        "toBeTruthy" | "ok" => is_truthy(value, source),
+        "toBeDefined" | "exist" => is_truthy(value, source),
+        "toBeFalsy" => matches!(value.kind(), "false" | "null" | "undefined"),
+        "toBeNull" | "null" => value.kind() == "null",
+        "toBeUndefined" | "undefined" => value.kind() == "undefined",
+        "false" => value.kind() == "false",
+        _ => false,
+    };
+    if always {
+        return Kind::AlwaysTrue;
+    }
+    let searches = match matcher {
+        "toContain" | "toMatch" | "include" | "contain" | "match" => {
+            expected.is_some_and(is_literal) && own(value, context, names) == Some(Own::Source)
+        }
+        _ => expects_true && searches_own_source(value, context, names),
+    };
+    if searches {
+        Kind::OwnSource
+    } else {
+        Kind::Real
+    }
+}
+
+fn node_assert(
+    node: Node<'_>,
+    name: &str,
+    args: &[Node<'_>],
+    context: &Context<'_>,
+    names: &OwnNames,
+    checks: &mut Checks,
+) {
+    let source = context.source;
+    let first = args.first().map(|argument| strip(*argument));
+    let second = args.get(1).map(|argument| strip(*argument));
+    let kind = match name {
+        "rejects" | "doesNotReject" if is_dropped(node) => Kind::Unawaited,
+        "assert" | "ok" | "isTrue" | "isOk" => match first {
+            Some(value) if is_truthy(value, source) => Kind::AlwaysTrue,
+            Some(value) if searches_own_source(value, context, names) => Kind::OwnSource,
+            _ => Kind::Real,
+        },
+        _ if EQUALITY_MATCHERS.contains(&name) => match (first, second) {
+            (Some(left), Some(right))
+                if same(left, right, source) && !matches!(left.kind(), "object" | "array") =>
+            {
+                Kind::AlwaysTrue
+            }
+            _ => Kind::Real,
+        },
+        _ => Kind::Real,
+    };
+    checks.push(kind, node, source);
+}
+
+fn same(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
+    same_operand(
+        node_text(strip(left), source),
+        node_text(strip(right), source),
+    )
+}
+
+/// Exactly `true`, whatever the program state.
+fn is_true(node: Node<'_>, source: &str) -> bool {
+    let node = strip(node);
+    match node.kind() {
+        "true" => true,
+        "binary_expression" => {
+            let side = |field| node.child_by_field_name(field);
+            let (Some(left), Some(right)) = (side("left"), side("right")) else {
+                return false;
+            };
+            match field_text(node, source, "operator") {
+                "===" | "==" | ">=" | "<=" => same(left, right, source),
+                "&&" => is_true(left, source) && is_true(right, source),
+                "||" => is_true(left, source) || is_true(right, source),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_truthy(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "object" | "array" | "regex" | "arrow_function" => true,
+        "string" => children(node)
+            .iter()
+            .any(|part| part.kind() == "string_fragment"),
+        "number" => node_text(node, source)
+            .chars()
+            .any(|ch| matches!(ch, '1'..='9')),
+        _ => is_true(node, source),
+    }
+}
+
+// ── The test's own source ───────────────────────────────────────────────────────────────────
+
+fn is_literal(node: Node<'_>) -> bool {
+    matches!(node.kind(), "string" | "regex")
+        || node.kind() == "template_string"
+            && children(node)
+                .iter()
+                .all(|part| part.kind() != "template_substitution")
+}
+
+/// Whether an expression is `<own text>.includes('literal')`.
+fn searches_own_source(node: Node<'_>, context: &Context<'_>, names: &OwnNames) -> bool {
+    let source = context.source;
+    node.kind() == "call_expression"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|function| {
+                matches!(
+                    field_text(function, source, "property"),
+                    "includes" | "match"
+                ) && function
+                    .child_by_field_name("object")
+                    .is_some_and(|text| own(text, context, names) == Some(Own::Source))
+            })
+        && arguments(node)
+            .first()
+            .is_some_and(|text| is_literal(*text))
+}
+
+fn track_name(node: Node<'_>, context: &Context<'_>, names: &mut OwnNames) {
+    let source = context.source;
+    match node.kind() {
+        "variable_declarator" => {
+            if let (Some(name), Some(value)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) && name.kind() == "identifier"
+            {
+                let value = own(value, context, names);
+                names.assign(node_text(name, source), value);
+            }
+        }
+        "import_statement" => {
+            let imported = field_text(node, source, "source").trim_matches(['\'', '"']);
+            if let Some(file) = imported.strip_suffix("?raw")
+                && resolve_beside(context.path, file).as_deref() == Some(context.path)
+                && let Some(clause) = children(node)
+                    .iter()
+                    .find(|child| child.kind() == "import_clause")
+                && let Some(name) = children(*clause).first()
+            {
+                names.assign(node_text(*name, source), Some(Own::Source));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an expression is this file's own path, a handle on it or its text.
+fn own(node: Node<'_>, context: &Context<'_>, names: &OwnNames) -> Option<Own> {
+    let node = strip(node);
+    let source = context.source;
+    match node.kind() {
+        "identifier" => match node_text(node, source) {
+            "__filename" => Some(Own::Path),
+            name => names.get(name),
+        },
+        "await_expression" => own(*children(node).first()?, context, names),
+        "member_expression" => matches!(
+            compact(node_text(node, source)).as_str(),
+            "import.meta.url" | "import.meta.filename" | "import.meta.path"
+        )
+        .then_some(Own::Path),
+        "call_expression" | "new_expression" => {
+            let function = node
+                .child_by_field_name("function")
+                .or_else(|| node.child_by_field_name("constructor"))?;
+            let name = if function.kind() == "member_expression" {
+                field_text(function, source, "property")
+            } else {
+                node_text(function, source)
+            };
+            let args = arguments(node);
+            let first = args
+                .first()
+                .and_then(|argument| own(*argument, context, names));
+            let receiver = function
+                .child_by_field_name("object")
+                .and_then(|object| own(object, context, names));
+            match (name, first, receiver) {
+                ("fileURLToPath" | "URL", Some(Own::Path), _) => Some(Own::Path),
+                ("URL" | "join" | "resolve", _, _) if joins_own_path(&args, context) => {
+                    Some(Own::Path)
+                }
+                ("readFileSync" | "readFile", Some(Own::Path), _)
+                | ("text", _, Some(Own::Handle))
+                | ("toString", _, Some(Own::Source)) => Some(Own::Source),
+                ("file", Some(Own::Path), _) => Some(Own::Handle),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `new URL('./own.test.ts', import.meta.url)` or `join(__dirname, 'own.test.ts')`.
+fn joins_own_path(args: &[Node<'_>], context: &Context<'_>) -> bool {
+    let mut literals = Vec::new();
+    let mut anchored = false;
+    for argument in args {
+        let text = node_text(*argument, context.source);
+        match argument.kind() {
+            "string" => literals.push(text.trim_matches(['\'', '"'])),
+            _ if matches!(
+                compact(text).as_str(),
+                "__dirname" | "import.meta.dirname" | "import.meta.dir" | "import.meta.url"
+            ) =>
+            {
+                anchored = true;
+            }
+            _ => return false,
+        }
+    }
+    anchored
+        && !literals.is_empty()
+        && resolve_beside(context.path, &literals.join("/")).as_deref() == Some(context.path)
+}
