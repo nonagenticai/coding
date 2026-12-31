@@ -13,7 +13,7 @@ use std::process::Command;
 use coding::domain::{AnalyzeFamily, AnalyzeSpec, InlineFile, JobInput, JobKind, Source};
 use coding::intelligence::validation::validate_code;
 use coding::runner::exec::{self, Cancellation};
-use coding::runner::result::{FamilyFinding, TestsReport};
+use coding::runner::result::{FamilyCheckStatus, FamilyFinding, TestsReport};
 use coding::runner::spec::RunnerSpec;
 use coding::workspace::{Tree, TreeFile};
 
@@ -86,6 +86,12 @@ fn verdicts(report: &TestsReport) -> Vec<String> {
         .collect();
     lines.sort();
     lines
+}
+
+fn check_result(report: &TestsReport, name: &str) -> (FamilyCheckStatus, String) {
+    let check = report.checks.iter().find(|check| check.name == name);
+    let check = check.expect("the report lists the check");
+    (check.status, check.reason.clone().unwrap_or_default())
 }
 
 /// @verify=VT-01
@@ -773,6 +779,13 @@ async fn own_source_has_no_test_that_cannot_fail() {
     .await;
     let _ = std::fs::remove_dir_all(&copy);
     assert!(report.metrics.tests_found > 1_000, "{:?}", report.metrics);
+    // One generated fixture is too large to read; no test may be left undecided because of it.
+    let (_, reason) = check_result(&report, "assertion_free");
+    assert!(!reason.contains("the first is"), "{reason}");
+    assert!(
+        report.coverage.partition.files_skipped.total() <= 1,
+        "{reason}"
+    );
     let unexplained: Vec<String> = report
         .findings
         .iter()
@@ -845,6 +858,17 @@ fn returned_error() -> Result<(), String> {
         return Err("wrong".to_owned());
     }
     Ok(())
+}
+
+#[test]
+fn both_errors_together() {
+    returned_error().ok();
+    compared();
+}
+
+#[test]
+fn compared() {
+    assert_eq!(add(1, 2), 3);
 }
 
 #[test]
@@ -934,12 +958,21 @@ def test_soft_context():
     with check:
         assert add(1, 2) == 3
 
+failures = []
+
+def check_that(condition, message):
+    if not condition:
+        failures.append(message)
+
+def test_recorded_failure():
+    check_that(add(1, 2) == 3, 'total')
+
 def test_method_of_an_imported_class():
     harness = Harness()
     harness.compare(3)
 ";
 
-const IDIOMS_GO: &str = r#"package app
+const IDIOMS_GO: &str = r"package app
 
 func TestRequire(t *testing.T) {
 	r := require.New(t)
@@ -959,7 +992,7 @@ func TestHandedOn(t *testing.T) {
 func TestSamePackage(t *testing.T) {
 	total(t.Context(), Add(1, 2))
 }
-"#;
+";
 
 const IDIOMS_JAVA: &str = r#"class IdiomTest {
     @Test
@@ -1078,6 +1111,11 @@ async fn idiomatic_tests_are_not_flagged() {
             "tests/harness.py",
             "class Harness:\n    def compare(self, total):\n        assert total == 3\n",
         ),
+        (
+            // Not a test file: `test_files` is an ordinary function.
+            "scripts/list.py",
+            "RUNNER = 'pytest'\n\ndef test_files(tree):\n    return sorted(tree)\n",
+        ),
         ("idioms_test.go", IDIOMS_GO),
         (
             "total_test.go",
@@ -1089,8 +1127,8 @@ async fn idiomatic_tests_are_not_flagged() {
     ];
     let report = analyze_files("idioms", &files).await;
     assert_eq!(verdicts(&report), [] as [String; 0]);
-    // 7 Rust, 8 TypeScript, 3 Python, 4 Go, 5 Java, 8 C# and 3 C++ tests.
-    assert_eq!(report.metrics.tests_found, 38);
+    // 9 Rust, 8 TypeScript, 4 Python, 4 Go, 5 Java, 8 C# and 3 C++ tests.
+    assert_eq!(report.metrics.tests_found, 41);
 }
 
 /// A method is only taken for a helper when its definition can be the one that is called.
@@ -1179,6 +1217,11 @@ async fn deeply_nested_code_does_not_overflow_the_stack() {
     let rust = format!(
         "#[test]\nfn sum() {{\n    let value = {nested};\n    assert_eq!({sum}, value);\n}}\n"
     );
+    // A long flat file: a search from the root for each statement would take quadratic time.
+    let flat = format!(
+        "test('flat', () => {{\n{}}});\n",
+        "  if (total() !== 3) { throw new Error('total'); }\n".repeat(2 * TERMS)
+    );
     let java = format!(
         "class DeepTest {{\n    @Test\n    void nested() {{\n        assertTrue({nested});\n    }}\n}}\n"
     );
@@ -1187,13 +1230,76 @@ async fn deeply_nested_code_does_not_overflow_the_stack() {
         ("tests/deep.test.ts", typescript.as_str()),
         ("tests/deep.rs", rust.as_str()),
         ("src/DeepTest.java", java.as_str()),
+        ("tests/flat.test.ts", flat.as_str()),
     ];
     let report = analyze_files("deep", &files).await;
     assert_eq!(
         verdicts(&report),
         ["tests/test_deep.py: empty_test warning 7"]
     );
-    assert_eq!(report.metrics.tests_found, 7);
+    assert_eq!(report.metrics.tests_found, 8);
+}
+
+/// Past the file limit the tests are still read, and what depends on a file that was not read has
+/// no definite verdict.
+///
+/// @verify=VT-01
+#[tokio::test]
+async fn a_tree_over_the_limit_is_reported_as_incomplete() {
+    let names: Vec<String> = (0..5_000).map(|index| format!("src/f{index}.py")).collect();
+    let mut files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), "A = 1\n"))
+        .collect();
+    files.extend([
+        (
+            "src/shop/checks.py",
+            "def equals(left, right):\n    assert left == right\n",
+        ),
+        (
+            "tests/test_app.py",
+            "from shop.checks import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n\ndef test_empty():\n    pass\n",
+        ),
+    ]);
+    let report = analyze_files("over-the-limit", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        ["tests/test_app.py: empty_test warning 6"]
+    );
+    assert!(!report.coverage.complete);
+    assert_eq!(report.coverage.partition.files_analyzed, 5_000);
+    assert_eq!(report.coverage.partition.files_skipped.cap, 2);
+    for name in ["assertion_free", "empty_test", "skipped_tests"] {
+        let (status, reason) = check_result(&report, name);
+        assert_eq!(status, FamilyCheckStatus::Unverified, "{name}");
+        assert!(
+            reason.contains("5000 of 5002 source files were read"),
+            "{reason}"
+        );
+        let named = reason.contains("the first is tests/test_app.py:3");
+        assert_eq!(named, name == "assertion_free", "{reason}");
+    }
+}
+
+/// @verify=VT-01
+#[tokio::test]
+async fn a_helper_in_a_file_that_is_too_large_leaves_the_test_undecided() {
+    let large = format!(
+        "def equals(left, right):\n    assert left == right\n{}",
+        "# padding\n".repeat(60_000)
+    );
+    let files = [
+        ("tests/checks.py", large.as_str()),
+        (
+            "tests/test_app.py",
+            "from .checks import equals\n\ndef test_total():\n    equals(add(1, 2), 3)\n",
+        ),
+    ];
+    let report = analyze_files("too-large", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    let (status, reason) = check_result(&report, "assertion_free");
+    assert_eq!(status, FamilyCheckStatus::Unverified);
+    assert!(reason.contains("1 larger than 512 KiB"), "{reason}");
 }
 
 /// @verify=VT-09

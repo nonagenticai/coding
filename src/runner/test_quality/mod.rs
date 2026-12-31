@@ -22,7 +22,9 @@ mod rust;
 mod steps;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::intelligence::verify_tags;
@@ -361,8 +363,29 @@ struct Helper {
     checks: Checks,
 }
 
+/// A failure that is kept for the end of the run: `failures.append(message)`, `failed += 1`.
+static RECORDS_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b\w*(?:fail|error)\w*(?:\(\))?\s*(?:\.\s*(?:append|push|add|insert)\b|\+=|\+\+)",
+    )
+    .expect("recorded failure")
+});
+
 /// A function that is not a test. One that does nothing but fail is a stub or a fake, not a check.
-fn helper_from(name: &str, body: Node<'_>, source: &str, checks: Checks) -> Helper {
+/// One whose name says that it checks may record the failure instead of raising it.
+fn helper_from(name: &str, body: Node<'_>, source: &str, mut checks: Checks) -> Helper {
+    if names_a_check(name)
+        && let Some(record) = RECORDS_FAILURE.find(node_text(body, source))
+    {
+        let position = body.start_byte() + record.start();
+        checks.assertions.push(Assertion {
+            kind: Kind::Real,
+            pos: position,
+            line: node_start_line(body),
+            end_line: node_end_line(body),
+            text: record.as_str().to_owned(),
+        });
+    }
     let statements = children(body);
     let only_fails = matches!(statements[..], [only] if fails_outright(node_text(only, source)));
     Helper {
@@ -528,6 +551,23 @@ fn visit<'t>(node: Node<'t>, enter: &mut dyn FnMut(Node<'t>) -> bool) {
     }
 }
 
+/// As [`visit`], for the body of a function: `enter` is also told whether the node belongs to that
+/// function itself and not to one inside it. Asking a node for its parent instead searches the
+/// tree from the root each time.
+fn visit_own<'t>(
+    body: Node<'t>,
+    function_kinds: &[&str],
+    enter: &mut dyn FnMut(Node<'t>, bool) -> bool,
+) {
+    let mut pending = vec![(body, true)];
+    while let Some((node, own)) = pending.pop() {
+        if enter(node, own) {
+            let own = own && !function_kinds.contains(&node.kind());
+            pending.extend(children(node).into_iter().rev().map(|child| (child, own)));
+        }
+    }
+}
+
 /// Whether an expression nests deeper than the recursive classifiers may follow.
 fn too_deep(node: Node<'_>) -> bool {
     let mut pending = vec![(node, 0)];
@@ -536,21 +576,6 @@ fn too_deep(node: Node<'_>) -> bool {
             return true;
         }
         pending.extend(children(node).into_iter().map(|child| (child, depth + 1)));
-    }
-    false
-}
-
-/// Whether the nearest enclosing function of `node` is `owner`.
-fn belongs_to(node: Node<'_>, owner: Node<'_>, function_kinds: &[&str]) -> bool {
-    let mut current = node.parent();
-    while let Some(ancestor) = current {
-        if ancestor == owner {
-            return true;
-        }
-        if function_kinds.contains(&ancestor.kind()) {
-            return false;
-        }
-        current = ancestor.parent();
     }
     false
 }
@@ -661,6 +686,19 @@ struct ScannedFile<'a> {
     scan: FileScan,
 }
 
+impl<'a> ScannedFile<'a> {
+    /// The tests that are functions, which another test may call. In the other languages the name
+    /// of a test is only a label.
+    fn callable_tests(&'a self) -> impl Iterator<Item = (&'a str, &'a Checks)> {
+        let are_functions = matches!(
+            self.lang,
+            TestLang::Rust | TestLang::Python | TestLang::Go | TestLang::Java | TestLang::CSharp
+        );
+        let tests = self.scan.tests.iter().filter(move |_| are_functions);
+        tests.map(|test| (test.name.as_str(), &test.checks))
+    }
+}
+
 /// What is known about a function.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Verdict {
@@ -692,18 +730,26 @@ struct HelperIndex<'a> {
     package: HashMap<(&'a str, &'a str), Verdict>,
     /// Per language family: support-code functions any test of that family may import.
     shared: HashMap<(&'static str, &'a str), Verdict>,
-    /// Whether a cap left out files that may define a helper.
-    cut: bool,
+    /// Whether files are missing, so that a call that is not resolved may be a check.
+    partial: bool,
+    /// The language families of which support files are missing.
+    cut: BTreeSet<&'static str>,
 }
 
 impl<'a> HelperIndex<'a> {
-    fn build(files: &'a [ScannedFile<'a>], unread: &[&str], cut: bool) -> Self {
+    fn build(
+        files: &'a [ScannedFile<'a>],
+        unread: &[&str],
+        partial: bool,
+        cut: BTreeSet<&'static str>,
+    ) -> Self {
         let mut index = Self {
             local: vec![HashMap::new(); files.len()],
             imported: imported_files(files),
             unread: unread_imports(files, unread),
             package: HashMap::new(),
             shared: HashMap::new(),
+            partial,
             cut,
         };
         // Every name is known before any call is resolved, so the file order does not matter.
@@ -711,22 +757,26 @@ impl<'a> HelperIndex<'a> {
             for helper in &file.scan.helpers {
                 index.record(file_index, file, &helper.name, Verdict::default());
             }
+            for (name, _) in file.callable_tests() {
+                index.record(file_index, file, name, Verdict::default());
+            }
         }
         for _ in 0..MAX_HELPER_DEPTH {
             let mut changed = false;
             for (file_index, file) in files.iter().enumerate() {
-                for helper in &file.scan.helpers {
+                let helpers = file.scan.helpers.iter();
+                let functions = helpers.map(|helper| (helper.name.as_str(), &helper.checks));
+                for (name, checks) in functions.chain(file.callable_tests()) {
                     let own = Verdict {
-                        asserts: asserts_itself(file, helper),
+                        asserts: asserts_itself(file, name, checks),
                         open: false,
                     };
-                    let verdict = helper
-                        .checks
+                    let verdict = checks
                         .calls
                         .iter()
                         .map(|call| index.verdict(file_index, file, call))
                         .fold(own, Verdict::or);
-                    changed |= index.record(file_index, file, &helper.name, verdict);
+                    changed |= index.record(file_index, file, name, verdict);
                 }
             }
             if !changed {
@@ -793,21 +843,21 @@ impl<'a> HelperIndex<'a> {
             .or_else(shared)
             .unwrap_or_else(|| Verdict {
                 asserts: call.asserts_if_unknown,
-                open: self.cut
-                    || names_a_check(name)
-                    || !call.member
-                        && self.unread[file_index]
+                open: self.partial
+                    && (self.cut.contains(file.lang.family())
+                        || names_a_check(name)
+                        || self.unread[file_index]
                             .iter()
-                            .any(|import| import.brings(name)),
+                            .any(|import| call.member || import.brings(name))),
             })
     }
 }
 
 /// Whether a function checks something itself. In production code a plain failure is an error
 /// path, not a check, unless the name says otherwise.
-fn asserts_itself(file: &ScannedFile<'_>, helper: &Helper) -> bool {
-    let failure_counts = !file.scan.tests.is_empty() || is_shared(file.path, &helper.name);
-    helper.checks.assertions.iter().any(|assertion| {
+fn asserts_itself(file: &ScannedFile<'_>, name: &str, checks: &Checks) -> bool {
+    let failure_counts = !file.scan.tests.is_empty() || is_shared(file.path, name);
+    checks.assertions.iter().any(|assertion| {
         assertion.kind == Kind::Real && (failure_counts || !fails_outright(&assertion.text))
     })
 }
@@ -902,12 +952,35 @@ pub(crate) struct Quality {
     pub(crate) metrics: TestsMetrics,
     /// Languages with tests for which `self_referential_source` is not implemented.
     pub(crate) own_source_unchecked: BTreeSet<&'static str>,
+    /// Tests in which no assertion was found, but which call something that may be one and whose
+    /// definition was not read.
+    pub(crate) undecided: Vec<FamilyFinding>,
 }
 
-/// Apply every rule to the tests in `files` (path and text).
-pub(crate) fn check<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Quality {
+/// How early to read a file when a limit may cut the tree off: test and support files first.
+pub(crate) fn read_rank(path: &str) -> u8 {
+    u8::from(!is_support_path(path))
+}
+
+/// Apply every rule to the tests in `files` (path and text). `unread` lists the source files of the
+/// tree that were not read; `listed` is false when that list itself is incomplete.
+pub(crate) fn check<'a>(
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+    unread: &[&str],
+    listed: bool,
+) -> Quality {
     let scanned = scan_files(files);
-    let index = HelperIndex::build(&scanned, &[], false);
+    let cut = if listed {
+        let support = unread.iter().filter(|path| is_support_path(path));
+        support
+            .filter_map(|path| source_lang(path))
+            .map(TestLang::family)
+            .collect()
+    } else {
+        scanned.iter().map(|file| file.lang.family()).collect()
+    };
+    let partial = !listed || !unread.is_empty();
+    let index = HelperIndex::build(&scanned, unread, partial, cut);
     let mut quality = Quality::default();
     for (file_index, file) in scanned.iter().enumerate() {
         judge_file(file_index, file, &index, &mut quality);
@@ -920,8 +993,7 @@ pub(crate) fn check<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Qual
 #[derive(Debug, Default)]
 pub(crate) struct FileQuality {
     pub(crate) findings: Vec<FamilyFinding>,
-    /// Tests in which no assertion was found, but which call something that may be one and whose
-    /// definition was not read.
+    /// As [`Quality::undecided`].
     pub(crate) undecided: Vec<FamilyFinding>,
     pub(crate) tests_found: u64,
 }
@@ -947,31 +1019,26 @@ pub(crate) fn check_one(path: &str, files: &BTreeMap<&str, Option<&str>>) -> Fil
         .map(|(path, _)| *path)
         .collect();
     let cut = plan.cut || plan.paths.iter().any(|path| files[path.as_str()].is_none());
-    let index = HelperIndex::build(&scanned, &unread, cut);
-    let mut result = FileQuality::default();
+    let cut = scanned
+        .iter()
+        .filter(|_| cut)
+        .map(|file| file.lang.family())
+        .collect();
+    let index = HelperIndex::build(&scanned, &unread, true, cut);
     let Some((file_index, file)) = scanned
         .iter()
         .enumerate()
         .find(|(_, file)| file.path == path)
     else {
-        return result;
+        return FileQuality::default();
     };
     let mut quality = Quality::default();
     judge_file(file_index, file, &index, &mut quality);
-    result.tests_found = quality.metrics.tests_found;
-    let is_open = |finding: &FamilyFinding| {
-        finding.rule == "assertion_free"
-            && file.scan.tests.iter().any(|test| {
-                test.start_line == finding.start_line
-                    && test
-                        .checks
-                        .calls
-                        .iter()
-                        .any(|call| index.verdict(file_index, file, call).open)
-            })
-    };
-    (result.undecided, result.findings) = quality.findings.into_iter().partition(is_open);
-    result
+    FileQuality {
+        findings: quality.findings,
+        undecided: quality.undecided,
+        tests_found: quality.metrics.tests_found,
+    }
 }
 
 fn scan_files<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<ScannedFile<'a>> {
@@ -1019,8 +1086,15 @@ fn judge_file(
         if file.scan.is_skipped(test) {
             continue;
         }
-        if let Some(mut finding) = judge(file.path, test, &asserts) {
-            name_ids(&mut finding, criteria.of_test(test.start_line));
+        let Some(finding) = judge(file.path, test, &asserts) else {
+            continue;
+        };
+        let mut calls = test.checks.calls.iter();
+        if finding.rule == "assertion_free"
+            && calls.any(|call| index.verdict(file_index, file, call).open)
+        {
+            quality.undecided.push(finding);
+        } else {
             quality.findings.push(finding);
         }
     }

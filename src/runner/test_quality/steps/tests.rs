@@ -222,7 +222,7 @@ fn a_function_bound_to_a_pytest_bdd_scenario_is_not_an_empty_test() {
     let text = "from pytest_bdd import scenario\n\n\
                 @scenario(\"a.feature\", \"Opens\")\ndef test_opens():\n    pass\n\n\
                 def test_nothing():\n    pass\n";
-    let quality = super::super::check([("tests/test_a.py", text)].into_iter());
+    let quality = super::super::check([("tests/test_a.py", text)].into_iter(), &[], true);
     let rules: Vec<(&str, u32)> = quality
         .findings
         .iter()
@@ -460,6 +460,13 @@ fn checks_in_imported_helpers_count() {
     assert_eq!(only(&index, Then, "they press again").checks, NOTHING);
     // A handler that is not in the tree may check anything.
     assert_eq!(only(&index, Then, "they do something").checks, ASSERTS);
+
+    // Neither may a helper in a file that was not read.
+    let files = BTreeMap::from([("e2e/steps/a.ts", steps)]);
+    let unread = ["e2e/support/session.ts", "e2e/pages/list.ts"];
+    let index = StepIndex::build_partial(&files, &unread, true);
+    assert_eq!(only(&index, Then, "they press").checks, ASSERTS);
+    assert!(index.has_unread_patterns());
 }
 
 #[test]

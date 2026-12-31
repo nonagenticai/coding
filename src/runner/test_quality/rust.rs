@@ -7,9 +7,9 @@ use tree_sitter::Node;
 
 use super::lexer::{Syntax, blank, equality_sides, matching, split_args};
 use super::{
-    Assertion, Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, TestLang, belongs_to,
-    children, compact, directory, field_text, helper_from, looks_asserting, node_end_line,
-    node_start_line, node_text, parse, path_stem, resolve_beside, row_line, same_operand, visit,
+    Assertion, Checks, FileScan, Helper, Kind, Own, OwnNames, TestCase, TestLang, children,
+    compact, directory, field_text, helper_from, looks_asserting, node_end_line, node_start_line,
+    node_text, parse, path_stem, resolve_beside, row_line, same_operand, visit, visit_own,
 };
 
 static NESTED_CHECK: LazyLock<Regex> =
@@ -167,7 +167,7 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
         return;
     };
     let name = field_text(node, source, "name").to_owned();
-    let mut checks = checks(node, body, context);
+    let mut checks = checks(body, context);
     let mut is_test = false;
     let mut skipped = false;
     let mut sibling = node.prev_named_sibling();
@@ -191,7 +191,7 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
         return;
     }
     if node.child_by_field_name("return_type").is_some() {
-        result_checks(node, body, source, &mut checks);
+        result_checks(body, source, &mut checks);
     }
     scan.tests.push(TestCase {
         name,
@@ -205,14 +205,14 @@ fn function(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
 
 /// In a test that returns `Result`, `?`, a returned error and a final expression other than
 /// `Ok(...)` can fail it.
-fn result_checks(owner: Node<'_>, body: Node<'_>, source: &str, checks: &mut Checks) {
-    visit(body, &mut |node| {
+fn result_checks(body: Node<'_>, source: &str, checks: &mut Checks) {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         match node.kind() {
-            "try_expression" if belongs_to(node, owner, FUNCTIONS) => {
+            "try_expression" if own => {
                 checks.push(Kind::Implicit, node, source);
             }
             "return_expression"
-                if belongs_to(node, owner, FUNCTIONS)
+                if own
                     && children(node)
                         .first()
                         .is_some_and(|value| !node_text(*value, source).starts_with("Ok(")) =>
@@ -241,20 +241,20 @@ pub(super) fn step_checks(path: &str, source: &str, function: Node<'_>) -> Optio
         module_names: OwnNames::default(),
     };
     let body = function.child_by_field_name("body")?;
-    Some(checks(function, body, &context))
+    Some(checks(body, &context))
 }
 
-fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
+fn checks(body: Node<'_>, context: &Context<'_>) -> Checks {
     let source = context.source;
     let mut checks = Checks::default();
     let mut names = context.module_names.clone();
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         track_name(node, context.path, source, &mut names);
         match node.kind() {
             "macro_invocation" => macro_check(node, context, &names, &mut checks),
             "call_expression" => call(node, source, &mut checks),
             "return_expression"
-                if belongs_to(node, owner, FUNCTIONS)
+                if own
                     && children(node)
                         .iter()
                         .all(|value| node_text(*value, source).starts_with("Ok(")) =>
@@ -441,7 +441,7 @@ fn proptest(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
             source: &wrapped,
             module_names: context.module_names.clone(),
         };
-        let mut checks = checks(function, block, &inner);
+        let mut checks = checks(block, &inner);
         let shift = body_line.saturating_sub(1);
         for Assertion { line, end_line, .. } in &mut checks.assertions {
             *line += shift;

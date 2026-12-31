@@ -4,11 +4,11 @@
 //! patch coverage on the shared `changed.changed_lines` ranges over the bounded per-file
 //! line-hit maps the coverage parsers retain, a read-time coverage delta against a base report,
 //! and test-quality rules: tests that are skipped or cannot fail (see [`super::test_quality`]),
-//! BDD scenarios whose steps check nothing (see [`super::test_quality::bdd`]), changed source files
-//! with no mapped test and caller-supplied flaky test names. Missing inputs are
+//! changed source files with no mapped test and caller-supplied flaky test names. Missing inputs are
 //! `indeterminate`/`not_computed` with a reason — the runner Pod has no service database.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -28,9 +28,7 @@ use crate::runner::result::{
     ReportArtifact, TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta,
     TestsEngine, TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
-use crate::runner::test_quality::{
-    self, TestLang, bdd, bdd_config, clamp_evidence, is_test_path, source_lang,
-};
+use crate::runner::test_quality::{self, TestLang, clamp_evidence, is_test_path, source_lang};
 use crate::workspace::Tree;
 
 /// Maximum eligible files the tests family reads from one tree.
@@ -63,7 +61,6 @@ fn finding(
         evidence: evidence.map(|text| clamp_evidence(&text)),
         heuristic: false,
         hint,
-        verify_ids: Vec::new(),
     }
 }
 
@@ -623,6 +620,43 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
+/// Says how much of the tree's source was not read and why.
+fn incomplete_reason(partition: &FamilyCoveragePartition, walk_truncated: bool) -> String {
+    let skipped = &partition.files_skipped;
+    let source = partition
+        .files_eligible
+        .saturating_sub(skipped.unsupported_language);
+    let mut reason = format!(
+        "coverage incomplete: {} of {source} source files were read; not read: {} over the limit \
+         of {MAX_TESTS_FILES} files or {} MiB, {} larger than {} KiB, {} unreadable",
+        partition.files_analyzed,
+        skipped.cap,
+        MAX_TESTS_BYTES / (1024 * 1024),
+        skipped.too_large,
+        MAX_ANALYZE_FILE_BYTES / 1024,
+        skipped.unreadable,
+    );
+    if walk_truncated {
+        let _ = write!(
+            reason,
+            "; the tree has more than {MAX_ANALYSIS_WALK_FILES} files and was not listed completely"
+        );
+    }
+    reason
+}
+
+/// Says which tests have no verdict because a function they call was not read.
+fn undecided_reason(undecided: &[FamilyFinding]) -> Option<String> {
+    let first = undecided.first()?;
+    Some(format!(
+        "{} tests without an assertion of their own may assert in a file that was not read; the \
+         first is {}:{}",
+        undecided.len(),
+        first.path,
+        first.start_line
+    ))
+}
+
 /// Says which languages in this tree the own-source rule does not cover, so that a missing
 /// finding does not read as a clean result.
 fn own_source_gap(languages: &BTreeSet<&'static str>) -> Option<String> {
@@ -643,66 +677,65 @@ pub(crate) fn analyze(
     changed: Option<&ChangedSpec>,
 ) -> Result<(TestsReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
-    let (mut paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
-    // Stable, so equal ranks stay in path order.
-    paths.sort_by_key(|path| bdd::reading_order(path));
-    let mut left_out: Vec<String> = Vec::new();
-    let mut sources_outside_scope = 0_usize;
+    let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
-    let mut features: BTreeMap<String, String> = BTreeMap::new();
-    let mut bytes_read: u64 = 0;
-    let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut selected: Vec<String> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     for relative in paths {
         partition.files_walked = partition.files_walked.saturating_add(1);
+        let is_source = source_lang(&relative).is_some();
         if !filter.in_scope(&relative) {
             partition.files_outside_scope = partition.files_outside_scope.saturating_add(1);
-            sources_outside_scope += usize::from(bdd::may_define_steps(&relative));
+            if is_source {
+                unread.push(relative);
+            }
             continue;
         }
         partition.files_eligible = partition.files_eligible.saturating_add(1);
-        let is_feature = bdd::is_feature(&relative);
-        if source_lang(&relative).is_none() && !is_feature {
+        if is_source {
+            selected.push(relative);
+        } else {
             partition.files_skipped.unsupported_language = partition
                 .files_skipped
                 .unsupported_language
                 .saturating_add(1);
-            continue;
         }
-        if usize::try_from(partition.files_analyzed).unwrap_or(usize::MAX) >= MAX_TESTS_FILES {
-            partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
-            left_out.push(relative);
-            continue;
-        }
+    }
+    // Tests and their support files come first, so a limit cuts other source files before them.
+    selected.sort_by_cached_key(|path| (test_quality::read_rank(path), path.clone()));
+    let mut bytes_read: u64 = 0;
+    let file_byte_cap = u64::try_from(MAX_ANALYZE_FILE_BYTES).unwrap_or(u64::MAX);
+    for relative in selected {
         let path = dir.join(&relative);
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            partition.files_skipped.unreadable =
-                partition.files_skipped.unreadable.saturating_add(1);
-            left_out.push(relative);
-            continue;
+        let skipped = &mut partition.files_skipped;
+        let size = std::fs::metadata(&path).map(|metadata| metadata.len());
+        let text = match size {
+            Err(_) => Err(&mut skipped.unreadable),
+            Ok(size) if size > file_byte_cap => Err(&mut skipped.too_large),
+            Ok(size)
+                if files.len() >= MAX_TESTS_FILES
+                    || bytes_read.saturating_add(size) > MAX_TESTS_BYTES =>
+            {
+                Err(&mut skipped.cap)
+            }
+            Ok(size) => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    bytes_read = bytes_read.saturating_add(size);
+                    Ok(text)
+                }
+                Err(_) => Err(&mut skipped.unreadable),
+            },
         };
-        if metadata.len() > file_byte_cap {
-            partition.files_skipped.too_large = partition.files_skipped.too_large.saturating_add(1);
-            left_out.push(relative);
-            continue;
-        }
-        if bytes_read.saturating_add(metadata.len()) > MAX_TESTS_BYTES {
-            partition.files_skipped.cap = partition.files_skipped.cap.saturating_add(1);
-            left_out.push(relative);
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            partition.files_skipped.unreadable =
-                partition.files_skipped.unreadable.saturating_add(1);
-            left_out.push(relative);
-            continue;
-        };
-        bytes_read = bytes_read.saturating_add(metadata.len());
-        partition.files_analyzed = partition.files_analyzed.saturating_add(1);
-        if is_feature {
-            features.insert(relative, text);
-        } else {
-            files.insert(relative, text);
+        match text {
+            Ok(text) => {
+                partition.files_analyzed = partition.files_analyzed.saturating_add(1);
+                files.insert(relative, text);
+            }
+            Err(count) => {
+                *count = count.saturating_add(1);
+                unread.push(relative);
+            }
         }
     }
     debug_assert!(
@@ -721,11 +754,7 @@ pub(crate) fn analyze(
     let scan_reason = if scan_complete {
         None
     } else {
-        Some(format!(
-            "coverage incomplete: {} of {} eligible files were not analyzed",
-            partition.files_skipped.total(),
-            partition.files_eligible
-        ))
+        Some(incomplete_reason(&partition, walk_truncated))
     };
 
     // Test-quality scanning over the tree.
@@ -733,44 +762,15 @@ pub(crate) fn analyze(
         files
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str())),
+        &unread.iter().map(String::as_str).collect::<Vec<_>>(),
+        !walk_truncated,
     );
-    let mut left_out = if features.is_empty() && !left_out.iter().any(|path| bdd::is_feature(path))
-    {
-        bdd::LeftOut::default()
-    } else {
-        bdd::LeftOut::read(dir, &left_out)
-    };
-    if walk_truncated {
-        let reason = "the tree has more files than one run walks";
-        left_out.unread.features = Some(reason.to_owned());
-        left_out.unread.add_sources(reason);
-    }
-    if sources_outside_scope > 0 {
-        left_out.unread.add_sources(&format!(
-            "source files outside the requested scope: {sources_outside_scope}"
-        ));
-    }
-    let scenarios = bdd::check(&bdd::Input {
-        features: features
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect(),
-        sources: files
-            .iter()
-            .chain(&left_out.definitions)
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect(),
-        step_list: bdd_config::read(dir),
-        verified: left_out.verified,
-        unread: left_out.unread,
-    });
+    let undecided = undecided_reason(&quality.undecided);
     let mut findings: Vec<FamilyFinding> = quality.findings;
     let mut metrics = TestsMetrics {
         files_analyzed: partition.files_analyzed,
         ..quality.metrics
     };
-    scenarios.add_to(&mut metrics);
-    findings.extend(scenarios.findings);
 
     // Coverage gate, patch coverage and delta.
     let eval = match &options.coverage {
@@ -950,8 +950,8 @@ pub(crate) fn analyze(
             }
             FamilyCheck {
                 name: "untested_change".to_owned(),
-                status: FamilyCheckStatus::Computed,
-                reason: None,
+                status: scan_status,
+                reason: scan_reason.clone(),
             }
         }
     };
@@ -1021,7 +1021,6 @@ pub(crate) fn analyze(
     checks.extend(
         [
             "skipped_tests",
-            "assertion_free",
             "empty_test",
             "tautological_assertion",
             "unawaited_assertion",
@@ -1034,11 +1033,22 @@ pub(crate) fn analyze(
         }),
     );
     checks.push(FamilyCheck {
+        name: "assertion_free".to_owned(),
+        status: if undecided.is_some() {
+            FamilyCheckStatus::Unverified
+        } else {
+            scan_status
+        },
+        reason: match (&scan_reason, undecided) {
+            (Some(scan), Some(undecided)) => Some(format!("{scan}; {undecided}")),
+            (scan, undecided) => undecided.or_else(|| scan.clone()),
+        },
+    });
+    checks.push(FamilyCheck {
         name: "self_referential_source".to_owned(),
         status: scan_status,
         reason: scan_reason.or_else(|| own_source_gap(&quality.own_source_unchecked)),
     });
-    checks.extend(scenarios.checks);
     checks.extend([flaky_check, untested_check]);
 
     Ok((

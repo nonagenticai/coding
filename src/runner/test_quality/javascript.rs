@@ -3,9 +3,9 @@
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Kind, Own, OwnNames, TestCase, belongs_to, children, compact, field_text,
-    helper_from, looks_asserting, node_end_line, node_start_line, node_text, path_stem,
-    resolve_beside, same_operand, source_lang, too_deep, visit,
+    Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, field_text, helper_from,
+    looks_asserting, node_end_line, node_start_line, node_text, path_stem, resolve_beside,
+    same_operand, source_lang, too_deep, visit, visit_own,
 };
 
 const FUNCTIONS: &[&str] = &[
@@ -451,7 +451,7 @@ fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
     let Some(body) = callback.child_by_field_name("body") else {
         return checks;
     };
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         track_name(node, context, &mut names);
         match node.kind() {
             "call_expression" => call(node, context, &names, &mut checks),
@@ -459,11 +459,11 @@ fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
                 checks.push(Kind::Real, node, source);
             }
             // A throw inside a nested function is usually a mock, not a check.
-            "throw_statement" if belongs_to(node, callback, FUNCTIONS) => {
+            "throw_statement" if own => {
                 checks.push(Kind::Real, node, source);
             }
             "return_statement"
-                if belongs_to(node, callback, FUNCTIONS)
+                if own
                     && children(node)
                         .iter()
                         .all(|value| matches!(node_text(*value, source), "undefined" | "null")) =>

@@ -6,9 +6,9 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::{
-    Checks, FileScan, Kind, Own, OwnNames, TestCase, belongs_to, children, compact, directory,
-    field_text, helper_from, is_test_path, looks_asserting, node_end_line, node_start_line,
-    node_text, same_operand, too_deep, visit,
+    Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, directory, field_text,
+    helper_from, is_test_path, looks_asserting, node_end_line, node_start_line, node_text,
+    same_operand, too_deep, visit, visit_own,
 };
 
 static SKIP_DECORATOR: LazyLock<Regex> = LazyLock::new(|| {
@@ -19,6 +19,11 @@ static SKIP_DECORATOR: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SKIP_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bmark\.(?:skip|skipif|xfail)\b").expect("python skip mark"));
+
+/// An import of a test library, so that `test_*` functions of the file are tests.
+static TEST_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*(?:import|from)\s+(?:pytest|unittest)\b").expect("python test library")
+});
 
 /// A skip that depends on a condition: the test still runs without it.
 static SKIP_CONDITION: LazyLock<Regex> =
@@ -92,7 +97,7 @@ pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan
     imports(path, source, root, scan);
     let context = Context {
         source,
-        test_file: is_test_path(path) || source.contains("pytest") || source.contains("unittest"),
+        test_file: is_test_path(path) || TEST_LIBRARY.is_match(source),
         module_names,
     };
     // Its own stack: generated code can nest thousands of levels.
@@ -253,7 +258,7 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
         && !runs_scenario
         && (scope.in_test_case && name.starts_with("test")
             || context.test_file && is_pytest_name(name));
-    let checks = checks(node, body, context);
+    let checks = checks(body, context);
     if is_test {
         scan.tests.push(TestCase {
             name: name.to_owned(),
@@ -278,7 +283,7 @@ pub(super) fn step_checks(source: &str, function: Node<'_>) -> Option<Checks> {
         module_names: OwnNames::default(),
     };
     let body = function.child_by_field_name("body")?;
-    Some(checks(function, body, &context))
+    Some(checks(body, &context))
 }
 
 fn is_pytest_name(name: &str) -> bool {
@@ -300,11 +305,11 @@ fn is_placeholder(statement: Node<'_>) -> bool {
     }
 }
 
-fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
+fn checks(body: Node<'_>, context: &Context<'_>) -> Checks {
     let source = context.source;
     let mut checks = Checks::default();
     let mut names = context.module_names.clone();
-    visit(body, &mut |node| {
+    visit_own(body, FUNCTIONS, &mut |node, own| {
         track_name(node, source, &mut names);
         match node.kind() {
             "assert_statement" => {
@@ -318,12 +323,11 @@ fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
                 };
                 checks.push(kind, node, source);
             }
-            "raise_statement" if belongs_to(node, owner, FUNCTIONS) => {
+            "raise_statement" if own => {
                 checks.push(Kind::Real, node, source);
             }
             "return_statement"
-                if belongs_to(node, owner, FUNCTIONS)
-                    && children(node).iter().all(|value| value.kind() == "none") =>
+                if own && children(node).iter().all(|value| value.kind() == "none") =>
             {
                 checks.plain_return(node);
             }

@@ -527,7 +527,7 @@ fn expectation_says_absent(chain: &Chain<'_, '_>, source: &str) -> bool {
         .links
         .iter()
         .find(|(_, arguments)| arguments.is_some())
-        .filter(|(name, _)| !matches!(*name, "soft" | "poll"))
+        .filter(|(name, _)| !matches!(*name, "soft" | "poll" | "element"))
         .or_else(|| chain.links.first())
     else {
         return false;
@@ -535,7 +535,7 @@ fn expectation_says_absent(chain: &Chain<'_, '_>, source: &str) -> bool {
     let subject = chain
         .links
         .iter()
-        .find(|(name, _)| matches!(*name, "soft" | "poll"))
+        .find(|(name, _)| matches!(*name, "soft" | "poll" | "element"))
         .and_then(|(_, arguments)| arguments.as_ref())
         .unwrap_or(&chain.root_arguments)
         .first();

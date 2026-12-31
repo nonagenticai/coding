@@ -165,9 +165,12 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
         && block
             .and_then(|block| children(block).last().copied())
             .is_some_and(|last| {
-                !matches!(last.kind(), "expression_statement" | "let_declaration")
-                    && !node_text(last, source).starts_with("Ok(")
-                    && !node_text(last, source).starts_with("Err(")
+                let text = node_text(last, source);
+                // The parser wraps a final `match` or `if` in a statement.
+                last.kind() != "let_declaration"
+                    && !text.ends_with(';')
+                    && !text.starts_with("Ok(")
+                    && !text.starts_with("Err(")
             });
     body
 }
