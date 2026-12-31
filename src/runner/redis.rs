@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::time::Instant;
 
 use crate::runner::child_env;
@@ -175,7 +175,7 @@ pub async fn start(scratch: &Path, port: u16) -> Result<ThrowawayRedis, String> 
 
     // No persistence: a crash discards the data anyway, and a dump file would only take the
     // writable scratch. `--daemonize no` keeps the child, so `kill_on_drop`/`start_kill` owns it.
-    let mut command = Command::new("redis-server");
+    let mut command = child_env::tokio_command("redis-server", child_env::Profile::RunnerInternal);
     command
         .arg("--port")
         .arg(port.to_string())
@@ -190,11 +190,7 @@ pub async fn start(scratch: &Path, port: u16) -> Result<ThrowawayRedis, String> 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .env_clear();
-    for (key, value) in child_env::base_environment() {
-        command.env(key, value);
-    }
+        .kill_on_drop(true);
     let child = command
         .spawn()
         .map_err(|err| format!("redis-server could not start: {err}"))?;

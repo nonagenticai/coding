@@ -15,7 +15,6 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
@@ -3939,16 +3938,12 @@ pub(crate) fn is_cache_failure(output: &str) -> bool {
 fn sccache_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        let mut command = std::process::Command::new("sccache");
+        let mut command = child_env::std_command("sccache", child_env::Profile::RunnerInternal);
         command
             .arg("--version")
-            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (key, value) in child_env::base_environment() {
-            command.env(key, value);
-        }
         command.status().is_ok_and(|status| status.success())
     })
 }
@@ -3974,10 +3969,9 @@ async fn ensure_sccache_server(deadline: TokioInstant) {
         println!("== cache: sccache is not installed; running without the compilation cache");
         return;
     }
-    let mut command = Command::new("sccache");
+    let mut command = child_env::tokio_command("sccache", child_env::Profile::RunnerInternal);
     command
         .arg("--start-server")
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -4033,10 +4027,9 @@ async fn sccache_stats() -> Option<CacheStats> {
     if !sccache_client_ready() || !sccache_available() {
         return None;
     }
-    let mut command = Command::new("sccache");
+    let mut command = child_env::tokio_command("sccache", child_env::Profile::RunnerInternal);
     command
         .args(["--show-stats", "--stats-format=json"])
-        .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -4094,16 +4087,11 @@ pub(crate) async fn run_child(
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> std::io::Result<Outcome> {
-    let mut command = Command::new(program);
+    let mut command = child_env::tokio_command(program, child_env::Profile::RepositoryCode);
     command
         .args(args)
         .current_dir(ctx.dir)
         .stdin(Stdio::null())
-        .env_clear();
-    for (key, value) in child_env::base_environment() {
-        command.env(key, value);
-    }
-    command
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", ctx.target_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
