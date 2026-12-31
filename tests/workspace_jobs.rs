@@ -3255,11 +3255,11 @@ async fn ps10_a_pinned_writing_job_fails_while_it_still_waits() {
         ),
         ("lint", json!({"source": pinned})),
     ];
-    let mut waiting = Vec::new();
+    let mut unaffected = Vec::new();
     for (kind, input) in kept {
         let (status, job) = submit(&state, kind, input).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{kind}: {job}");
-        waiting.push(job["id"].as_str().expect("id").to_owned());
+        unaffected.push(job["id"].as_str().expect("id").to_owned());
     }
     // Let a sweep pass: nothing has moved, so nothing may fail.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3283,7 +3283,7 @@ async fn ps10_a_pinned_writing_job_fails_while_it_still_waits() {
         assert_eq!(status, StatusCode::OK, "{job}");
         assert_eq!(job["error"]["code"], "revision_conflict", "{job}");
     }
-    for id in &waiting {
+    for id in &unaffected {
         assert_eq!(job_state(&db.pool, id).await.0, "queued");
     }
     let blocker = blocker["id"].as_str().expect("id").to_owned();
