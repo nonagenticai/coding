@@ -151,14 +151,13 @@ pub struct NewJob<'a> {
     pub request_hash: &'a str,
 }
 
-/// Create a job a caller submits: [`create_job`], and in the same transaction the checks of [`crate::submission::admit`] on `typed`, the parsed form of `request.input`. A replay
-/// of an idempotency key returns the original job without them: what they look at may have changed
-/// since.
+/// Create a job a caller submits: [`create_job`], and in the same transaction the checks of
+/// [`crate::submission::admit`] on `typed`, the parsed form of `request.input`. A replay of an
+/// idempotency key returns the original job without them: what they look at may have changed since.
 ///
 /// # Errors
 ///
-/// The errors of [`create_job`] and of [`crate::submission::admit`]; no job exists
-/// then.
+/// The errors of [`create_job`] and of [`crate::submission::admit`]; no job exists then.
 pub async fn submit_job(
     pool: &PgPool,
     tenant: &str,
