@@ -174,15 +174,13 @@ fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
         match node.kind() {
             "macro_invocation" => macro_check(node, context, &names, &mut checks),
             "call_expression" => call(node, source, &mut checks),
-            "return_expression" if belongs_to(node, owner, FUNCTIONS) => {
-                if children(node)
-                    .iter()
-                    .all(|value| node_text(*value, source).starts_with("Ok("))
-                {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_expression"
+                if belongs_to(node, owner, FUNCTIONS)
+                    && children(node)
+                        .iter()
+                        .all(|value| node_text(*value, source).starts_with("Ok(")) =>
+            {
+                checks.plain_return(node);
             }
             _ => {}
         }
@@ -194,8 +192,7 @@ fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
 fn call(node: Node<'_>, source: &str, checks: &mut Checks) {
     let arguments = node
         .child_by_field_name("arguments")
-        .map(children)
-        .unwrap_or_default();
+        .map_or_default(children);
     for argument in &arguments {
         if argument.kind() == "identifier" {
             checks.call(node_text(*argument, source), node.start_byte(), false);

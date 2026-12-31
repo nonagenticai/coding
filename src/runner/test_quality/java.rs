@@ -1,4 +1,4 @@
-//! Java tests: JUnit 4 and 5, AssertJ, Hamcrest and Mockito.
+//! Java tests: `JUnit` 4 and 5, `AssertJ`, Hamcrest and Mockito.
 
 use tree_sitter::Node;
 
@@ -120,12 +120,10 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str) -> Checks {
             "throw_statement" if belongs_to(node, owner, FUNCTIONS) => {
                 checks.push(Kind::Real, node, source);
             }
-            "return_statement" if belongs_to(node, owner, FUNCTIONS) => {
-                if children(node).is_empty() {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_statement"
+                if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
+            {
+                checks.plain_return(node);
             }
             _ => {}
         }
@@ -140,8 +138,7 @@ fn kind(always: bool) -> Kind {
 
 fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments")
-        .map(children)
-        .unwrap_or_default()
+        .map_or_default(children)
 }
 
 fn call(node: Node<'_>, source: &str, checks: &mut Checks) {

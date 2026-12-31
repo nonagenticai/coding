@@ -1,4 +1,4 @@
-//! C and C++ tests: GoogleTest, Catch2, Boost.Test and Check.
+//! C and C++ tests: `GoogleTest`, Catch2, Boost.Test and Check.
 //!
 //! These frameworks define tests with macros the parsers cannot expand, so this file reads the
 //! macros from the text, with comments and literals blanked out.

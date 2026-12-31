@@ -225,6 +225,11 @@ impl Checks {
         });
     }
 
+    fn plain_return(&mut self, node: Node<'_>) {
+        self.returns
+            .push((node.start_byte(), node_start_line(node)));
+    }
+
     /// A check declared outside the body, such as an expected-exception attribute.
     fn declared(&mut self, line: u32) {
         self.assertions.push(Assertion {

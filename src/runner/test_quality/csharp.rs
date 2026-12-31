@@ -1,4 +1,4 @@
-//! C# tests: xUnit, NUnit, MSTest, FluentAssertions, Shouldly and Moq.
+//! C# tests: `xUnit`, `NUnit`, `MSTest`, `FluentAssertions`, Shouldly and Moq.
 
 use tree_sitter::Node;
 
@@ -90,12 +90,10 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str) -> Checks {
             "throw_statement" | "throw_expression" if belongs_to(node, owner, FUNCTIONS) => {
                 checks.push(Kind::Real, node, source);
             }
-            "return_statement" if belongs_to(node, owner, FUNCTIONS) => {
-                if children(node).is_empty() {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_statement"
+                if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
+            {
+                checks.plain_return(node);
             }
             _ => {}
         }
@@ -106,8 +104,7 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str) -> Checks {
 
 fn arguments<'a>(call: Node<'_>, source: &'a str) -> Vec<&'a str> {
     call.child_by_field_name("arguments")
-        .map(children)
-        .unwrap_or_default()
+        .map_or_default(children)
         .into_iter()
         .map(|argument| node_text(argument, source).trim())
         .collect()

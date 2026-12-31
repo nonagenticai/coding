@@ -298,8 +298,7 @@ fn test_call(node: Node<'_>, context: &Context<'_>, scan: &mut FileScan) {
 fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments")
         .filter(|arguments| arguments.kind() == "arguments")
-        .map(children)
-        .unwrap_or_default()
+        .map_or_default(children)
 }
 
 /// The function in an argument, also inside a cast or a wrapper call such as `withDb(async ...)`.
@@ -351,15 +350,13 @@ fn checks(callback: Node<'_>, context: &Context<'_>) -> Checks {
             "throw_statement" if belongs_to(node, callback, FUNCTIONS) => {
                 checks.push(Kind::Real, node, source);
             }
-            "return_statement" if belongs_to(node, callback, FUNCTIONS) => {
-                if children(node)
-                    .iter()
-                    .all(|value| matches!(node_text(*value, source), "undefined" | "null"))
-                {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_statement"
+                if belongs_to(node, callback, FUNCTIONS)
+                    && children(node)
+                        .iter()
+                        .all(|value| matches!(node_text(*value, source), "undefined" | "null")) =>
+            {
+                checks.plain_return(node);
             }
             "identifier" if done && node_text(node, source) == "done" => {
                 // A callback-style test fails when `done` is never reached.
@@ -540,8 +537,7 @@ fn matcher_kind(
                 || expected.kind() == "true" && is_true(value, source)
         }),
         "true" => is_true(value, source),
-        "toBeTruthy" | "ok" => is_truthy(value, source),
-        "toBeDefined" | "exist" => is_truthy(value, source),
+        "toBeTruthy" | "ok" | "toBeDefined" | "exist" => is_truthy(value, source),
         "toBeFalsy" => matches!(value.kind(), "false" | "null" | "undefined"),
         "toBeNull" | "null" => value.kind() == "null",
         "toBeUndefined" | "undefined" => value.kind() == "undefined",

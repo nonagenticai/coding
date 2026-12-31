@@ -150,8 +150,7 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
     let decorators: Vec<&str> = node
         .parent()
         .filter(|parent| parent.kind() == "decorated_definition")
-        .map(children)
-        .unwrap_or_default()
+        .map_or_default(children)
         .into_iter()
         .filter(|child| child.kind() == "decorator")
         .map(|child| node_text(child, source).trim())
@@ -218,12 +217,11 @@ fn checks(owner: Node<'_>, body: Node<'_>, context: &Context<'_>) -> Checks {
             "raise_statement" if belongs_to(node, owner, FUNCTIONS) => {
                 checks.push(Kind::Real, node, source);
             }
-            "return_statement" if belongs_to(node, owner, FUNCTIONS) => {
-                if children(node).iter().all(|value| value.kind() == "none") {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_statement"
+                if belongs_to(node, owner, FUNCTIONS)
+                    && children(node).iter().all(|value| value.kind() == "none") =>
+            {
+                checks.plain_return(node);
             }
             "call" => call(node, source, &names, &mut checks),
             _ => {}
@@ -248,8 +246,7 @@ fn callee<'t>(call: Node<'t>, source: &'t str) -> Option<(&'t str, Option<Node<'
 
 fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments")
-        .map(children)
-        .unwrap_or_default()
+        .map_or_default(children)
         .into_iter()
         .filter(|argument| argument.kind() != "keyword_argument")
         .collect()

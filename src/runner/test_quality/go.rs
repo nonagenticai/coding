@@ -102,12 +102,10 @@ fn checks(owner: Node<'_>, body: Node<'_>, source: &str, is_test: bool) -> Check
     visit(body, &mut |node| {
         match node.kind() {
             "call_expression" => call(node, source, &handles, receiver, &mut checks),
-            "return_statement" if belongs_to(node, owner, FUNCTIONS) => {
-                if children(node).is_empty() {
-                    checks
-                        .returns
-                        .push((node.start_byte(), node_start_line(node)));
-                }
+            "return_statement"
+                if belongs_to(node, owner, FUNCTIONS) && children(node).is_empty() =>
+            {
+                checks.plain_return(node);
             }
             _ => {}
         }
@@ -128,8 +126,7 @@ fn call(
     };
     let args = node
         .child_by_field_name("arguments")
-        .map(children)
-        .unwrap_or_default();
+        .map_or_default(children);
     let position = node.start_byte();
     // By convention a function that is given the test handle can fail the test.
     let takes_handle = args
