@@ -15,6 +15,8 @@ mod javascript;
 mod lexer;
 mod python;
 mod rust;
+#[allow(dead_code, reason = "used by the BDD rules")]
+mod steps;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

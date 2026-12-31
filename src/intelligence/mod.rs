@@ -17,6 +17,7 @@ pub mod architecture;
 pub mod claim_consistency;
 pub mod claim_references;
 pub mod diagrams;
+pub mod gherkin;
 pub mod graph;
 pub mod impact;
 pub mod imports;
