@@ -59,6 +59,9 @@ ARG GOOGLE_JAVA_FORMAT_SHA256=16b2a1ee938686c8b1d88abf19eb83dfd0d623cee9de6fc6d0
 ARG CARGO_LLVM_COV_VERSION=0.6.19
 ARG GCOVR_VERSION=8.2
 ARG PYTEST_COV_VERSION=7.0.0
+# pgvector for the throwaway PostgreSQL 19 (src/runner/postgres.rs). PGDG's package built for
+# PostgreSQL 19 from the trixie-pgdg repository the postgres:19 base image already trusts.
+ARG PGVECTOR_VERSION=1.0.0-1.pgdg13+1
 
 FROM debian:12-slim AS build
 ARG RUST_TOOLCHAIN
@@ -315,6 +318,7 @@ FROM postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c725
 ARG RUST_TOOLCHAIN
 ARG GCOVR_VERSION
 ARG PYTEST_COV_VERSION
+ARG PGVECTOR_VERSION
 # build-essential/libssl: linking a target repo's native dependencies (aws-lc-sys, ring, …).
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
 # jq/curl: JSON and HTTP helpers the estate's gate and record scripts call; small Debian packages.
@@ -324,11 +328,13 @@ ARG PYTEST_COV_VERSION
 # redis-server above: the suite they come from is this base's, and consumers freeze the exact
 # versions by pinning this image's digest. fonts-dejavu-core: drawtext and libass burn-in name
 # "DejaVu Sans"; without a font ffmpeg fails the filter.
+# postgresql-19-pgvector: the vector extension for the throwaway PostgreSQL 19, pinned to the
+# PGDG build for PostgreSQL 19 so job migrations can `CREATE EXTENSION vector`.
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential ca-certificates chromium clang-format cmake curl ffmpeg fonts-dejavu-core \
-        git jq perl pkg-config redis-server \
+        git jq perl pkg-config "postgresql-19-pgvector=${PGVECTOR_VERSION}" redis-server \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
@@ -519,6 +525,27 @@ RUN /opt/cargo/bin/rustc --version \
     && test -d /opt/semgrep-rules/html \
     && test -f /usr/share/postgresql/19/postgres.bki \
     && test ! -e /usr/local/bin/coding-runner
+
+# The throwaway Postgres must install the vector extension: a job migration can run
+# `CREATE EXTENSION vector` (strata_rag migration 1 does), and stock postgres:19 has no pgvector.
+# File presence is not enough: start a scratch cluster as postgres, create the extension and
+# assert the installed extension version and real vector arithmetic. Any missing extension or
+# different result fails the build below.
+RUN set -eu \
+    && pgtmp="$(mktemp -d /tmp/pgvector-check.XXXXXX)" \
+    && chown postgres:postgres "$pgtmp" \
+    && gosu postgres /usr/lib/postgresql/19/bin/initdb -D "$pgtmp" -A trust -U postgres --no-locale -E UTF8 >/dev/null \
+    && gosu postgres /usr/lib/postgresql/19/bin/pg_ctl -D "$pgtmp" \
+        -o "-c listen_addresses='' -c port=55439 -c unix_socket_directories=$pgtmp" -w start >/dev/null \
+    && test "$(/usr/lib/postgresql/19/bin/psql -q -h "$pgtmp" -p 55439 -U postgres -v ON_ERROR_STOP=1 -At \
+        -c 'CREATE EXTENSION vector' \
+        -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'")" = "1.0.0" \
+    && test "$(/usr/lib/postgresql/19/bin/psql -q -h "$pgtmp" -p 55439 -U postgres -v ON_ERROR_STOP=1 -At \
+        -c "SELECT '[1,0,0]'::vector <-> '[0,1,0]'::vector")" = "1.4142135623730951" \
+    && test "$(/usr/lib/postgresql/19/bin/psql -q -h "$pgtmp" -p 55439 -U postgres -v ON_ERROR_STOP=1 -At \
+        -c "SELECT vector_dims('[1,2,3]'::vector)")" = "3" \
+    && gosu postgres /usr/lib/postgresql/19/bin/pg_ctl -D "$pgtmp" -m fast -w stop >/dev/null \
+    && rm -rf "$pgtmp"
 
 # No WORKDIR under a read-only root; the runner creates /tmp/src itself.
 WORKDIR /tmp
