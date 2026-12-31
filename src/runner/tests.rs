@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -413,17 +412,19 @@ fn diff_from_base(
              history; supply changed_lines"
         ));
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--unified=0",
-            base,
-            "--",
-        ])
+    let mut command = crate::runner::child_env::std_command(
+        "git",
+        crate::runner::child_env::Profile::RunnerInternal,
+    );
+    command.arg("-C").arg(dir).args([
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--unified=0",
+        base,
+        "--",
+    ]);
+    let output = command
         .output()
         .map_err(|error| format!("git diff failed to start: {error}"))?;
     if !output.status.success() {

@@ -15,6 +15,7 @@
 //!   and still produce a result, so a cancelled job is data rather than a missing log.
 
 pub mod analysis;
+pub mod child_env;
 pub mod clean_code;
 pub mod command;
 pub mod contracts;

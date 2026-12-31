@@ -467,6 +467,13 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
   own subtree, so an upload cannot write an object a trusted build reads.
 - **The credential is an OPTIONAL `secretKeyRef`.** A missing Secret, an unreachable bucket or an
   image without the binary all leave the build uncached; a cache failure is never a failed check.
+- **Credentials stay in the runner.** The Pod's cache variables belong to the runner process,
+  which starts the sccache server before any step. Every repository-controlled child (build
+  script, compiler, test binary, package manager, bounded command, parity side service) runs
+  with an explicitly constructed environment that carries only the non-secret client setting
+  naming the local server port — never a cache credential, the job spec or a token. Every
+  production process start goes through one helper; a CI guard refuses new direct starts (the
+  build script is the reviewed build-time exception).
 - **Verify it actually cached.** The result carries `cache {hits, misses, errors}` when sccache
   answered, and the Pod log prints `sccache hits=… misses=… errors=…`. ⛔ Never take the job's exit
   code as evidence: sccache logs a cache error and compiles anyway, so a broken cache looks exactly
@@ -490,8 +497,9 @@ of a workspace, so cargo finds them fresh and does none of that.
   jobs trust each other: use a separate workspace for code you do not trust.
 - **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
   bucket credential.
-- **⛔ A bucket of its own.** The sccache credentials are inside the Pods, and other clients may
-  hold one for the whole sccache bucket, so no prefix there is safe. When
+- **⛔ A bucket of its own.** The sccache credentials are held by the runner process and its
+  sccache server (never by a child's environment), and other clients may hold one for the whole
+  sccache bucket, so no prefix there is safe. When
   `CODING_DEPENDENCY_CACHE_BUCKET` equals `CODING_SCCACHE_BUCKET` the worker logs `dependency
   cache: disabled by its configuration` and runs without the cache. The worker cannot see bucket
   policies: check that no other identity reaches the new bucket.

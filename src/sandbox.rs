@@ -1435,7 +1435,9 @@ impl Sandbox {
     /// so one sccache dialect serves both. The job's namespace — `git/` or `uploads/` — decides
     /// both the object prefix and which write credential is referenced, and the reference is
     /// `optional: true`: a missing Secret leaves the variable unset and the build runs uncached,
-    /// which is the only failure mode a gate may have.
+    /// which is the only failure mode a gate may have. These variables belong to the runner
+    /// process; every repository-controlled child is spawned with an explicit environment that
+    /// carries none of them.
     fn cache_env(&self, spec_json: &Value) -> Vec<Value> {
         let Some(cache) = self.config.cache.as_ref() else {
             return Vec::new();

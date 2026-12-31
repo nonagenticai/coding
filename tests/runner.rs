@@ -1226,6 +1226,142 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
     assert_eq!(report.counts.cases, 2);
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end parity fixture with its environment proof.
+async fn a_parity_http_side_does_not_inherit_runner_credentials_or_the_job_spec() {
+    let postgres = if coding::runner::postgres::available() {
+        if coding::runner::postgres::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::postgres::accepting_connections().await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    let redis = if coding::runner::redis::available() {
+        if coding::runner::redis::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::redis::accepting_connections(coding::runner::redis::PORT).await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    if let Some(reason) = parity_throwaway_skip_reason(postgres, redis) {
+        eprintln!("SKIP parity_behaviour HTTP environment test: {reason}");
+        return;
+    }
+    let script = r#"import http.server, json, os
+with open("envnames.json", "w") as handle:
+    json.dump(sorted(os.environ.keys()), handle)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        body = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+    let work = WorkDir::new("parity-behaviour-env");
+    let job_spec = serde_json::json!({
+        "job_id": format!("job-parity-env-{}", std::process::id()),
+        "tenant_id": "tenant-test",
+        "kind": "parity_behaviour",
+        "attempt": 1,
+        "deadline_seconds": 120,
+        "input": {
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "inline", "files": [{"path": "server.py", "text": script}]}},
+                {"name": "source-1", "profile": "python", "source": {"kind": "inline", "files": [{"path": "server.py", "text": script}]}}
+            ],
+            "parity": {
+                "target": "target",
+                "behaviour": {
+                    "cases": [{
+                        "name": "one",
+                        "request": {"method": "GET", "path": "/x"},
+                        "expected_status": 200,
+                        "expected_headers": {"content-type": "application/json"},
+                        "expected_body": {"ok": true}
+                    }],
+                    "sides": {
+                        "target": {"kind": "http", "start": ["python3", "server.py"]},
+                        "source-1": {"kind": "http", "start": ["python3", "server.py"]}
+                    }
+                }
+            }
+        }
+    });
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_coding-runner"))
+        .arg("--work-dir")
+        .arg(work.source())
+        .env("CODING_JOB_SPEC", job_spec.to_string())
+        .env_remove("RUSTC_WRAPPER")
+        .env("AWS_ACCESS_KEY_ID", "dummy-access-key")
+        .env("AWS_SECRET_ACCESS_KEY", "dummy-secret-key")
+        .env("AWS_SESSION_TOKEN", "dummy-session-token")
+        .env("SCCACHE_BUCKET", "dummy-bucket")
+        .env("SCCACHE_ENDPOINT", "http://127.0.0.1:9000")
+        .env("SCCACHE_S3_KEY_PREFIX", "coding/uploads/")
+        .env("SOME_API_TOKEN", "dummy-token")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("spawn coding-runner");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("{\"coding_result\""))
+        .unwrap_or_else(|| {
+            panic!(
+                "no result line: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    let result: serde_json::Value = serde_json::from_str(line).expect("result json");
+    assert_eq!(result["coding_result"]["status"], "succeeded", "{result}");
+    for side in ["target", "source-1"] {
+        let path = work
+            .source()
+            .join("sources")
+            .join(side)
+            .join("envnames.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{side} envnames.json: {error}"));
+        let names: Vec<String> = serde_json::from_str(&text).expect("envnames json");
+        assert!(names.iter().any(|name| name == "PATH"), "{side}: {names:?}");
+        for forbidden in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "SCCACHE_BUCKET",
+            "SCCACHE_ENDPOINT",
+            "SCCACHE_S3_KEY_PREFIX",
+            "CODING_JOB_SPEC",
+            "SOME_API_TOKEN",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == forbidden),
+                "{side}: {forbidden} reached the repository-controlled side: {names:?}"
+            );
+        }
+    }
+}
+
 const SCHEMA_SQL: &str = "CREATE TABLE users (id integer PRIMARY KEY, email text NOT NULL UNIQUE);\n\
 CREATE TABLE posts (id serial PRIMARY KEY, user_id integer REFERENCES users(id), title text);\n\
 CREATE INDEX posts_user_idx ON posts (user_id);\n\

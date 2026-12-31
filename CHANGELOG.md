@@ -153,6 +153,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Runner children (build scripts, compilers, test binaries, package managers and bounded
+  commands) are spawned with an explicitly constructed environment: only the non-secret
+  toolchain settings the step needs and, when the compilation cache is enabled, the local port of
+  the runner-owned sccache server. Cache credentials, the job spec and per-job tokens stay in the
+  runner process and never enter a child's environment; the cache still works because the runner
+  starts the sccache server with its own credentials and children reach it over the local port.
+- Every production process start in the service goes through one explicit-environment helper
+  (the build script is the reviewed build-time exception), a CI guard refuses new direct spawns,
+  and the `parity_behaviour` side service runs without inheriting the runner environment.
 - The workspace retention sweep keeps an expired workspace instead of deleting it when it still
   holds unfinished work — uncommitted working-tree changes, unpushed branch commits, an open
   merge/rebase conflict, a running merge/rebase operation, an active ingest or a non-ready
