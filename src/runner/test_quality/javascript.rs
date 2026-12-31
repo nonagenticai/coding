@@ -1,11 +1,13 @@
 //! JavaScript and TypeScript tests: Vitest, Jest, Playwright, Bun, `node:test`, Mocha and Cypress.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::{
     Checks, FileScan, Kind, Own, OwnNames, TestCase, children, compact, field_text, helper_from,
     looks_asserting, node_end_line, node_start_line, node_text, path_stem, resolve_beside,
-    same_operand, source_lang, too_deep, visit, visit_own,
+    same_operand, source_lang, starts_with_word, too_deep, visit, visit_own,
 };
 
 const FUNCTIONS: &[&str] = &[
@@ -120,17 +122,35 @@ const HANDLE_CHECKS: &[&str] = &[
     "rejects",
 ];
 
+/// How the matchers of Jest, Vitest and Playwright start.
+const MATCHERS: &[&str] = &[
+    "toBe",
+    "toContain",
+    "toEqual",
+    "toHave",
+    "toMatch",
+    "toPass",
+    "toReturn",
+    "toSatisfy",
+    "toStrictEqual",
+    "toThrow",
+];
+
 struct Context<'a> {
     path: &'a str,
     source: &'a str,
     module_names: OwnNames,
+    /// See [`expect_names`].
+    expects: &'a HashSet<&'a str>,
 }
 
 pub(super) fn scan(path: &str, source: &str, root: Node<'_>, scan: &mut FileScan) {
+    let expects = expect_names(source, root);
     let mut context = Context {
         path,
         source,
         module_names: OwnNames::default(),
+        expects: &expects,
     };
     let mut names = OwnNames::default();
     visit(root, &mut |node| {
@@ -424,7 +444,12 @@ fn strip(node: Node<'_>) -> Node<'_> {
 }
 
 /// What a step handler checks; `None` when it is not a function written in place.
-pub(super) fn step_checks(path: &str, source: &str, handler: Node<'_>) -> Option<Checks> {
+pub(super) fn step_checks(
+    path: &str,
+    source: &str,
+    handler: Node<'_>,
+    expects: &HashSet<&str>,
+) -> Option<Checks> {
     let function = if handler.kind() == "method_definition" {
         handler
     } else {
@@ -434,8 +459,89 @@ pub(super) fn step_checks(path: &str, source: &str, handler: Node<'_>) -> Option
         path,
         source,
         module_names: OwnNames::default(),
+        expects,
     };
     Some(checks(function, &context))
+}
+
+// ── `expect` under another name ─────────────────────────────────────────────────────────────
+
+/// The names a file has for `expect`: also a renamed import, `expect.configure(..)` and
+/// `expect.extend(..)`.
+pub(super) fn expect_names<'a>(source: &'a str, root: Node<'_>) -> HashSet<&'a str> {
+    let mut names = HashSet::from(["expect"]);
+    if !source.contains("expect") {
+        return names;
+    }
+    visit(root, &mut |node| {
+        match node.kind() {
+            "import_specifier" if names.contains(field_text(node, source, "name")) => {
+                names.insert(field_text(node, source, "alias"));
+            }
+            "variable_declarator" => {
+                if let (Some(name), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                ) && name.kind() == "identifier"
+                    && makes_expect(strip(value), source, &names)
+                {
+                    names.insert(node_text(name, source));
+                }
+            }
+            // `const { expect: baseExpect } = require('@playwright/test')`.
+            "pair_pattern" if field_text(node, source, "key") == "expect" => {
+                names.insert(field_text(node, source, "value"));
+            }
+            _ => {}
+        }
+        true
+    });
+    // An import without another name.
+    names.remove("");
+    names
+}
+
+fn makes_expect(value: Node<'_>, source: &str, names: &HashSet<&str>) -> bool {
+    if value.kind() != "call_expression" {
+        return chain(value, source).is_some_and(|parts| match parts[..] {
+            [name] => names.contains(name),
+            [.., last] => last == "expect",
+            [] => false,
+        });
+    }
+    function_chain(value, source).is_some_and(|parts| match parts[..] {
+        [name, "configure" | "extend"] => names.contains(name),
+        [.., "mergeExpects"] => true,
+        _ => false,
+    })
+}
+
+/// Whether a matcher follows a call: `soon(total).toBe(3)`. That is an `expect` of another
+/// module, whatever its name.
+fn matcher_follows(call: Node<'_>, name: &str, source: &str) -> bool {
+    let after = |text: &str, word: &str| {
+        text.trim_start()
+            .strip_prefix(word)
+            .map(|rest| text.len() - rest.len())
+    };
+    let mut rest = source.get(call.end_byte()..).unwrap_or("");
+    let Some(dot) = after(rest, ".") else {
+        return false;
+    };
+    rest = rest[dot..].trim_start();
+    while let Some(end) = ["not", "resolves", "rejects"].iter().find_map(|word| {
+        let modifier = after(rest, word)?;
+        Some(modifier + after(&rest[modifier..], ".")?)
+    }) {
+        rest = rest[end..].trim_start();
+    }
+    let end = rest
+        .find(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .unwrap_or(rest.len());
+    let matcher = &rest[..end];
+    rest[end..].trim_start().starts_with('(')
+        && (starts_with_word(matcher, MATCHERS)
+            || name.to_ascii_lowercase().contains("expect") && starts_with_word(matcher, &["to"]))
 }
 
 // ── Classifying checks ──────────────────────────────────────────────────────────────────────
@@ -492,10 +598,16 @@ fn call(node: Node<'_>, context: &Context<'_>, names: &OwnNames, checks: &mut Ch
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
-    let configured = function.kind() == "call_expression"
-        && function_chain(function, source).is_some_and(|parts| parts == ["expect", "configure"]);
-    let parts = chain(function, source).unwrap_or_default();
+    let configured =
+        function.kind() == "call_expression" && makes_expect(function, source, context.expects);
+    let mut parts = chain(function, source).unwrap_or_default();
+    if let Some(first) = parts.first_mut()
+        && context.expects.contains(&**first)
+    {
+        *first = "expect";
+    }
     if configured
+        || !args.is_empty() && matcher_follows(node, parts.last().copied().unwrap_or(""), source)
         || matches!(
             parts[..],
             ["expect"] | ["expect", "soft" | "poll" | "element"]

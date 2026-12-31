@@ -1514,8 +1514,8 @@ fn tests_verdict(
 }
 
 /// Judge the scenarios of one feature file with the step definitions and the step list in
-/// `tree`.
-fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
+/// `tree`. `defining` names the files that may define steps, when they were looked for.
+fn feature_type_result(tree: &Tree, path: &str, defining: Option<&BTreeSet<String>>) -> TypeResult {
     let text = |path: &str| {
         let file = tree.get(path).filter(|file| !file.symlink)?;
         std::str::from_utf8(&file.data).ok()
@@ -1532,16 +1532,24 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
             helpers.push(path);
         }
     }
-    let count = helpers.len();
+    // Under a name of their own, step functions are not found by looking for the usual ones.
+    let defining = defining.filter(|_| !bdd::renames_steps(&sources));
+    let mut missing = bdd::Unread::default();
+    let undefined: Vec<&str> = helpers
+        .iter()
+        .copied()
+        .filter(|path| defining.is_none_or(|defining| defining.contains(*path)))
+        .collect();
+    let count = undefined.len();
     let unread =
         (count > 0).then(|| format!("{count} source files that may define steps were not read"));
-    let mut missing = bdd::Unread {
-        helpers,
-        ..bdd::Unread::default()
-    };
-    if let Some(reason) = &unread {
-        missing.add_sources(reason);
+    missing.add_sources("source files that may define steps, not read", undefined);
+    if !helpers.is_empty() {
+        missing
+            .tags
+            .get_or_insert_with(|| format!("source files not read: {}", helpers.len()));
     }
+    missing.helpers = helpers;
     let report = bdd::check(&bdd::Input {
         features: text(path).map(|text| (path, text)).into_iter().collect(),
         sources,
@@ -1570,9 +1578,14 @@ fn feature_type_result(tree: &Tree, path: &str) -> TypeResult {
 
 /// Judge the tests in one file. Other files in `tree` are read only for the helpers and step
 /// definitions they hold.
-fn tests_type_result(tree: &Tree, path: &str, syntax_status: &str) -> TypeResult {
+fn tests_type_result(
+    tree: &Tree,
+    path: &str,
+    syntax_status: &str,
+    defining: Option<&BTreeSet<String>>,
+) -> TypeResult {
     if bdd::is_feature(path) {
-        return feature_type_result(tree, path);
+        return feature_type_result(tree, path, defining);
     }
     let not_computed = |reason: &str| tests_verdict(path, &[], Some(reason.to_owned()), None);
     if test_quality::source_lang(path).is_none() {
@@ -1628,6 +1641,22 @@ pub fn validate_code(
     id: &str,
     file_path: &str,
     validation_type: &str,
+) -> Result<CodeValidationReport, CodeValidationError> {
+    validate_code_with(tree, id, file_path, validation_type, None)
+}
+
+/// As [`validate_code`], for a tree of which not every file was loaded. `step_files` names every
+/// file that may define BDD steps, so that the other files that were not loaded do not count.
+///
+/// # Errors
+///
+/// As [`validate_code`].
+pub fn validate_code_with(
+    tree: &Tree,
+    id: &str,
+    file_path: &str,
+    validation_type: &str,
+    step_files: Option<&BTreeSet<String>>,
 ) -> Result<CodeValidationReport, CodeValidationError> {
     validate_path(file_path)
         .map_err(|error| CodeValidationError::BadRequest(format!("invalid file_path: {error}")))?;
@@ -1724,7 +1753,7 @@ pub fn validate_code(
         results.insert("lint".to_owned(), lint);
     }
     if requested.iter().any(|name| name == "tests") {
-        let tests = tests_type_result(tree, file_path, &syntax_status);
+        let tests = tests_type_result(tree, file_path, &syntax_status, step_files);
         results.insert("tests".to_owned(), tests);
     }
     let statuses: Vec<&str> = results

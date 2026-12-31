@@ -1,12 +1,15 @@
 //! Step definitions in Python: `pytest-bdd` and `behave`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use tree_sitter::Node;
 
-use super::super::{children, field_text, node_start_line, node_text, python, visit};
+use super::super::{
+    TestLang, children, common_segments, directory, field_text, node_start_line, node_text, parse,
+    path_stem, python, visit,
+};
 use super::absence::{
     about_address, called_name, equality_says_absent, guard_says_absent, says_absent,
 };
@@ -18,12 +21,17 @@ static DEFAULT_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\buse_(?:default_)?step_matcher\(\s*['"](\w+)['"]"#).expect("behave matcher")
 });
 
+/// `from <module> import <names>`.
+static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bfrom[ \t]+([\w.]+)[ \t]+import[ \t]*(\([^)]*\)|[^\n]*)").expect("python import")
+});
+/// How many modules in a row may hand the step decorators on.
+const MAX_HANDED_ON: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framework {
     PytestBdd,
     Behave,
-    /// Imported through another module of the project.
-    Unknown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,10 +40,110 @@ struct Binding {
     framework: Framework,
 }
 
+/// The step decorators each module of the tree has, so that another can import them from it.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    /// By path without extension.
+    modules: BTreeMap<String, HashMap<String, Binding>>,
+    /// The keys of `modules` by their last part.
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl Shared {
+    /// Read the modules that import the decorators from a framework, then those that import them
+    /// from such a module.
+    pub(super) fn read<'a>(files: impl Iterator<Item = (&'a str, TestLang, &'a str)>) -> Self {
+        let files: Vec<_> = files.collect();
+        let mut shared = Self::default();
+        for round in 0..MAX_HANDED_ON {
+            let mut found = Vec::new();
+            for (path, lang, text) in &files {
+                let imports = if round == 0 {
+                    text.contains("pytest_bdd") || text.contains("behave")
+                } else {
+                    !shared.modules.contains_key(path_stem(path)) && shared.is_used(path, text)
+                };
+                if imports && let Some(tree) = parse(*lang, text) {
+                    let context = context(path, text, tree.root_node(), "", &shared);
+                    let names: HashMap<String, Binding> = context
+                        .functions
+                        .iter()
+                        .map(|(name, binding)| ((*name).to_owned(), *binding))
+                        .collect();
+                    if !names.is_empty() {
+                        found.push((path_stem(path).to_owned(), names));
+                    }
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            for (stem, names) in found {
+                let name = stem.rsplit('/').next().unwrap_or(&stem).to_owned();
+                shared.by_name.entry(name).or_default().push(stem.clone());
+                shared.modules.insert(stem, names);
+            }
+        }
+        shared
+    }
+
+    /// The step decorators of `module` as the file at `path` names it.
+    fn module(&self, path: &str, module: &str) -> Option<&HashMap<String, Binding>> {
+        let name = module.trim_start_matches('.');
+        let file = name.replace('.', "/");
+        let dots = module.len() - name.len();
+        if dots > 0 {
+            let mut base = directory(path);
+            for _ in 1..dots {
+                base = directory(base);
+            }
+            let stem = [base, &file]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            return self.modules.get(&stem);
+        }
+        let stem = self
+            .by_name
+            .get(file.rsplit('/').next()?)?
+            .iter()
+            .filter(|stem| {
+                stem.strip_suffix(file.as_str())
+                    .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+            })
+            .max_by_key(|stem| common_segments(stem, path))?;
+        self.modules.get(stem)
+    }
+
+    /// Whether a module gives a step decorator a name of its own.
+    pub(super) fn renames(&self) -> bool {
+        self.modules
+            .values()
+            .flat_map(HashMap::keys)
+            .any(|name| keyword(name).is_none())
+    }
+
+    /// Whether a file imports a step decorator from another module of the tree.
+    pub(super) fn is_used(&self, path: &str, text: &str) -> bool {
+        !self.modules.is_empty()
+            && IMPORT.captures_iter(text).any(|import| {
+                let part = |index| import.get(index).map_or("", |part| part.as_str());
+                self.module(path, part(1)).is_some_and(|names| {
+                    part(2)
+                        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '*')
+                        .any(|word| word == "*" || names.contains_key(word))
+                })
+            })
+    }
+}
+
 struct Context<'t> {
+    path: &'t str,
     source: &'t str,
     functions: HashMap<&'t str, Binding>,
-    /// Module-level names that hold a string.
+    shared: &'t Shared,
+    /// Module-level names that hold a string, and other names that are no step decorators.
     constants: HashMap<&'t str, Node<'t>>,
     /// Where the file selects another behave matcher, in order.
     matchers: Vec<(usize, &'t str)>,
@@ -61,21 +169,23 @@ fn keyword(name: &str) -> Option<Keyword> {
     }
 }
 
-/// The framework a module belongs to; `None` when its `given` is something else.
+/// The framework a module belongs to. Other packages have a `given` or `step` as well.
 fn framework(module: &str) -> Option<Framework> {
-    if module.starts_with("pytest_bdd") {
-        Some(Framework::PytestBdd)
-    } else if module.starts_with("behave") {
-        Some(Framework::Behave)
-    } else if module.starts_with("hypothesis") {
-        None
-    } else {
-        Some(Framework::Unknown)
+    match module.split('.').next() {
+        Some("pytest_bdd") => Some(Framework::PytestBdd),
+        Some("behave") => Some(Framework::Behave),
+        _ => None,
     }
 }
 
-pub(super) fn read(source: &str, root: Node<'_>, default_matcher: &str) -> FileSteps {
-    let context = context(source, root, default_matcher);
+pub(super) fn read(
+    path: &str,
+    source: &str,
+    root: Node<'_>,
+    default_matcher: &str,
+    shared: &Shared,
+) -> FileSteps {
+    let context = context(path, source, root, default_matcher, shared);
     let mut file = FileSteps::default();
     visit(root, &mut |node| {
         if node.kind() == "decorated_definition"
@@ -97,10 +207,18 @@ pub(super) fn read(source: &str, root: Node<'_>, default_matcher: &str) -> FileS
     file
 }
 
-fn context<'t>(source: &'t str, root: Node<'t>, default_matcher: &'t str) -> Context<'t> {
+fn context<'t>(
+    path: &'t str,
+    source: &'t str,
+    root: Node<'t>,
+    default_matcher: &'t str,
+    shared: &'t Shared,
+) -> Context<'t> {
     let mut context = Context {
+        path,
         source,
         functions: HashMap::new(),
+        shared,
         constants: HashMap::new(),
         matchers: Vec::new(),
         default_matcher,
@@ -108,6 +226,17 @@ fn context<'t>(source: &'t str, root: Node<'t>, default_matcher: &'t str) -> Con
     visit(root, &mut |node| {
         match node.kind() {
             "import_from_statement" => import(node, &mut context),
+            "function_definition" => {
+                let name = field_text(node, source, "name");
+                if keyword(name).is_some()
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "module")
+                {
+                    context.functions.remove(name);
+                    context.constants.insert(name, node);
+                }
+            }
             "assignment" => {
                 if let Some(value) = node.child_by_field_name("right") {
                     let name = field_text(node, source, "left");
@@ -134,10 +263,24 @@ fn context<'t>(source: &'t str, root: Node<'t>, default_matcher: &'t str) -> Con
 
 fn import<'t>(node: Node<'t>, context: &mut Context<'t>) {
     let source = context.source;
-    let Some(framework) = framework(field_text(node, source, "module_name")) else {
-        // Whatever the names mean, they are not steps.
+    let shared = context.shared;
+    let module = field_text(node, source, "module_name");
+    let wildcard = children(node)
+        .iter()
+        .any(|child| child.kind() == "wildcard_import");
+    let Some(framework) = framework(module) else {
+        let names = shared.module(context.path, module);
+        if wildcard && let Some(names) = names {
+            let names = names
+                .iter()
+                .map(|(name, binding)| (name.as_str(), *binding));
+            context.functions.extend(names);
+        }
         for (name, local) in imported(node, source) {
-            if keyword(name).is_some() {
+            if let Some(binding) = names.and_then(|names| names.get(name)) {
+                context.functions.insert(local, *binding);
+            } else if keyword(local).is_some() {
+                // Whatever the name means, it is not a step.
                 context.functions.remove(local);
                 context.constants.insert(local, node);
             }
@@ -151,11 +294,7 @@ fn import<'t>(node: Node<'t>, context: &mut Context<'t>) {
                 .insert(local, Binding { keyword, framework });
         }
     }
-    if children(node)
-        .iter()
-        .any(|child| child.kind() == "wildcard_import")
-        && framework != Framework::Unknown
-    {
+    if wildcard {
         for name in [
             "given", "when", "then", "step", "Given", "When", "Then", "Step",
         ] {
@@ -214,28 +353,30 @@ fn definition(
     let source = context.source;
     let called = call.child_by_field_name("function")?;
     let binding = if called.kind() == "attribute" {
-        let framework = framework(field_text(called, source, "object"))
-            .filter(|framework| *framework != Framework::Unknown)?;
         Binding {
             keyword: keyword(field_text(called, source, "attribute"))?,
-            framework,
+            framework: framework(field_text(called, source, "object"))?,
         }
     } else {
         let name = node_text(called, source);
         match context.functions.get(name) {
             Some(binding) => *binding,
-            None if context.constants.contains_key(name) => return None,
-            None => Binding {
-                keyword: keyword(name)?,
-                framework: Framework::Unknown,
-            },
+            // behave gives the files in `steps` its decorators without an import.
+            None if !context.constants.contains_key(name)
+                && directory(context.path)
+                    .split('/')
+                    .any(|part| part == "steps") =>
+            {
+                Binding {
+                    keyword: keyword(name)?,
+                    framework: Framework::Behave,
+                }
+            }
+            None => return None,
         }
     };
     let pattern = argument(call, source, 0, "name")?;
     let written = written(pattern, binding.framework, call.start_byte(), context);
-    if written == Written::Unread && binding.framework == Framework::Unknown {
-        return None;
-    }
     let body = python::step_checks(source, function).map_or_else(Body::unknown, |checks| {
         Body::read(checks, function, root, source, is_absence)
     });
@@ -270,7 +411,6 @@ fn written(node: Node<'_>, framework: Framework, at: usize, context: &Context<'_
     };
     match framework {
         Framework::PytestBdd => Written::Exact(text),
-        Framework::Unknown => Written::Parse(text),
         Framework::Behave => {
             let matcher = context
                 .matchers

@@ -1121,6 +1121,18 @@ fn analyze_within(
             reason: scan_reason.clone(),
         }),
     );
+    // These two rules read feature files as well.
+    if let Some(unread) = &scenarios.unread_features {
+        for check in &mut checks {
+            if matches!(check.name.as_str(), "skipped_tests" | "empty_test") {
+                check.status = FamilyCheckStatus::Unverified;
+                check.reason = Some(match check.reason.take() {
+                    Some(reason) => format!("{reason}; {unread}"),
+                    None => unread.clone(),
+                });
+            }
+        }
+    }
     checks.push(FamilyCheck {
         name: "assertion_free".to_owned(),
         status: if undecided.is_some() {
@@ -1267,9 +1279,12 @@ mod limit_tests {
         };
         let owned = expected.map(|(path, rule)| (path.to_owned(), rule.to_owned()));
         assert_eq!(sorted(&report), owned);
-        assert_eq!(
-            check(&report, "step_without_check"),
-            (FamilyCheckStatus::Computed, "")
+        // None of the steps of the other feature is known.
+        let (status, reason) = check(&report, "step_without_check");
+        assert_eq!(status, FamilyCheckStatus::Unverified);
+        assert!(
+            reason.ends_with("1; the first is proof/cart.feature"),
+            "{reason}"
         );
 
         // Step definitions and their helpers are found behind the limit as well.
@@ -1298,6 +1313,39 @@ mod limit_tests {
             assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
             assert!(reason.contains("scope"), "{rule}: {reason}");
         }
+    }
+
+    /// @verify=VB-07
+    #[test]
+    fn rules_that_read_features_say_which_were_not_read() {
+        let tree = [
+            ("a/one.feature", "Feature: one\n  Scenario: empty\n"),
+            (
+                "a/zwei.feature",
+                "# language: de\nFunktionalit\u{e4}t: zwei\n  Szenario: leer\n",
+            ),
+            ("src/a.rs", EMPTY_TEST),
+        ];
+        let all = AnalyzeScope::default();
+        let report = run_tree("languages", &tree, 9, &all);
+        assert_eq!(
+            found(&report),
+            [("a/one.feature", "empty_test"), ("src/a.rs", "empty_test")]
+        );
+        for rule in ["empty_test", "skipped_tests"] {
+            let (status, reason) = check(&report, rule);
+            assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
+            assert!(reason.contains("English or Dutch: 1"), "{rule}: {reason}");
+        }
+        assert_eq!(
+            check(&report, "silent_return"),
+            (FamilyCheckStatus::Computed, "")
+        );
+        let report = run_tree("one-language", &tree[..1], 9, &all);
+        assert_eq!(
+            check(&report, "empty_test"),
+            (FamilyCheckStatus::Computed, "")
+        );
     }
 
     /// @verify=VT-11

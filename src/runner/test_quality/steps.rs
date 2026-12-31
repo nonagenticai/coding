@@ -4,8 +4,9 @@
 //! cannot be found, but whose name could mean a check, counts as checking.
 //!
 //! A wait that names a condition (`waitForURL`, `waitForSelector`, `locator.waitFor()`, `until`,
-//! `getBy...`, `findBy...`) fails without it, so it is a check. A timeout, a wait for a load state,
-//! a click and `unwrap` are not.
+//! `getBy...`, `findBy...`) fails without it, so it is a check. A timeout, a wait for a load state
+//! and a click are not. In Rust, `expect(..)` or `?` on a lookup or such a wait is a check, on an
+//! action it is not, and on anything else the step is not reported.
 
 mod absence;
 mod javascript;
@@ -142,6 +143,8 @@ pub(crate) struct StepDefinition {
     /// The pattern without its quotes, or its source text when it cannot be read.
     pub(crate) pattern: String,
     pub(crate) checks: StepChecks,
+    /// `checks` is what it is only because a file that was not read may hold a check.
+    pub(crate) assumed: bool,
 }
 
 #[derive(Debug)]
@@ -168,8 +171,9 @@ impl StepIndex {
     }
 
     /// Read the step definitions of `files` when others are missing: `unread` lists them, and
-    /// `listed` is false when that list is incomplete. A step that may check through one counts as checking.
-    /// Whether one of them defines steps is for the caller to know.
+    /// `listed` is false when that list is incomplete. A step that may check through one counts
+    /// as checking, see [`StepDefinition::assumed`]. Whether one of them defines steps is for the
+    /// caller to know.
     pub(crate) fn build_partial(
         files: &BTreeMap<&str, &str>,
         unread: &[&str],
@@ -230,12 +234,14 @@ impl StepIndex {
                     matcher: Matcher::new(&found.written, parameters),
                     by_keyword: found.by_keyword,
                 });
+                let (checks, assumed) = helpers.judge(path, lang, &found.body);
                 index.definitions.push(StepDefinition {
                     path: path.to_owned(),
                     line: found.line,
                     role: found.role,
                     pattern: found.text,
-                    checks: helpers.judge(path, lang, &found.body),
+                    checks,
+                    assumed,
                 });
             }
         }
@@ -249,15 +255,6 @@ impl StepIndex {
 
     pub(crate) fn len(&self) -> usize {
         self.definitions.len()
-    }
-
-    /// The language families the definitions are written in.
-    pub(crate) fn families(&self) -> BTreeSet<&'static str> {
-        self.definitions
-            .iter()
-            .filter_map(|definition| source_lang(&definition.path))
-            .map(TestLang::family)
-            .collect()
     }
 
     /// Why [`StepIndex::has_unread_patterns`] is true.
@@ -349,6 +346,31 @@ struct Found {
     body: Body,
 }
 
+/// The names of their own that files give to the step functions of `createBdd()`.
+fn renamed(files: &BTreeMap<&str, &str>) -> javascript::Renamed {
+    let mut renamed = javascript::Renamed::new();
+    for (path, text) in files {
+        if let Some(lang) = source_lang(path)
+            && lang.family() == TestLang::JavaScript.family()
+            && text.contains("createBdd")
+            && let Some(tree) = parse(lang, text)
+        {
+            javascript::renamed(text, tree.root_node(), &mut renamed);
+        }
+    }
+    renamed
+}
+
+/// Whether a file gives a step function or decorator a name of its own, by which other files can
+/// use it.
+pub(crate) fn renames_steps(files: &BTreeMap<&str, &str>) -> bool {
+    let python = files.iter().filter_map(|(path, text)| {
+        let lang = source_lang(path).filter(|lang| *lang == TestLang::Python)?;
+        Some((*path, lang, *text))
+    });
+    !renamed(files).is_empty() || python::Shared::read(python).renames()
+}
+
 fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang, FileSteps)> {
     let of_family = |family: &'static str| {
         files.iter().filter_map(move |(path, text)| {
@@ -357,14 +379,7 @@ fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang,
         })
     };
     let script = TestLang::JavaScript.family();
-    let mut renamed = javascript::Renamed::new();
-    for (_, lang, text) in of_family(script) {
-        if text.contains("createBdd")
-            && let Some(tree) = parse(lang, text)
-        {
-            javascript::renamed(text, tree.root_node(), &mut renamed);
-        }
-    }
+    let renamed = renamed(files);
     let mut read = Vec::new();
     for (path, lang, text) in of_family(script) {
         let names = ["Given", "When", "Then", "Step", "defineParameterType"];
@@ -379,12 +394,24 @@ fn read_files<'a>(files: &BTreeMap<&'a str, &'a str>) -> Vec<(&'a str, TestLang,
         .filter(|(path, _, _)| path.ends_with("environment.py"))
         .find_map(|(_, _, text)| python::default_matcher(text))
         .unwrap_or("parse");
+    let shared = python::Shared::read(of_family(TestLang::Python.family()));
     for (path, lang, text) in of_family(TestLang::Python.family()) {
-        let names = ["pytest_bdd", "behave", "@given", "@when", "@then", "@step"];
-        if contains_any(text, &names)
+        let names = [
+            "pytest_bdd",
+            "behave",
+            "@given",
+            "@when",
+            "@then",
+            "@step",
+            "@Given",
+            "@When",
+            "@Then",
+            "@Step",
+        ];
+        if (contains_any(text, &names) || shared.is_used(path, text))
             && let Some(tree) = parse(lang, text)
         {
-            let file = python::read(text, tree.root_node(), default_matcher);
+            let file = python::read(path, text, tree.root_node(), default_matcher, &shared);
             read.push((path, lang, file));
         }
     }
@@ -414,6 +441,9 @@ fn scan_helpers<'a>(
         let mut scan = scan_file(path, lang, text);
         for (position, helper) in scan.helpers.iter_mut().enumerate() {
             count_waits(&mut helper.checks);
+            if lang == TestLang::Rust {
+                rust::count_failures(&mut helper.checks);
+            }
             if checks_status(&helper.checks, text) {
                 status.push((scanned.len(), position));
             }
@@ -501,6 +531,8 @@ struct Body {
 #[derive(Debug)]
 struct Called {
     name: String,
+    /// Where the call starts, as in [`Call::pos`].
+    pos: usize,
     /// It is called on an object.
     method: bool,
     /// A method of the browser driver, not of a page object.
@@ -619,6 +651,7 @@ fn calls(function: Node<'_>, source: &str, checks: &Checks) -> Vec<Called> {
                         .is_some_and(|name| !is_page_object(name));
                 called.push(Called {
                     name: name.to_owned(),
+                    pos: node.start_byte(),
                     method: receiver.is_some(),
                     driver,
                     discarded: is_discarded(node),
@@ -674,63 +707,95 @@ struct Helpers<'a> {
 }
 
 impl Helpers<'_> {
-    fn judge(&self, path: &str, lang: TestLang, body: &Body) -> StepChecks {
+    /// What a step checks, and whether that is only assumed because a file was not read.
+    fn judge(&self, path: &str, lang: TestLang, body: &Body) -> (StepChecks, bool) {
         let explicit = body.checks.assertions.iter().any(is_explicit);
-        let through_helper = body.unknown
-            || self
-                .files
-                .get(path)
-                .is_none_or(|file| self.checks_through_helper(*file, body));
+        let through = |assume| {
+            body.unknown
+                || self
+                    .files
+                    .get(path)
+                    .is_none_or(|file| self.checks_through_helper(*file, body, assume))
+        };
+        let through_read = through(false);
+        let through_helper = through_read || through(true);
         let checks_status = body.checks_status
             || body.called.iter().any(|called| {
                 !called.driver
                     && (is_status_call(&called.name)
                         || self.status.contains(&(lang.family(), called.name.as_str())))
             });
-        StepChecks {
+        let checks = StepChecks {
             asserts: explicit || through_helper,
             absence_only: body.absence_only && !through_helper,
             checks_status,
-        }
+        };
+        let assumed = through_helper && !through_read && (!explicit || body.absence_only);
+        (checks, assumed)
     }
 
-    fn checks_through_helper(&self, file: usize, body: &Body) -> bool {
+    /// `assume` says whether a file that was not read counts as holding a check.
+    fn checks_through_helper(&self, file: usize, body: &Body, assume: bool) -> bool {
+        let driver: HashSet<(usize, &str)> = body
+            .called
+            .iter()
+            .filter(|called| called.driver)
+            .map(|called| (called.pos, called.name.as_str()))
+            .collect();
+        // `expect(..).toBe(..)` is judged as a whole, so its matcher is not a helper.
+        let judged: HashSet<usize> = body
+            .checks
+            .assertions
+            .iter()
+            .filter(|assertion| is_explicit(assertion))
+            .map(|assertion| assertion.pos)
+            .collect();
         body.handler
             .as_deref()
-            .is_some_and(|name| self.asserts(file, name, false, true))
+            .is_some_and(|name| self.asserts(file, name, false, true, assume))
             || body
                 .checks
                 .calls
                 .iter()
-                .any(|call| self.call_asserts(file, call))
+                .filter(|call| {
+                    !judged.contains(&call.pos) && !driver.contains(&(call.pos, call.name.as_str()))
+                })
+                .any(|call| self.call_asserts(file, call, assume))
             || body
                 .called
                 .iter()
-                .any(|called| self.may_check(file, called))
+                .any(|called| self.may_check(file, called, assume))
     }
 
     /// Whether a call checks something, or could: its target is unknown and its name says so.
-    fn may_check(&self, file: usize, called: &Called) -> bool {
+    fn may_check(&self, file: usize, called: &Called, assume: bool) -> bool {
         if called.driver {
             return false;
         }
         let name = called.name.as_str();
-        if self.asserts(file, name, called.method, false) {
+        if self.asserts(file, name, called.method, false, assume) {
             return true;
         }
         // The answer only depends on the default when no scanned function has this name.
-        let unknown = self.asserts(file, name, called.method, true);
+        let unknown = self.asserts(file, name, called.method, true, assume);
         let family = self.scanned[file].lang.family();
         unknown
             && (could_check(called)
                 || called.method
                     && self.page_objects.iter().any(|other| {
                         self.scanned[*other].lang.family() == family
-                            && self.asserts(*other, name, false, false)
+                            && self.asserts(*other, name, false, false, assume)
                     }))
     }
 
-    fn asserts(&self, file: usize, name: &str, method: bool, if_unknown: bool) -> bool {
+    fn asserts(
+        &self,
+        file: usize,
+        name: &str,
+        method: bool,
+        if_unknown: bool,
+        assume: bool,
+    ) -> bool {
         let mut checks = Checks::default();
         if method {
             checks.member(name, 0, if_unknown);
@@ -740,13 +805,14 @@ impl Helpers<'_> {
         checks
             .calls
             .iter()
-            .any(|call| self.call_asserts(file, call))
+            .any(|call| self.call_asserts(file, call, assume))
     }
 
-    /// Whether a call reaches a check, or a file that was not read and may hold one.
-    fn call_asserts(&self, file: usize, call: &Call) -> bool {
+    /// Whether a call reaches a check or, with `assume`, a file that was not read and may hold
+    /// one.
+    fn call_asserts(&self, file: usize, call: &Call, assume: bool) -> bool {
         let verdict = self.index.verdict(file, &self.scanned[file], call);
-        verdict.asserts || verdict.open
+        verdict.asserts || assume && verdict.open
     }
 }
 

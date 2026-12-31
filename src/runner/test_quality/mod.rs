@@ -21,7 +21,7 @@ mod python;
 mod rust;
 mod steps;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -38,6 +38,10 @@ const MAX_HELPER_DEPTH: usize = 12;
 const MAX_EXPRESSION_DEPTH: usize = 100;
 /// Most support files read beside the one file of [`check_one`].
 const MAX_HELPER_FILES: usize = 200;
+/// The most files whose functions one file is taken to import, directly and through others.
+const MAX_IMPORTED_FILES: usize = 200;
+/// The most text of its checks that is kept for one function, in bytes.
+const MAX_CHECK_TEXT: usize = 1024 * 1024;
 /// Most bytes of support files read beside the one file of [`check_one`].
 const MAX_HELPER_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -303,16 +307,24 @@ struct Checks {
     calls: Vec<Call>,
     /// Position and line of each plain return.
     returns: Vec<(usize, u32)>,
+    /// How much text `assertions` holds.
+    kept: usize,
 }
 
 impl Checks {
     fn push(&mut self, kind: Kind, node: Node<'_>, source: &str) {
+        // In a chain such as `a.unwrap().b().unwrap()` each check holds the ones before it.
+        let mut text = node_text(node, source);
+        if self.kept.saturating_add(text.len()) > MAX_CHECK_TEXT {
+            text = &text[..text.floor_char_boundary(MAX_EVIDENCE_CHARS)];
+        }
+        self.kept = self.kept.saturating_add(text.len());
         self.assertions.push(Assertion {
             kind,
             pos: node.start_byte(),
             line: node_start_line(node),
             end_line: node_end_line(node),
-            text: node_text(node, source).to_owned(),
+            text: text.to_owned(),
         });
     }
 
@@ -737,6 +749,8 @@ struct HelperIndex<'a> {
     local: Vec<HashMap<&'a str, Verdict>>,
     /// Per file: the scanned files it imports.
     imported: Vec<Vec<usize>>,
+    /// The files that import more than [`MAX_IMPORTED_FILES`].
+    imports_cut: BTreeSet<usize>,
     /// Per file: its imports of files that exist but were not read.
     unread: Vec<Vec<&'a Import>>,
     /// Per directory, for languages where files of a package see each other.
@@ -756,9 +770,11 @@ impl<'a> HelperIndex<'a> {
         partial: bool,
         cut: BTreeSet<&'static str>,
     ) -> Self {
+        let (imported, imports_cut) = imported_files(files);
         let mut index = Self {
             local: vec![HashMap::new(); files.len()],
-            imported: imported_files(files),
+            imported,
+            imports_cut,
             unread: unread_imports(files, unread),
             package: HashMap::new(),
             shared: HashMap::new(),
@@ -856,12 +872,13 @@ impl<'a> HelperIndex<'a> {
             .or_else(shared)
             .unwrap_or_else(|| Verdict {
                 asserts: call.asserts_if_unknown,
-                open: self.partial
-                    && (self.cut.contains(file.lang.family())
-                        || names_a_check(name)
-                        || self.unread[file_index]
-                            .iter()
-                            .any(|import| call.member || import.brings(name))),
+                open: self.imports_cut.contains(&file_index)
+                    || self.partial
+                        && (self.cut.contains(file.lang.family())
+                            || names_a_check(name)
+                            || self.unread[file_index]
+                                .iter()
+                                .any(|import| call.member || import.brings(name))),
             })
     }
 }
@@ -891,8 +908,9 @@ fn named<'n>(names: &'n HashMap<&str, Vec<usize>>, import: &Import) -> &'n [usiz
     names.get(name).map_or(&[], Vec::as_slice)
 }
 
-/// For each file the files it imports, with those that imported support files import in turn.
-fn imported_files(files: &[ScannedFile<'_>]) -> Vec<Vec<usize>> {
+/// For each file the files it imports, with those that imported support files import in turn,
+/// the nearest first and at most [`MAX_IMPORTED_FILES`]. Also the files that import more.
+fn imported_files(files: &[ScannedFile<'_>]) -> (Vec<Vec<usize>>, BTreeSet<usize>) {
     let names = by_name(files.iter().map(|file| file.path));
     let direct: Vec<Vec<usize>> = files
         .iter()
@@ -913,21 +931,37 @@ fn imported_files(files: &[ScannedFile<'_>]) -> Vec<Vec<usize>> {
             found.into_iter().collect()
         })
         .collect();
-    direct
+    let support: Vec<bool> = files
+        .iter()
+        .map(|file| is_support_path(file.path))
+        .collect();
+    let mut cut = BTreeSet::new();
+    let imported = direct
         .iter()
         .enumerate()
         .map(|(own, first)| {
-            let mut reached: BTreeSet<usize> = first.iter().copied().collect();
-            let mut pending = first.clone();
-            while let Some(index) = pending.pop() {
-                if is_support_path(files[index].path) {
-                    let next = direct[index].iter().copied();
-                    pending.extend(next.filter(|index| *index != own && reached.insert(*index)));
+            let mut reached: Vec<usize> = Vec::new();
+            let mut seen = HashSet::from([own]);
+            let mut pending: VecDeque<&[usize]> = VecDeque::from([first.as_slice()]);
+            while let Some(next) = pending.pop_front() {
+                for index in next.iter().copied() {
+                    if !seen.insert(index) {
+                        continue;
+                    }
+                    if reached.len() == MAX_IMPORTED_FILES {
+                        cut.insert(own);
+                        return reached;
+                    }
+                    reached.push(index);
+                    if support[index] {
+                        pending.push_back(&direct[index]);
+                    }
                 }
             }
-            reached.into_iter().collect()
+            reached
         })
-        .collect()
+        .collect();
+    (imported, cut)
 }
 
 fn unread_imports<'a>(files: &'a [ScannedFile<'a>], unread: &[&str]) -> Vec<Vec<&'a Import>> {
@@ -1399,6 +1433,32 @@ mod tests {
 
     fn plan(text: &str, files: &[(&str, u64)]) -> HelperPlan {
         plan_helpers("tests/shop/test_cart.py", text, files.iter().copied())
+    }
+
+    /// Support files that all import each other would else be listed for every file.
+    #[test]
+    fn the_files_reached_through_imports_are_bounded() {
+        let names: Vec<String> = (0..300).map(|n| format!("tests/helpers/h{n}.py")).collect();
+        let all: Vec<String> = (0..300).map(|n| format!("from .h{n} import a\n")).collect();
+        let all = all.concat();
+        let few = "from tests.helpers.h1 import a\n";
+        let mut files: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), all.as_str()))
+            .collect();
+        files.push(("src/app.py", "from src.other import a\n"));
+        files.push(("src/other.py", few));
+        let (imported, cut) = imported_files(&scan_files(files.into_iter()));
+        assert!(
+            imported[..300]
+                .iter()
+                .all(|reached| reached.len() == MAX_IMPORTED_FILES)
+        );
+        assert_eq!(imported[300], [301]);
+        // The file named in the import comes before what that file imports.
+        assert_eq!(imported[301][0], 1);
+        assert_eq!(cut.len(), 301);
+        assert!(!cut.contains(&300));
     }
 
     #[test]

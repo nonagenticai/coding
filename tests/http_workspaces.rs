@@ -493,6 +493,65 @@ async fn validation_code_judges_the_tests_of_a_workspace_file() {
     db.finish().await;
 }
 
+/// A feature file is judged by the file that defines its steps, wherever that file is, in a
+/// workspace with more sources than the route reads.
+#[tokio::test]
+async fn validation_code_judges_a_feature_file_beyond_the_file_cap() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let mut ops: Vec<Value> = (0..250)
+        .map(|number| {
+            json!({"op": "write", "path": format!("e2e/steps/s{number}.ts"),
+                   "text": format!("export const n{number} = {number};\n")})
+        })
+        .collect();
+    ops.push(json!({"op": "write", "path": "e2e/cart.feature",
+        "text": "Feature: cart\n  Scenario: total\n    Then I see the total\n"}));
+    ops.push(json!({"op": "write", "path": "zz/total.ts",
+        "text": "import { Then } from './bdd';\nimport { sum } from './sum';\n\
+                 Then('I see the total', async ({ page }) => { await sum(page); });\n"}));
+    ops.push(json!({"op": "write", "path": "zz/sum.ts",
+        "text": "export async function sum(page) {\n  await expect(page).toHaveText('3');\n}\n"}));
+    for ops in ops.chunks(150) {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/apply",
+            json!({"id": id, "ops": ops}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let judge = async || {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/validation/code",
+            json!({"id": id, "file_path": "e2e/cart.feature", "validation_type": "tests"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_json(resp).await
+    };
+    let report = judge().await;
+    assert_eq!(report["status"], "valid", "{report}");
+    assert_eq!(report["results"]["tests"]["note"], "scenarios found: 1");
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "zz/sum.ts",
+            "text": "export async function sum(page) {\n  await page.click('#sum');\n}\n"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let report = judge().await;
+    assert_eq!(report["status"], "invalid", "{report}");
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn upload_workspace_preserves_binary_and_batches_reads() {
     let db = TestDb::new().await;

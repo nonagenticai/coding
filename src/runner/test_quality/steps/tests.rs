@@ -217,6 +217,43 @@ def anywhere():
     assert_eq!(only(&index, When, "anywhere").role, None);
 }
 
+/// Other packages have a `given` or a `step` too.
+#[test]
+fn python_step_decorators_come_from_a_bdd_framework() {
+    let other = |text: &str| index(&[("src/pipeline.py", text)]).is_empty();
+    for text in [
+        "from zenml import step\n\n@step(\"load\")\ndef load():\n    pass\n",
+        "from hypothesis import given\n\n@given(\"load\")\ndef load():\n    pass\n",
+        "from .decorators import step\n\n@step(\"load\")\ndef load():\n    pass\n",
+        "def step(name):\n    return name\n\n@step(\"load\")\ndef load():\n    pass\n",
+        "@step(\"load\")\ndef load():\n    pass\n",
+    ] {
+        assert!(other(text), "{text}");
+    }
+
+    let index = index(&[
+        (
+            "tests/common/bdd.py",
+            "from pytest_bdd import given, parsers, then as so\n",
+        ),
+        ("tests/common/__init__.py", "from .bdd import *\n"),
+        (
+            "tests/steps/cart.py",
+            "from tests.common import given as g, so\n\n\
+             @g(\"a {literal} cart\")\ndef cart():\n    pass\n\n\
+             @so(\"it is full\")\ndef full(cart):\n    assert cart\n",
+        ),
+        // behave provides the names itself.
+        (
+            "features/steps/a.py",
+            "@when(\"it is {state}\")\ndef a(context, state):\n    pass\n",
+        ),
+    ]);
+    assert_eq!(only(&index, Given, "a {literal} cart").checks, NOTHING);
+    assert_eq!(only(&index, Then, "it is full").checks, ASSERTS);
+    assert_eq!(only(&index, When, "it is late").checks, NOTHING);
+}
+
 #[test]
 fn a_function_bound_to_a_pytest_bdd_scenario_is_not_an_empty_test() {
     let text = "from pytest_bdd import scenario\n\n\
@@ -329,7 +366,13 @@ fn acting_and_waiting_for_time_check_nothing() {
     for body in ["pass", "page.click(\"#go\")", "page.is_visible(\"#ok\")"] {
         assert_eq!(python(body), NOTHING, "{body}");
     }
-    for body in ["", "world.click(1).await;", "world.last.take().unwrap();"] {
+    for body in [
+        "",
+        "world.click(1).await;",
+        "world.client.goto(\"/cart\").await.unwrap();",
+        "world.client.click(\"#total (all)\").await.context(\"click\").expect(\"a click\");",
+        "world.client.wait_for_timeout(500).await.unwrap();",
+    ] {
         assert_eq!(rust(body), NOTHING, "{body}");
     }
 }
@@ -357,8 +400,47 @@ fn explicit_checks_and_waits_for_a_state_are_checks() {
         "assert!(world.ready);",
         "if world.total != 3 { panic!(\"wrong\"); }",
         "world.verify_total().unwrap();",
+        "world.client.find(Css(\"#total\")).await.expect(\"the total\");",
+        "world.client.wait().for_element(Css(\"#total\")).await.unwrap();",
+        "world.client.find(css).await.unwrap().click().await.unwrap();",
+        // What the failure of another call means is not known.
+        "world.last.take().unwrap();",
+        "world.last.unwrap();",
     ] {
         assert_eq!(rust(body), ASSERTS, "{body}");
+    }
+}
+
+#[test]
+fn expect_is_recognised_under_another_name() {
+    let steps = "import { createBdd } from 'playwright-bdd';\n\
+         import { expect as baseExpect } from '@playwright/test';\n\
+         import { soon, slowExpect } from '../support/fixtures';\n\
+         const { Then } = createBdd();\n\
+         const quick = baseExpect.configure({ timeout: 100 });\n\
+         const own = quick.extend({ showsTotal() {} });\n\
+         Then('renamed', async ({ page }) => { await baseExpect(page).toHaveTitle('a'); });\n\
+         Then('configured', async ({ page }) => { await quick(page).toHaveTitle('a'); });\n\
+         Then('extended', async ({ page }) => { await own(page).showsTotal(3); });\n\
+         Then('soft', async ({ page }) => { await quick.soft(page).toHaveTitle('a'); });\n\
+         Then('imported', async ({ page }) => { await soon(page).toHaveTitle('a'); });\n\
+         Then('with its own matcher', async ({ page }) => { await slowExpect(page).toShow(3); });\n\
+         Then('gone', async ({ page }) => { await soon(page.locator('b')).not.toBeVisible(); });\n\
+         Then('no matcher', async ({ page }) => { quick(page); });\n\
+         Then('converts', async ({ page }) => { soon(page).toString(); });\n";
+    let index = index(&[("e2e/steps/a.ts", steps)]);
+    for (text, expected) in [
+        ("renamed", ASSERTS),
+        ("configured", ASSERTS),
+        ("extended", ASSERTS),
+        ("soft", ASSERTS),
+        ("imported", ASSERTS),
+        ("with its own matcher", ASSERTS),
+        ("gone", ABSENCE),
+        ("no matcher", NOTHING),
+        ("converts", NOTHING),
+    ] {
+        assert_eq!(only(&index, Then, text).checks, expected, "{text}");
     }
 }
 
@@ -467,7 +549,15 @@ fn checks_in_imported_helpers_count() {
     let files = BTreeMap::from([("e2e/steps/a.ts", steps)]);
     let unread = ["e2e/support/session.ts", "e2e/pages/list.ts"];
     let index = StepIndex::build_partial(&files, &unread, true);
-    assert_eq!(only(&index, Then, "they press").checks, ASSERTS);
+    let press = only(&index, Then, "they press");
+    assert_eq!((press.checks, press.assumed), (ASSERTS, true));
+    let steps = "import { createBdd } from 'playwright-bdd';\n\
+                 const { Then } = createBdd();\n\
+                 Then('they click', async ({ page }) => { await page.click('#go'); });\n";
+    let files = BTreeMap::from([("e2e/steps/a.ts", steps)]);
+    let index = StepIndex::build_partial(&files, &unread, true);
+    let click = only(&index, Then, "they click");
+    assert_eq!((click.checks, click.assumed), (NOTHING, false));
 }
 
 #[test]
@@ -494,8 +584,30 @@ fn stored(world: &mut World) -> Result<(), String> {
 fn compares(world: &mut World) -> Result<(), String> {
     world.compare()
 }
+
+#[then("it shows")]
+async fn shows(world: &mut World) -> WebDriverResult<()> {
+    world.driver.find(By::Id("total")).await?;
+    Ok(())
+}
+
+#[then("it is pressed")]
+async fn pressed(world: &mut World) -> WebDriverResult<()> {
+    world.driver.goto("/").await?;
+    world.button.click().await
+}
+
+#[then("it only lacks an error")]
+async fn lacks(world: &mut World) -> WebDriverResult<()> {
+    let source = world.driver.source().await?;
+    assert!(!source.contains("error"));
+    Ok(())
+}
 "#,
     )]);
+    assert_eq!(only(&index, Then, "it shows").checks, ASSERTS);
+    assert_eq!(only(&index, Then, "it is pressed").checks, NOTHING);
+    assert_eq!(only(&index, Then, "it only lacks an error").checks, ABSENCE);
     assert_eq!(only(&index, Then, "it is ready").checks, ASSERTS);
     assert_eq!(only(&index, Then, "it is stored").checks, NOTHING);
     assert_eq!(only(&index, Then, "it compares").checks, ASSERTS);

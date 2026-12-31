@@ -1,10 +1,12 @@
 //! Step definitions in JavaScript and TypeScript: `playwright-bdd` and `cucumber-js`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::super::{children, field_text, javascript, node_start_line, node_text, visit};
+use super::super::{
+    children, field_text, javascript, node_start_line, node_text, starts_with_word, visit,
+};
 use super::absence::{
     about_address, called_name, equality_says_absent, guard_says_absent, says_absent,
 };
@@ -74,6 +76,7 @@ pub(super) fn renamed(source: &str, root: Node<'_>, renamed: &mut Renamed) {
 pub(super) fn read(path: &str, source: &str, root: Node<'_>, renamed: &Renamed) -> FileSteps {
     let names = names(source, root, renamed);
     let constants = constants(source, root);
+    let expects = javascript::expect_names(source, root);
     let mut file = FileSteps::default();
     let mut add = |call: Node<'_>, pattern: Node<'_>, handler: Node<'_>, binding: Binding| {
         let written = written(pattern, source, &constants, MAX_LITERAL_PARTS);
@@ -89,7 +92,7 @@ pub(super) fn read(path: &str, source: &str, root: Node<'_>, renamed: &Renamed) 
                 .unwrap_or_else(|| node_text(pattern, source))
                 .to_owned(),
             written,
-            body: body(path, source, root, handler),
+            body: body(path, source, root, handler, &expects),
         });
     };
     visit(root, &mut |node| {
@@ -428,8 +431,14 @@ fn parameter_type(
 
 // ── What a step checks ──────────────────────────────────────────────────────────────────────
 
-fn body(path: &str, source: &str, root: Node<'_>, handler: Node<'_>) -> Body {
-    if let Some(checks) = javascript::step_checks(path, source, handler) {
+fn body(
+    path: &str,
+    source: &str,
+    root: Node<'_>,
+    handler: Node<'_>,
+    expects: &HashSet<&str>,
+) -> Body {
+    if let Some(checks) = javascript::step_checks(path, source, handler, expects) {
         return Body::read(checks, handler, root, source, is_absence);
     }
     let name = match handler.kind() {
@@ -446,27 +455,28 @@ fn is_absence(node: Node<'_>, source: &str) -> bool {
         return guard_says_absent(node, source);
     }
     let chain = Chain::read(node, source);
-    match chain.root {
-        "expect" => expectation_says_absent(&chain, source),
-        _ if node_text(node, source).ends_with("should") => {
-            // Cypress: `cy.get(...).should('not.exist')`.
-            node.parent()
-                .and_then(|call| arguments(call).first().copied())
-                .is_some_and(|matcher| {
-                    let text = node_text(matcher, source).trim_matches(['\'', '"', '`']);
-                    matches!(
-                        text,
-                        "not.exist"
-                            | "not.be.visible"
-                            | "not.contain"
-                            | "not.contain.text"
-                            | "not.include"
-                            | "not.include.text"
-                    )
-                })
-        }
-        _ if chain.name().starts_with("waitFor") => super::waits_for_absence(node, source),
-        _ => assert_says_absent(&chain, source),
+    if chain.root == "expect" || chain.has_matcher() {
+        expectation_says_absent(&chain, source)
+    } else if node_text(node, source).ends_with("should") {
+        // Cypress: `cy.get(...).should('not.exist')`.
+        node.parent()
+            .and_then(|call| arguments(call).first().copied())
+            .is_some_and(|matcher| {
+                let text = node_text(matcher, source).trim_matches(['\'', '"', '`']);
+                matches!(
+                    text,
+                    "not.exist"
+                        | "not.be.visible"
+                        | "not.contain"
+                        | "not.contain.text"
+                        | "not.include"
+                        | "not.include.text"
+                )
+            })
+    } else if chain.name().starts_with("waitFor") {
+        super::waits_for_absence(node, source)
+    } else {
+        assert_says_absent(&chain, source)
     }
 }
 
@@ -512,6 +522,13 @@ impl<'t, 'a> Chain<'t, 'a> {
     /// The function the whole expression calls.
     fn name(&self) -> &'a str {
         self.links.first().map_or(self.root, |(name, _)| *name)
+    }
+
+    /// Whether it calls a matcher such as `toBe`, so that its root is an `expect` by some name.
+    fn has_matcher(&self) -> bool {
+        self.links
+            .iter()
+            .any(|(name, arguments)| arguments.is_some() && starts_with_word(name, &["to"]))
     }
 
     fn arguments(&self) -> &[Node<'t>] {

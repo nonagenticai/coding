@@ -4,12 +4,56 @@ use tree_sitter::Node;
 
 use super::super::lexer::{Syntax, blank, split_args};
 use super::super::{
-    Kind, TestLang, children, field_text, node_start_line, node_text, parse, rust, visit,
+    Checks, Kind, TestLang, children, field_text, node_start_line, node_text, parse, rust,
+    starts_with_word, visit,
 };
 use super::absence::{called_name, guard_says_absent, says_absent};
 use super::pattern::{Bounds, Written};
-use super::{Body, FileSteps, Found, unescape};
+use super::{BARE_WAITS, Body, FileSteps, Found, is_explicit, unescape};
 use crate::intelligence::gherkin::StepRole;
+
+/// Browser actions. That one succeeds says nothing about its outcome.
+const ACTIONS: &[&str] = &[
+    "back",
+    "check",
+    "clear",
+    "click",
+    "close",
+    "context_click",
+    "dblclick",
+    "double_click",
+    "fill",
+    "focus",
+    "forward",
+    "goto",
+    "hover",
+    "press",
+    "refresh",
+    "reload",
+    "screenshot",
+    "scroll_into_view",
+    "select_option",
+    "send_keys",
+    "set_checked",
+    "sleep",
+    "submit",
+    "tap",
+    "type",
+    "type_text",
+    "uncheck",
+];
+/// Calls that pass a failure on: the call before them is the one that fails.
+const ADAPTERS: &[&str] = &[
+    "context",
+    "expect",
+    "map_err",
+    "ok_or",
+    "ok_or_else",
+    "unwrap",
+    "with_context",
+];
+/// The longest expression whose failure is looked into, in bytes.
+const MAX_FAILURE_BYTES: usize = 8 * 1024;
 
 pub(super) fn read(path: &str, source: &str, root: Node<'_>) -> FileSteps {
     let mut file = FileSteps::default();
@@ -145,10 +189,82 @@ fn parameter(attribute: Node<'_>, source: &str, file: &mut FileSteps) {
 
 // ── What a step checks ──────────────────────────────────────────────────────────────────────
 
+/// What it says that a call fails: `client.find(css).await.expect("a total")`, `load()?`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Something a lookup or wait names is not there.
+    Check,
+    /// An action could not be done.
+    Act,
+    Unknown,
+}
+
+fn failure(text: &str) -> Failure {
+    if text.len() > MAX_FAILURE_BYTES {
+        return Failure::Unknown;
+    }
+    let blanked = blank(text, Syntax::Rust);
+    let called = called(&blanked);
+    let Some(name) = called.iter().rev().find(|name| !ADAPTERS.contains(name)) else {
+        return Failure::Unknown;
+    };
+    if ACTIONS.contains(name) || BARE_WAITS.contains(name) {
+        Failure::Act
+    } else if !name.ends_with("_all")
+        && starts_with_word(name, &["find", "for", "locate", "query", "wait"])
+    {
+        Failure::Check
+    } else {
+        Failure::Unknown
+    }
+}
+
+/// The names an expression calls one after the other, without those in arguments. A call without
+/// a plain name gives an empty one.
+fn called(blanked: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut depth = 0_usize;
+    for (at, ch) in blanked.char_indices() {
+        match ch {
+            '(' | '[' | '{' => {
+                if depth == 0 && ch == '(' {
+                    let before = blanked[..at].trim_end();
+                    let name =
+                        before.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+                    names.push(&before[name.len()..]);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Count a failure in a helper as a check, unless it is one of an action.
+pub(super) fn count_failures(checks: &mut Checks) {
+    for assertion in &mut checks.assertions {
+        if assertion.kind == Kind::Implicit && failure(&assertion.text) != Failure::Act {
+            assertion.kind = Kind::Real;
+        }
+    }
+}
+
 fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
     let Some(mut checks) = rust::step_checks(path, source, function) else {
         return Body::unknown();
     };
+    let mut unknown = false;
+    for assertion in &mut checks.assertions {
+        if assertion.kind == Kind::Implicit {
+            match failure(&assertion.text) {
+                Failure::Check => assertion.kind = Kind::Real,
+                Failure::Act => {}
+                Failure::Unknown => unknown = true,
+            }
+        }
+    }
     let block = function.child_by_field_name("body");
     let returns_result = field_text(function, source, "return_type").contains("Result");
     if returns_result && let Some(block) = block {
@@ -156,22 +272,33 @@ fn body(path: &str, source: &str, root: Node<'_>, function: Node<'_>) -> Body {
             if node.kind() == "call_expression" && called_name(node, source) == "Err" {
                 checks.push(Kind::Real, node, source);
             }
+            if node.kind() == "try_expression" {
+                match failure(node_text(node, source)) {
+                    Failure::Check => checks.push(Kind::Real, node, source),
+                    Failure::Act => {}
+                    Failure::Unknown => unknown = true,
+                }
+            }
             true
         });
     }
+    // Next to a check of its own it does not matter what else can fail.
+    unknown &= !checks.assertions.iter().any(is_explicit);
     let mut body = Body::read(checks, function, root, source, is_absence);
     // The result of another call decides whether the step fails.
-    body.unknown = returns_result
-        && block
-            .and_then(|block| children(block).last().copied())
-            .is_some_and(|last| {
-                let text = node_text(last, source);
-                // The parser wraps a final `match` or `if` in a statement.
-                last.kind() != "let_declaration"
-                    && !text.ends_with(';')
-                    && !text.starts_with("Ok(")
-                    && !text.starts_with("Err(")
-            });
+    body.unknown = unknown
+        || returns_result
+            && block
+                .and_then(|block| children(block).last().copied())
+                .is_some_and(|last| {
+                    let text = node_text(last, source);
+                    // The parser wraps a final `match` or `if` in a statement.
+                    last.kind() != "let_declaration"
+                        && !text.ends_with(';')
+                        && !text.starts_with("Ok(")
+                        && !text.starts_with("Err(")
+                        && failure(text) != Failure::Act
+                });
     body
 }
 

@@ -428,9 +428,9 @@ fn vacuous_check(name: &str, args: &[Node<'_>], source: &str, names: &OwnNames) 
         "assertTrue" => searches_own_source(first, source, names),
         "assertIn" => {
             is_literal(first)
-                && args
-                    .get(1)
-                    .is_some_and(|text| own(*text, source, names) == Some(Own::Source))
+                && args.get(1).is_some_and(|text| {
+                    !too_deep(*text) && own(*text, source, names) == Some(Own::Source)
+                })
         }
         _ => false,
     };

@@ -5,10 +5,12 @@
 //! only), VB-04 (findings name the acceptance criterion), VB-05 (`.coding-bdd.json`), VB-06
 //! (outlines and Dutch keywords).
 
+use std::collections::BTreeSet;
+
 use coding::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, InlineFile, JobInput, JobKind, Source,
 };
-use coding::intelligence::validation::validate_code;
+use coding::intelligence::validation::{validate_code, validate_code_with};
 use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{FamilyCheckStatus, TestsReport};
 use coding::runner::spec::RunnerSpec;
@@ -632,6 +634,76 @@ async fn an_unbound_step_is_reported_only_when_all_definitions_were_read() {
     assert!(reason.contains("e2e/steps/cart.ts:7"), "{reason}");
 }
 
+/// A tree with the suites of three runners. The Java one is not read, so nothing is said about
+/// the steps of its feature.
+///
+/// @verify=VB-06
+#[tokio::test]
+async fn suites_of_several_runners_do_not_disturb_each_other() {
+    let cart = PLAYWRIGHT_ACTS.replace("page.click('#total')", "expect(page).toHaveText(total)");
+    let files = [
+        ("web/features/cart.feature", CART_FEATURE),
+        ("web/e2e/steps/cart.ts", cart.as_str()),
+        (
+            "api/tests/orders.feature",
+            "Feature: orders\n  Scenario: open\n    When I open the orders\n    \
+             Then I get 2 orders\n",
+        ),
+        (
+            "api/tests/steps/test_orders.py",
+            "from pytest_bdd import parsers, then, when\n\n\n\
+             @when('I open the orders', target_fixture='orders')\n\
+             def orders(client):\n    return client.orders()\n\n\n\
+             @then(parsers.parse('I get {count:d} orders'))\n\
+             def count(orders, count):\n    assert len(orders) == count\n",
+        ),
+        (
+            "billing/src/test/resources/invoice.feature",
+            "Feature: invoice\n  Scenario: send\n    Given a customer\n    \
+             When the invoice is sent\n    Then the customer owes 3\n",
+        ),
+        (
+            "billing/src/test/java/InvoiceSteps.java",
+            "class InvoiceSteps {\n  @Then(\"the customer owes {int}\")\n  \
+             void owes(int total) { assertEquals(total, customer.debt()); }\n}\n",
+        ),
+        (
+            "jobs/pipeline.py",
+            "from zenml import step\n\n\n@step(name='load')\ndef load():\n    pass\n",
+        ),
+    ];
+    let report = analyze("runners", &files).await;
+    assert_eq!(verdicts(&report), [] as [String; 0]);
+    assert_eq!(report.metrics.scenarios_found, 3);
+    for rule in STEP_CHECKS.into_iter().chain(["unbound_step"]) {
+        let (status, reason) = check(&report, rule);
+        assert_eq!(status, FamilyCheckStatus::Unverified, "{rule}");
+        assert!(
+            reason.ends_with("1; the first is billing/src/test/resources/invoice.feature"),
+            "{rule}: {reason}"
+        );
+    }
+
+    // Next to another suite, an unknown step is reported only where other steps are known.
+    let typo = CART_FEATURE.replace("an apple", "a pear");
+    let mut files = files.to_vec();
+    files[0].1 = typo.as_str();
+    let report = analyze("runners-typo", &files).await;
+    assert_eq!(
+        verdicts(&report),
+        ["web/features/cart.feature: unbound_step warning 4"]
+    );
+
+    // With only the feature of the unread runner, no step check is computed.
+    let alone = analyze("runners-alone", &[files[1], files[4], files[6]]).await;
+    assert_eq!(verdicts(&alone), [] as [String; 0]);
+    for rule in STEP_CHECKS.into_iter().chain(["unbound_step"]) {
+        let (status, reason) = check(&alone, rule);
+        assert_eq!(status, FamilyCheckStatus::NotComputed, "{rule}");
+        assert!(reason.contains("invoice.feature"), "{rule}: {reason}");
+    }
+}
+
 /// @verify=VB-06
 #[tokio::test]
 async fn a_function_bound_to_a_scenario_is_judged_through_its_feature() {
@@ -787,4 +859,63 @@ fn validation_code_does_not_call_a_step_unbound_when_definitions_were_cut_off() 
         (result.status.as_str(), result.issues.len()),
         ("not_computed", 0)
     );
+}
+
+/// In a large tree most files are not loaded. When it is known which files define steps, the
+/// others do not stand in the way of a verdict.
+#[test]
+fn validation_code_judges_a_feature_file_in_a_large_tree() {
+    let judge = |steps: &str, defining: Option<&[&str]>| {
+        let mut tree = tree_of(&[
+            ("features/cart.feature", CART_FEATURE.as_bytes()),
+            ("app/cart/actions.ts", steps.as_bytes()),
+        ]);
+        for number in 0..500 {
+            let file = TreeFile::regular(vec![0xFF], false);
+            tree.insert(format!("e2e/helpers/h{number}.ts"), file);
+        }
+        let defining: Option<BTreeSet<String>> =
+            defining.map(|paths| paths.iter().map(|path| (*path).to_owned()).collect());
+        let path = "features/cart.feature";
+        let report = validate_code_with(&tree, "ws", path, "tests", defining.as_ref());
+        report.expect("report").results["tests"].clone()
+    };
+    let known: &[&str] = &["app/cart/actions.ts"];
+    let checks = PLAYWRIGHT_ACTS.replace("page.click('#total')", "expect(page).toHaveText(total)");
+    let good = judge(&checks, Some(known));
+    assert_eq!((good.status.as_str(), good.reason), ("valid", None));
+    let acts = judge(PLAYWRIGHT_ACTS, Some(known));
+    assert_eq!(
+        (acts.status.as_str(), acts.issues.len()),
+        ("invalid", 2),
+        "{acts:?}"
+    );
+
+    // A step that may check through an unread file is not called unchecked, nor checked.
+    let helper = format!(
+        "import {{ openTotal }} from '../../e2e/helpers/h7';\n{}",
+        PLAYWRIGHT_ACTS.replace("page.click('#total')", "openTotal(page, total)")
+    );
+    let open = judge(&helper, Some(known));
+    assert_eq!(
+        (open.status.as_str(), open.issues.len()),
+        ("not_computed", 0),
+        "{open:?}"
+    );
+    assert!(
+        open.reason
+            .is_some_and(|reason| reason.contains("features/cart.feature:5"))
+    );
+
+    let more = judge(
+        PLAYWRIGHT_ACTS,
+        Some(&["app/cart/actions.ts", "e2e/helpers/h7.ts"]),
+    );
+    let unknown = judge(PLAYWRIGHT_ACTS, None);
+    for result in [more, unknown] {
+        assert_eq!(
+            (result.status.as_str(), result.issues.len()),
+            ("not_computed", 0)
+        );
+    }
 }

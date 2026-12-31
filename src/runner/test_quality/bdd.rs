@@ -4,6 +4,9 @@
 //! [`super::bdd_config`]); when both exist, both apply. A step nothing is known about is never
 //! taken for a step without a check: its scenario is counted as not judged. The same holds when a
 //! file the verdict rests on was not read (see [`Unread`]).
+//!
+//! A tree can hold the features of several runners, of which some are not read. So each feature
+//! file is judged on its own (see [`Standing`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -13,11 +16,13 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::bdd_config::{self, CONFIG_NAME, StepList};
+pub(crate) use super::steps::renames_steps;
 use super::steps::{StepChecks, StepDefinition, StepIndex};
 use super::{
-    TestLang, clamp_evidence, common_segments, is_support_path, is_test_name, name_ids, source_lang,
+    Import, TestLang, clamp_evidence, common_segments, is_support_path, is_test_name, name_ids,
+    path_stem, scan_file, source_lang,
 };
-use crate::intelligence::gherkin::{self, FeatureScenario, Step, StepRole};
+use crate::intelligence::gherkin::{self, FeatureFile, FeatureScenario, Step, StepRole};
 use crate::runner::result::{FamilyCheck, FamilyCheckStatus, FamilyFinding, TestsMetrics};
 
 /// Rules with a check entry of their own. `empty_test` and `skipped_test` share theirs with the
@@ -71,19 +76,80 @@ pub(crate) fn is_feature(path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("feature"))
 }
 
-/// Whether a file may hold step definitions of a supported framework.
-pub(crate) fn may_define_steps(path: &str) -> bool {
-    matches!(
-        source_lang(path),
-        Some(
-            TestLang::Python
-                | TestLang::JavaScript
-                | TestLang::TypeScript
-                | TestLang::Tsx
-                | TestLang::Rust
-        )
-    )
+/// The languages in which step definitions are read.
+const STEP_LANGUAGES: [TestLang; 3] = [TestLang::JavaScript, TestLang::Python, TestLang::Rust];
+/// Directories of build output and of copies of other projects.
+const GENERATED_DIRECTORIES: &[&str] = &[
+    "build",
+    "dist",
+    "generated",
+    "node_modules",
+    "third_party",
+    "vendor",
+];
+/// A file of at least this many bytes is minified when its lines are longer than
+/// [`MINIFIED_LINE_BYTES`] on average.
+const MINIFIED_BYTES: usize = 32 * 1024;
+const MINIFIED_LINE_BYTES: usize = 500;
+
+/// The family of a language in which step definitions are read.
+fn step_family(path: &str) -> Option<&'static str> {
+    let family = source_lang(path)?.family();
+    STEP_LANGUAGES
+        .iter()
+        .any(|lang| lang.family() == family)
+        .then_some(family)
 }
+
+/// Whether a file may hold step definitions of a supported framework, or their helpers.
+pub(crate) fn may_define_steps(path: &str) -> bool {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    step_family(path).is_some()
+        && !name.contains(".min.")
+        && !directory
+            .split('/')
+            .any(|part| GENERATED_DIRECTORIES.contains(&part))
+}
+
+fn is_minified(text: &str) -> bool {
+    text.len() >= MINIFIED_BYTES && text.len() / text.lines().count().max(1) > MINIFIED_LINE_BYTES
+}
+
+/// Texts of which every file with step definitions holds at least one, for each group of file
+/// extensions. A file that uses the step functions under a name another file gave them is the
+/// exception, see [`renames_steps`].
+pub(crate) const STEP_MARKS: [(&[&str], &[&str]); 3] = [
+    (
+        &["js", "jsx", "mjs", "cjs", "ts", "mts", "cts", "tsx"],
+        &[
+            "Given",
+            "When",
+            "Then",
+            "Step(",
+            "Step<",
+            "Step as",
+            "Step:",
+            "createBdd",
+            "defineParameterType",
+        ],
+    ),
+    (
+        &["py"],
+        &[
+            "pytest_bdd",
+            "behave",
+            "@given",
+            "@when",
+            "@then",
+            "@step",
+            "@Given",
+            "@When",
+            "@Then",
+            "@Step",
+        ],
+    ),
+    (&["rs"], &["cucumber", "#[given", "#[when", "#[then"]),
+];
 
 fn defines_steps(path: &str, text: &str) -> bool {
     match source_lang(path) {
@@ -104,23 +170,70 @@ fn names_steps(path: &str) -> bool {
         .any(|word| lower.contains(word))
 }
 
-/// The files to read beside `feature` when only that file is checked: the step list and the
-/// sources that may define its steps, the likeliest and nearest first.
+/// What is known about the step definitions of a tree of which few files are read.
+#[derive(Debug, Default)]
+pub(crate) struct StepFiles {
+    /// The files that may define steps; `None` when they were not looked for.
+    defining: Option<BTreeSet<String>>,
+    /// What those files import, by the last part of its path.
+    imports: BTreeMap<String, Vec<Import>>,
+}
+
+impl StepFiles {
+    pub(crate) fn new(defining: Option<BTreeSet<String>>) -> Self {
+        Self {
+            defining,
+            imports: BTreeMap::new(),
+        }
+    }
+
+    /// Add what a file that defines steps imports.
+    pub(crate) fn add_imports(&mut self, path: &str, text: &str) {
+        let Some(lang) = source_lang(path).filter(|_| may_define_steps(path)) else {
+            return;
+        };
+        for import in scan_file(path, lang, text).imports {
+            let name = import.stem.rsplit('/').next().unwrap_or("").to_owned();
+            self.imports.entry(name).or_default().push(import);
+        }
+    }
+
+    pub(crate) fn defines(&self, path: &str) -> bool {
+        self.defining
+            .as_ref()
+            .map_or_else(|| names_steps(path), |defining| defining.contains(path))
+    }
+
+    fn imports(&self, path: &str) -> bool {
+        let stem = path_stem(path);
+        self.imports
+            .get(stem.rsplit('/').next().unwrap_or(stem))
+            .is_some_and(|imports| imports.iter().any(|import| import.is_file(path)))
+    }
+
+    /// How likely a file is to matter for the steps, the likeliest first.
+    fn rank(&self, path: &str) -> u8 {
+        if self.defines(path) {
+            0
+        } else if self.imports(path) {
+            1
+        } else if is_support_path(path) {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+/// The files to read beside `feature` when only that file is checked: the step list, the sources
+/// that define steps and their helpers, the likeliest and nearest first.
 pub(crate) fn definition_paths<'a>(
     feature: &str,
     files: impl Iterator<Item = (&'a str, u64)>,
+    known: &StepFiles,
     max_files: usize,
     max_bytes: u64,
 ) -> BTreeSet<String> {
-    let rank = |path: &str| {
-        if names_steps(path) {
-            0
-        } else if is_support_path(path) {
-            1
-        } else {
-            2
-        }
-    };
     let mut paths = BTreeSet::new();
     let mut candidates: Vec<(u8, usize, &str, u64)> = Vec::new();
     for (path, size) in files {
@@ -128,34 +241,33 @@ pub(crate) fn definition_paths<'a>(
             paths.insert(path.to_owned());
         } else if may_define_steps(path) {
             let distance = usize::MAX - common_segments(feature, path);
-            candidates.push((rank(path), distance, path, size));
+            candidates.push((known.rank(path), distance, path, size));
         }
     }
     candidates.sort_unstable();
     let mut total = 0_u64;
-    paths.extend(
-        candidates
-            .into_iter()
-            .take(max_files)
-            .take_while(|(_, _, _, size)| {
-                total = total.saturating_add(*size);
-                total <= max_bytes
-            })
-            .map(|(_, _, path, _)| path.to_owned()),
-    );
+    let mut count = 0;
+    for (_, _, path, size) in candidates {
+        let with = total.saturating_add(size);
+        if count < max_files && with <= max_bytes {
+            total = with;
+            count += 1;
+            paths.insert(path.to_owned());
+        }
+    }
     paths
 }
 
-/// What was not read, by what depends on it. Each holds the reason.
+/// What was not read, by what depends on it.
 #[derive(Debug, Default)]
 pub(crate) struct Unread<'a> {
-    /// Feature files.
+    /// Why feature files were not read.
     pub(crate) features: Option<String>,
-    /// Files known to define steps.
-    pub(crate) definitions: Option<String>,
-    /// Files that may define steps.
-    pub(crate) sources: Option<String>,
-    /// Files that may carry `@verify` ids.
+    /// Why files known to define steps were not read, by language family.
+    definitions: BTreeMap<&'static str, String>,
+    /// Why files that may define steps were not read, by language family.
+    sources: BTreeMap<&'static str, String>,
+    /// Why files that may carry `@verify` ids were not read.
     pub(crate) tags: Option<String>,
     /// Source files that may hold helpers of the steps.
     pub(crate) helpers: Vec<&'a str>,
@@ -164,34 +276,43 @@ pub(crate) struct Unread<'a> {
 }
 
 impl Unread<'_> {
-    /// Note that source files nothing is known about were not read.
-    pub(crate) fn add_sources(&mut self, reason: &str) {
-        self.sources.get_or_insert_with(|| reason.to_owned());
-        self.tags.get_or_insert_with(|| reason.to_owned());
+    /// Note that these files, which define steps, were not read.
+    pub(crate) fn add_definitions<'p>(&mut self, paths: impl IntoIterator<Item = &'p str>) {
+        for (family, count) in by_family(paths) {
+            self.definitions.entry(family).or_insert_with(|| {
+                format!("files with step definitions not read: {count} ({family})")
+            });
+        }
     }
 
-    /// Why the step definitions in `index` may not be all there are.
-    fn steps(&self, index: &StepIndex) -> Option<String> {
-        let sources = self.sources.as_ref().filter(|_| !index.is_empty());
-        self.definitions.as_ref().or(sources).cloned()
+    /// Note that these files, about which nothing is known, were not read.
+    pub(crate) fn add_sources<'p>(&mut self, what: &str, paths: impl IntoIterator<Item = &'p str>) {
+        for (family, count) in by_family(paths) {
+            let reason = format!("{what}: {count} ({family})");
+            self.tags.get_or_insert_with(|| reason.clone());
+            self.sources.entry(family).or_insert(reason);
+        }
     }
 
-    /// Why a step may count as checking without proof.
-    fn helpers(&self, index: &StepIndex) -> Option<String> {
-        let families = index.families();
-        let count = self
-            .helpers
-            .iter()
-            .filter_map(|path| source_lang(path))
-            .filter(|lang| families.contains(lang.family()))
-            .count();
-        (count > 0).then(|| {
-            format!(
-                "source files not read: {count}; a step that may check through one of them counts \
-                 as checking"
-            )
-        })
+    /// By language family, why the step definitions in `index` may not be all there are.
+    fn steps(&self, index: &StepIndex) -> BTreeMap<&'static str, String> {
+        let mut reasons = if index.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.sources.clone()
+        };
+        reasons.extend(self.definitions.clone());
+        reasons
     }
+}
+
+/// How many of `paths` belong to each language family in which steps can be defined.
+fn by_family<'p>(paths: impl IntoIterator<Item = &'p str>) -> BTreeMap<&'static str, usize> {
+    let mut families = BTreeMap::new();
+    for family in paths.into_iter().filter_map(step_family) {
+        *families.entry(family).or_default() += 1;
+    }
+    families
 }
 
 /// Collects what the rules need while a tree is read. It keeps the text of feature files only.
@@ -207,7 +328,7 @@ pub(crate) struct Collector {
     /// The `@verify` ids tests carry.
     verified: BTreeSet<String>,
     unread_features: usize,
-    unsearched: usize,
+    unsearched: Vec<String>,
     searched_bytes: u64,
 }
 
@@ -226,9 +347,12 @@ impl Collector {
         }
         if is_feature(path) {
             self.features.insert(path.to_owned(), text.to_owned());
-        } else if may_define_steps(path) {
+        } else if step_family(path).is_some() {
             let ids = gherkin::verify_tags(path, text);
             self.verified.extend(ids.into_iter().map(|tag| tag.id));
+            if !may_define_steps(path) || is_minified(text) {
+                return;
+            }
             if defines_steps(path, text) {
                 self.defining.push(path.to_owned());
             } else if !is_test_name(path.rsplit('/').next().unwrap_or(path)) {
@@ -244,13 +368,13 @@ impl Collector {
         }
         if is_feature(path) {
             self.unread_features += 1;
-        } else if may_define_steps(path) {
+        } else if step_family(path).is_some() {
             let left = MAX_SEARCHED_TOTAL.saturating_sub(self.searched_bytes);
             if let Some(bytes) = read_up_to(&dir.join(path), MAX_SEARCHED_BYTES.min(left)) {
                 self.searched_bytes += to_u64(bytes.len());
                 self.add(path, &String::from_utf8_lossy(&bytes));
-            } else {
-                self.unsearched += 1;
+            } else if may_define_steps(path) {
+                self.unsearched.push(path.to_owned());
             }
         }
     }
@@ -270,22 +394,18 @@ impl Collector {
             ..Unread::default()
         };
         let defining: BTreeSet<&str> = self.defining.iter().map(String::as_str).collect();
-        let families: BTreeSet<&str> = defining
-            .iter()
-            .filter_map(|path| source_lang(path))
-            .map(TestLang::family)
-            .collect();
+        let families = by_family(defining.iter().copied());
         let mut wanted: Vec<&str> = self
             .defining
             .iter()
             .chain(&self.others)
             .map(String::as_str)
-            .filter(|path| source_lang(path).is_some_and(|lang| families.contains(lang.family())))
+            .filter(|path| step_family(path).is_some_and(|family| families.contains_key(family)))
             .collect();
         wanted.sort_by_key(|path| (!defining.contains(path), !is_support_path(path), *path));
         let mut texts: BTreeMap<&str, String> = BTreeMap::new();
         let mut kept = 0_u64;
-        let mut cut_off = 0_usize;
+        let mut cut_off: Vec<&str> = Vec::new();
         for path in wanted {
             let left = MAX_SOURCE_BYTES - kept;
             let text = read_up_to(&dir.join(path), MAX_SOURCE_FILE_BYTES.min(left))
@@ -294,36 +414,37 @@ impl Collector {
                 kept += to_u64(text.len());
                 texts.insert(path, text);
             } else {
-                cut_off += usize::from(defining.contains(path));
+                if defining.contains(path) {
+                    cut_off.push(path);
+                }
                 unread.helpers.push(path);
             }
         }
-        let reason = |count: usize, what: &str| (count > 0).then(|| format!("{what}: {count}"));
-        unread.features = reason(self.unread_features, "feature files not read")
+        unread.features = (self.unread_features > 0)
+            .then(|| format!("feature files not read: {}", self.unread_features))
             .or_else(|| self.unread_scenarios(bound));
-        unread.definitions = reason(cut_off, "files with step definitions not read");
+        unread.add_definitions(cut_off);
         if !listed {
             let more = "the tree has more files than one run walks";
             unread.features = Some(more.to_owned());
-            unread.add_sources(more);
+            for lang in STEP_LANGUAGES {
+                unread.sources.insert(lang.family(), more.to_owned());
+            }
+            unread.tags = Some(more.to_owned());
         }
         let outside: Vec<&str> = outside
             .iter()
             .copied()
             .filter(|path| may_define_steps(path))
             .collect();
-        if let Some(outside) = reason(
-            outside.len(),
+        unread.add_sources(
             "source files outside the requested scope, not read",
-        ) {
-            unread.add_sources(&outside);
-        }
-        if let Some(unsearched) = reason(
-            self.unsearched,
+            outside.iter().copied(),
+        );
+        unread.add_sources(
             "source files not searched for step definitions",
-        ) {
-            unread.add_sources(&unsearched);
-        }
+            self.unsearched.iter().map(String::as_str),
+        );
         unread.helpers.extend(outside);
         check(&Input {
             features: self
@@ -392,6 +513,8 @@ pub(crate) struct Report {
     pub(crate) findings: Vec<FamilyFinding>,
     pub(crate) scenarios_found: u64,
     pub(crate) checks: Vec<FamilyCheck>,
+    /// Why some feature files were not read, not even for empty and skipped scenarios.
+    pub(crate) unread_features: Option<String>,
     /// Why some scenarios could not be judged.
     pub(crate) not_judged: Option<String>,
 }
@@ -429,61 +552,40 @@ fn nothing_read(reason: &str) -> Report {
 
 /// Apply the BDD rules.
 pub(crate) fn check(input: &Input<'_>) -> Report {
+    let unread = &input.unread;
     if input.features.is_empty() {
-        let cut_off = input.unread.features.as_deref();
-        return nothing_read(cut_off.unwrap_or("no feature files were read"));
+        let cut_off = unread.features.as_deref();
+        return Report {
+            unread_features: unread.features.clone(),
+            ..nothing_read(cut_off.unwrap_or("no feature files were read"))
+        };
     }
     let (features, foreign): (Vec<_>, Vec<_>) = input
         .features
         .iter()
         .map(|(path, text)| (*path, gherkin::parse(path, text)))
         .partition(|(_, feature)| gherkin::reads_language(&feature.language));
-    let foreign = (!foreign.is_empty()).then(|| {
+    let language = (!foreign.is_empty()).then(|| {
         format!(
             "feature files whose language is not English or Dutch: {}",
             foreign.len()
         )
     });
+    let unread_features = language.clone().or_else(|| unread.features.clone());
     if features.is_empty() {
-        let reason = foreign.unwrap_or_default();
         return Report {
-            not_judged: Some(reason.clone()),
-            ..nothing_read(&reason)
+            unread_features,
+            not_judged: language.clone(),
+            ..nothing_read(language.as_deref().unwrap_or_default())
         };
     }
-    let unread = &input.unread;
     let index = StepIndex::build_partial(&input.sources, &unread.helpers, !unread.unlisted);
+    let partial = unread.steps(&index);
     let list = match &input.step_list {
         Ok(list) => list.as_ref().filter(|list| !list.is_empty()),
         Err(_) => None,
     };
-    let partial = unread.steps(&index);
-    let helpers = unread.helpers(&index);
-    let gap = match &input.step_list {
-        Err(reason) => Some(reason.clone()),
-        Ok(_) if index.is_empty() && list.is_none() => Some(partial.clone().unwrap_or_else(|| {
-            format!(
-                "no step definitions of a supported framework and no {CONFIG_NAME} step list were \
-                 read"
-            )
-        })),
-        Ok(_) => None,
-    };
-    // Whether an executor runs the scenario has to be known as well.
-    let unverified_gap = input
-        .step_list
-        .as_ref()
-        .err()
-        .or(partial.as_ref())
-        .or(unread.tags.as_ref())
-        .cloned();
-    let verified = input
-        .sources
-        .iter()
-        .flat_map(|(path, text)| gherkin::verify_tags(path, text))
-        .map(|tag| tag.id)
-        .chain(input.verified.iter().cloned())
-        .collect();
+    let gap = no_steps(input, &index, &partial);
     let mut rules = Rules {
         steps: Steps {
             index: &index,
@@ -494,58 +596,108 @@ pub(crate) fn check(input: &Input<'_>) -> Report {
             unread_patterns: index.has_unread_patterns(),
         },
         judges_steps: gap.is_none(),
-        partial: partial.is_some(),
-        reports_unbound: !index.is_empty() && !index.has_unread_patterns() && partial.is_none(),
-        verified: unverified_gap.is_none().then_some(verified),
+        reports_unbound: !index.is_empty() && !index.has_unread_patterns(),
+        partial: &partial,
+        standing: Standing::Judged,
+        judged: 0,
+        cut_off: BTreeSet::new(),
+        foreign: Vec::new(),
+        verified: verified_ids(input, &partial, gap.as_deref()),
         reported: BTreeSet::new(),
         undecided: 0,
+        assumed: BTreeSet::new(),
         report: Report::default(),
     };
     for (path, feature) in &features {
-        for scenario in &feature.scenarios {
-            rules.scenario(path, scenario);
-        }
+        rules.feature(path, feature);
     }
-    let undecided = (rules.undecided > 0).then(|| {
-        format!(
-            "scenarios not judged because nothing is known about one of their steps: {}",
-            rules.undecided
-        )
-    });
+    let gaps = rules.gaps(gap, unread_features.clone());
     let mut report = rules.report;
-    report.checks = checks(
-        &index,
-        &Gaps {
-            steps: gap.as_deref(),
-            partial: partial.as_deref(),
-            features: foreign.as_deref().or(unread.features.as_deref()),
-            helpers: helpers.as_deref(),
-            undecided: undecided.as_deref(),
-            unverified: unverified_gap.as_deref(),
-        },
-    );
-    let undecided = undecided.map(|undecided| match partial {
-        Some(partial) => format!("{partial}; {undecided}"),
-        None => undecided,
-    });
-    report.not_judged = gap.or(foreign).or(undecided).or(helpers);
+    report.checks = checks(&index, &gaps);
+    report.not_judged = gaps.not_judged(language);
+    report.unread_features = unread_features;
     report
 }
 
+/// Why nothing is known about any step.
+fn no_steps(
+    input: &Input<'_>,
+    index: &StepIndex,
+    partial: &BTreeMap<&'static str, String>,
+) -> Option<String> {
+    match &input.step_list {
+        Err(reason) => Some(reason.clone()),
+        Ok(list) if index.is_empty() && list.as_ref().is_none_or(StepList::is_empty) => {
+            Some(partial.values().next().cloned().unwrap_or_else(|| {
+                format!(
+                    "no step definitions of a supported framework and no {CONFIG_NAME} step list \
+                     were read"
+                )
+            }))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// The `@verify` ids tests carry, or why they are not all known. Whether an executor runs a
+/// scenario has to be known as well.
+fn verified_ids(
+    input: &Input<'_>,
+    partial: &BTreeMap<&'static str, String>,
+    gap: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
+    let list = input.step_list.as_ref().err().map(String::as_str);
+    let steps = gap.filter(|_| !partial.is_empty());
+    if let Some(reason) = list.or(input.unread.tags.as_deref()).or(steps) {
+        return Err(reason.to_owned());
+    }
+    Ok(input
+        .sources
+        .iter()
+        .flat_map(|(path, text)| gherkin::verify_tags(path, text))
+        .map(|tag| tag.id)
+        .chain(input.verified.iter().cloned())
+        .collect())
+}
+
 /// Why the rules could not be applied to everything.
-struct Gaps<'a> {
+#[derive(Debug, Default)]
+struct Gaps {
     /// Nothing is known about any step.
-    steps: Option<&'a str>,
-    /// Not every file that says what the steps do was read.
-    partial: Option<&'a str>,
+    steps: Option<String>,
+    /// For some feature files, not every file that says what the steps do was read.
+    partial: Option<String>,
+    /// Some feature files belong to a runner that is not read.
+    foreign: Option<String>,
+    /// Neither of those two holds for some feature file.
+    some_judged: bool,
     /// Feature files that were not judged.
-    features: Option<&'a str>,
-    /// Files that may hold helpers were not read.
-    helpers: Option<&'a str>,
+    features: Option<String>,
+    /// Steps count as checking because of a file that was not read.
+    assumed: Option<String>,
     /// Scenarios that were not judged.
-    undecided: Option<&'a str>,
+    undecided: Option<String>,
     /// `unverified_scenario` cannot be decided.
-    unverified: Option<&'a str>,
+    unverified: Option<String>,
+}
+
+impl Gaps {
+    /// Why a verdict on the scenarios is missing, for a caller that shows one reason.
+    fn not_judged(&self, language: Option<String>) -> Option<String> {
+        let undecided = self
+            .undecided
+            .as_ref()
+            .map(|undecided| match &self.partial {
+                Some(partial) => format!("{partial}; {undecided}"),
+                None => undecided.clone(),
+            });
+        self.steps
+            .clone()
+            .or_else(|| self.foreign.clone())
+            .or(language)
+            .or(undecided)
+            .or_else(|| self.assumed.clone())
+    }
 }
 
 fn not_computed(name: &str, reason: &str) -> FamilyCheck {
@@ -570,16 +722,21 @@ fn computed(name: &str, reason: Option<&str>) -> FamilyCheck {
 }
 
 /// How far each rule could be applied, so that a missing finding does not read as a clean result.
-fn checks(index: &StepIndex, gaps: &Gaps<'_>) -> Vec<FamilyCheck> {
+fn checks(index: &StepIndex, gaps: &Gaps) -> Vec<FamilyCheck> {
     let unread_pattern = index.unread_pattern();
     let unread_pattern = unread_pattern.as_deref();
     let no_definitions =
         format!("the steps come from {CONFIG_NAME}; there are no step definitions");
+    let partial = gaps.partial.as_deref();
+    let foreign = gaps.foreign.as_deref();
+    let assumed = gaps.assumed.as_deref();
+    let undecided = gaps.undecided.as_deref();
+    let features = gaps.features.as_deref();
     let rule = |name: &str, gap: Option<&str>, reason: Option<&str>| match gap {
         Some(gap) => not_computed(name, gap),
-        None => computed(name, gaps.features.or(reason)),
+        None => computed(name, features.or(reason)),
     };
-    let scenario = if let Some(gap) = gaps.steps {
+    let scenario = if let Some(gap) = &gaps.steps {
         not_computed(
             "scenario_without_check",
             &format!("{gap}; only scenarios without a Then step are reported"),
@@ -588,23 +745,29 @@ fn checks(index: &StepIndex, gaps: &Gaps<'_>) -> Vec<FamilyCheck> {
         rule(
             "scenario_without_check",
             None,
-            gaps.partial.or(gaps.helpers).or(gaps.undecided),
+            partial.or(foreign).or(assumed).or(undecided),
         )
     };
-    let steps = gaps.steps.or(gaps.partial);
+    let all_partial = partial.filter(|_| !gaps.some_judged);
+    let steps = gaps.steps.as_deref().or(all_partial);
+    let some = partial.or(foreign);
     let unbound = steps.or(index.is_empty().then_some(no_definitions.as_str()));
     // With an unread pattern, an executor may run a scenario that seems to have an unknown step.
-    let may_run = unread_pattern.filter(|_| gaps.undecided.is_some());
-    let mut unverified = rule("unverified_scenario", gaps.unverified, may_run);
+    let may_run = unread_pattern.filter(|_| undecided.is_some());
+    let mut unverified = rule(
+        "unverified_scenario",
+        gaps.unverified.as_deref().or(all_partial),
+        partial.or(may_run),
+    );
     // A limit, not a failure: a tag in another language must not look like missing proof.
     unverified
         .reason
         .get_or_insert_with(|| TAG_LANGUAGES.to_owned());
     vec![
         scenario,
-        rule("step_without_check", steps, gaps.helpers),
-        rule("absence_only", steps, gaps.helpers.or(gaps.undecided)),
-        rule("unbound_step", unbound, unread_pattern),
+        rule("step_without_check", steps, some.or(assumed)),
+        rule("absence_only", steps, some.or(assumed).or(undecided)),
+        rule("unbound_step", unbound, some.or(unread_pattern)),
         unverified,
     ]
 }
@@ -690,6 +853,14 @@ fn combine(matches: &[StepChecks]) -> StepChecks {
     }
 }
 
+/// Whether it is only assumed that a step checks what it does.
+fn is_assumed(definitions: &[&StepDefinition]) -> bool {
+    definitions.iter().any(|definition| definition.assumed)
+        && !definitions
+            .iter()
+            .any(|definition| definition.checks.asserts && !definition.assumed)
+}
+
 /// `text` with each `<column>` replaced by the cell of that column. Filling stops once the
 /// result is over [`MAX_STEP_BYTES`].
 fn fill(text: &str, row: &BTreeMap<String, String>) -> String {
@@ -725,21 +896,157 @@ enum Verdict {
     Undecided,
 }
 
+/// What can be said about the steps of one feature file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Judged,
+    /// A file that was not read may define its steps, or define them otherwise.
+    Partial,
+    /// Nothing defines any of its steps, so it belongs to a runner that is not read.
+    Foreign,
+}
+
 struct Rules<'i> {
     steps: Steps<'i>,
     judges_steps: bool,
-    /// Something unread may say that a step does check something.
-    partial: bool,
     reports_unbound: bool,
-    /// The `@verify` ids tests carry; `None` when they are not all known.
-    verified: Option<BTreeSet<String>>,
+    /// By language family, why not every step definition was read.
+    partial: &'i BTreeMap<&'static str, String>,
+    /// Of the feature file being judged.
+    standing: Standing,
+    /// How many feature files have [`Standing::Judged`].
+    judged: usize,
+    /// The reasons for the feature files with [`Standing::Partial`].
+    cut_off: BTreeSet<&'i str>,
+    /// The feature files with [`Standing::Foreign`].
+    foreign: Vec<String>,
+    /// The `@verify` ids tests carry, or why they are not all known.
+    verified: Result<BTreeSet<String>, String>,
     /// What has been reported about definitions and steps that scenarios share.
     reported: BTreeSet<(String, String)>,
     undecided: u64,
+    /// Path and line of the steps that count as checking because a file was not read.
+    assumed: BTreeSet<(String, u32)>,
     report: Report,
 }
 
-impl Rules<'_> {
+impl<'i> Rules<'i> {
+    fn feature(&mut self, path: &str, feature: &FeatureFile) {
+        self.standing = if self.judges_steps {
+            self.standing(feature)
+        } else {
+            Standing::Judged
+        };
+        match self.standing {
+            Standing::Judged => self.judged += 1,
+            Standing::Partial => {}
+            Standing::Foreign => self.foreign.push(path.to_owned()),
+        }
+        for scenario in &feature.scenarios {
+            self.scenario(path, scenario);
+        }
+    }
+
+    /// One runner reads one language, so only the unread files in the language of the
+    /// definitions a feature file uses can matter for it. Without such a definition any of them
+    /// can, unless every step is a configured one.
+    fn standing(&mut self, feature: &FeatureFile) -> Standing {
+        let mut bound = false;
+        let mut in_code = false;
+        let mut unbound = false;
+        let mut unread = false;
+        for scenario in &feature.scenarios {
+            let rows: Vec<Option<&BTreeMap<String, String>>> = if scenario.examples.is_empty() {
+                vec![None]
+            } else {
+                scenario.examples.iter().map(Some).collect()
+            };
+            for row in rows {
+                if bound && self.partial.is_empty() || self.steps.exhausted() {
+                    return Standing::Judged;
+                }
+                for step in scenario.background.iter().chain(&scenario.steps) {
+                    let meaning = self.steps.meaning(step, row);
+                    let definitions = match &*meaning {
+                        Meaning::Bound { definitions, .. } => definitions,
+                        Meaning::Unbound => {
+                            unbound = true;
+                            continue;
+                        }
+                        Meaning::Unread => {
+                            unread = true;
+                            continue;
+                        }
+                    };
+                    bound = true;
+                    for family in definitions
+                        .iter()
+                        .filter_map(|definition| step_family(&definition.path))
+                    {
+                        in_code = true;
+                        if let Some(reason) = self.partial.get(family) {
+                            self.cut_off.insert(reason);
+                            return Standing::Partial;
+                        }
+                    }
+                }
+            }
+        }
+        if !in_code
+            && (unbound || unread)
+            && let Some(reason) = self.partial.values().next()
+        {
+            self.cut_off.insert(reason);
+            return Standing::Partial;
+        }
+        let runs = feature
+            .scenarios
+            .iter()
+            .any(|scenario| not_running(scenario).is_none());
+        if bound || unread || !runs || self.steps.unread_patterns {
+            Standing::Judged
+        } else {
+            Standing::Foreign
+        }
+    }
+
+    /// Why the rules could not be applied to everything. `steps` says why nothing is known about
+    /// any step.
+    fn gaps(&self, steps: Option<String>, features: Option<String>) -> Gaps {
+        let foreign = self.foreign.first().map(|first| {
+            format!(
+                "feature files of which no step matches a step definition or configured step, so \
+                 that they belong to a runner that is not read: {}; the first is {first}",
+                self.foreign.len()
+            )
+        });
+        let partial = self.cut_off.first().map(|reason| (*reason).to_owned());
+        let all_foreign = self.judged == 0 && partial.is_none();
+        let undecided = (self.undecided > 0).then(|| {
+            format!(
+                "scenarios not judged because nothing is known about one of their steps: {}",
+                self.undecided
+            )
+        });
+        let assumed = self.assumed.first().map(|(path, line)| {
+            format!(
+                "steps that count as checking because they may check through a source file that \
+                 was not read: {}; the first is {path}:{line}",
+                self.assumed.len()
+            )
+        });
+        Gaps {
+            steps: steps.or_else(|| foreign.clone().filter(|_| all_foreign)),
+            partial,
+            foreign,
+            some_judged: self.judged > 0,
+            features,
+            assumed,
+            undecided,
+            unverified: self.verified.as_ref().err().cloned(),
+        }
+    }
+
     fn scenario(&mut self, path: &str, scenario: &FeatureScenario) {
         self.report.scenarios_found += 1;
         let name = &scenario.name;
@@ -764,14 +1071,16 @@ impl Rules<'_> {
         }
         let steps: Vec<&Step> = scenario.background.iter().chain(&scenario.steps).collect();
         let has_then = steps.iter().any(|step| step.role == StepRole::Then);
-        let (verdict, runs) = if self.judges_steps {
+        let (verdict, runs) = if self.judges_steps && self.standing != Standing::Foreign {
             self.judge(path, &steps, scenario)
         } else {
-            // `not_judged` already says that no step could be judged.
+            // The checks already say that no step could be judged.
             (Verdict::Checks, false)
         };
         let verdict = match verdict {
-            Verdict::AbsenceOnly | Verdict::WithoutCheck if self.partial => Verdict::Undecided,
+            Verdict::AbsenceOnly | Verdict::WithoutCheck if self.standing == Standing::Partial => {
+                Verdict::Undecided
+            }
             verdict => verdict,
         };
         match verdict {
@@ -800,7 +1109,10 @@ impl Rules<'_> {
             Verdict::Checks => {}
         }
         // An executor that knows every step runs the scenario, which is then its own test.
-        if let Some(verified) = self.verified.as_ref().filter(|_| !runs) {
+        if let Ok(verified) = &self.verified
+            && !runs
+            && self.standing != Standing::Partial
+        {
             for id in ids.iter().filter(|id| !verified.contains(*id)) {
                 add(
                     "unverified_scenario",
@@ -852,13 +1164,28 @@ impl Rules<'_> {
         let mut unbound = false;
         // Whether any step makes a check that fails on an error page.
         let mut presence = false;
+        // The same two, by what was read alone.
+        let mut then_read = false;
+        let mut presence_read = false;
+        let mut assumed: Vec<(StepRole, u32)> = Vec::new();
         for step in steps {
             let then = step.role == StepRole::Then;
             let meaning = self.steps.meaning(step, row);
             self.step(path, step, &meaning);
-            if let Meaning::Bound { checks, .. } = &*meaning {
+            if let Meaning::Bound {
+                checks,
+                definitions,
+            } = &*meaning
+            {
+                let present = checks.asserts && !checks.absence_only;
                 then_checks |= then && checks.asserts;
-                presence |= checks.asserts && !checks.absence_only;
+                presence |= present;
+                if checks.asserts && is_assumed(definitions) {
+                    assumed.push((step.role, step.line));
+                } else {
+                    then_read |= then && checks.asserts;
+                    presence_read |= present;
+                }
             } else {
                 unknown = true;
                 unbound |= matches!(*meaning, Meaning::Unbound);
@@ -872,6 +1199,12 @@ impl Rules<'_> {
             (false, _) if then_unknown => Verdict::Undecided,
             (false, _) => Verdict::WithoutCheck,
         };
+        let all = !(then_read && presence_read);
+        let assumed = assumed
+            .into_iter()
+            .filter(|(role, _)| all || *role == StepRole::Then)
+            .map(|(_, line)| (path.to_owned(), line));
+        self.assumed.extend(assumed);
         (verdict, !unbound || self.steps.unread_patterns)
     }
 
@@ -890,21 +1223,25 @@ impl Rules<'_> {
         };
         let mut found: Vec<(String, FamilyFinding)> = Vec::new();
         match meaning {
-            Meaning::Unbound if self.reports_unbound => found.push((
-                format!("unbound {}", step.text),
-                finding(
-                    "unbound_step",
-                    "warning",
-                    format!("No step definition matches `{text}`"),
-                    path,
-                    step.line,
-                    "Define the step or correct its text.",
-                ),
-            )),
+            Meaning::Unbound if self.reports_unbound && self.standing == Standing::Judged => found
+                .push((
+                    format!("unbound {}", step.text),
+                    finding(
+                        "unbound_step",
+                        "warning",
+                        format!("No step definition matches `{text}`"),
+                        path,
+                        step.line,
+                        "Define the step or correct its text.",
+                    ),
+                )),
             Meaning::Bound {
                 checks,
                 definitions,
-            } if step.role == StepRole::Then && !checks.asserts && !self.partial => {
+            } if step.role == StepRole::Then
+                && !checks.asserts
+                && self.standing != Standing::Partial =>
+            {
                 if definitions.is_empty() {
                     found.push((format!("step {}", step.line), unchecked(path, step.line)));
                 }
@@ -1043,7 +1380,7 @@ mod tests {
         let feature = "Feature: a\n  @verify=A-1\n  Scenario: b\n    Then it opens\n";
         let large = format!(
             "#[then(\"it opens\")]\nfn a() {{}}\n{}",
-            " ".repeat(1 << 20)
+            "// filler\n".repeat(120_000)
         );
         std::fs::write(dir.join("large.rs"), large).expect("file");
         let run = |left_out: &[&str]| {
@@ -1095,9 +1432,16 @@ mod tests {
             (CONFIG_NAME, 10),
         ];
         let paths = |max_files, max_bytes| {
-            definition_paths("e2e/cart.feature", files.into_iter(), max_files, max_bytes)
-                .into_iter()
-                .collect::<Vec<_>>()
+            let known = StepFiles::default();
+            definition_paths(
+                "e2e/cart.feature",
+                files.into_iter(),
+                &known,
+                max_files,
+                max_bytes,
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
         };
         assert_eq!(paths(1, 100), [CONFIG_NAME, "e2e/steps/cart.ts"]);
         assert_eq!(
@@ -1105,5 +1449,74 @@ mod tests {
             [CONFIG_NAME, "e2e/steps/cart.ts", "other/steps/login.ts"]
         );
         assert_eq!(paths(9, 100).len(), 5);
+
+        // Once the defining files are known, their names no longer matter and their helpers follow.
+        let mut known = StepFiles::new(Some(BTreeSet::from(["src/app.py".to_owned()])));
+        known.add_imports("src/app.py", "from other.money import total\n");
+        let files = files.into_iter().chain([("lib/other/money.py", 10)]);
+        assert_eq!(
+            definition_paths("e2e/cart.feature", files, &known, 2, 100)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [CONFIG_NAME, "lib/other/money.py", "src/app.py"]
+        );
+    }
+
+    /// @verify=VB-07
+    #[test]
+    fn an_unread_file_matters_only_where_it_can() {
+        let dir = std::env::temp_dir().join(format!("coding-bdd-reach-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dist")).expect("dir");
+        let steps = "from pytest_bdd import then\n\n\n@then('it opens')\ndef opens(client):\n    \
+                     client.look()\n";
+        std::fs::write(dir.join("steps.py"), steps).expect("file");
+        let large = "Then('it opens', () => {});\n".repeat(50_000);
+        for path in ["client.ts", "dist/client.ts"] {
+            std::fs::write(dir.join(path), &large).expect("file");
+        }
+        let minified = format!("Then('it opens',e);{}", "a();".repeat(20_000));
+        let run = |feature: &str, left_out: &str, min: bool| {
+            let mut collector = Collector::new(true);
+            collector.add("a.feature", feature);
+            collector.add("steps.py", steps);
+            if min {
+                collector.add("bundle.js", &minified);
+            }
+            collector.add_left_out(&dir, left_out);
+            let report = collector.finish(&dir, &[], true, &[]);
+            let rules: Vec<String> = report
+                .findings
+                .into_iter()
+                .map(|found| found.rule)
+                .collect();
+            (rules, report.not_judged)
+        };
+        let feature = "Feature: a\n  Scenario: b\n    Then it opens\n";
+        let expected = ["step_without_check", "scenario_without_check"].map(str::to_owned);
+        for (path, min) in [("client.ts", false), ("dist/client.ts", true)] {
+            assert_eq!(run(feature, path, min), (expected.to_vec(), None), "{path}");
+        }
+        // The unread file may be the one that defines the steps of this feature.
+        let unknown = feature.replace("opens", "closes");
+        let (rules, not_judged) = run(&unknown, "client.ts", false);
+        assert_eq!(rules, [] as [String; 0]);
+        assert!(not_judged.is_some_and(|reason| reason.contains("step definitions not read")),);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn generated_and_copied_files_define_no_steps() {
+        assert!(may_define_steps("e2e/steps/cart.ts"));
+        assert!(may_define_steps("src/builder.ts"));
+        for path in [
+            "web/dist/steps.js",
+            "node_modules/a/steps.js",
+            "vendor/a/steps.py",
+            "build/steps.js",
+            "public/steps.min.js",
+            "src/Steps.java",
+        ] {
+            assert!(!may_define_steps(path), "{path}");
+        }
     }
 }

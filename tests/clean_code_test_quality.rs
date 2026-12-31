@@ -1203,8 +1203,12 @@ async fn deeply_nested_code_does_not_overflow_the_stack() {
     let nested = format!("{}total{}", "(".repeat(TERMS), ")".repeat(TERMS));
     let chained = format!("total{}", ".next".repeat(TERMS));
     let python = format!(
-        "def test_sum():\n    assert {sum}\n\ndef test_not():\n    assert {}total\n\ndef test_empty():\n    pass\n",
-        "not ".repeat(TERMS)
+        "def test_sum():\n    assert {sum}\n\ndef test_not():\n    assert {}total\n\n\
+         def test_empty():\n    pass\n\n\
+         class TestDeep:\n    def test_in(self):\n        self.assertIn('a', {}total{})\n",
+        "not ".repeat(TERMS),
+        "str(".repeat(TERMS),
+        ")".repeat(TERMS)
     );
     let typescript = format!(
         "test('sum', () => {{\n  expect({sum}).toBe({nested});\n}});\ntest('chain', () => {{\n  expect({chained}).toBe(true);\n}});\n"
@@ -1232,7 +1236,7 @@ async fn deeply_nested_code_does_not_overflow_the_stack() {
         verdicts(&report),
         ["tests/test_deep.py: empty_test warning 7"]
     );
-    assert_eq!(report.metrics.tests_found, 8);
+    assert_eq!(report.metrics.tests_found, 9);
 }
 
 /// Tests that come late in path order are read on a tree of thousands of source files, also when

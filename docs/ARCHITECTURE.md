@@ -700,21 +700,40 @@ executor with a fixed step list has none, so the repository describes its steps 
   `absence_only` and `unbound_step` are `not_computed`; only a scenario without a `Then` step is
   still reported. A scenario with a step nothing is known about is counted in the check's reason
   and not judged.
-- `unbound_step` is reported only when the tree has step definitions and every pattern was read.
+- Each feature file is judged on its own, because a tree can hold the suites of several runners.
+  When no step of a file is known, it belongs to a runner that is not read: nothing is reported
+  about its steps, and the step checks are `unverified`, or `not_computed` when that holds for
+  every feature file, and name the first such file. `unbound_step` is reported only in a file of
+  which another step is known, and only when every step pattern was read.
+- `given`, `when`, `then` and `step` count in Python only when they come from `pytest_bdd` or
+  `behave`, directly or through a module of the tree. In a `steps` directory they need no import,
+  as in `behave`.
 - Feature files are read with the first group of the family. Source files a limit leaves out are
-  still searched, one at a time, for `@verify` ids and step definitions. When a file that defines
-  steps, or may define them, is still unread (a scope, an oversized file), `step_without_check`,
-  `absence_only`, `unbound_step` and `unverified_scenario` are `not_computed` with the reason, and
-  `scenario_without_check` is `unverified` and reports only scenarios without a `Then` step. When
-  only a possible helper is unread, a step that may check through it counts as checking and the
-  checks are `unverified`. Steps known only from `.coding-bdd.json` do not depend on source files.
+  still searched, one at a time, for `@verify` ids and step definitions. Generated and copied files
+  (`node_modules`, `vendor`, `third_party`, `dist`, `build`, `generated`, minified files) define no
+  steps.
+- A file that defines steps, or may define them, can still be unread (a scope, an oversized file).
+  That matters only for the feature files whose steps are defined in the same language, or of
+  which no step definition was found. For those only scenarios without a `Then` step are reported,
+  and the checks give the reason: `not_computed` when it holds for every feature file, else
+  `unverified`; `scenario_without_check` is always `unverified`. When only a possible helper is
+  unread, a step that may check through it counts as checking, and the checks are `unverified` and
+  name the first such step. Steps known only from `.coding-bdd.json` do not depend on source files.
+- `validation.code` on a `.feature` file searches the whole workspace for the files that define
+  steps, reads those first, then what they import, up to 200 files and 4 MiB. The other files are
+  not needed for a verdict. When the search takes too long, or more files define steps than are
+  read, the result is `not_computed`; an `analyze` job with the `tests` family reads them all.
 - In a step definition, a wait that names a condition counts as a check, because it fails without
   it: `waitForURL`, `waitForSelector`, `locator.waitFor()`, Selenium `until`, `getBy...` and
-  `findBy...`. A timeout, a wait for a load state, a click and `unwrap` do not count.
+  `findBy...`. A timeout, a wait for a load state and a click do not count. In Rust, `unwrap`,
+  `expect` and `?` count on a lookup or such a wait and not on an action; on anything else the step
+  is not reported.
+- `expect` is also recognised under another name: a renamed import, `expect.configure(..)`,
+  `expect.extend(..)`, and any call that is followed by a matcher such as `.toBe(..)`.
 - A `pytest-bdd` function with `@scenario(...)` is not judged as a test but through its feature
   file. When that file was not read, the checks say so and name the function.
 - Keywords are read in English and Dutch. A feature file in another language is not judged, and the
-  checks say so.
+  checks say so, `empty_test` and `skipped_tests` too.
 - `unverified_scenario` is not reported for a scenario whose every step is known: its executor
   runs it, so the scenario is its own test. `@verify` ids of tests are read in Rust, Python,
   JavaScript and TypeScript files, not in Go, Java, C#, C, C++ or Svelte. A tag on a whole file

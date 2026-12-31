@@ -30,7 +30,8 @@ All notable changes to this project are documented here. The format follows
   about a test or scenario with a `@verify` id names it in the message and in `verify_ids`. New
   metrics `scenarios_found`, `scenarios_without_check`, `steps_without_check`,
   `absence_only_scenarios`, `unbound_steps` and `unverified_scenarios`. `validation.code` with
-  `validation_type: "tests"` accepts a `.feature` file.
+  `validation_type: "tests"` accepts a `.feature` file. Each feature file is judged on its own: one
+  of which no step is known belongs to a runner that is not read, and its steps are not judged.
 - The `tests` family reads files with tests first, then test support files, then other source, and
   up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
   still reached the checks say how many files of each group were not read (#331).
@@ -348,6 +349,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Everything that reads `.feature` files, such as `POST /api/workspaces/traceability`, uses one
+  Gherkin reader (#331), so results on the same files can differ: scenarios written as `Example:`
+  are found, tags on a `Rule` apply to its scenarios, tags on an `Examples` block no longer end up
+  on the next scenario, and lines inside a doc string are no longer read as steps, tags or
+  scenarios. Dutch keywords are read in a file with `# language: nl`.
 - `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
   512 KiB); `truncated` and `next_offset` say how to continue.
 - Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must
