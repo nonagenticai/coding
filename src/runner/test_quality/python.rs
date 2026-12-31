@@ -156,8 +156,13 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
         .map(|child| node_text(child, source).trim())
         .collect();
     let fixture = decorators.iter().any(|text| text.contains("fixture"));
+    // pytest-bdd runs the steps of a feature file before this body, which is usually empty.
+    let runs_scenario = decorators
+        .iter()
+        .any(|text| text.starts_with("@scenario(") || text.contains(".scenario("));
     let is_test = !scope.in_function
         && !fixture
+        && !runs_scenario
         && (scope.in_test_case && name.starts_with("test")
             || context.test_file && is_pytest_name(name));
     let checks = checks(node, body, context);
@@ -176,6 +181,17 @@ fn function(scope: Scope<'_>, context: &Context<'_>, scan: &mut FileScan) {
             checks,
         });
     }
+}
+
+/// What a step function checks.
+pub(super) fn step_checks(source: &str, function: Node<'_>) -> Option<Checks> {
+    let context = Context {
+        source,
+        test_file: false,
+        module_names: OwnNames::default(),
+    };
+    let body = function.child_by_field_name("body")?;
+    Some(checks(function, body, &context))
 }
 
 fn is_pytest_name(name: &str) -> bool {
@@ -274,6 +290,11 @@ fn call(node: Node<'_>, source: &str, names: &OwnNames, checks: &mut Checks) {
         }
     } else if matches!(name, "raises" | "warns" | "deprecated_call" | "fail") {
         checks.push(Kind::Real, node, source);
+    } else if name.starts_with("wait_for") && !name.ends_with("_timeout")
+        || matches!(name, "until" | "until_not")
+    {
+        // Playwright and Selenium raise when the awaited state does not come.
+        checks.push(Kind::Implicit, node, source);
     } else if let Some(kind) = vacuous_check(name, &args, source, names) {
         checks.push(kind, node, source);
     } else if looks_asserting(name) && !own_receiver {
