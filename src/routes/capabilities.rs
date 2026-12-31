@@ -792,15 +792,15 @@ const DESIGN_CAPS: &[LimitCapability] = &[
 const TESTS_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 5_000,
+        value: 20_000,
         unit: "files",
         description: "Maximum eligible files read from one tree.",
     },
     LimitCapability {
         name: "max_file_bytes",
-        value: 524_288,
+        value: 1_048_576,
         unit: "bytes",
-        description: "Maximum size of one source file read (512 KiB).",
+        description: "Maximum size of one source file read (1 MiB).",
     },
     LimitCapability {
         name: "max_finding_items",
@@ -1368,6 +1368,10 @@ mod tests {
         assert_eq!(
             limit(tests.caps, "max_files").value,
             u64::try_from(crate::runner::tests::MAX_TESTS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(tests.caps, "max_file_bytes").value,
+            crate::runner::tests::MAX_TESTS_FILE_BYTES
         );
         assert_eq!(
             limit(tests.caps, "max_coverage_report_bytes").value,

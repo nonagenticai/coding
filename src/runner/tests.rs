@@ -42,7 +42,7 @@ const MAX_PATCH_LINES: u64 = 20_000;
 /// Maximum source bytes the family reads from one tree.
 const MAX_TESTS_BYTES: u64 = 128 * 1024 * 1024;
 /// The largest source file the tests family reads.
-const MAX_TESTS_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_TESTS_FILE_BYTES: u64 = 1024 * 1024;
 
 /// How much of a tree is read.
 struct Limits {
