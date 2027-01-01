@@ -4,7 +4,7 @@
 //! anonymous S3 mode against `127.0.0.1:4227`. The separate `cache-proxy` native sidecar holds
 //! the storage credential, validates every request against a fixed bucket and worker-fixed
 //! read/write prefixes, buffers and hashes request bodies in its own private temporary volume,
-//! signs an AWS SigV4 request for the configured backend, and never runs job code.
+//! signs an AWS `SigV4` request for the configured backend, and never runs job code.
 //!
 //! The proxy is deliberately small and closed:
 //!
@@ -64,7 +64,7 @@ pub const ENV_HOST: &str = "CODING_CACHE_PROXY_HOST";
 pub const ENV_ENDPOINT: &str = "CODING_CACHE_PROXY_ENDPOINT";
 /// The single backend bucket the proxy may address.
 pub const ENV_BUCKET: &str = "CODING_CACHE_PROXY_BUCKET";
-/// The SigV4 region for the backend endpoint.
+/// The `SigV4` region for the backend endpoint.
 pub const ENV_REGION: &str = "CODING_CACHE_PROXY_REGION";
 /// Comma-separated ordered read prefixes (the first is the job's own write prefix).
 pub const ENV_READ_PREFIXES: &str = "CODING_CACHE_PROXY_READ_PREFIXES";
@@ -108,11 +108,11 @@ pub struct ProxyConfig {
     pub expected_host: String,
     /// The backend endpoint, without a trailing slash.
     pub endpoint: String,
-    /// The backend host header used for SigV4 signing.
+    /// The backend host header used for `SigV4` signing.
     pub host_header: String,
     /// The single bucket the proxy may address.
     pub bucket: String,
-    /// The SigV4 region.
+    /// The `SigV4` region.
     pub region: String,
     /// Ordered read prefix allowlist (own prefix first, then any read fallback).
     pub read_prefixes: Vec<String>,
@@ -462,7 +462,7 @@ async fn dispatch(proxy: &Proxy, request: Request<Body>) -> Result<Response, Pro
             proxy,
             credentials,
             UpstreamRequest {
-                method: &Method::PUT,
+                method: &method,
                 key: &key,
                 payload_hash: &payload_hash,
                 body: Some((file_body, length)),
@@ -698,9 +698,8 @@ async fn buffer_body(
     declared_length: u64,
 ) -> Result<(TempFile, String), ProxyError> {
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let path = config
-        .tmp_dir
-        .join(format!("cache-proxy-{}-{sequence}", std::process::id()));
+    let pid = std::process::id();
+    let path = config.tmp_dir.join(format!("cache-proxy-{pid}-{sequence}"));
     let file = create_private_file(&path)?;
     let guard = TempFile { path: path.clone() };
     let mut file = tokio::fs::File::from_std(file);
@@ -794,7 +793,7 @@ async fn build_read_response(
         }
         None => None,
     };
-    if method == Method::HEAD {
+    if *method == Method::HEAD {
         let mut response = empty_response(StatusCode::OK);
         if let Some(length) = content_length {
             response
