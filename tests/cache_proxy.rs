@@ -83,7 +83,7 @@ async fn upstream_handler(State(state): State<UpstreamState>, request: Request<B
         .lock()
         .expect("requests lock")
         .push(Recorded {
-            method: method.clone(),
+            method: method.as_str().to_owned(),
             path: path.clone(),
             headers,
             body: body.clone(),
