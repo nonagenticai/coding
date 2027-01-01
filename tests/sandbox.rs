@@ -675,7 +675,7 @@ fn cache_scope_isolates_tenants_repositories_and_branches() {
 }
 
 /// @verify=U1.5: sidecar lifecycle/resources keep the Pod limit totals unchanged and meet the
-/// namespace LimitRange request minimums, the sidecar is a native init container with a liveness
+/// namespace `LimitRange` request minimums, the sidecar is a native init container with a liveness
 /// probe, and sidecar failure does not change the Pod phase.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
