@@ -5555,6 +5555,7 @@ test-threads = 16
             data_architecture: None,
             scope_applied: None,
             scope_note: None,
+            scope: None,
             duration_ms: 1,
         }
     }
@@ -5586,6 +5587,7 @@ test-threads = 16
                 data_architecture: None,
                 scope_applied: None,
                 scope_note: None,
+                scope: None,
                 duration_ms: 1,
             }],
         }

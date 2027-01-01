@@ -48,9 +48,10 @@ use crate::runner::result::{
     DuplicationKindSummary, DuplicationLocation, DuplicationOptionsReport, DuplicationReport,
     DuplicationSampling, DuplicationScopeReport, DuplicationTruncationDetail,
     DuplicationTruncationReason, DuplicationUnitStats, DuplicationUnsupportedExtension,
-    FamilyCheckStatus, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
-    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS,
-    MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, TestsReport,
+    FamilyCheckStatus, FamilyReport, FamilyScopeReport, FamilyScopeSkip, FamilyStatus, Finding,
+    Findings, FunctionComplexity, MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS,
+    MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS,
+    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, TestsReport,
     duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
@@ -396,6 +397,8 @@ struct FamilyRun {
     artifact: Option<ReportArtifact>,
     scope_applied: Option<bool>,
     scope_note: Option<String>,
+    /// Work this family skipped outside the effective scope, with the reason.
+    scope_skipped: Vec<FamilyScopeSkip>,
 }
 
 impl FamilyRun {
@@ -415,6 +418,7 @@ impl FamilyRun {
             artifact: None,
             scope_applied: None,
             scope_note: None,
+            scope_skipped: Vec::new(),
         }
     }
 
@@ -434,6 +438,7 @@ impl FamilyRun {
             artifact: None,
             scope_applied: None,
             scope_note: None,
+            scope_skipped: Vec::new(),
         }
     }
 }
@@ -624,10 +629,38 @@ pub async fn run_with_base(
         } else if scope_requested {
             (
                 Some(false),
-                Some("scope applies to structure, complexity and duplication only".to_owned()),
+                Some(
+                    "scope applies to structure, complexity, duplication and Rust quality/hunts \
+                     only; this family ran over the whole tree"
+                        .to_owned(),
+                ),
             )
         } else {
             (None, None)
+        };
+        let scope_report = if scope_requested {
+            let applied = scope_applied.unwrap_or(false);
+            Some(FamilyScopeReport {
+                applied,
+                path_prefix: if applied {
+                    spec.scope.path_prefix.clone()
+                } else {
+                    None
+                },
+                include: if applied {
+                    spec.scope.include.clone()
+                } else {
+                    Vec::new()
+                },
+                exclude: if applied {
+                    spec.scope.exclude.clone()
+                } else {
+                    Vec::new()
+                },
+                skipped_outside_scope: run.scope_skipped.clone(),
+            })
+        } else {
+            None
         };
         if let Some(mut report_artifact) = run.artifact {
             report_artifact.source_key.clear();
@@ -660,6 +693,7 @@ pub async fn run_with_base(
             data_architecture: run.data_architecture,
             scope_applied,
             scope_note,
+            scope: scope_report,
             duration_ms,
         });
     }
@@ -710,10 +744,30 @@ async fn run_family(
         AnalyzeFamily::Duplication => run_duplication(dir, spec),
         AnalyzeFamily::Dependency => run_dependency(dir, ecosystem),
         AnalyzeFamily::Quality => {
-            run_quality(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
+            run_quality(
+                tools,
+                ecosystem,
+                dir,
+                source,
+                target_dir,
+                deadline,
+                cancel,
+                &spec.scope,
+            )
+            .await?
         }
         AnalyzeFamily::Hunts => {
-            run_hunts(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
+            run_hunts(
+                tools,
+                ecosystem,
+                dir,
+                source,
+                target_dir,
+                deadline,
+                cancel,
+                &spec.scope,
+            )
+            .await?
         }
         AnalyzeFamily::Documentation => run_documentation(dir, spec, base_dir),
         AnalyzeFamily::Design => run_design(dir, spec),
@@ -790,6 +844,7 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec, base_dir: Option<&Path>) ->
             Some(true)
         },
         scope_note: None,
+        scope_skipped: Vec::new(),
     }
 }
 
@@ -854,6 +909,7 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
             Some(true)
         },
         scope_note: None,
+        scope_skipped: Vec::new(),
     }
 }
 
@@ -937,6 +993,7 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
             Some(true)
         },
         scope_note: None,
+        scope_skipped: Vec::new(),
     }
 }
 
@@ -1028,6 +1085,7 @@ async fn run_data_architecture(
             Some(true)
         },
         scope_note: None,
+        scope_skipped: Vec::new(),
     }
 }
 
@@ -1493,6 +1551,32 @@ fn walk_scoped(
 
 // ── structure ──────────────────────────────────────────────────────────────────────────────
 
+/// A compact description of the effective request scope for report reasons and notes.
+fn scope_description(scope: &AnalyzeScope) -> String {
+    let prefix = scope
+        .path_prefix
+        .as_deref()
+        .map_or_else(|| "(none)".to_owned(), |prefix| format!("`{prefix}`"));
+    format!(
+        "path_prefix={prefix} include={:?} exclude={:?}",
+        scope.include, scope.exclude
+    )
+}
+
+/// The ignored-outside-scope entry for a file-walking family, when it skipped files.
+fn files_outside_scope_skip(scope: &AnalyzeScope, outside: u64) -> Vec<FamilyScopeSkip> {
+    if outside == 0 {
+        return Vec::new();
+    }
+    vec![FamilyScopeSkip {
+        what: "files outside the requested scope".to_owned(),
+        reason: format!(
+            "not analyzed: {outside} file(s) fell outside the effective scope ({})",
+            scope_description(scope)
+        ),
+    }]
+}
+
 fn run_structure(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
     let filter = match ScopeFilter::from_scope(scope) {
         Ok(filter) => filter,
@@ -1542,6 +1626,7 @@ fn run_structure(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
+        scope_skipped: files_outside_scope_skip(scope, walk.coverage.files_outside_scope),
     }
 }
 
@@ -1618,6 +1703,7 @@ fn run_complexity(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
+        scope_skipped: files_outside_scope_skip(scope, walk.coverage.files_outside_scope),
     }
 }
 
@@ -2523,6 +2609,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
             }
         }
     }
+    let scope_skipped = files_outside_scope_skip(&spec.scope, report.coverage.files_outside_scope);
     FamilyRun {
         status: FamilyStatus::Ran,
         reason: None,
@@ -2538,6 +2625,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         artifact,
         scope_applied: if scope_is_empty { None } else { Some(true) },
         scope_note: None,
+        scope_skipped,
     }
 }
 
@@ -2722,6 +2810,7 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             }
         }
         Err(FamilyError::Unsupported(reason)) => FamilyRun::unsupported(reason),
@@ -3703,6 +3792,7 @@ fn parse_gemfile_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
 
 // ── quality and hunts ──────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)] // reason: one family dispatcher over the run context.
 async fn run_quality(
     tools: &Tools,
     ecosystem: AnalyzeEcosystem,
@@ -3711,10 +3801,14 @@ async fn run_quality(
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    scope: &AnalyzeScope,
 ) -> Result<FamilyRun, security::Verdict> {
     match ecosystem {
         AnalyzeEcosystem::Rust => {
-            run_clippy(tools, dir, source, target_dir, deadline, cancel, false).await
+            run_clippy(
+                tools, dir, source, target_dir, deadline, cancel, false, scope,
+            )
+            .await
         }
         AnalyzeEcosystem::Python => {
             run_ruff(tools, dir, source, target_dir, deadline, cancel, false).await
@@ -3737,6 +3831,7 @@ async fn run_quality(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one family dispatcher over the run context.
 async fn run_hunts(
     tools: &Tools,
     ecosystem: AnalyzeEcosystem,
@@ -3745,10 +3840,14 @@ async fn run_hunts(
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
+    scope: &AnalyzeScope,
 ) -> Result<FamilyRun, security::Verdict> {
     match ecosystem {
         AnalyzeEcosystem::Rust => {
-            run_clippy(tools, dir, source, target_dir, deadline, cancel, true).await
+            run_clippy(
+                tools, dir, source, target_dir, deadline, cancel, true, scope,
+            )
+            .await
         }
         AnalyzeEcosystem::Python => {
             run_ruff(tools, dir, source, target_dir, deadline, cancel, true).await
@@ -3772,6 +3871,124 @@ fn tool_missing_reason(tool: &str, ecosystem: AnalyzeEcosystem, family: &str) ->
     )
 }
 
+/// The most scoped Rust crate manifests clippy will run for one analyze family.
+const MAX_SCOPED_CLIPPY_CRATES: usize = 64;
+
+/// One Rust crate selected by the requested path scope.
+struct ScopedRustTarget {
+    manifest: String,
+    package: String,
+}
+
+impl ScopedRustTarget {
+    fn crate_dir(&self) -> &str {
+        self.manifest
+            .strip_suffix("Cargo.toml")
+            .map_or("", |dir| dir.trim_end_matches('/'))
+    }
+}
+
+/// Resolve the Rust crate manifests inside the requested scope, or why clippy must be skipped.
+///
+/// Only manifests whose directory lies inside `path_prefix` are ever selected; a scope that
+/// selects no crate (for example a non-Rust subdirectory of a Rust workspace), or carries file
+/// globs cargo clippy cannot honour, skips the family with a reason naming the scope.
+fn scoped_clippy_targets(
+    dir: &Path,
+    scope: &AnalyzeScope,
+    family: &str,
+) -> Result<Vec<ScopedRustTarget>, (String, FamilyScopeSkip)> {
+    let described = scope_description(scope);
+    let skip = |detail: String| -> (String, FamilyScopeSkip) {
+        let reason = format!(
+            "clippy skipped by scope: {described}: {detail}; {family} did not run and Rust \
+             targets outside the requested scope were not compiled or scanned"
+        );
+        let skipped = FamilyScopeSkip {
+            what: format!("Rust targets outside the requested scope ({described})"),
+            reason: reason.clone(),
+        };
+        (reason, skipped)
+    };
+    if !scope.languages.is_empty()
+        && !scope
+            .languages
+            .iter()
+            .any(|language| canonical_analyze_language(language) == Some("rust"))
+    {
+        return Err(skip("the scope languages exclude Rust".to_owned()));
+    }
+    if !scope.include.is_empty() || !scope.exclude.is_empty() {
+        return Err(skip(
+            "cargo clippy cannot apply include/exclude file globs".to_owned(),
+        ));
+    }
+    let Some(prefix) = scope.path_prefix.as_deref() else {
+        return Err(skip(
+            "no path_prefix selects Rust crate manifests".to_owned(),
+        ));
+    };
+    let prefix = prefix.trim_end_matches('/');
+    let (files, _truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    let mut targets = Vec::new();
+    for path in files {
+        if path != "Cargo.toml" && !path.ends_with("/Cargo.toml") {
+            continue;
+        }
+        let crate_dir = path
+            .strip_suffix("Cargo.toml")
+            .map_or("", |dir| dir.trim_end_matches('/'));
+        if !(crate_dir == prefix || crate_dir.starts_with(&format!("{prefix}/"))) {
+            continue;
+        }
+        let text = match std::fs::read_to_string(dir.join(&path)) {
+            Ok(text) => text,
+            Err(error) => return Err(skip(format!("cannot read {path}: {error}"))),
+        };
+        let manifest: toml::Value = match toml::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => return Err(skip(format!("cannot parse {path}: {error}"))),
+        };
+        let Some(name) = manifest
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        targets.push(ScopedRustTarget {
+            manifest: path,
+            package: name.to_owned(),
+        });
+    }
+    if targets.is_empty() {
+        return Err(skip(format!(
+            "no Rust crate manifest (Cargo.toml with [package]) lies inside path_prefix `{prefix}`"
+        )));
+    }
+    if targets.len() > MAX_SCOPED_CLIPPY_CRATES {
+        return Err(skip(format!(
+            "the scope selects {} Rust crates, over the supported {MAX_SCOPED_CLIPPY_CRATES}",
+            targets.len()
+        )));
+    }
+    Ok(targets)
+}
+
+/// Map a scoped crate's clippy finding path back to the tree-root-relative path, so the scope
+/// filter and the report use one path space.
+fn scoped_clippy_finding_path(path: &str, crate_dir: &str) -> String {
+    if crate_dir.is_empty()
+        || Path::new(path).is_absolute()
+        || path == crate_dir
+        || path.starts_with(&format!("{crate_dir}/"))
+    {
+        return path.to_owned();
+    }
+    format!("{crate_dir}/{}", path.trim_start_matches("./"))
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one clippy runner shared by quality and hunts.
 async fn run_clippy(
     tools: &Tools,
     dir: &Path,
@@ -3780,12 +3997,40 @@ async fn run_clippy(
     deadline: Instant,
     cancel: &mut Cancellation,
     hunts: bool,
+    scope: &AnalyzeScope,
 ) -> Result<FamilyRun, security::Verdict> {
+    let family = if hunts { "hunts" } else { "quality" };
+    let scoped_targets = if scope.is_empty() {
+        None
+    } else {
+        match scoped_clippy_targets(dir, scope, family) {
+            Ok(targets) => Some(targets),
+            Err((reason, skipped)) => {
+                return Ok(FamilyRun {
+                    status: FamilyStatus::Degraded,
+                    reason: Some(reason.clone()),
+                    findings: None,
+                    structure: None,
+                    complexity: None,
+                    duplication: None,
+                    dependencies: None,
+                    documentation: None,
+                    design: None,
+                    tests: None,
+                    data_architecture: None,
+                    artifact: None,
+                    scope_applied: Some(true),
+                    scope_note: Some(reason),
+                    scope_skipped: vec![skipped],
+                });
+            }
+        }
+    };
     if !security::tool_available(tools.cargo) {
         return Ok(FamilyRun::unsupported(tool_missing_reason(
             "cargo",
             AnalyzeEcosystem::Rust,
-            if hunts { "hunts" } else { "quality" },
+            family,
         )));
     }
     let base = [
@@ -3811,28 +4056,134 @@ async fn run_clippy(
         "-W",
         "clippy::arithmetic_side_effects",
     ];
-    let args: Vec<&str> = if hunts {
-        base.iter().chain(security_lints.iter()).copied().collect()
-    } else {
-        base.to_vec()
-    };
-    let started = Instant::now();
-    let outcome =
-        security::run_tool(tools.cargo, &args, dir, target_dir, &[], deadline, cancel).await;
     let name = if hunts {
         "analysis"
     } else {
         "analysis:quality"
     };
-    finish_findings_run(
-        source,
-        name,
-        outcome,
-        security::parse_clippy,
-        &[Some(0)],
-        dir,
-        started,
-    )
+    let Some(targets) = scoped_targets else {
+        let args: Vec<&str> = if hunts {
+            base.iter().chain(security_lints.iter()).copied().collect()
+        } else {
+            base.to_vec()
+        };
+        let started = Instant::now();
+        let outcome =
+            security::run_tool(tools.cargo, &args, dir, target_dir, &[], deadline, cancel).await;
+        return finish_findings_run(
+            source,
+            name,
+            outcome,
+            security::parse_clippy,
+            &[Some(0)],
+            dir,
+            started,
+        );
+    };
+    let filter = match ScopeFilter::from_scope(scope) {
+        Ok(filter) => filter,
+        Err(reason) => return Ok(FamilyRun::failed(format!("analyze scope: {reason}"))),
+    };
+    let packages: Vec<&str> = targets
+        .iter()
+        .map(|target| target.package.as_str())
+        .collect();
+    let selected = packages.join(", ");
+    let note = format!(
+        "scope applied: {}; clippy ran only for Rust package(s) inside the scope: {selected}; \
+         Rust targets outside the requested scope were not compiled or scanned",
+        scope_description(scope)
+    );
+    let skipped = FamilyScopeSkip {
+        what: format!(
+            "Rust targets outside the requested scope ({})",
+            scope_description(scope)
+        ),
+        reason: format!(
+            "not compiled or scanned; clippy ran only for {selected} inside the requested scope"
+        ),
+    };
+    let mut items: Vec<Finding> = Vec::new();
+    let mut in_scope_count: usize = 0;
+    let mut truncated = false;
+    let mut outside_findings: usize = 0;
+    for target in &targets {
+        let mut args: Vec<&str> = base.to_vec();
+        args.push("--manifest-path");
+        args.push(target.manifest.as_str());
+        if hunts {
+            args.extend(security_lints.iter().copied());
+        }
+        let started = Instant::now();
+        let outcome =
+            security::run_tool(tools.cargo, &args, dir, target_dir, &[], deadline, cancel).await;
+        let mut run = finish_findings_run(
+            source,
+            name,
+            outcome,
+            security::parse_clippy,
+            &[Some(0)],
+            dir,
+            started,
+        )?;
+        if run.status != FamilyStatus::Ran {
+            run.scope_applied = Some(true);
+            run.scope_note = Some(note.clone());
+            run.scope_skipped = vec![skipped.clone()];
+            return Ok(run);
+        }
+        if let Some(findings) = run.findings.take() {
+            truncated |= findings.truncated || findings.count > findings.items.len();
+            let crate_dir = target.crate_dir();
+            for mut item in findings.items {
+                if let Some(path) = item.path.as_mut() {
+                    *path = scoped_clippy_finding_path(path, crate_dir);
+                    if !filter.in_scope(path) {
+                        outside_findings += 1;
+                        continue;
+                    }
+                }
+                in_scope_count += 1;
+                items.push(item);
+            }
+        }
+    }
+    if items.len() > MAX_FINDING_ITEMS {
+        truncated = true;
+        items.truncate(MAX_FINDING_ITEMS);
+    }
+    let mut skips = vec![skipped];
+    if outside_findings > 0 {
+        let reason = format!(
+            "omitted from findings: {outside_findings} Rust diagnostic(s) fell outside the \
+             requested scope"
+        );
+        skips.push(FamilyScopeSkip {
+            what: "Rust diagnostics outside the requested scope".to_owned(),
+            reason,
+        });
+    }
+    Ok(FamilyRun {
+        status: FamilyStatus::Ran,
+        reason: None,
+        findings: Some(Findings {
+            count: in_scope_count.max(items.len()),
+            truncated,
+            items,
+        }),
+        structure: None,
+        complexity: None,
+        duplication: None,
+        dependencies: None,
+        documentation: None,
+        design: None,
+        tests: None,
+        data_architecture: None,
+        artifact: None,
+        scope_applied: Some(true),
+        scope_note: Some(note),
+        scope_skipped: skips,
+    })
 }
 
 async fn run_ruff(
@@ -4063,6 +4414,7 @@ async fn run_semgrep(
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             })
         }
     }
@@ -4123,6 +4475,7 @@ fn finish_findings_run(
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             })
         }
     }
@@ -4182,6 +4535,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             })
         }
     }
@@ -4279,6 +4633,7 @@ async fn run_google_java_format(
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             })
         }
     }
@@ -4371,6 +4726,7 @@ async fn run_dotnet_format(
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
+                scope_skipped: Vec::new(),
             })
         }
     }

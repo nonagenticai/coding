@@ -399,8 +399,15 @@ known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy con
 `kind: analyze` selects families with `input.analyze.families` (`structure`, `complexity`,
 `duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
 ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`, `languages`)
-applies to the file-walking families (`structure`, `complexity`, `duplication`) and is recorded
-per family as `scope_applied`; filtering happens before the 5,000-file analysis cap (512 KiB per file, 50,000-file raw walk cap). Optional
+applies to the file-walking families (`structure`, `complexity`, `duplication`) and gates the
+Rust `quality`/`hunts` clippy run: a scoped analyze runs `cargo clippy` only for Rust crate
+manifests inside the path scope (each with `--manifest-path`) and skips the family as `degraded`
+with a reason naming the scope when no crate lies inside it (or include/exclude globs cannot be
+applied), so it never compiles the workspace outside the requested scope; an unscoped analyze
+still runs `cargo clippy --all-targets --locked` over the whole workspace. Each family report
+records `scope_applied`, `scope_note` and, when a scope was requested, `scope` with `applied`,
+the effective `path_prefix`/`include`/`exclude` and `skipped_outside_scope` entries with reasons;
+filtering happens before the 5,000-file analysis cap (512 KiB per file, 50,000-file raw walk cap). Optional
 `input.analyze.duplication` carries `config: "repo"` (bounded `.jscpd.json` subset:
 `path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed; entries accept `./` and
 trailing `/`; recognized but unimplemented keys such as `gitignore` are listed in

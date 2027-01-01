@@ -140,6 +140,7 @@ fn family_report(
         data_architecture,
         scope_applied: None,
         scope_note: None,
+        scope: None,
         duration_ms: 1,
     }
 }
