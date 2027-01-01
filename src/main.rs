@@ -334,6 +334,7 @@ async fn connect_and_migrate(
 
 async fn serve() -> Result<(), StartupError> {
     let cfg = Config::from_env()?;
+    cfg.admitted_tenants.log_startup();
     let pool = connect_and_migrate(&cfg.database_url, cfg.database_migrate_url.as_deref()).await?;
 
     let github_app = coding::github_app::GitHubApp::from_env()
@@ -395,6 +396,7 @@ async fn serve() -> Result<(), StartupError> {
     let state = AppState {
         pool,
         default_tenant: cfg.default_tenant.clone(),
+        admitted_tenants: cfg.admitted_tenants.clone(),
         source_repos: coding::allowlist::configured_source_repos(),
         output_repos: coding::deliver::configured_output_repos(),
         github_app,

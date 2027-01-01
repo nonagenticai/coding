@@ -275,6 +275,13 @@ pub async fn github_webhook(
         })
         .map(str::to_owned);
     let tenant = webhook_tenant(&headers, state.default_tenant.as_deref());
+    if !state.admitted_tenants.admits(&tenant) {
+        return Err(AppError::coded(
+            StatusCode::FORBIDDEN,
+            "tenant_not_admitted",
+            format!("tenant {tenant} is not admitted"),
+        ));
+    }
     let payload_bytes = i64::try_from(body.len()).unwrap_or(i64::MAX);
     let inserted = sqlx::query(
         r"

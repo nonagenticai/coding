@@ -37,6 +37,7 @@ use crate::workspace_store;
         (status = 400, description = "Invalid request, or `profile_marker_missing`: a source has no \
                                       marker file for its profile"),
         (status = 401, description = "Missing or invalid tenant"),
+        (status = 403, description = "Tenant is not admitted"),
         (status = 404, description = "Referenced source or workspace not found"),
         (status = 409, description = "`revision_conflict`: a pinned workspace has moved, with \
                                       `details.current_revision`; `idempotency_conflict` or \

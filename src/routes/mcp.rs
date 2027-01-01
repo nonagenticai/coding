@@ -41,7 +41,11 @@ async fn respond(state: AppState, request: Request) -> Response {
         return method_not_allowed();
     }
     let headers = request.headers().clone();
-    let tenant = match TenantId::from_headers(&headers, state.default_tenant.as_deref()) {
+    let tenant = match TenantId::from_headers(
+        &headers,
+        state.default_tenant.as_deref(),
+        &state.admitted_tenants,
+    ) {
         Ok(tenant) => tenant,
         Err(error) => return error.into_response(),
     };
