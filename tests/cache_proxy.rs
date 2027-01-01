@@ -1,5 +1,5 @@
 //! Integration tests for the storage-only cache proxy: path/method/header validation, size caps,
-//! SigV4 signing and the branch-read/main-fallback/write-own prefix policy against a local mock
+//! `SigV4` signing and the branch-read/main-fallback/write-own prefix policy against a local mock
 //! storage backend.
 
 use std::collections::BTreeMap;

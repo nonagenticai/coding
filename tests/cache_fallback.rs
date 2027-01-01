@@ -91,23 +91,28 @@ fn command_spec(id: &str, argv: &[&str], files: &[(&str, &str)]) -> Value {
 
 fn fake_sccache(dir: &Path, log_path: &Path) -> String {
     std::fs::create_dir_all(dir).expect("fake sccache dir");
-    let escaped = log_path.display().to_string().replace('\'', "'\\''");
+    let escape = |path: &Path| path.display().to_string().replace('\'', "'\\''");
+    let log = escape(log_path);
+    let fail_start = escape(&dir.join("fail-start"));
+    let fail_stats = escape(&dir.join("fail-stats"));
+    let fail_once = escape(&dir.join("fail-wrapper-once"));
+    let fail_once_fired = escape(&dir.join("fail-wrapper-once.fired"));
     let script = format!(
         "#!/bin/sh\n\
-         log='{escaped}'\n\
+         log='{log}'\n\
          case \"$1\" in\n\
            --version) echo 'sccache 0.19.0'; exit 0 ;;\n\
            --start-server)\n\
              echo started >> \"$log\"\n\
-             if [ -f \"$FAKE_SCCACHE_FAIL_START\" ]; then echo start-failed >&2; exit 1; fi\n\
+             if [ -f '{fail_start}' ]; then echo start-failed >&2; exit 1; fi\n\
              exit 0 ;;\n\
            --show-stats)\n\
-             if [ -f \"$FAKE_SCCACHE_FAIL_STATS\" ]; then exit 1; fi\n\
+             if [ -f '{fail_stats}' ]; then exit 1; fi\n\
              printf '%s\\n' '{{\"stats\":{{\"cache_hits\":3,\"cache_misses\":1,\"cache_errors\":0}}}}'\n\
              exit 0 ;;\n\
            *)\n\
-             if [ -n \"$FAKE_SCCACHE_FAIL_WRAPPER_ONCE\" ] && [ ! -f \"$FAKE_SCCACHE_FAIL_WRAPPER_ONCE\" ]; then\n\
-               : > \"$FAKE_SCCACHE_FAIL_WRAPPER_ONCE\"\n\
+             if [ -f '{fail_once}' ] && [ ! -f '{fail_once_fired}' ]; then\n\
+               : > '{fail_once_fired}'\n\
                echo 'sccache: error: Server sent an error: connection refused' >&2\n\
                exit 1\n\
              fi\n\
@@ -124,7 +129,6 @@ fn fake_sccache(dir: &Path, log_path: &Path) -> String {
         std::env::var("PATH").unwrap_or_default()
     )
 }
-
 async fn start_health_server(delay_ms: u64) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -283,11 +287,14 @@ async fn runner_runs_uncached_when_cache_unavailable() {
 
     // Proxy healthy, but the sccache server fails to start.
     let healthy = start_health_server(0).await;
-    let fail_start = scratch.0.join("fail-start");
+    let fail_start = bin_dir.join("fail-start");
     std::fs::write(&fail_start, "1").expect("fail-start marker");
-    let mut env = cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 500);
-    env.push(("FAKE_SCCACHE_FAIL_START", fail_start.display().to_string()));
-    let run = run_runner(&scratch.work(), &spec, &env).await;
+    let run = run_runner(
+        &scratch.work(),
+        &spec,
+        &cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 500),
+    )
+    .await;
     assert_eq!(run.result["status"], "succeeded", "{:?}", run.result);
     assert!(run.result.get("cache").is_none());
 }
@@ -302,15 +309,9 @@ async fn runner_retries_wrapper_failure_and_keeps_verdict() {
     let path = fake_sccache(&bin_dir, &log_path);
     let healthy = start_health_server(0).await;
 
-    let fail_once = scratch.0.join("fail-wrapper-once");
-    let env = {
-        let mut env = cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 1_000);
-        env.push((
-            "FAKE_SCCACHE_FAIL_WRAPPER_ONCE",
-            fail_once.display().to_string(),
-        ));
-        env
-    };
+    let fail_once = bin_dir.join("fail-wrapper-once");
+    std::fs::write(&fail_once, "1").expect("wrapper-failure trigger");
+    let env = cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 1_000);
     let spec = build_spec("job-wrapper-success", GOOD_LIB);
     let run = run_runner(&scratch.work(), &spec, &env).await;
     assert_eq!(run.result["status"], "succeeded", "{:?}", run.result);
@@ -325,13 +326,13 @@ async fn runner_retries_wrapper_failure_and_keeps_verdict() {
         run.result
     );
     assert!(
-        fail_once.exists(),
+        bin_dir.join("fail-wrapper-once.fired").exists(),
         "the wrapper was invoked once and failed"
     );
 
     // A genuine build failure after the wrapper retry is reported as the build's failure, never
     // as a cache failure.
-    let _ = std::fs::remove_file(&fail_once);
+    let _ = std::fs::remove_file(bin_dir.join("fail-wrapper-once.fired"));
     let failing_work = scratch.0.join("work-failing");
     std::fs::create_dir_all(&failing_work).expect("failing work dir");
     let failing = build_spec("job-wrapper-real-failure", BAD_LIB);
@@ -374,13 +375,16 @@ async fn runner_reports_cache_stats_only_when_server_answers() {
     assert_eq!(cache.len(), 3, "only counter fields: {cache:?}");
 
     // The stats client failing leaves the cache field absent without changing the verdict.
-    let fail_stats = scratch.0.join("fail-stats");
+    let fail_stats = bin_dir.join("fail-stats");
     std::fs::write(&fail_stats, "1").expect("fail-stats marker");
-    let mut env = cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 500);
-    env.push(("FAKE_SCCACHE_FAIL_STATS", fail_stats.display().to_string()));
     let stats_work = scratch.0.join("work-stats-failed");
     std::fs::create_dir_all(&stats_work).expect("stats work dir");
-    let run = run_runner(&stats_work, &spec, &env).await;
+    let run = run_runner(
+        &stats_work,
+        &spec,
+        &cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 500),
+    )
+    .await;
     assert_eq!(run.result["status"], "succeeded", "{:?}", run.result);
     assert!(
         run.result.get("cache").is_none(),

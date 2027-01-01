@@ -325,7 +325,6 @@ fn is_unreserved(byte: u8) -> bool {
 /// # Panics
 ///
 /// Panics only if the process cannot build its HTTP client for the fixed backend.
-#[must_use]
 pub fn router(config: ProxyConfig) -> Router {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -502,7 +501,7 @@ async fn dispatch(proxy: &Proxy, request: Request<Body>) -> Result<Response, Pro
             if !status.is_success() {
                 return Err(bad_gateway());
             }
-            return build_read_response(&proxy.config, &method, response).await;
+            return build_read_response(&proxy.config, &method, response);
         }
         Err(not_found())
     } else {
@@ -567,10 +566,10 @@ fn validate_headers(
         if length > max_object_bytes {
             return Err(payload_too_large());
         }
-    } else if *method == Method::GET || *method == Method::HEAD {
-        if content_length.is_some_and(|length| length != 0) {
-            return Err(bad_request());
-        }
+    } else if (*method == Method::GET || *method == Method::HEAD)
+        && content_length.is_some_and(|length| length != 0)
+    {
+        return Err(bad_request());
     }
     Ok(content_length)
 }
@@ -777,22 +776,23 @@ async fn send_upstream(
     builder.send().await.map_err(|_| bad_gateway())
 }
 
-async fn build_read_response(
+fn build_read_response(
     config: &ProxyConfig,
     method: &Method,
     upstream: reqwest::Response,
 ) -> Result<Response, ProxyError> {
-    let content_length = match upstream.headers().get(CONTENT_LENGTH) {
-        Some(value) => {
+    let content_length = upstream
+        .headers()
+        .get(CONTENT_LENGTH)
+        .map(|value| {
             let text = value.to_str().map_err(|_| bad_gateway())?;
             let length = text.trim().parse::<u64>().map_err(|_| bad_gateway())?;
             if length > config.max_object_bytes {
                 return Err(payload_too_large());
             }
-            Some(length)
-        }
-        None => None,
-    };
+            Ok(length)
+        })
+        .transpose()?;
     if *method == Method::HEAD {
         let mut response = empty_response(StatusCode::OK);
         if let Some(length) = content_length {
@@ -1212,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::duration_suboptimal_units)] // reason: epoch-seconds test vector for a known date.
     fn utc_stamp_formats_known_instants() {
         assert_eq!(
             utc_stamp_from(UNIX_EPOCH),

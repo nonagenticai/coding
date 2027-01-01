@@ -20,7 +20,6 @@
 //! a digest-pinned image, and — for an `https://` API — without a readable CA. It never falls
 //! back to public roots, and it never defaults the namespace to `default`.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -615,11 +614,12 @@ impl CacheConfig {
         let Some(repository) = repository else {
             return Self::upload_scope(&base, &tenant_segment, job_id);
         };
-        let contexts: BTreeSet<&str> = refs.iter().map(String::as_str).collect();
-        if contexts.len() != 1 {
+        let Some(ref_name) = refs.first().map(String::as_str) else {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        };
+        if refs.iter().any(|other| other != ref_name) {
             return Self::upload_scope(&base, &tenant_segment, job_id);
         }
-        let ref_name = refs.first().map(String::as_str).unwrap_or("");
         let repo_segment = repo_segment(&repository);
         let main_prefix = format!("{base}{tenant_segment}/{repo_segment}/main/");
         if normalise_ref(ref_name) == self.default_branch {
