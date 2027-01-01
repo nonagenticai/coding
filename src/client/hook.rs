@@ -15,7 +15,6 @@
 //! failure.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::domain::JobKind;
 
@@ -111,10 +110,10 @@ fn hook_path(dir: &Path, hook: HookKind) -> Result<PathBuf, String> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    let mut command =
+        crate::runner::child_env::std_command("git", crate::runner::child_env::Profile::Client);
+    command.arg("-C").arg(dir).args(args);
+    let output = command
         .output()
         .map_err(|err| format!("git could not start: {err}"))?;
     if !output.status.success() {
@@ -196,6 +195,7 @@ fn set_executable(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn scratch_repo(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

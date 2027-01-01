@@ -5,7 +5,8 @@
 //! and reads no database. Parse failures and unsupported languages are returned as typed
 //! non-valid reports, never as passes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -25,10 +26,19 @@ use crate::intelligence::snippet_binding;
 use crate::intelligence::stats;
 use crate::intelligence::validation::{self, SnippetItem, SnippetMode};
 use crate::intelligence::{Scope, build_graph};
+use crate::runner::test_quality::{self, bdd};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{Tree, validate_path};
+use crate::workspace_search;
 use crate::workspace_store::FileMeta;
 use crate::workspace_view::{self, NotText};
+
+/// Most files that may define steps read beside a feature file (`validation_type: "tests"`).
+const MAX_STEP_FILES: usize = 200;
+/// Most bytes of those files.
+const MAX_STEP_BYTES: u64 = 4 * 1024 * 1024;
+/// How long the workspace is searched for the files that define steps.
+const STEP_SEARCH_TIME: Duration = Duration::from_secs(4);
 
 /// Parse a JSON body, turning rejection details into the service's error envelope.
 fn parse_body<T: serde::de::DeserializeOwned>(
@@ -71,6 +81,74 @@ where
 {
     let view = workspace_view::load_view(&state.pool, tenant.as_str(), id, plan).await?;
     Ok(view.tree)
+}
+
+/// The files that may define BDD steps, looked for in the whole workspace; `None` when the search
+/// did not finish in time. The second value is the revision that was searched.
+async fn step_files(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<(Option<BTreeSet<String>>, i64), AppError> {
+    let manifest = workspace_view::load_manifest(&state.pool, tenant.as_str(), id).await?;
+    let mut groups: BTreeMap<&[&str], Vec<&FileMeta>> = BTreeMap::new();
+    for file in &manifest.files {
+        if !file.binary
+            && !file.is_symlink()
+            && let Some(marks) = bdd::step_marks(&file.path)
+        {
+            groups.entry(marks).or_default().push(file);
+        }
+    }
+    let found =
+        workspace_search::files_holding(&state.pool, tenant.as_str(), &groups, STEP_SEARCH_TIME)
+            .await?;
+    Ok((found, manifest.revision))
+}
+
+/// The workspace tree to judge one feature file: the file itself, the files that define steps and
+/// their helpers. The second value names the files that may define steps, when that is known.
+async fn load_for_feature(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+    feature: &str,
+) -> Result<(Tree, Option<BTreeSet<String>>), AppError> {
+    let (defining, revision) = step_files(state, tenant, id).await?;
+    let plan = |files: &[FileMeta], known: &bdd::StepFiles| {
+        let sizes = files
+            .iter()
+            .map(|file| (file.path.as_str(), workspace_view::file_size(file)));
+        let mut planned =
+            bdd::definition_paths(feature, sizes, known, MAX_STEP_FILES, MAX_STEP_BYTES);
+        planned.insert(feature.to_owned());
+        planned
+    };
+    let known = bdd::StepFiles::new(defining.clone());
+    let first = load_planned(state, tenant, id, |files, _| plan(files, &known)).await?;
+    // What the files that define steps import is only known once they are read.
+    let known = tokio::task::spawn_blocking(move || {
+        let mut known = known;
+        for (path, file) in &first {
+            if known.defines(path)
+                && let Ok(text) = std::str::from_utf8(&file.data)
+            {
+                known.add_imports(path, text);
+            }
+        }
+        known
+    })
+    .await
+    .map_err(|error| {
+        AppError::Unavailable(format!("the validation stopped unexpectedly: {error}"))
+    })?;
+    let view = workspace_view::load_view(&state.pool, tenant.as_str(), id, |files, _| {
+        plan(files, &known)
+    })
+    .await?;
+    // A file that was written after the search may define steps too.
+    let defining = defining.filter(|_| view.revision == revision);
+    Ok((view.tree, defining))
 }
 
 /// The workspace tree with the contents `scope` selects.
@@ -411,7 +489,7 @@ pub struct CodeValidationRequest {
     pub id: String,
     /// Workspace-relative file path.
     pub file_path: String,
-    /// `syntax`, `imports`, `lint` or a comma-separated list of them.
+    /// `syntax`, `imports`, `lint`, `tests` or a comma-separated list of them.
     pub validation_type: String,
 }
 
@@ -794,8 +872,8 @@ pub async fn validation_module_consistency(
     Ok(Json(report))
 }
 
-/// Composite code validation: `syntax`, `imports` and `lint`, each tri-state. A read-incomplete
-/// file makes every requested type `not_computed`.
+/// Composite code validation: `syntax`, `imports`, `lint` and `tests`, each tri-state. A
+/// read-incomplete file makes every requested type `not_computed`.
 ///
 /// # Errors
 ///
@@ -825,12 +903,42 @@ pub async fn validation_code(
         .file_path
         .rsplit_once('.')
         .is_some_and(|(_, extension)| snippet_binding::is_python_language(extension));
-    let tree = load_planned(&state, &tenant, &req.id, |files, _| {
-        workspace_view::paths_where(files, |path| {
-            path == req.file_path || (python && snippet_binding::may_read_for_python_imports(path))
+    let judges_tests = req
+        .validation_type
+        .split(',')
+        .any(|name| name.trim() == "tests");
+    let (tree, step_files) = if judges_tests && bdd::is_feature(&req.file_path) {
+        load_for_feature(&state, &tenant, &req.id, &req.file_path).await?
+    } else {
+        // What the file imports decides which other files are read to judge its tests.
+        let own_text = if judges_tests {
+            let own = load_planned(&state, &tenant, &req.id, |_, _| {
+                BTreeSet::from([req.file_path.clone()])
+            })
+            .await?;
+            own.get(&req.file_path)
+                .and_then(|file| std::str::from_utf8(&file.data).ok())
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            String::new()
+        };
+        let tree = load_planned(&state, &tenant, &req.id, |files, _| {
+            let mut planned = workspace_view::paths_where(files, |path| {
+                path == req.file_path
+                    || (python && snippet_binding::may_read_for_python_imports(path))
+            });
+            if judges_tests {
+                let sizes = files
+                    .iter()
+                    .map(|file| (file.path.as_str(), workspace_view::file_size(file)));
+                planned.extend(test_quality::plan_helpers(&req.file_path, &own_text, sizes).paths);
+            }
+            planned
         })
-    })
-    .await?;
+        .await?;
+        (tree, None)
+    };
     if !tree.contains_key(&req.file_path) {
         return Err(AppError::coded(
             StatusCode::NOT_FOUND,
@@ -838,7 +946,21 @@ pub async fn validation_code(
             format!("{} is not in workspace {}", req.file_path, req.id),
         ));
     }
-    match validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type) {
+    // Parsing the support files can take a while on a large tree.
+    let checked = tokio::task::spawn_blocking(move || {
+        validation::validate_code_with(
+            &tree,
+            &req.id,
+            &req.file_path,
+            &req.validation_type,
+            step_files.as_ref(),
+        )
+    })
+    .await
+    .map_err(|error| {
+        AppError::Unavailable(format!("the validation stopped unexpectedly: {error}"))
+    })?;
+    match checked {
         Ok(report) => Ok(Json(report)),
         Err(validation::CodeValidationError::UnsupportedTypes(message)) => Err(AppError::coded(
             StatusCode::NOT_IMPLEMENTED,

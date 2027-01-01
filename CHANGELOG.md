@@ -16,6 +16,61 @@ All notable changes to this project are documented here. The format follows
   blank, unreadable or malformed value disables the compilation and dependency caches for every
   tenant (fail-safe) with a startup log line naming the setting's state (listed tenant ids only,
   no secrets). Cost: listed tenants' builds are cold. See the runbook's "No-cache job mode".
+- Light lane (#333). Every job has a `tier`, classified from its kind and input and shown on the job.
+  On a worker with a memory floor (`CODING_NODE_METRICS_URL` and `CODING_NODE_METRICS_INSTANCE`),
+  `test`, `lint`, `check` and `command` with a profile other than Rust, and `analyze` with a path
+  scope, run in the light slots in a 2 GiB Pod and no longer wait behind a heavy Rust job. A
+  `command` that can compile Rust stays heavy. Without the floor the slots claim as before.
+  `POST /api/jobs` takes `tier: "heavy"` to promote a light job; a lighter tier than the classified
+  one is refused. With the floor, `ci_wait` and the GitHub calls have slots of their own. Every heavy
+  job, also a promoted one, gets the large Pod.
+- A light job that runs out of memory fails as `out_of_memory` and is retried once as a heavy job,
+  recorded as `escalation` on the job and in its result.
+- No light Pod starts while the node that runs the job Pods has less than
+  `CODING_LIGHT_MIN_FREE_MEMORY_MIB` available memory or `CODING_LIGHT_MIN_FREE_SHM_MIB` free
+  `/dev/shm`. A worker without the floor uses at most one light slot.
+- A worker that is shut down by a deployment no longer uses up an attempt of the jobs it runs, at
+  most 10 times for one job. A worker that crashes still does.
+- Rust `test`, `lint`, `check` and `build` jobs take `options.packages` and `options.features`, and
+  `test` jobs `options.test_targets`, so only those are built: on MCP, the generated actions and
+  `coding check` (`--package`, `--features`, `--test-target`). `result.build_scope` and the summary
+  name what was built and say that dependent crates were not. A name that is no workspace member,
+  such as a dependency, or a feature no selected package has, is refused. Test history marks such a
+  run `partial`, and quality scores do not take it for the whole project. Off until the API and the
+  worker both set `CODING_RUNNER_BUILD_SELECTION=1`, together with a runner image that has them
+  (#337).
+- A gate on a workspace, inline or uploaded tree without the profile's marker file is refused at
+  submission with `400 profile_marker_missing`, naming the file, the profiles that match and the
+  directories that can be used as `root`, instead of ending `unsupported` after the queue (#337).
+- A revision pin that is already stale is refused at submission with `409 revision_conflict` (#337).
+- The `tests` analysis family reports tests that cannot fail, with a separate implementation per
+  language (#331): new rules `empty_test`, `tautological_assertion`, `self_referential_source`
+  (Rust, Python, JavaScript, TypeScript), `unawaited_assertion` (JavaScript, TypeScript) and
+  `silent_return`. A test gets at most one of these; it is a `warning` when nothing in the test
+  can fail and `low` when it also makes a real check. New metrics `tests_found`, `empty_tests`,
+  `tautological_tests`, `self_referential_tests`, `unawaited_tests` and `silent_return_tests`.
+  The contract stays `coding.tests/1`; the engine is 1.1.0.
+- `POST /api/validation/code` (`validation.code`) accepts `validation_type: "tests"` and judges the
+  tests of one workspace file without a job, following helpers in the files it imports and in
+  nearby test support files. A test that may assert through a function that was not read is
+  reported as `not_computed`, not as `invalid`.
+- `assertion_free` also judges tests that are only skipped on a condition, and no longer takes any
+  function of the same name in the repository for an assertion (#331).
+- The `tests` family reads Gherkin feature files (#331): `scenario_without_check`,
+  `step_without_check` (once per step definition), `absence_only` and `unbound_step` are
+  `warning`, `unverified_scenario` (a `@verify` id no test carries) is `low`, and `empty_test` and
+  `skipped_test` also cover scenarios. Step definitions of `playwright-bdd`, `cucumber-js`,
+  `pytest-bdd`, `behave` and Rust `cucumber` are followed; an executor with a fixed step list is
+  described in `.coding-bdd.json`. Without either, the step checks are `not_computed`. A finding
+  about a test or scenario with a `@verify` id names it in the message and in `verify_ids`. New
+  metrics `scenarios_found`, `scenarios_without_check`, `steps_without_check`,
+  `absence_only_scenarios`, `unbound_steps` and `unverified_scenarios`. `validation.code` with
+  `validation_type: "tests"` accepts a `.feature` file. What cannot be
+  judged, for example next to a runner that is not read, is undecided with a reason. A feature file
+  of which no step has a definition is one `low` finding.
+- The `tests` family reads files with tests first, then test support files, then other source, and
+  up to 20,000 files, 128 MiB and 1 MiB per file (was 5,000, 32 MiB and 512 KiB). When a limit is
+  still reached the checks say how many files of each group were not read (#331).
 - The runner base image (`images/runner-base/Dockerfile`, `postgres:19`) installs
   `postgresql-19-pgvector` pinned to PGDG's PostgreSQL 19 build (`1.0.0-1.pgdg13+1`), and the
   image build asserts `CREATE EXTENSION vector` succeeds (extension version `1.0.0`, a vector
@@ -161,6 +216,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Runner children (build scripts, compilers, test binaries, package managers and bounded
+  commands) are spawned with an explicitly constructed environment: only the non-secret
+  toolchain settings the step needs and, when the compilation cache is enabled, the local port of
+  the runner-owned sccache server. Cache credentials, the job spec and per-job tokens stay in the
+  runner process and never enter a child's environment; the cache still works because the runner
+  starts the sccache server with its own credentials and children reach it over the local port.
+- Every production process start in the service goes through one explicit-environment helper
+  (the build script is the reviewed build-time exception), a CI guard refuses new direct spawns,
+  and the `parity_behaviour` side service runs without inheriting the runner environment.
 - The workspace retention sweep keeps an expired workspace instead of deleting it when it still
   holds unfinished work — uncommitted working-tree changes, unpushed branch commits, an open
   merge/rebase conflict, a running merge/rebase operation, an active ingest or a non-ready
@@ -349,6 +413,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A job that only reads a workspace runs on the revision it was submitted with, also when the
+  workspace is edited while it waits. Jobs whose result goes back to the workspace keep the
+  conflict, and a pinned one now fails while still queued instead of after the wait (#337).
+- Everything that reads `.feature` files, such as `POST /api/workspaces/traceability`, uses one
+  Gherkin reader (#331), so results on the same files can differ: scenarios written as `Example:`
+  are found, tags on a `Rule` apply to its scenarios, tags on an `Examples` block no longer end up
+  on the next scenario, and lines inside a doc string are no longer read as steps, tags or
+  scenarios. Dutch keywords are read in a file with `# language: nl`.
 - `POST /api/workspaces/blob` and `workspace_blob` return 64 KiB when no `length` is given (was
   512 KiB); `truncated` and `next_offset` say how to continue.
 - Workspace search and `grep` accept `context_lines` up to 20 (was 5). Above 5, `max_results` must

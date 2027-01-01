@@ -19,7 +19,6 @@ use std::time::Duration;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{
@@ -1735,7 +1734,10 @@ async fn run_http_cases(
     )
     .map_err(|error| SideRunError::Setup(format!("start binary: {error}")))?;
     let args: Vec<&str> = side_spec.start.iter().skip(1).map(String::as_str).collect();
-    let mut command = Command::new(&program);
+    let mut command = crate::runner::child_env::tokio_command(
+        &program,
+        crate::runner::child_env::Profile::RepositoryCode,
+    );
     command
         .args(&args)
         .current_dir(workdir)

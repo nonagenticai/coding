@@ -47,6 +47,9 @@ fn claim(id: &str, kind: JobKind, timeout_seconds: i64) -> JobClaim {
         input: json!({ "repo": "example" }),
         timeout_seconds,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }
@@ -1682,6 +1685,40 @@ async fn test_run_options_are_refused_before_any_pod_when_the_image_lacks_them()
             error
                 .to_string()
                 .contains(coding::sandbox::TEST_RUN_OPTIONS_ENV),
+            "the refusal must name the flag: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "no Pod may be created before the refusal"
+        );
+    }
+}
+
+/// `packages`, `features` and `test_targets` are refused before any Pod unless the image
+/// understands them: an older runner denies the unknown field.
+#[tokio::test]
+async fn ps5_a_build_selection_is_refused_before_any_pod_when_the_image_lacks_it() {
+    for field in ["packages", "features", "test_targets"] {
+        let spec = json!({
+            "input": {
+                "source": {"kind": "git", "url": "https://x/y"},
+                "options": {field: ["alpha"]}
+            }
+        });
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| config.build_selection = false).await;
+        let error = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+            .await
+            .expect_err("a selection the image does not understand must be refused");
+        assert!(
+            matches!(error, SandboxError::BuildSelectionNotEnabled),
+            "unexpected refusal {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(coding::sandbox::BUILD_SELECTION_ENV),
             "the refusal must name the flag: {error}"
         );
         assert!(

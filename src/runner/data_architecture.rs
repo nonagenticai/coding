@@ -206,6 +206,7 @@ fn finding(
         evidence: evidence.map(|text| clamp_evidence(&text)),
         heuristic: false,
         hint,
+        verify_ids: Vec::new(),
     }
 }
 
@@ -1117,10 +1118,15 @@ fn compare_with_base(
              applied manifest entries or a workspace base revision snapshot"
         ));
     }
-    let output = std::process::Command::new("git")
+    let mut command = crate::runner::child_env::std_command(
+        "git",
+        crate::runner::child_env::Profile::RunnerInternal,
+    );
+    command
         .arg("-C")
         .arg(dir)
-        .args(["ls-tree", "-r", "--name-only", base])
+        .args(["ls-tree", "-r", "--name-only", base]);
+    let output = command
         .output()
         .map_err(|error| format!("git ls-tree failed to start: {error}"))?;
     if !output.status.success() {
@@ -1134,10 +1140,12 @@ fn compare_with_base(
         .filter(|path| !path.is_empty() && is_migration_path(path))
     {
         let spec = format!("{base}:{path}");
-        let show = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["show", spec.as_str()])
+        let mut command = crate::runner::child_env::std_command(
+            "git",
+            crate::runner::child_env::Profile::RunnerInternal,
+        );
+        command.arg("-C").arg(dir).args(["show", spec.as_str()]);
+        let show = command
             .output()
             .map_err(|error| format!("git show failed to start: {error}"))?;
         if !show.status.success() {

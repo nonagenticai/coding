@@ -22,14 +22,16 @@ use tokio::sync::Semaphore;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::job_tier::{CALL_KINDS, JobTier, LIGHT_KINDS};
 use crate::log_text;
+use crate::node_memory::{self, MemoryFloor, MemoryGate};
 use crate::routes::sessions::engine::kube::SessionKube;
-use crate::runner::result::SOURCE_UNAVAILABLE;
+use crate::runner::result::{OUT_OF_MEMORY, SOURCE_UNAVAILABLE};
 use crate::sandbox::{
-    LOG_BYTE_CAP, PodFailure, PodState, Sandbox, SandboxError, log_was_truncated,
+    LOG_BYTE_CAP, PodFailure, PodShape, PodState, Sandbox, SandboxError, log_was_truncated,
 };
 use crate::source_archive::{self, PackFile};
-use crate::store::{self, JobClaim, LeaseOwner, Slot};
+use crate::store::{self, JobClaim, LeaseOwner, LightJobs, Slot};
 use crate::workspace::{self, Tree};
 use crate::workspace_store;
 use crate::workspace_transfer::{PackedArchive, Published, Transfer};
@@ -56,11 +58,14 @@ pub struct WorkerSettings {
     /// `coding.io/reap-at` annotation (an older build). A Pod created by this version is reaped
     /// by its own job deadline instead, so a long job is never killed by this fallback.
     pub pod_deadline_seconds: u64,
-    /// How many jobs of any kind this process runs at once. Each slot has its own fencing token.
+    /// How many heavy jobs this process runs at once. Each slot has its own fencing token.
     pub concurrency: usize,
-    /// Extra slots that claim only [`LIGHT_KINDS`], so a short job does not wait behind a long
-    /// one. They never run a heavy job; zero turns them off.
+    /// Slots that claim only light jobs, so a short job does not wait behind a long one. Zero
+    /// turns them off: the general slots then take light jobs too, in queue order.
     pub light_concurrency: usize,
+    /// The free node memory below which no light Pod starts. It also turns the lanes per tier on:
+    /// with `None` the slots claim as before there were tiers (see [`lanes`]).
+    pub memory_floor: Option<MemoryFloor>,
 }
 
 impl Default for WorkerSettings {
@@ -73,6 +78,7 @@ impl Default for WorkerSettings {
             pod_deadline_seconds: 900,
             concurrency: DEFAULT_CONCURRENCY,
             light_concurrency: DEFAULT_LIGHT_CONCURRENCY,
+            memory_floor: None,
         }
     }
 }
@@ -90,30 +96,16 @@ const CONCURRENCY_ENV: &str = "CODING_WORKER_CONCURRENCY";
 const DEFAULT_LIGHT_CONCURRENCY: usize = 1;
 /// Upper bound on `CODING_WORKER_LIGHT_CONCURRENCY`; each light Pod is limited to 2 GiB.
 const MAX_LIGHT_CONCURRENCY: usize = 4;
-/// `CODING_WORKER_LIGHT_CONCURRENCY`: extra slots that claim only [`LIGHT_KINDS`]. Zero turns
-/// them off.
+/// `CODING_WORKER_LIGHT_CONCURRENCY`: slots that claim only light jobs. Zero turns them off. More
+/// than one needs the memory floor of [`node_memory`].
 const LIGHT_CONCURRENCY_ENV: &str = "CODING_WORKER_LIGHT_CONCURRENCY";
 
-/// The kinds a light slot may claim: Pods of the small resource tier, and GitHub calls the worker
-/// makes itself. Everything else waits for a general slot, because it is either a heavy Pod
-/// (`evaluate` runs a check plan, parity builds two services), a wait with no work of its own
-/// (`ci_wait`), or a whole-repository analysis inside this process.
-pub const LIGHT_KINDS: &[JobKind] = &[
-    JobKind::Format,
-    JobKind::Lock,
-    JobKind::Scan,
-    JobKind::Sbom,
-    JobKind::SbomVulns,
-    JobKind::ImageScan,
-    JobKind::DependencyUpgrade,
-    JobKind::CrateMap,
-    JobKind::Contract,
-    JobKind::GithubOp,
-    JobKind::Github,
-    JobKind::RepoCreate,
-    JobKind::RepoTree,
-    JobKind::RepoFile,
-];
+/// Slots for jobs that only wait (`ci_wait`), beside the others. They need no Pod and hold no other
+/// slot, so a wait never delays work; the number bounds the polls against the GitHub rate limit.
+const WAIT_CONCURRENCY: usize = 4;
+/// Slots for the GitHub calls the worker makes itself ([`CALL_KINDS`]), beside the others. Few,
+/// because a delivery packs a whole tree in this process.
+const CALL_CONCURRENCY: usize = 2;
 
 /// Parse `CODING_WORKER_CONCURRENCY`.
 fn concurrency_from(raw: Option<&str>) -> usize {
@@ -135,6 +127,21 @@ fn light_concurrency_from(raw: Option<&str>) -> usize {
         0,
         MAX_LIGHT_CONCURRENCY,
     )
+}
+
+/// The light slots this worker may use. Without a memory floor nothing stops a second light Pod from
+/// filling the node beside a heavy one, so there is at most one light slot then.
+fn guarded_light_concurrency(wanted: usize, floor: Option<&MemoryFloor>) -> usize {
+    if floor.is_none() && wanted > 1 {
+        tracing::warn!(
+            wanted,
+            "{LIGHT_CONCURRENCY_ENV} above 1 needs {} and {}; using 1",
+            node_memory::METRICS_URL_ENV,
+            node_memory::METRICS_INSTANCE_ENV
+        );
+        return 1;
+    }
+    wanted
 }
 
 /// Parse a slot count. Unset/empty keeps the default; a value below `min`, a non-integer or an
@@ -543,9 +550,9 @@ pub(crate) fn check_revision_pin(
     }
 }
 
-/// The revision an earlier attempt of this job ran on, if there was one. Every attempt uses that
-/// revision: a Pod of the earlier attempt may be adopted, and its verdict must not be reported for
-/// content it never saw.
+/// The revision this job was submitted with, or that an earlier attempt ran on, if one is
+/// recorded. Every attempt uses that revision: a Pod of the earlier attempt may be adopted, and
+/// its verdict must not be reported for content it never saw.
 async fn first_attempt_revision(
     pool: &PgPool,
     claim: &JobClaim,
@@ -554,6 +561,23 @@ async fn first_attempt_revision(
     store::job_workspace_revision(pool, &claim.id, workspace_id)
         .await
         .map_err(app_to_job)
+}
+
+/// The number and tree of the workspace revision a worker-side job reads: the one it was submitted
+/// with, or the current one for a job without a recorded revision.
+pub(crate) async fn load_job_workspace(
+    pool: &PgPool,
+    claim: &JobClaim,
+    workspace_id: &str,
+    pinned: Option<i64>,
+) -> Result<(i64, Tree), JobError> {
+    let recorded = first_attempt_revision(pool, claim, workspace_id).await?;
+    let (revision, tree) = Transfer::new(None, None)
+        .load_tree(pool, &claim.tenant_id, workspace_id, recorded)
+        .await
+        .map_err(app_to_job)?;
+    check_revision_pin(workspace_id, revision, pinned)?;
+    Ok((revision, tree))
 }
 
 /// Record the revision this job runs on, before a Pod can exist for it. The probe for an existing
@@ -1623,7 +1647,7 @@ async fn start_pod(
     // `prepare_input` publishes: a finished Pod needs no archive, so the retry must not pack and
     // publish it again. A Pod that still runs may not have fetched its archive yet: the archive is
     // published again and `create_run` adopts that Pod.
-    let (prepared, adopted_pod) = if claim.attempts > 1 {
+    let (prepared, adopted_pod) = if claim.ran_before() {
         match probe_adoptable_pod(
             sandbox,
             pool,
@@ -1717,7 +1741,15 @@ async fn start_pod(
         }
 
         let pod = sandbox
-            .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
+            .create_run(
+                &claim.id,
+                &claim.tenant_id,
+                PodShape {
+                    kind: spec_kind,
+                    tier: claim.tier,
+                },
+                &spec,
+            )
             .await
             .map_err(|error| sandbox_job_error(&error))?;
         let pod_namespace = sandbox.namespace_for(spec_kind).to_owned();
@@ -1765,7 +1797,7 @@ async fn execute_sandbox_with_context(
         Err(error) => {
             // The Pod of an earlier attempt, or of a create whose answer was lost, may run. This
             // job is about to give up its place under the heavy cap, so its Pod goes first.
-            let may_have_pod = claim.attempts > 1 || error.code == "sandbox_error";
+            let may_have_pod = claim.ran_before() || error.code == "sandbox_error";
             if may_have_pod && error.code != "sandbox_conflict" {
                 let pod = Sandbox::pod_name(&claim.id);
                 let namespace = sandbox.namespace_for(claim.kind);
@@ -2137,6 +2169,33 @@ fn attach_prepared(result: Value, prepared: &Prepared) -> Value {
     Value::Object(object)
 }
 
+/// Whether running out of memory ends this claim with `out_of_memory`: in the light tier, where the
+/// small Pod is the likely cause, and in the one heavy retry of such a job. Any other heavy job
+/// keeps the infrastructure classification.
+fn ends_on_out_of_memory(claim: &JobClaim) -> bool {
+    claim.tier == JobTier::Light || claim.escalated
+}
+
+/// The error of a job whose Pod, or a process in it, was killed for memory. Not a verdict about the
+/// code. It is retryable only from the light tier, and then only as a heavy job.
+fn out_of_memory(claim: &JobClaim, reason: &str, details: Value) -> JobError {
+    let limit = crate::sandbox::resources_for(PodShape {
+        kind: claim.kind,
+        tier: claim.tier,
+    });
+    JobError {
+        code: OUT_OF_MEMORY.to_owned(),
+        message: format!(
+            "the {} job ran out of memory in the {} tier (limit {}): {reason}",
+            claim.kind.as_str(),
+            claim.tier.as_str(),
+            limit["limits"]["memory"].as_str().unwrap_or("unknown")
+        ),
+        details: Some(details),
+        retryable: claim.tier == JobTier::Light,
+    }
+}
+
 /// Poll a Pod to a terminal state. A state-read failure is logged and retried until the
 /// deadline: a transient API blip must not turn a running job into a failure.
 // reason: the loop is the job's state machine; the deadline extension and the terminal arms must
@@ -2255,6 +2314,15 @@ async fn poll_pod(
                         retryable: true,
                     });
                 }
+                if result["error_code"] == OUT_OF_MEMORY && ends_on_out_of_memory(claim) {
+                    let reason = result["error"].as_str().unwrap_or("a process was killed");
+                    let log_tail = tail_excerpt(&log_text::redact(&log), LOG_BYTE_CAP);
+                    return Err(out_of_memory(
+                        claim,
+                        reason,
+                        json!({ "log_tail": log_tail }),
+                    ));
+                }
                 return Ok(
                     attach_log_evidence(sandbox, pool, claim, namespace, pod, &log, result).await,
                 );
@@ -2303,6 +2371,11 @@ async fn poll_pod(
                     infrastructure,
                     "sandbox: runner pod failed"
                 );
+                if failure.terminated_reason.as_deref() == Some("OOMKilled")
+                    && ends_on_out_of_memory(claim)
+                {
+                    return Err(out_of_memory(claim, &failure.reason, details));
+                }
                 return Err(JobError {
                     code: if infrastructure {
                         "runner_infrastructure"
@@ -2758,6 +2831,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::TestRunOptionsNotEnabled
+        | SandboxError::BuildSelectionNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
@@ -2837,11 +2911,14 @@ pub async fn run(
         );
     }
     let transfer = Transfer::from_env(api_url.as_deref()).await;
+    let memory_floor = MemoryFloor::from_env(|env| std::env::var(env).ok());
     let settings = WorkerSettings {
         concurrency: concurrency_from(std::env::var(CONCURRENCY_ENV).ok().as_deref()),
-        light_concurrency: light_concurrency_from(
-            std::env::var(LIGHT_CONCURRENCY_ENV).ok().as_deref(),
+        light_concurrency: guarded_light_concurrency(
+            light_concurrency_from(std::env::var(LIGHT_CONCURRENCY_ENV).ok().as_deref()),
+            memory_floor.as_ref(),
         ),
+        memory_floor,
         ..WorkerSettings::default()
     };
     run_with_sandbox(
@@ -2922,6 +2999,7 @@ async fn run_inner(
         lease_seconds = settings.lease_seconds,
         concurrency = settings.concurrency,
         light_concurrency = settings.light_concurrency,
+        memory_floor = ?settings.memory_floor,
         "worker started"
     );
 
@@ -2970,23 +3048,12 @@ async fn run_inner(
     let executor: Arc<JobExecutor> = Arc::from(executor);
     let mut in_flight: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let mut stopping = false;
-    // The light slots come first, so a light job leaves the general slot to whatever else waits.
-    // A general slot takes the oldest job of any kind; the claim itself caps the heavy ones over
-    // all workers, because the Pods of a worker that died still run. A task holds its permit until it
-    // ends, however it ends, so a panicked slot is freed too.
-    let slots = [
-        (
-            Arc::new(Semaphore::new(settings.light_concurrency)),
-            Slot::Light(LIGHT_KINDS),
-        ),
-        (
-            Arc::new(Semaphore::new(settings.concurrency)),
-            Slot::General {
-                light: LIGHT_KINDS,
-                heavy_cap: settings.concurrency,
-            },
-        ),
-    ];
+    // The claim itself caps the heavy jobs over all workers, because the Pods of a worker that died
+    // still run. A task holds its permit until it ends, however it ends, so a panicked slot is freed
+    // too.
+    let lanes = lanes(&settings);
+    let mut memory = settings.memory_floor.clone().map(MemoryGate::start);
+    let mut marked = false;
 
     loop {
         // Poll shutdown once, without consuming it: the select below polls it again only while
@@ -2998,28 +3065,67 @@ async fn run_inner(
             // Drain: every claimed job keeps its Pod and its lease until its executor returns.
             // Dropping the whole worker future still aborts these tasks (JoinSet's Drop), which
             // is the killed-worker path the lease reaper covers.
+            // What does not end before this process is killed is taken over by the next worker; the
+            // mark keeps that from using an attempt. No claim is under way here, so none is missed.
             if in_flight.is_empty() {
                 break;
             }
-            if let Some(joined) = in_flight.join_next().await {
-                log_slot(joined);
+            if !marked {
+                match store::mark_interrupted(&pool, &worker_id).await {
+                    Ok(jobs) => {
+                        marked = true;
+                        tracing::info!(
+                            jobs,
+                            "worker stopping: its running jobs keep their attempt"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "worker stopping: could not mark its running jobs");
+                    }
+                }
+            }
+            tokio::select! {
+                joined = in_flight.join_next() => {
+                    if let Some(joined) = joined {
+                        log_slot(joined);
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_secs(1)), if !marked => {}
             }
             continue;
         }
 
-        // Both kinds of slot get a turn in every pass, so a steady stream of light jobs cannot keep
+        // Every kind of slot gets a turn in every pass, so a steady stream of light jobs cannot keep
         // the general slots from claiming.
         let mut claimed = false;
-        for (permits, slot) in &slots {
-            let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        for lane in &lanes {
+            let Ok(permit) = Arc::clone(&lane.permits).try_acquire_owned() else {
                 continue;
             };
+            let mut slot = lane.slot;
+            if matches!(slot.light, LightJobs::Except(_))
+                && let Some(memory) = &mut memory
+            {
+                let beside_light = lane.permits.available_permits() + 1 < lane.size;
+                if !memory.open(beside_light) {
+                    if slot.heavy_cap == 0 {
+                        continue;
+                    }
+                    slot.light = LightJobs::None;
+                }
+            }
             // The claim is awaited alone, never raced against shutdown: dropping a sqlx query
             // mid-flight can leave its pooled connection unusable.
             if let Some(claim) =
-                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, *slot).await
+                claim_or_backoff(&pool, &worker_id, settings.lease_seconds, slot).await
             {
                 claimed = true;
+                if claim.tier == JobTier::Light
+                    && !is_worker_side(claim.kind)
+                    && let Some(memory) = &mut memory
+                {
+                    memory.started();
+                }
                 let pool = pool.clone();
                 let worker_id = worker_id.clone();
                 let settings = settings.clone();
@@ -3071,6 +3177,83 @@ async fn run_inner(
     Ok(())
 }
 
+/// One family of worker slots: how many there are, and what they claim.
+struct Lane {
+    permits: Arc<Semaphore>,
+    size: usize,
+    slot: Slot<'static>,
+}
+
+impl Lane {
+    fn new(size: usize, slot: Slot<'static>) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(size)),
+            size,
+            slot,
+        }
+    }
+}
+
+/// The slots of one worker.
+///
+/// With a memory floor every tier has its own: light Pods, heavy jobs, waits, and the GitHub calls.
+/// Without light slots the general ones take the light Pods too.
+///
+/// Without a memory floor nothing keeps a light Pod from filling the node beside a heavy one, so no
+/// job may run beside a heavy one that did not before there were tiers: a light slot takes only
+/// [`LIGHT_KINDS`], and a general slot takes the oldest job of any kind.
+fn lanes(settings: &WorkerSettings) -> Vec<Lane> {
+    let nothing = Slot {
+        light: LightJobs::None,
+        wait: false,
+        heavy_cap: 0,
+        light_kinds: None,
+    };
+    if settings.memory_floor.is_none() {
+        let light = Slot {
+            light: LightJobs::All,
+            light_kinds: Some(LIGHT_KINDS),
+            ..nothing
+        };
+        let general = Slot {
+            heavy_cap: settings.concurrency,
+            ..light
+        };
+        return vec![
+            Lane::new(settings.light_concurrency, light),
+            Lane::new(settings.concurrency, general),
+        ];
+    }
+    let pods = LightJobs::Except(CALL_KINDS);
+    let light = Slot {
+        light: pods,
+        ..nothing
+    };
+    let general = Slot {
+        light: if settings.light_concurrency == 0 {
+            pods
+        } else {
+            LightJobs::None
+        },
+        heavy_cap: settings.concurrency,
+        ..nothing
+    };
+    let wait = Slot {
+        wait: true,
+        ..nothing
+    };
+    let calls = Slot {
+        light: LightJobs::Only(CALL_KINDS),
+        ..nothing
+    };
+    vec![
+        Lane::new(settings.light_concurrency, light),
+        Lane::new(settings.concurrency, general),
+        Lane::new(WAIT_CONCURRENCY, wait),
+        Lane::new(CALL_CONCURRENCY, calls),
+    ]
+}
+
 /// Report a finished slot. A panicked slot is a `JoinError`; its job's lease then lapses and the
 /// reaper retries it, so the loop must keep running.
 fn log_slot(joined: Result<Result<(), AppError>, tokio::task::JoinError>) {
@@ -3113,26 +3296,27 @@ async fn claim_or_backoff(
     }
 }
 
-/// Whether a job kind runs in the worker process itself (no Pod). Those executors get the
-/// worker-side cancel poll so a cancel request converges while they run.
-const fn is_worker_side(kind: JobKind) -> bool {
-    matches!(
-        kind,
-        JobKind::GithubOp
-            | JobKind::Github
-            | JobKind::RepoTree
-            | JobKind::RepoFile
-            | JobKind::RepoCreate
-            | JobKind::Graph
-            | JobKind::Diagram
-            | JobKind::Architecture
-            | JobKind::Traceability
-            | JobKind::Impact
-            | JobKind::Redundancy
-            | JobKind::CiWait
-            | JobKind::Hunt
-            | JobKind::ClosureAudit
-    )
+/// The kinds that run in the worker process itself (no Pod). Those executors get the worker-side
+/// cancel poll so a cancel request converges while they run.
+const WORKER_SIDE_KINDS: &[JobKind] = &[
+    JobKind::GithubOp,
+    JobKind::Github,
+    JobKind::RepoTree,
+    JobKind::RepoFile,
+    JobKind::RepoCreate,
+    JobKind::Graph,
+    JobKind::Diagram,
+    JobKind::Architecture,
+    JobKind::Traceability,
+    JobKind::Impact,
+    JobKind::Redundancy,
+    JobKind::CiWait,
+    JobKind::Hunt,
+    JobKind::ClosureAudit,
+];
+
+fn is_worker_side(kind: JobKind) -> bool {
+    WORKER_SIDE_KINDS.contains(&kind)
 }
 
 /// What racing a worker-side executor against lease loss and cancel polling produced.
@@ -3292,13 +3476,26 @@ async fn execute_claim(
                 );
             }
         }
-        Err(error) => {
+        Err(mut error) => {
             // A retryable infrastructure failure is retried within the job's `max_attempts`
             // budget instead of ending the job: a dead kata shim or a vanished Pod says nothing
             // about the code. A timeout keeps its terminal `timed_out` status, and a dev-env
             // build keeps its own retry policy (the build row's cap and cooldown), so neither is
             // requeued here. A source that could not be fetched is retried once: the worker publishes
-            // it again for a new Pod, and if that fails too, another try will not help.
+            // it again for a new Pod, and if that fails too, another try will not help. A light job
+            // that ran out of memory is retried only in the larger Pod of the heavy tier, once.
+            if error.code == OUT_OF_MEMORY && error.retryable {
+                if store::escalate_job(pool, &owner, &claim.id, &error).await? {
+                    tracing::warn!(
+                        job_id = %claim.id,
+                        message = %error.message,
+                        "light job ran out of memory; requeued once as a heavy job"
+                    );
+                    return Ok(());
+                }
+                // The same request would run out of memory again.
+                error.retryable = false;
+            }
             let requeued = may_requeue(&error, claim.kind)
                 && !(error.code == SOURCE_UNAVAILABLE
                     && store::was_retried_for(pool, &claim.id, SOURCE_UNAVAILABLE).await?)
@@ -3449,6 +3646,13 @@ async fn reap_loop(pool: PgPool, sandbox: Option<Sandbox>, period: Duration) {
     loop {
         ticker.tick().await;
         reap_leases(&pool, sandbox.as_ref()).await;
+        match store::fail_moved_pins(&pool).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: queued jobs failed on a moved workspace");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: pinned job sweep failed"),
+        }
         // Uploads are large rows: sweep them on the same tick, behind the lease sweeps so a
         // recovered job never loses the archive its retry still needs.
         match store::reap_sources(&pool, SOURCE_RETENTION_SECONDS).await {
@@ -3592,6 +3796,9 @@ mod tests {
             input: json!({"source": source}),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: crate::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
         }
     }
@@ -3710,10 +3917,30 @@ mod tests {
         assert_eq!(light_concurrency_from(Some("many")), 1);
     }
 
+    /// The slots may not outrun the check that protects the heavy job beside them.
+    #[test]
+    fn a_second_light_slot_needs_the_memory_floor() {
+        let floor = MemoryFloor {
+            url: "http://metrics".to_owned(),
+            instance: "node-a".to_owned(),
+            min_memory_mib: 1,
+            min_shm_mib: 1,
+            settle: Duration::ZERO,
+            refresh: Duration::from_secs(5),
+            max_age: Duration::from_secs(15),
+        };
+        assert_eq!(guarded_light_concurrency(2, None), 1);
+        assert_eq!(guarded_light_concurrency(0, None), 0);
+        assert_eq!(guarded_light_concurrency(2, Some(&floor)), 2);
+    }
+
     /// A light slot runs beside the heavy one, so a kind whose Pod is not small must not be in it.
     #[test]
     fn light_kinds_are_the_small_resource_tier() {
-        let small = crate::sandbox::resources_for(JobKind::Format);
+        let small = json!({
+            "requests": { "cpu": "500m", "memory": "1Gi" },
+            "limits": { "cpu": "1", "memory": "2048Mi" },
+        });
         for kind in LIGHT_KINDS {
             assert_eq!(
                 crate::sandbox::resources_for(*kind),
@@ -3721,7 +3948,14 @@ mod tests {
                 "{}",
                 kind.as_str()
             );
+            assert_eq!(
+                is_worker_side(*kind),
+                CALL_KINDS.contains(kind),
+                "{}",
+                kind.as_str()
+            );
         }
+        assert!(CALL_KINDS.iter().all(|kind| LIGHT_KINDS.contains(kind)));
         for kind in [
             JobKind::Test,
             JobKind::Check,

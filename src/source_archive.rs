@@ -246,7 +246,23 @@ pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
 /// when the archive is malformed or carries no valid files, and `ArchiveError::Io` when an entry
 /// cannot be read.
 pub fn validate(blob: &[u8]) -> Result<Manifest, ArchiveError> {
+    validate_with_landmarks(blob).map(|(manifest, _)| manifest)
+}
+
+/// [`validate`], and the archive's [landmarks](crate::submission::is_marker_path): the marker
+/// files and symlinks a job's profile and root are checked against when it is submitted.
+///
+/// # Errors
+///
+/// The errors of [`validate`].
+pub fn validate_with_landmarks(blob: &[u8]) -> Result<(Manifest, Vec<String>), ArchiveError> {
+    let mut landmarks: Vec<String> = Vec::new();
     let summary = walk_scanned(Cursor::new(blob), Some(blob.len()), |entry, path, class| {
+        if matches!(class, EntryClass::Symlink { .. })
+            || (matches!(class, EntryClass::File { .. }) && crate::submission::is_marker_path(path))
+        {
+            landmarks.push(path.to_owned());
+        }
         if let EntryClass::File { size, .. } = class {
             let mut sink = std::io::sink();
             let copied = std::io::copy(entry, &mut sink).map_err(|err| {
@@ -263,10 +279,13 @@ pub fn validate(blob: &[u8]) -> Result<Manifest, ArchiveError> {
     if summary.files == 0 {
         return Err(ArchiveError::invalid("source archive contains no files"));
     }
-    Ok(Manifest {
-        files: summary.files,
-        bytes: summary.bytes,
-    })
+    Ok((
+        Manifest {
+            files: summary.files,
+            bytes: summary.bytes,
+        },
+        landmarks,
+    ))
 }
 
 /// Validate an archive and unpack it under `dir`. Safe symlink entries are materialised as

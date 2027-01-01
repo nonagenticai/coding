@@ -8,28 +8,29 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::Planned;
+use crate::runner::child_env;
 use crate::runner::dependency_cache::{DependencyCache, Layout, looks_damaged};
 use crate::runner::plan;
 use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
-    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
-    FamilyReport, FamilyStatus, FindingsArtifactManifest, MAX_CHECK_OUTPUT_BYTES,
-    MAX_FIRST_ERROR_BYTES, ReportArtifact, RunnerResult, SOURCE_UNAVAILABLE, SourceInfo, Status,
-    failed_output_tail,
+    BuildScope, CacheStats, Check, CheckStatus, DuplicationArtifactManifest,
+    DuplicationTruncationReason, FamilyReport, FamilyStatus, FindingsArtifactManifest,
+    MAX_CHECK_OUTPUT_BYTES, MAX_FIRST_ERROR_BYTES, OUT_OF_MEMORY, ReportArtifact, RunnerResult,
+    SOURCE_UNAVAILABLE, SourceInfo, Status, failed_output_tail,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -59,6 +60,12 @@ const MAX_ERROR_BODY: usize = 4096;
 /// How long sccache's own server may take to answer `--show-stats` before the job stops caring.
 /// The stats are informational; a wedged server must never cost a passing job its result line.
 const SCCACHE_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the runner-owned sccache server may take to start before the job runs uncached.
+const SCCACHE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Whether the runner-owned sccache server is running for this process. Set only after
+/// `sccache --start-server` succeeded with the runner's own cache environment; never inferred
+/// from the presence of the binary.
+static SCCACHE_SERVER_READY: AtomicBool = AtomicBool::new(false);
 /// How long the output pumps are given to finish after the child is gone. A grandchild can hold
 /// the pipe open; waiting on it forever would cost the job its result line.
 const PUMP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -194,21 +201,134 @@ impl Drop for ScopedFile {
 /// Run a job in `work_dir` ([`WORK_DIR`] in a Pod) with the image's scanner binaries. Its `src` is
 /// emptied first. Always returns a result; a crash is the only way to get no result line.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
-    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
-    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
-    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
-    let mut result = Box::pin(run_in_with(
+    run_in_with(
         &crate::runner::security::Tools::default(),
         spec,
         cancel,
         work_dir,
-    ))
-    .await;
+    )
+    .await
+}
+
+/// [`run_in`] with the given scanner binaries.
+pub async fn run_in_with(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    cancel: &mut Cancellation,
+    work_dir: &Path,
+) -> RunnerResult {
+    let oom_before = postgres::cgroup_oom_kills();
+    // The job future carries the whole plan, capture and analysis state (about 16 KiB), so it is
+    // boxed here once: every caller (the Pod's `run`, the tests' `run_in`) then holds a small
+    // future instead of a ~16 KiB one that trips `clippy::large_futures` at each await site.
+    let mut result = Box::pin(run_units(tools, spec, cancel, work_dir)).await;
+    // Not every kind runs its tools as plan steps, which look at this counter themselves.
+    if result.status == Status::Failed
+        && result.error_code.is_none()
+        && oom_killed_during(oom_before, postgres::cgroup_oom_kills())
+    {
+        result.error_code = Some(OUT_OF_MEMORY);
+        result.error.get_or_insert_with(|| {
+            format!(
+                "the kernel OOM-killed a process of this job ({})",
+                postgres::cgroup_memory()
+            )
+        });
+    }
     if let Some(partition) = &spec.input.options.partition {
         result.summary = format!("partition {partition} only: {}", result.summary);
         result.partition = Some(partition.clone());
     }
+    // A refused selection covered nothing, so it has no scope.
+    if result.status != Status::InvalidSpec
+        && let Some(scope) = BuildScope::of(spec.kind, &spec.input)
+    {
+        result.summary = format!("{}: {}", scope.label(), result.summary);
+        result.build_scope = Some(scope);
+    }
     result
+}
+
+/// The end of a job that stopped during the selection check, or `None` when it may go on. A child
+/// is only stopped by the job's own deadline or by SIGTERM; both are the end of the job.
+fn stopped_in_selection(stop: Stop) -> Option<(Status, String)> {
+    let (status, what) = match stop {
+        Stop::Exited { .. } => return None,
+        Stop::TimedOut => (Status::Timeout, "the job deadline was exceeded"),
+        Stop::Cancelled => (Status::Cancelled, "the job was cancelled"),
+    };
+    let summary = format!("{what} while checking the selected packages and features");
+    Some((status, summary))
+}
+
+/// Refuse a build selection that names what the workspace does not have: `None` lets the plan run.
+///
+/// Cargo builds any dependency by name and passes without compiling a line of the workspace. When
+/// `cargo metadata` itself fails the plan runs, and fails for the same reason with its own output.
+async fn refused_selection(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    units: &[Unit<'_>],
+    deadline: TokioInstant,
+    cancel: &mut Cancellation,
+) -> Option<(Status, String)> {
+    let options = &spec.input.options;
+    if options.packages.is_empty() && options.features.is_empty() {
+        return None;
+    }
+    for unit in units.iter().filter(|unit| unit.profile == Profile::Rust) {
+        let dir = unit_plan_dir(unit);
+        let outcome = run_child(
+            Mode::Report,
+            tools.program("cargo"),
+            &["metadata", "--no-deps", "--format-version", "1"],
+            &ChildCtx {
+                dir: &dir,
+                target_dir: &target_dir_for(&dir),
+                env: &[],
+                no_cache: false,
+            },
+            deadline,
+            cancel,
+        )
+        .await;
+        let Ok(outcome) = outcome else { continue };
+        if let Some(end) = stopped_in_selection(outcome.stop) {
+            return Some(end);
+        }
+        if !matches!(outcome.stop, Stop::Exited { code: Some(0), .. }) {
+            continue;
+        }
+        let place = unit
+            .name
+            .map_or_default(|name| format!("source {name:?}: "));
+        let metadata: crate::runner::selection::Metadata =
+            match serde_json::from_str(&outcome.stdout) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return Some((
+                        Status::Failed,
+                        format!("{place}the output of cargo metadata could not be read: {error}"),
+                    ));
+                }
+            };
+        if let Err(problem) = crate::runner::selection::check(options, &metadata) {
+            return Some((Status::InvalidSpec, format!("{place}{problem}")));
+        }
+    }
+    None
+}
+
+/// Whether the doctest step failed only because no selected package has a library. That says
+/// nothing about the code: cargo refuses `--doc` for a package with only binaries.
+fn doctests_have_no_library(
+    step: &crate::runner::Planned,
+    tail: &str,
+    first_error: Option<&str>,
+) -> bool {
+    const REFUSAL: &str = "error: no library targets found in package";
+    step.name == crate::runner::RUST_DOCTEST.name
+        && (tail.contains(REFUSAL) || first_error.is_some_and(|text| text.contains(REFUSAL)))
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -430,7 +550,9 @@ async fn run_test_discovery(
                 env
             };
             let started = TokioInstant::now();
-            let argv_refs: Vec<&str> = step.args.to_vec();
+            let mut argv = crate::runner::step_argv(step, None);
+            crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let outcome = run_child(
                 Mode::StreamCapture,
                 tools.program(step.program),
@@ -596,10 +718,10 @@ async fn run_test_discovery(
     result
 }
 
-/// [`run_in`] with the given scanner binaries.
+/// The whole job, before its result says which part of the tree it covered.
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
-pub async fn run_in_with(
+async fn run_units(
     tools: &crate::runner::security::Tools,
     spec: &RunnerSpec,
     cancel: &mut Cancellation,
@@ -680,6 +802,11 @@ pub async fn run_in_with(
             String::new()
         },
     );
+
+    // A no-cache job never starts or queries sccache.
+    if !spec.no_cache {
+        ensure_sccache_server(deadline).await;
+    }
 
     let mut result = RunnerResult::new(Status::Succeeded, String::new());
     let coverage_requested = spec.kind == JobKind::Test && spec.input.options.coverage;
@@ -1195,6 +1322,13 @@ pub async fn run_in_with(
         }
     }
 
+    if let Some((status, problem)) = refused_selection(tools, spec, &units, deadline, cancel).await
+    {
+        let stopped = matches!(status, Status::Timeout | Status::Cancelled);
+        let error = (!stopped).then(|| problem.clone());
+        return command_failed(result, status, problem, error);
+    }
+
     // `list_tests` discovers test names without running the suite and without a database or
     // Redis; profiles with no bounded lister answer an explicit `unsupported`.
     if spec.kind == JobKind::Test && spec.input.options.list_tests {
@@ -1622,6 +1756,7 @@ pub async fn run_in_with(
                     spec.input.options.race,
                 );
                 crate::runner::apply_test_run_options(step, &spec.input.options, &mut argv);
+                crate::runner::apply_build_selection(step, &spec.input.options, &mut argv);
                 crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 if step.program == "cargo-nextest" {
                     // nextest spawns cargo for its build phase; pass the bounded job count as a
@@ -1741,6 +1876,7 @@ pub async fn run_in_with(
                             result.status = Status::Failed;
                             result.summary = format!("the job ran out of memory during {label}");
                             result.error = Some(message);
+                            result.error_code = Some(OUT_OF_MEMORY);
                             return result;
                         }
                         // A child killed by a signal, or `cargo clippy` exiting 255, is a dead
@@ -2048,7 +2184,22 @@ pub async fn run_in_with(
                                 result.tests.push(report);
                             }
                         }
-                        let status = test_step_status(failed, saw_test_report, executed_tests);
+                        let no_library = failed
+                            && doctests_have_no_library(
+                                step,
+                                &outcome.tail,
+                                outcome.first_error.as_deref(),
+                            );
+                        let status = if no_library {
+                            test_reason = Some(
+                                "no selected package has a library, so there are no doctests to \
+                                 run"
+                                .to_owned(),
+                            );
+                            CheckStatus::Unavailable
+                        } else {
+                            test_step_status(failed, saw_test_report, executed_tests)
+                        };
                         if !failed && saw_test_report && executed_tests == 0 {
                             test_reason = Some(
                                 "the test step executed zero tests; a run that executed nothing is not a pass"
@@ -2062,7 +2213,7 @@ pub async fn run_in_with(
                             exit_code: code,
                             signal,
                             duration_ms,
-                            output_tail: if failed {
+                            output_tail: if failed && !no_library {
                                 failed_output_tail(
                                     &outcome.tail,
                                     outcome.tail_truncated,
@@ -3934,29 +4085,104 @@ pub(crate) fn is_cache_failure(output: &str) -> bool {
 fn sccache_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        std::process::Command::new("sccache")
+        let mut command = child_env::std_command("sccache", child_env::Profile::RunnerInternal);
+        command
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .stderr(Stdio::null());
+        command.status().is_ok_and(|status| status.success())
     })
+}
+
+/// Whether the runner-owned sccache server is ready for this job's children.
+fn sccache_client_ready() -> bool {
+    SCCACHE_SERVER_READY.load(Ordering::Relaxed)
+}
+
+/// Start the runner-owned sccache server once, when the Pod's environment enables the cache.
+///
+/// The server gets the cache backend settings and credentials from this process's environment; it
+/// is the runner's own child, never spawned with a repository-controlled environment. Every
+/// repository-controlled child only receives the non-secret client setting naming its local port.
+async fn ensure_sccache_server(deadline: TokioInstant) {
+    if sccache_client_ready() {
+        return;
+    }
+    if std::env::var("RUSTC_WRAPPER").ok().as_deref() != Some("sccache") {
+        return;
+    }
+    if !sccache_available() {
+        println!("== cache: sccache is not installed; running without the compilation cache");
+        return;
+    }
+    let mut command = child_env::tokio_command("sccache", child_env::Profile::RunnerInternal);
+    command
+        .arg("--start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (key, value) in child_env::sccache_server_environment() {
+        command.env(key, value);
+    }
+    let limit = deadline.min(TokioInstant::now() + SCCACHE_START_TIMEOUT);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            println!(
+                "== cache: sccache server could not start ({error}); running without the \
+                 compilation cache"
+            );
+            return;
+        }
+    };
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = tokio::time::sleep_until(limit) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            println!(
+                "== cache: the sccache server did not start before the deadline; running without \
+                 the compilation cache"
+            );
+            return;
+        }
+    };
+    match status {
+        Ok(status) if status.success() => {
+            SCCACHE_SERVER_READY.store(true, Ordering::Relaxed);
+            println!(
+                "== cache: sccache server started on 127.0.0.1:{}",
+                child_env::SCCACHE_SERVER_PORT
+            );
+        }
+        Ok(status) => println!(
+            "== cache: sccache server failed to start ({status}); running without the \
+             compilation cache"
+        ),
+        Err(error) => println!(
+            "== cache: sccache server failed ({error}); running without the compilation cache"
+        ),
+    }
 }
 
 /// What sccache reports for this job, when it is present and its output parses.
 ///
 /// Never an error: the cache cannot change a verdict, so every failure here is `None`.
 async fn sccache_stats() -> Option<CacheStats> {
-    if !sccache_available() {
+    if !sccache_client_ready() || !sccache_available() {
         return None;
     }
-    let mut command = Command::new("sccache");
+    let mut command = child_env::tokio_command("sccache", child_env::Profile::RunnerInternal);
     command
         .args(["--show-stats", "--stats-format=json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    for (key, value) in child_env::sccache_client_environment() {
+        command.env(key, value);
+    }
     let output = tokio::time::timeout(SCCACHE_STATS_TIMEOUT, command.output())
         .await
         .ok()?
@@ -4008,7 +4234,7 @@ pub(crate) async fn run_child(
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> std::io::Result<Outcome> {
-    let mut command = Command::new(program);
+    let mut command = child_env::tokio_command(program, child_env::Profile::RepositoryCode);
     command
         .args(args)
         .current_dir(ctx.dir)
@@ -4043,13 +4269,16 @@ pub(crate) async fn run_child(
         .env("RUSTC_BOOTSTRAP", "1")
         .env("RUSTFLAGS", "-Z unstable-options --jobs-backend=4")
         .kill_on_drop(true);
-    // A cache that cannot work must never fail a check. The Pod environment carries
-    // RUSTC_WRAPPER because the worker cannot know what the image contains; without the binary
-    // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
-    // A step retried after a cache failure drops it too (`ctx.no_cache`), and a Pod with no
-    // RUSTC_WRAPPER at all (a cache-disabled tenant) never probes sccache for the child.
-    if ctx.no_cache || std::env::var_os("RUSTC_WRAPPER").is_none() || !sccache_available() {
-        command.env_remove("RUSTC_WRAPPER");
+    // A cache that cannot work must never fail a check. Children receive the wrapper only when
+    // the runner-owned server started; a step retried after a cache failure drops it too
+    // (`ctx.no_cache`), and a no-cache job never starts the server at all. They get the local
+    // server port and never the cache backend settings or credentials, which stay in the
+    // runner process and its server.
+    if !ctx.no_cache && sccache_client_ready() {
+        command.env("RUSTC_WRAPPER", "sccache").env(
+            child_env::SCCACHE_SERVER_PORT_ENV,
+            child_env::SCCACHE_SERVER_PORT.to_string(),
+        );
     }
     // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
     // expect; prepend it to the inherited PATH (which carries the image's global binaries) for
@@ -4709,6 +4938,18 @@ mod tests {
             assert_eq!(kept, output.chars().take(3).collect::<String>());
             assert_eq!(truncated, output.len() > 3);
         }
+    }
+
+    #[test]
+    fn ps2_a_job_that_stops_during_the_selection_check_does_not_run_its_plan() {
+        let status = |stop| stopped_in_selection(stop).map(|(status, _)| status);
+        assert_eq!(status(Stop::Cancelled), Some(Status::Cancelled));
+        assert_eq!(status(Stop::TimedOut), Some(Status::Timeout));
+        let failed = Stop::Exited {
+            code: Some(101),
+            signal: None,
+        };
+        assert_eq!(status(failed), None, "the plan reports it");
     }
 
     #[test]

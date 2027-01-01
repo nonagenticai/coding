@@ -139,10 +139,19 @@ fn option_fields(include_test_options: bool) -> Vec<FieldDescriptor> {
     fields
 }
 
-/// The fields of a kind that runs the test suite; only `test` can be partitioned.
-fn suite_fields(partition: bool) -> Vec<FieldDescriptor> {
+/// The fields of a kind that runs the test suite; only `test` can be partitioned or limited to test
+/// targets.
+fn suite_fields(test_only: bool) -> Vec<FieldDescriptor> {
     let mut fields = gate_fields(true);
-    fields.extend(build::test_run_fields(partition));
+    fields.extend(build::test_run_fields(test_only));
+    fields.extend(build::build_selection_fields(test_only));
+    fields
+}
+
+/// The fields of a kind that compiles without running tests.
+fn compile_fields() -> Vec<FieldDescriptor> {
+    let mut fields = gate_fields(false);
+    fields.extend(build::build_selection_fields(false));
     fields
 }
 
@@ -603,14 +612,14 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::Lint,
             "Run linters",
             "Run the repository's linters/formatters and return their parsed output.",
-            gate_fields(false),
+            compile_fields(),
             build_lint,
         ),
         entry(
             JobKind::Build,
             "Build",
             "Compile or build the repository.",
-            gate_fields(false),
+            compile_fields(),
             build_build,
         ),
         entry(

@@ -13,7 +13,8 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::domain::{
-    CommandSpec, InputError, Job, JobInput, JobKind, Profile, Source, UpgradeEcosystem, UpgradeSpec,
+    CommandSpec, InputError, Job, JobContext, JobInput, JobKind, Profile, Source, UpgradeEcosystem,
+    UpgradeSpec,
 };
 use crate::error::AppError;
 use crate::routes::packages::{
@@ -215,17 +216,17 @@ pub async fn submit_job(
     let request_hash = workspace::sha256_hex(
         format!("{}\n{}\n{}", kind.as_str(), input_value, timeout_seconds).as_bytes(),
     );
-    store::create_job(
-        &state.pool,
-        tenant,
+    let request = store::NewJob {
         kind,
-        workspace_id.as_deref(),
-        &input_value,
-        None,
+        workspace_id: workspace_id.as_deref(),
+        input: &input_value,
+        context: &JobContext::default(),
+        tier: None,
+        idempotency_key: None,
         timeout_seconds,
-        &request_hash,
-    )
-    .await
+        request_hash: &request_hash,
+    };
+    store::submit_job(&state.pool, tenant, &request, input).await
 }
 
 fn detected_managers(scan: &WorkspaceScan) -> BTreeSet<PackageManager> {

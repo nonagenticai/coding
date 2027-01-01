@@ -27,22 +27,89 @@ bumped, a test that needs a tool the old base lacks fails by itself (conveyor's 
 tests name the missing tool); nothing in the worker or the runner depends on the new tools.
 
 **Running jobs during a rollout**: the worker Deployment is replaced, its lease lapses, and the next
-worker claims the job again as a new attempt. A started job Pod is adopted when its
+worker claims the job again. A started job Pod is adopted when its
 `coding.io/spec-fingerprint` matches or is missing, also when `coding.io/runner-image` is an older
 image; the adoption is logged. A Pod whose spec differs is replaced and its job starts again, and so
-is an outdated Pod that has not started. Each claim spends one of the job's 3 attempts: when the
-third worker of one job is replaced, the job ends as `lease_expired`; its Pod is deleted first.
+is an outdated Pod that has not started. A worker that is told to stop (SIGTERM) marks the jobs it
+still runs, and the next claim of a marked job uses none of its 3 attempts. That holds for 10
+shutdowns of one job (`jobs.shutdowns`); each later one uses an attempt, so repeated rollouts cannot
+keep a job in the queue for ever. A worker that dies without the signal leaves no mark, so its jobs
+do use an attempt. A retryable failure after the mark, such as a source the API could not serve
+during the same rollout, uses none either. After the third attempt the job ends as `lease_expired`;
+its Pod is deleted first.
 A worker older than this rule replaces or adopts by its own rules, so make the first rollout when no
 job is running.
 
-**The heavy cap holds across workers.** A heavy job is any kind outside the light list below, also a
-kind this build does not know. It counts from its claim until it ends or waits for a retry, so a job
+**The heavy cap holds across workers.** A heavy job is one whose stored `tier` is `heavy` (see "Tiers"
+below). It counts from its claim until it ends or waits for a retry, so a job
 whose worker died still counts, before and after its lease lapses, and it is the next heavy job
 claimed, which adopts its Pod. Until then only light jobs start. A lapsed job that is cancelled or
 out of attempts stays `running` until the reaper has deleted its Pod; while the Kubernetes API does
 not answer, it keeps its place. The rollout of this rule has one gap: an older worker does not know
 the shared cap and claims by its own slots only. The Deployment is `Recreate` with one replica, so
 merge that change only while no job is running.
+
+**Tiers.** Every job gets a tier when it is created, from its kind and input; it is stored on the row
+and shown as `tier` on every job read. `POST /api/jobs` takes an optional `tier`: `heavy` promotes a
+light job, a lighter tier than the classified one is `400 invalid_job_input`. The table holds for a
+worker with a memory floor (below).
+
+| tier | jobs | slots | Pod |
+|---|---|---|---|
+| `light` | `format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`; `test`, `lint` and `check` with a profile other than Rust; `command` with such a profile, unless it can compile Rust (below); `analyze` with `scope.path_prefix`, and under the Rust profile only without the `quality` and `hunts` families, because those run clippy over the whole workspace | light | 1 CPU / 2 GiB, `CODING_KATA_RUNTIME_CLASS` |
+| `light` | the GitHub calls: `github`, `github_op`, `repo_create`, `repo_tree`, `repo_file` | two of their own, so they never wait for a light Pod | none |
+| `heavy` | everything else, also every job with an omitted profile (that is Rust) of the four kinds above, a Rust job limited to some `packages`, and `build` for any profile | general | 4 CPU / 19 GiB, `CODING_KATA_RUNTIME_CLASS_LARGE` |
+| `wait` | `ci_wait` | four of its own; it holds no general or light slot | none |
+
+**Without a memory floor the slots claim as before there were tiers.** Only the kinds in the first
+half of the `light` rows (`format` to `contract`) and the GitHub calls are light then, and all of them
+use the light slot. Every other job, `ci_wait` too, waits for a general slot, counts under the heavy
+cap and gets the large Pod. A job classified as light that runs that way shows `tier: heavy` from its
+claim on.
+
+**A `command` that can compile Rust is heavy under any profile**: `cargo`, `rustc`, `sqlx prepare`,
+`bash`, `make`, `cmake`, `ctest`, `mvn`, `gradle`, `dotnet`, `go generate`, the package scripts of
+`npm`, `pnpm` and `bun` (`run`, `test`, `start`, `pnpm build`), and `uv run` of one of these or of
+`maturin`. A program that is new on the allowlist is heavy until `job_tier.rs` says otherwise.
+
+What a Python, Node or Java program starts cannot be known when the job is submitted, nor what a
+`test` or `lint` job of another profile builds, such as a Python project with a Rust extension. Such a
+job stays light. When it does compile Rust it most likely runs out of its 2 GiB, and is then retried
+once as a heavy job (`out_of_memory`); submit it with `tier: "heavy"` to avoid the lost attempt.
+Rust is otherwise not compiled in a light Pod: the compile verdict of a Rust repository stays its
+GitHub-hosted preflight.
+
+**The memory floor of the light lane.** A light Pod starts beside a heavy one, so before it claims
+one the worker checks the node that runs the job Pods, and leaves the job queued while either value
+is below its floor:
+
+- available node memory (`MemAvailable`), floor 4096 MiB: 2 GiB for the light Pod and 2 GiB for
+  everything else on the node;
+- free `/dev/shm`, floor 1536 MiB. The memory of a kata VM is a file there, and Linux caps it at half
+  of the RAM, so it is full long before the node is. Measured on a 32 GiB node on 2026-12-31: the cap
+  is 16,014 MiB, one heavy VM used 14,056 MiB, and with one `format` job beside it 15,348 MiB. One
+  light Pod therefore fits beside such a heavy VM and a second one does not.
+
+The values come from node_exporter through a Prometheus server, because the worker may run on another
+node: `MemTotal / 2 - Shmem` is the free `/dev/shm`. The worker reads them every 5 s, beside its claim
+loop, so a slow server delays nothing. A reading older than 15 s, or a value the server itself got
+more than 60 s ago, counts as no reading. For 90 s after a light Pod started no other one starts
+beside it, because the metrics do not show it yet. Without a reading light Pods wait and the worker
+logs `node memory: no reading`; heavy jobs, `ci_wait` and the GitHub calls go on. It is a check at the
+start and not a reservation: a heavy VM that is still growing can fill `/dev/shm` later, and that
+looks like exit 255 / `Dead agent` (`runner_infrastructure`), not like `out_of_memory`.
+
+**Turning the lanes on**, in this order:
+
+1. Let the worker reach the Prometheus server (its egress NetworkPolicy), and set
+   `CODING_NODE_METRICS_URL` and `CODING_NODE_METRICS_INSTANCE`. This is the switch: from the next
+   start of the worker the table above applies, with one light slot. Check `memory_floor` in the
+   `worker started` line and `open=true` in the `node memory` line. Until both are set, more than one
+   light slot is refused whatever the next setting says.
+2. Set `CODING_WORKER_LIGHT_CONCURRENCY=2`, as a separate change.
+3. Go to 3 only after a day of measured node memory and `/dev/shm`
+   (`node_memory_MemAvailable_bytes`, `node_memory_Shmem_bytes`) with a heavy job running beside the
+   light ones.
 
 **`input.upgrade.ecosystem` has no flag, and the two images are published by separate workflows, so
 nothing orders their rollout.** The runner image must be live first: a runner built before the field
@@ -74,8 +141,10 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | base URL the worker gives job Pods for the source archive and their uploads. With `CODING_SANDBOX_BIND_ADDR` set, point it at that listener once every API replica serves it |
-| `CODING_WORKER_CONCURRENCY` | worker | general slots, any job kind, oldest first; default 4, max 8 (bounded by the kata quota). It is also the number of heavy jobs that may run at once in all workers together, so give every worker the same value |
-| `CODING_WORKER_LIGHT_CONCURRENCY` | worker | extra slots for short jobs only (`format`, `lock`, `scan`, `sbom`, `sbom_vulns`, `image_scan`, `dependency_upgrade`, `crate_map`, `contract`, GitHub reads and writes); default 1, max 4, `0` turns them off. They never run a heavy job; each adds at most one Pod limited to 1 CPU and 2 GiB |
+| `CODING_WORKER_CONCURRENCY` | worker | general slots, for heavy jobs (without the memory floor for any job), oldest first; default 4, max 8 (bounded by the kata quota). It is also the number of heavy jobs that may run at once in all workers together, so give every worker the same value |
+| `CODING_WORKER_LIGHT_CONCURRENCY` | worker | slots for light Pods; default 1, max 4. `0` turns them off: the general slots then take those jobs too, in queue order. More than 1 has an effect only with the memory floor configured. Without the floor they take only the kinds that are always light, see "Tiers" |
+| `CODING_NODE_METRICS_URL`, `CODING_NODE_METRICS_INSTANCE` | worker | base URL of a Prometheus server, and the node_exporter `instance` label of the node that runs the job Pods; both or neither. They switch the lanes per tier on. Unset: no memory floor, and the slots claim as before there were tiers |
+| `CODING_LIGHT_MIN_FREE_MEMORY_MIB`, `CODING_LIGHT_MIN_FREE_SHM_MIB` | worker | no light Pod starts with less available node memory (default 4096) or less free `/dev/shm` (default 1536) |
 | `CODING_WORKER_BLOB_CACHE_BYTES` | worker | disk limit of the workspace blob cache, default 251658240 (240 MiB); `0` turns it off. Keep it well under the `/tmp` volume's size limit (going over that limit evicts the Pod): packing also spools one archive of up to 256 MiB there, and `github_op` writes its tree there |
 | `CODING_WORKER_BLOB_CACHE_DIR` | worker | directory the cache owns, default `coding-blob-cache` under the temp directory. On an `emptyDir` every new worker Pod starts with an empty cache; a persistent volume keeps it |
 | `CODING_WORKER_BLOB_CACHE_MAX_AGE_SECONDS` | worker | how long a cached blob may go unused before it is removed, default 259200 (3 days); this bounds how long source of a deleted workspace stays on the worker's disk. `0` keeps entries until the size limit evicts them |
@@ -93,13 +162,14 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_TEST_RUN_OPTIONS` | worker | `1` enables `input.options.no_fail_fast`, `partition` and `test_threads`. Raise it only together with a runner image that has them: an older runner refuses the unknown fields |
+| `CODING_RUNNER_BUILD_SELECTION` | api, worker | `1` enables `input.options.packages`, `features` and `test_targets`. Set it on both together, and only with a runner image that has them: an older runner refuses the unknown fields. The API reports its value as `runner_capabilities.build_selection` and, while it is off, refuses such a job at submission with `400 sandbox_not_configured`. With only the API's set, the job waits its turn and then fails with that code; with only the worker's set, nobody can submit one |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA`, `CODING_RUNNER_CSHARP` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format, `java` jdk/mvn/gradle/google-java-format, `csharp` dotnet SDK); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`) for every profile including `js`/`go`/`c`; off by default |
 | `CODING_RUNNER_COMMAND` | worker | `1` enables the bounded `command` kind (allowlisted argv, no shell, lazy services, optional changed files); off by default |
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
-| `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
+| `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for the heavy tier, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
 | `CODING_RUNNER_CARGO_JOBS` | worker | cargo compile jobs (`CARGO_BUILD_JOBS`) per job, 1..=8; unset = the runner's default of 1. Forwarded to the Pod as an env var; raise only with the compile tier's 16 GiB in mind (two rustc jobs share the VM) |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |
 | `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | api, worker | primary App identity (installed on `nonagenticai`) |
@@ -186,6 +256,7 @@ external `$ref`, a malformed node), not infrastructure.
 | `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
 | exit 3 | a throwaway PostgreSQL/Redis died or never started, or the compilation cache (sccache/cargo cache) failed — infrastructure, not the code |
 | `runner_infrastructure` | the Pod failed with exit 255 (kata shim `Dead agent`), 137 (SIGKILL) or 143 (SIGTERM); retryable, requeued within `max_attempts`; `error.details.pod_status` holds the terminated container's reason/exitCode/startedAt/finishedAt, conditions, node name and pod UID, with `log_tail` |
+| `out_of_memory` | a light job, or a process in it, was killed for memory; no verdict about the code. It is retried once, as a heavy job, and never silently: `escalation` on the job and in its result, and the `retrying` event, say so. When that retry runs out of memory too, or no attempt is left, the job ends with this code |
 | `source_unavailable` | the runner could not fetch its source archive (for example because the worker that held it restarted); nothing ran. Retryable: requeued once within `max_attempts`, after the old Pod is gone. The worker's address and the cause are in the API's log (`source relay: no archive`), not in the job |
 | `runner_failed` | the Pod ended without a result line, or the runner crashed (for example exit 101); terminal; `error.details` carries the pod status and log tail |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
@@ -246,9 +317,13 @@ run.
   revision. `POST /api/workspaces/checkpoint` labels a revision (`label` or `name`, default the
   current revision) without moving it.
 - A job source `{"kind": "workspace", "id": …}` (and every workspace slice in `evaluate.sources`,
-  plus `github_op` workspace delivery) may pin `revision: N`. The worker checks the pin at claim
-  time before snapshot/Pod; a stale pin fails the job with `revision_conflict` naming
-  `details.current_revision`.
+  plus `github_op` workspace delivery) may pin `revision: N`. A pin that is already stale is
+  refused at submission with `409 revision_conflict` naming `details.current_revision`. A reading
+  job then runs on the revision it was submitted with; a queued `format`, `lock`, applied
+  `dependency_upgrade`, mutating `command` or `github_op` with a pin fails with the same code as
+  soon as the workspace moves.
+- A gate on a workspace, inline or uploaded tree without the profile's marker file is refused with
+  `400 profile_marker_missing`; `details` names the matching profiles and usable directories.
 - `POST /api/jobs/cancel` and `POST /api/jobs/events` are static-POST twins of the path-templated
   job routes, so callers without path templating can cancel and follow a job. `POST /api/jobs/list`
   lists a tenant's jobs (id cursor, optional kind/status filters).
@@ -468,6 +543,13 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
   own subtree, so an upload cannot write an object a trusted build reads.
 - **The credential is an OPTIONAL `secretKeyRef`.** A missing Secret, an unreachable bucket or an
   image without the binary all leave the build uncached; a cache failure is never a failed check.
+- **Credentials stay in the runner.** The Pod's cache variables belong to the runner process,
+  which starts the sccache server before any step. Every repository-controlled child (build
+  script, compiler, test binary, package manager, bounded command, parity side service) runs
+  with an explicitly constructed environment that carries only the non-secret client setting
+  naming the local server port — never a cache credential, the job spec or a token. Every
+  production process start goes through one helper; a CI guard refuses new direct starts (the
+  build script is the reviewed build-time exception).
 - **Verify it actually cached.** The result carries `cache {hits, misses, errors}` when sccache
   answered, and the Pod log prints `sccache hits=… misses=… errors=…`. ⛔ Never take the job's exit
   code as evidence: sccache logs a cache error and compiles anyway, so a broken cache looks exactly
@@ -540,8 +622,9 @@ of a workspace, so cargo finds them fresh and does none of that.
   jobs trust each other: use a separate workspace for code you do not trust.
 - **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
   bucket credential.
-- **⛔ A bucket of its own.** The sccache credentials are inside the Pods, and other clients may
-  hold one for the whole sccache bucket, so no prefix there is safe. When
+- **⛔ A bucket of its own.** The sccache credentials are held by the runner process and its
+  sccache server (never by a child's environment), and other clients may hold one for the whole
+  sccache bucket, so no prefix there is safe. When
   `CODING_DEPENDENCY_CACHE_BUCKET` equals `CODING_SCCACHE_BUCKET` the worker logs `dependency
   cache: disabled by its configuration` and runs without the cache. The worker cannot see bucket
   policies: check that no other identity reaches the new bucket.

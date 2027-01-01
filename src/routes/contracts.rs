@@ -247,6 +247,7 @@ pub async fn scan_contracts(
         idempotency_key: req.idempotency_key,
         timeout_seconds: req.timeout_seconds,
         context: None,
+        tier: None,
     };
     crate::routes::jobs::create_job(State(state), tenant, Ok(Json(request))).await
 }
