@@ -20,13 +20,14 @@ use tokio::net::TcpStream;
 
 use coding::cache_proxy::{
     ENV_ACCESS_KEY_ID, ENV_BUCKET, ENV_ENDPOINT, ENV_HOST, ENV_LISTEN, ENV_MAX_OBJECT_BYTES,
-    ENV_READ_PREFIXES, ENV_REGION, ENV_SECRET_ACCESS_KEY, ENV_TMP_DIR, ENV_WRITE_PREFIX,
-    ProxyConfig,
+    ENV_READ_PREFIXES, ENV_REGION, ENV_SECRET_ACCESS_KEY, ENV_SESSION_TOKEN, ENV_TMP_DIR,
+    ENV_WRITE_PREFIX, ProxyConfig,
 };
 
 const BUCKET: &str = "test-bucket";
 const ACCESS_KEY: &str = "test-access-key";
 const SECRET_KEY: &str = "test-secret-key-sentinel";
+const SESSION_TOKEN: &str = "test-session-token-sentinel";
 
 struct Scratch(PathBuf);
 
@@ -171,6 +172,7 @@ fn proxy_config(
     if credentials {
         pairs.push((ENV_ACCESS_KEY_ID, ACCESS_KEY.to_owned()));
         pairs.push((ENV_SECRET_ACCESS_KEY, SECRET_KEY.to_owned()));
+        pairs.push((ENV_SESSION_TOKEN, SESSION_TOKEN.to_owned()));
     }
     ProxyConfig::from_lookup(|name| {
         pairs
@@ -327,7 +329,20 @@ async fn proxy_signs_and_forwards_allowed_requests() {
             authorization.starts_with(&format!("AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/")),
             "{authorization}"
         );
-        assert!(authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+        assert!(
+            authorization.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            )
+        );
+        assert_eq!(
+            header_value(request, "x-amz-security-token"),
+            Some(SESSION_TOKEN),
+            "the proxy signs with the session credential and sends the session token"
+        );
+        assert!(
+            !authorization.contains(SESSION_TOKEN),
+            "the session token travels in its own header, not in Authorization"
+        );
         let expected_hash = sha256_hex(b"hello");
         assert_eq!(
             header_value(request, "x-amz-content-sha256"),
@@ -340,6 +355,12 @@ async fn proxy_signs_and_forwards_allowed_requests() {
                 !value.contains(SECRET_KEY),
                 "{name} leaked the storage secret"
             );
+            if name != "x-amz-security-token" {
+                assert!(
+                    !value.contains(SESSION_TOKEN),
+                    "{name} leaked the session token"
+                );
+            }
         }
     }
 
@@ -661,6 +682,14 @@ async fn proxy_rejects_path_tricks_methods_headers_and_oversize() {
             get_request(
                 &valid_target,
                 &host,
+                "x-amz-security-token: client-token\r\n",
+            ),
+            400,
+        ),
+        (
+            get_request(
+                &valid_target,
+                &host,
                 "Authorization: AWS4-HMAC-SHA256 Credential=client\r\n",
             ),
             400,
@@ -718,6 +747,7 @@ async fn proxy_rejects_path_tricks_methods_headers_and_oversize() {
     let lower = denied.to_ascii_lowercase();
     assert!(!lower.contains("test-secret-key"));
     assert!(!lower.contains("test-access-key"));
+    assert!(!lower.contains("test-session-token"));
     assert!(!lower.contains("127.0.0.1"));
 }
 

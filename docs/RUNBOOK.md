@@ -185,7 +185,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; each job gets a worker-fixed scope under `<base><tenant>/...` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs allowed to use their protected-default-branch main scope; everything else uses an isolated per-job `uploads/` prefix |
 | `CODING_SCCACHE_DEFAULT_BRANCH` | worker | protected default branch name for allowlisted repositories; default `main` |
-| `CODING_CACHE_PROXY_SECRET` | worker | Kubernetes Secret name referenced only by the cache-proxy sidecar, keys `access_key`/`secret_key`; default `coding-cache-proxy` |
+| `CODING_CACHE_PROXY_STS_ENDPOINT`, `CODING_CACHE_PROXY_STS_ROLE`, `CODING_CACHE_PROXY_STS_ACCESS_KEY`, `CODING_CACHE_PROXY_STS_SECRET_KEY`, `CODING_CACHE_PROXY_STS_REGION` | worker | worker-only parent storage identity and STS endpoint used to mint one short-lived, prefix-scoped storage session per job Pod. Endpoint, role and both parent credentials are required together; region defaults to the cache region. The parent credential comes from a Secret reference in the worker namespace and is never placed in a job Pod. Absent (or incomplete) configuration leaves the cache unavailable: job Pods run uncached. `CODING_CACHE_PROXY_SECRET` is no longer used. |
 | `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` | worker | maximum buffered/forwarded object size for the proxy; default 64 MiB, ceiling 128 MiB (two concurrent PUT buffers fit the 256 MiB sidecar temp volume) |
 | `CODING_CACHE_READY_TIMEOUT_MS` | runner | bounded readiness window for the proxy `/healthz` and cache server start; default 3000 ms, max 10000 ms |
 | `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
@@ -586,36 +586,49 @@ when `CODING_SCCACHE_BUCKET` is set.
   the worker attaches the validated repository and ref as `origin` metadata on that prepared
   source; `scope_for` reads that origin (or a direct git source) and a caller-supplied `origin`
   is stripped before preparation, so a job can never choose its prefix.
+- **Storage-side per-job scoping (STS session credentials).** At Pod creation the worker mints
+  one short-lived storage session per job with the storage backend's STS `AssumeRole` API, signed
+  with the worker-only parent identity (`CODING_CACHE_PROXY_STS_*`; the parent credential is a
+  Secret reference in the worker deployment only and never enters a job Pod). The inline session
+  policy is built from the worker-fixed scope only: `s3:GetObject` on the job's exact read
+  prefix(es), `s3:PutObject` on its exact write prefix, and an explicit `Deny` on `s3:PutObject`
+  requests carrying `x-amz-copy-source`. Listing, deletion, copy actions and every out-of-scope
+  bucket/key are not granted. The session lifetime is the job deadline plus a 900 s margin (at
+  least 900 s; a job needing more than the backend maximum runs uncached). A branch reads its own
+  prefix and the repository main prefix but can write only its own prefix; a protected-main job
+  reads and writes only main; uploads are isolated to the job's uploads prefix.
 - **The native sidecar proxy.** A separate `cache-proxy` container runs as a Kubernetes native
   sidecar (`initContainers` entry with `restartPolicy: Always`) in the job Pod, built from the
-  same digest-pinned runner image. It holds the storage credential through optional `secretKeyRef`s
-  `CODING_CACHE_PROXY_ACCESS_KEY_ID` (`access_key`) and `CODING_CACHE_PROXY_SECRET_ACCESS_KEY`
-  (`secret_key`) from the Secret named by `CODING_CACHE_PROXY_SECRET` (default
-  `coding-cache-proxy`), receives the backend `CODING_CACHE_PROXY_ENDPOINT`,
-  `CODING_CACHE_PROXY_BUCKET`, `CODING_CACHE_PROXY_REGION`, ordered
+  same digest-pinned runner image. Its sidecar-only environment receives the minted session as
+  literal values `CODING_CACHE_PROXY_ACCESS_KEY_ID`, `CODING_CACHE_PROXY_SECRET_ACCESS_KEY` and
+  `CODING_CACHE_PROXY_SESSION_TOKEN` (no Secret reference, no parent identity), plus the backend
+  `CODING_CACHE_PROXY_ENDPOINT`, `CODING_CACHE_PROXY_BUCKET`, `CODING_CACHE_PROXY_REGION`, ordered
   `CODING_CACHE_PROXY_READ_PREFIXES`, `CODING_CACHE_PROXY_WRITE_PREFIX`,
   `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` and `CODING_CACHE_PROXY_TMP_DIR=/tmp` (a private 256 MiB
-  `emptyDir`), listens only on `127.0.0.1:4227`, and runs restricted: non-root, read-only root
+  `emptyDir`). It listens only on `127.0.0.1:4227` and runs restricted: non-root, read-only root
   filesystem, all capabilities dropped, no service-account token, no job files and no job spec.
   It accepts only `GET`, `HEAD` and `PUT` on the exact bucket and prefixes plus internal
   `GET /healthz`; it rejects query strings (no list/delete/copy/multipart), `x-amz-*` and
   non-allowlisted headers, absolute targets and other `Host` values, traversal and
   double-encoded paths, and objects over the size cap. Request bodies are buffered and hashed in
-  its private temp volume before SigV4 signing and forwarding, with at most two concurrent PUT
-  buffers (2 × the 128 MiB ceiling fits the 256 MiB volume) and temp files removed on every exit;
-  error bodies and logs carry no credential or backend configuration. `/healthz` answers 503
-  while the optional credential Secret is unprovisioned (the runner then runs uncached) and 200
-  when ready. Its liveness probe runs `/usr/local/bin/coding-cache-proxy --healthcheck` (GET
-  `/healthz`), which treats both 200 and 503 as alive so an unprovisioned Secret does not restart
-  the sidecar in a loop. A sidecar crash, OOM or restart never changes the Pod phase, and the
-  worker reads only the `runner` container log.
+  its private temp volume before SigV4 signing and forwarding with the session credential,
+  including the signed `x-amz-security-token` header, with at most two concurrent PUT buffers
+  (2 × the 128 MiB ceiling fits the 256 MiB volume) and temp files removed on every exit; error
+  bodies and logs carry no credential or backend configuration. `/healthz` answers 503 when the
+  proxy has no complete session credential and 200 when ready; the worker does not create the
+  sidecar at all when minting fails. Its liveness probe runs `/usr/local/bin/coding-cache-proxy
+  --healthcheck` (GET `/healthz`), which treats both 200 and 503 as alive. A sidecar crash, OOM or
+  restart never changes the Pod phase, and the worker reads only the `runner` container log.
 - **Failure behaviour never changes the verdict.** An sccache wrapper failure re-runs the step
   once without the wrapper; if the step fails after that, that failure is the step's own verdict,
   never a cache-failure result. A cargo registry/scratch cache failure stays an infrastructure
   result. `result.cache` (`{hits, misses, errors}`) is present only when the runner-owned sccache
-  server answered `--show-stats`; the job status never derives from cache availability. A no-cache
-  tenant's Pod carries no cache environment, no proxy sidecar, no credential Secret reference and
-  no cache volume.
+  server answered `--show-stats`; the job status never derives from cache availability. If the
+  STS endpoint is unavailable, rejects the request, returns an unusable response, or no STS
+  identity is configured, the worker logs a generic warning and creates the Pod without the
+  cache-proxy sidecar, without any cache environment and without any credential; the job runs
+  uncached. A no-cache tenant's Pod carries no cache environment, no proxy sidecar, no credential
+  or Secret reference and no cache volume.
 - **Pod resources meet the namespace limits and keep the limit totals.** The proxy requests
   10m CPU / 32Mi memory and limits 100m CPU / 64Mi, with a 256 MiB `emptyDir`; 32Mi meets the
   namespace `LimitRange` minimum Container memory of 32Mi (and 10m meets its 10m CPU minimum),
@@ -626,9 +639,30 @@ when `CODING_SCCACHE_BUCKET` is set.
   to cover the sidecar's 32Mi request: 2064Mi heavy (about 2.02Gi) and 1040Mi light (about
   1.02Gi). The namespace request quota is 8 CPU / 24Gi: eight heavy Pods request 8 CPU and
   about 16.1Gi, within both caps.
-- **Required provisioning (separate change).** A new Secret in the runs namespace carrying the
-  proxy's own `access_key`/`secret_key` (it must not reuse the previous shared cache
-  credentials) and the runner image built with `coding-cache-proxy` and pinned by digest.
+- **Required provisioning (separate change).** The worker image and runner image built from this
+  code and pinned by digest (the runner image carries the session-token proxy), plus:
+  1. a regular storage user (not a service account or temporary credential) whose policy grants
+     only `s3:GetObject` and `s3:PutObject` on the cache base prefix
+     (`arn:aws:s3:::<bucket>/<base-prefix>*`) — no list, delete or multipart management actions;
+  2. a Secret in the worker namespace (for example `coding-cache-proxy-sts`, keys `access_key`
+     and `secret_key`) referenced by the worker Deployment as
+     `CODING_CACHE_PROXY_STS_ACCESS_KEY` / `CODING_CACHE_PROXY_STS_SECRET_KEY`, together with
+     literal `CODING_CACHE_PROXY_STS_ENDPOINT`, `CODING_CACHE_PROXY_STS_ROLE` and optional
+     `CODING_CACHE_PROXY_STS_REGION`;
+  3. worker network egress to the storage endpoint (STS and S3 APIs share the origin).
+  Provision the parent identity and worker variables before rolling the worker; until then jobs
+  run uncached. After verification, retire the static job-secret path: remove the former
+  `coding-cache-proxy` Secret from the runs namespace, drop `CODING_CACHE_PROXY_SECRET` from the
+  worker, and withdraw the static proxy storage identity.
+- **Live test-bucket verification (pending after provisioning; not run in CI).** CI covers the
+  policy builder, an independent policy-evaluation matrix, the signed STS request vector and a
+  local mock STS/Pod smoke test. Real storage behaviour still needs a separate non-production
+  test bucket with two made-up prefixes: confirm own-prefix GET/PUT succeeds through a session
+  credential, and that cross-prefix GET/PUT, list, delete, copy (`x-amz-copy-source`) and
+  multipart copy are refused; record the exact storage version and whether its session-policy
+  evaluation honours the copy-denial condition. Note that S3 authorizes multipart create/parts
+  under `PutObject`, so those stay confined by the exact write-prefix resource rather than by a
+  separate action; every request is resource-scoped to the job's prefixes.
 - **Same-uid `/proc` hardening.** The runner sets `PR_SET_DUMPABLE=0` at startup so a same-uid
   child cannot read `/proc/<runner>/environ` (the job spec and any remaining job-scoped token).
   Children still run with the explicit environment allowlist. The `/proc` confinement test is

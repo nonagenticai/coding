@@ -4171,7 +4171,7 @@ mod tests {
             region: crate::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
             use_ssl: false,
             key_prefix: "coding/".to_owned(),
-            proxy_secret: "coding-cache-proxy".to_owned(),
+            sts: None,
             write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
             default_branch: "main".to_owned(),
             max_object_bytes: crate::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,

@@ -18,6 +18,28 @@ All notable changes to this project are documented here. The format follows
   grow with the tree (~30k files / 580 MB). The bytes equal `source_archive::pack` over the same
   tree and verify against `POST /api/workspaces/tree` checksums. HTTP-only binary route (not a
   catalog/MCP action).
+- Storage-side per-job scoping for the compilation cache proxy. At Pod creation the worker now
+  mints one short-lived storage session per job through the storage backend's STS `AssumeRole`
+  API using a worker-only parent identity, with an inline session policy limited to exactly the
+  job's worker-fixed read prefixes (`s3:GetObject`) and write prefix (`s3:PutObject`) and an
+  explicit `Deny` on `PutObject` carrying `x-amz-copy-source`; listing, deletion, copy actions
+  and every out-of-scope resource are not granted. The session lifetime is the job deadline plus
+  a 900 s margin (minimum 900 s; beyond the backend maximum the job runs uncached). The
+  cache-proxy sidecar receives only the per-job session access key, secret key and session token
+  as literal sidecar-only environment values (`CODING_CACHE_PROXY_ACCESS_KEY_ID`,
+  `CODING_CACHE_PROXY_SECRET_ACCESS_KEY`, `CODING_CACHE_PROXY_SESSION_TOKEN`), signs every
+  outbound request with the session credential and includes the signed `x-amz-security-token`
+  header; job Pods carry no parent identity, no static cache Secret reference and no credential
+  in the runner container. If the STS call fails, returns an unusable response, or no STS
+  identity is configured, the Pod is created without the cache sidecar or cache environment and
+  the job runs uncached without changing the verdict. New worker settings:
+  `CODING_CACHE_PROXY_STS_ENDPOINT`, `CODING_CACHE_PROXY_STS_REGION` (optional),
+  `CODING_CACHE_PROXY_STS_ROLE`, `CODING_CACHE_PROXY_STS_ACCESS_KEY` and
+  `CODING_CACHE_PROXY_STS_SECRET_KEY`; `CODING_CACHE_PROXY_SECRET` and the static job-secret
+  path are retired. Provisioning the parent storage identity, worker Secret reference/egress,
+  new runner image digest and live separate-test-bucket verification is a separate change; CI
+  covers the session-policy builder and evaluation matrix, signed STS request vectors, proxy
+  session-token signing and mock-STS Pod tests.
 - Compilation cache storage-signing proxy sidecar. The runner container no longer holds a
   storage credential: its sccache runs in anonymous S3 mode against a loopback native sidecar
   (`cache-proxy`, `initContainers` with `restartPolicy: Always`) that holds the only credential
@@ -36,15 +58,15 @@ All notable changes to this project are documented here. The format follows
   minimum) and limits 100m CPU / 64Mi; the runner container's limits subtract 100m/64Mi so Pod
   limit totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light), and Pod memory request totals rise
   16Mi above the base tier (2064Mi heavy, 1040Mi light); the sidecar has its
-  own 256 MiB temp volume with at most two concurrent PUT buffers against a 128 MiB object ceiling,
-  and liveness `/healthz` stays healthy on the 503 for an unprovisioned optional Secret; worker
-  logs read `?container=runner`. The runner sets `PR_SET_DUMPABLE=0` at startup (the `/proc`
-  confinement test is meaningful on Linux CI only). New worker/runner settings:
-  `CODING_CACHE_PROXY_SECRET` (default `coding-cache-proxy`), `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`
-  (default 64 MiB, ceiling 128 MiB), `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and
-  `CODING_CACHE_READY_TIMEOUT_MS` (default 3000 ms). Provisioning a proxy-only storage identity
-  and the new runner image digest is a separate change; the existing shared cache credentials
-  are no longer referenced by job Pods.
+  own 256 MiB temp volume with at most two concurrent PUT buffers against a 128 MiB object ceiling;
+  worker logs read `?container=runner`. The runner sets `PR_SET_DUMPABLE=0` at startup (the
+  `/proc` confinement test is meaningful on Linux CI only). New worker/runner settings:
+  `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` (default 64 MiB, ceiling 128 MiB),
+  `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and `CODING_CACHE_READY_TIMEOUT_MS`
+  (default 3000 ms). The static proxy-Secret credential path in this entry was superseded by
+  the storage-side per-job STS session entry above; provisioning the new runner image digest is
+  a separate change, and the existing shared cache credentials are no longer referenced by job
+  Pods.
 - The bounded `command` kind now uses the dependency cache and reports `cache {hits, misses,
   errors}` like a `test` job when the source is a single Rust tree (`Cargo.toml` at the source
   root) or the argv's program is `cargo`: the worker offers the same kind of archive (keyed by

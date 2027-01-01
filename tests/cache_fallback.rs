@@ -19,8 +19,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use coding::cache_proxy::{
     ENV_ACCESS_KEY_ID, ENV_BUCKET, ENV_ENDPOINT, ENV_HOST, ENV_LISTEN, ENV_MAX_OBJECT_BYTES,
-    ENV_READ_PREFIXES, ENV_REGION, ENV_SECRET_ACCESS_KEY, ENV_TMP_DIR, ENV_WRITE_PREFIX,
-    ProxyConfig,
+    ENV_READ_PREFIXES, ENV_REGION, ENV_SECRET_ACCESS_KEY, ENV_SESSION_TOKEN, ENV_TMP_DIR,
+    ENV_WRITE_PREFIX, ProxyConfig,
 };
 
 struct Scratch(PathBuf);
@@ -493,6 +493,7 @@ async fn malicious_job_cannot_read_credentials_or_escape_scope() {
         (ENV_TMP_DIR, tmp_dir.display().to_string()),
         (ENV_ACCESS_KEY_ID, "sentinel-access-key".to_owned()),
         (ENV_SECRET_ACCESS_KEY, sentinel.to_owned()),
+        (ENV_SESSION_TOKEN, "sentinel-session-token".to_owned()),
     ];
     let config = ProxyConfig::from_lookup(|name| {
         pairs
@@ -574,6 +575,7 @@ printf 'put_own=%s\nown_body=%s\nmain_body=%s\nput_main=%s\nlist=%s\ncopy=%s\nho
         "sentinel leaked into output"
     );
     assert!(!all_output.contains("sentinel-access-key"));
+    assert!(!all_output.contains("sentinel-session-token"));
     let objects = upstream.objects.lock().expect("objects lock");
     assert_eq!(
         objects.get(&format!("/{bucket}/{main_prefix}owned")),

@@ -10,13 +10,15 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
+use coding::cache_sts::{CacheSession, StsConfig};
 use coding::config::SccacheDisabledTenants;
 use coding::domain::JobKind;
 use coding::sandbox::{
-    API_URL_ENV, CREATED_AT_ANNOTATION, CacheConfig, IMAGE_ANNOTATION, LOG_BYTE_CAP,
-    LOG_TRUNCATION_MARKER, NAMESPACE_ENV, PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS,
-    RUNNER_IMAGE_ENV, SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV,
-    spec_fingerprint,
+    API_URL_ENV, CACHE_PROXY_STS_ACCESS_KEY_ENV, CACHE_PROXY_STS_ENDPOINT_ENV,
+    CACHE_PROXY_STS_ROLE_ENV, CACHE_PROXY_STS_SECRET_KEY_ENV, CREATED_AT_ANNOTATION, CacheConfig,
+    IMAGE_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER, NAMESPACE_ENV, PodState,
+    REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV, SPEC_FINGERPRINT_ANNOTATION, Sandbox,
+    SandboxConfig, SandboxError, TOKEN_ENV, spec_fingerprint,
 };
 use coding::store::{JobClaim, LeaseOwner};
 use coding::worker::execute_sandbox;
@@ -265,19 +267,45 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(scan["limits"]["memory"], "2048Mi");
 }
 
-fn cached_config() -> SandboxConfig {
-    let mut cfg = config("http://127.0.0.1:1");
-    cfg.cache = Some(CacheConfig {
+fn test_sts_config(endpoint: &str) -> StsConfig {
+    StsConfig::new(
+        endpoint,
+        "us-east-1",
+        "arn:aws:iam::000000000000:role/coding-cache-proxy",
+        "parent-access-sentinel",
+        "parent-secret-sentinel",
+    )
+    .expect("test STS config")
+}
+
+fn test_session() -> CacheSession {
+    CacheSession::new(
+        "stsa-access-sentinel",
+        "stsa-secret-sentinel",
+        "stsa-token-sentinel",
+    )
+}
+
+fn cache_config_with_sts(endpoint: &str, write_repos: Vec<&str>) -> CacheConfig {
+    CacheConfig {
         bucket: "test-bucket".to_owned(),
         endpoint: "http://127.0.0.1:9000".to_owned(),
         region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
         use_ssl: false,
         key_prefix: "coding/".to_owned(),
-        proxy_secret: "coding-cache-proxy".to_owned(),
-        write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
+        sts: Some(test_sts_config(endpoint)),
+        write_repos: write_repos.into_iter().map(str::to_owned).collect(),
         default_branch: "main".to_owned(),
         max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
-    });
+    }
+}
+
+fn cached_config() -> SandboxConfig {
+    let mut cfg = config("http://127.0.0.1:1");
+    cfg.cache = Some(cache_config_with_sts(
+        "http://127.0.0.1:1",
+        vec!["https://github.com/nonagenticai/coding"],
+    ));
     cfg
 }
 
@@ -314,8 +342,9 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
             "input": { "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "main" } }
         }));
     let sandbox = Sandbox::new(cfg).expect("client");
+    let session = test_session();
     let manifest = sandbox
-        .pod_manifest(
+        .pod_manifest_with_session(
             "job-1",
             "tenant-a",
             JobKind::Check,
@@ -323,6 +352,7 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
                 "deadline_seconds": 60,
                 "input": { "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding.git", "ref": "main" } }
             }),
+            Some(&session),
         )
         .expect("manifest");
 
@@ -397,28 +427,65 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
         env_value(proxy, "CODING_CACHE_PROXY_READ_PREFIXES"),
         Some(read_prefixes.as_str())
     );
-    let access = proxy["env"]
-        .as_array()
-        .expect("proxy env")
-        .iter()
-        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_ACCESS_KEY_ID")
-        .expect("access key ref");
     assert_eq!(
-        access["valueFrom"]["secretKeyRef"]["name"],
-        "coding-cache-proxy"
+        env_value(proxy, "CODING_CACHE_PROXY_ACCESS_KEY_ID"),
+        Some("stsa-access-sentinel"),
+        "the sidecar carries the per-job session access key"
     );
-    assert_eq!(access["valueFrom"]["secretKeyRef"]["key"], "access_key");
-    assert_eq!(access["valueFrom"]["secretKeyRef"]["optional"], true);
-    let secret = proxy["env"]
-        .as_array()
-        .expect("proxy env")
-        .iter()
-        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_SECRET_ACCESS_KEY")
-        .expect("secret key ref");
-    assert_eq!(secret["valueFrom"]["secretKeyRef"]["key"], "secret_key");
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_SECRET_ACCESS_KEY"),
+        Some("stsa-secret-sentinel"),
+        "the sidecar carries the per-job session secret key"
+    );
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_SESSION_TOKEN"),
+        Some("stsa-token-sentinel"),
+        "the sidecar carries the per-job session token"
+    );
+    for name in [
+        "CODING_CACHE_PROXY_ACCESS_KEY_ID",
+        "CODING_CACHE_PROXY_SECRET_ACCESS_KEY",
+        "CODING_CACHE_PROXY_SESSION_TOKEN",
+    ] {
+        let entry = proxy["env"]
+            .as_array()
+            .expect("proxy env")
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("proxy credential entry");
+        assert!(
+            entry.get("valueFrom").is_none(),
+            "{name} is a literal value"
+        );
+    }
+    let serialised = serde_json::to_string(&manifest).expect("manifest json");
     assert!(
-        access.get("value").is_none(),
-        "no credential value in the manifest"
+        !serialised.contains("secretKeyRef") && !serialised.contains("valueFrom"),
+        "the Pod has no Secret reference: {serialised}"
+    );
+    assert!(!serialised.contains("parent-access-sentinel"));
+    assert!(!serialised.contains("parent-secret-sentinel"));
+    assert!(!serialised.contains("CODING_CACHE_PROXY_STS_"));
+    for forbidden in [
+        "stsa-access-sentinel",
+        "stsa-secret-sentinel",
+        "stsa-token-sentinel",
+        "CODING_CACHE_PROXY_ACCESS_KEY_ID",
+        "CODING_CACHE_PROXY_SECRET_ACCESS_KEY",
+        "CODING_CACHE_PROXY_SESSION_TOKEN",
+    ] {
+        assert!(
+            !serde_json::to_string(runner)
+                .expect("runner json")
+                .contains(forbidden),
+            "the runner never receives {forbidden}"
+        );
+    }
+    assert!(
+        env_names(&manifest["spec"]["initContainers"][0])
+            .iter()
+            .all(|name| name != "AWS_ACCESS_KEY_ID" && name != "AWS_SESSION_TOKEN"),
+        "the sidecar uses the proxy's own session env names"
     );
 
     let security = &proxy["securityContext"];
@@ -462,6 +529,374 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
             .iter()
             .all(|name| name != "RUSTC_WRAPPER")
     );
+
+    // Cache configured but no minted session: no sidecar, no cache env, no credential.
+    let no_session = sandbox
+        .pod_manifest("job-3", "tenant-a", JobKind::Check, &json!({}))
+        .expect("manifest");
+    assert!(
+        no_session["spec"].get("initContainers").is_none(),
+        "a Pod without a minted session gets no proxy sidecar"
+    );
+    assert!(
+        env_names(&no_session["spec"]["containers"][0])
+            .iter()
+            .all(|name| name != "RUSTC_WRAPPER" && name != "SCCACHE_BUCKET")
+    );
+    assert!(
+        !serde_json::to_string(&no_session)
+            .expect("json")
+            .contains("stsa-")
+    );
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = u8::try_from(
+                char::from(bytes[index + 1])
+                    .to_digit(16)
+                    .expect("hex digit"),
+            )
+            .expect("hex digit fits u8");
+            let low = u8::try_from(
+                char::from(bytes[index + 2])
+                    .to_digit(16)
+                    .expect("hex digit"),
+            )
+            .expect("hex digit fits u8");
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).expect("decoded utf8")
+}
+
+fn form_field(body: &str, name: &str) -> Option<String> {
+    body.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+fn sts_policy_from_request(body: &str) -> Value {
+    let policy_text = form_field(body, "Policy").expect("Policy form field");
+    serde_json::from_str(&policy_text).expect("session policy json")
+}
+
+/// @verify=U2.1 / U2.3: the worker mints one session per job Pod with an inline policy scoped to
+/// the job's exact prefixes, an expiry beyond the job deadline, and places the session credential
+/// only on the cache-proxy sidecar; no parent credential appears in the Pod.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end mint fixture for branch and main jobs.
+async fn sts_success_for_job_mints_session_policy_scoped_to_job_prefix() {
+    let sts = sts_success_mock(
+        "stsa-access-sentinel",
+        "stsa-secret-sentinel",
+        "stsa-token-sentinel",
+    )
+    .await;
+    let stub = stub(StubInner::default());
+    let endpoint = sts.endpoint.clone();
+    let sandbox = sandbox_with(&stub, move |cfg| {
+        cfg.cache = Some(cache_config_with_sts(
+            &endpoint,
+            vec!["https://github.com/nonagenticai/coding"],
+        ));
+    })
+    .await;
+    let branch_spec = json!({
+        "deadline_seconds": 600,
+        "input": { "source": {
+            "kind": "git",
+            "url": "https://github.com/nonagenticai/coding.git",
+            "ref": "feature/x"
+        } }
+    });
+    sandbox
+        .create_run("job-branch", "tenant-a", JobKind::Check, &branch_spec)
+        .await
+        .expect("branch pod created");
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    assert_eq!(created.len(), 1);
+    let pod = &created[0];
+    let runner = &pod["spec"]["containers"][0];
+    let proxy = &pod["spec"]["initContainers"][0];
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_ACCESS_KEY_ID"),
+        Some("stsa-access-sentinel")
+    );
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_SECRET_ACCESS_KEY"),
+        Some("stsa-secret-sentinel")
+    );
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_SESSION_TOKEN"),
+        Some("stsa-token-sentinel")
+    );
+    let pod_json = serde_json::to_string(pod).expect("pod json");
+    assert!(!pod_json.contains("parent-access-sentinel"));
+    assert!(!pod_json.contains("parent-secret-sentinel"));
+    assert!(!pod_json.contains("secretKeyRef"));
+    let runner_json = serde_json::to_string(runner).expect("runner json");
+    assert!(!runner_json.contains("stsa-"));
+    assert!(!runner_json.contains("CODING_CACHE_PROXY_"));
+
+    let requests = sts.requests.lock().expect("sts requests").clone();
+    assert_eq!(requests.len(), 1, "one AssumeRole call per job Pod");
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/");
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(
+        header("content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    let authorization = header("authorization").expect("authorization header");
+    assert!(
+        authorization.starts_with("AWS4-HMAC-SHA256 Credential=parent-access-sentinel/"),
+        "{authorization}"
+    );
+    assert!(
+        authorization.contains("/us-east-1/sts/aws4_request"),
+        "{authorization}"
+    );
+    assert!(
+        authorization.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"),
+        "{authorization}"
+    );
+    assert_eq!(
+        form_field(&request.body, "Action").as_deref(),
+        Some("AssumeRole")
+    );
+    assert_eq!(
+        form_field(&request.body, "Version").as_deref(),
+        Some("2011-06-15")
+    );
+    assert_eq!(
+        form_field(&request.body, "RoleArn").as_deref(),
+        Some("arn:aws:iam::000000000000:role/coding-cache-proxy")
+    );
+    let duration: u64 = form_field(&request.body, "DurationSeconds")
+        .expect("duration")
+        .parse()
+        .expect("duration number");
+    assert_eq!(duration, 1500);
+    assert!(duration > 600, "the session outlives the job deadline");
+
+    let policy = sts_policy_from_request(&request.body);
+    let statements = policy["Statement"].as_array().expect("statements");
+    assert_eq!(statements.len(), 3);
+    let read_resources: Vec<String> =
+        serde_json::from_value(statements[0]["Resource"].clone()).expect("read resources");
+    assert_eq!(
+        read_resources.len(),
+        2,
+        "branch reads own prefix and main fallback"
+    );
+    let branch_arn = read_resources
+        .iter()
+        .find(|resource| resource.contains("/branches/"))
+        .expect("branch resource");
+    let main_arn = read_resources
+        .iter()
+        .find(|resource| resource.ends_with("/main/*"))
+        .expect("main resource");
+    let strip_arn = |arn: &str| {
+        arn.strip_prefix("arn:aws:s3:::test-bucket/")
+            .expect("test bucket arn")
+            .strip_suffix('*')
+            .expect("wildcard suffix")
+            .to_owned()
+    };
+    let branch_prefix = strip_arn(branch_arn);
+    let main_prefix = strip_arn(main_arn);
+    assert!(branch_prefix.starts_with("coding/tenant-a/"));
+    assert!(branch_prefix.ends_with('/'));
+    assert!(main_prefix.starts_with("coding/tenant-a/"));
+    assert!(main_prefix.ends_with("/main/"));
+    assert_ne!(branch_prefix, main_prefix);
+    let write_resources: Vec<String> =
+        serde_json::from_value(statements[1]["Resource"].clone()).expect("write resources");
+    assert_eq!(
+        write_resources,
+        vec![format!("arn:aws:s3:::test-bucket/{branch_prefix}*")],
+        "a branch writes only its own prefix, never main"
+    );
+    assert_eq!(
+        statements[2]["Condition"]["Null"]["s3:x-amz-copy-source"],
+        "false"
+    );
+    let actions: Vec<String> = statements
+        .iter()
+        .flat_map(|statement| {
+            statement["Action"]
+                .as_array()
+                .expect("action array")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        actions
+            .iter()
+            .all(|action| action == "s3:GetObject" || action == "s3:PutObject")
+    );
+    assert_eq!(
+        env_value(runner, "SCCACHE_S3_KEY_PREFIX"),
+        Some(branch_prefix.as_str()),
+        "the runner's anonymous prefix matches the session write prefix"
+    );
+
+    let main_spec = json!({
+        "deadline_seconds": 300,
+        "input": { "source": {
+            "kind": "git",
+            "url": "https://github.com/nonagenticai/coding.git",
+            "ref": "main"
+        } }
+    });
+    sandbox
+        .create_run("job-main", "tenant-a", JobKind::Check, &main_spec)
+        .await
+        .expect("main pod created");
+    let requests = sts.requests.lock().expect("sts requests").clone();
+    assert_eq!(requests.len(), 2);
+    let main_request = &requests[1];
+    let main_duration: u64 = form_field(&main_request.body, "DurationSeconds")
+        .expect("main duration")
+        .parse()
+        .expect("number");
+    assert_eq!(main_duration, 1200);
+    assert!(main_duration > 300);
+    let main_policy = sts_policy_from_request(&main_request.body);
+    let main_statements = main_policy["Statement"].as_array().expect("statements");
+    let expected_main = format!("arn:aws:s3:::test-bucket/{main_prefix}*");
+    let main_read: Vec<String> =
+        serde_json::from_value(main_statements[0]["Resource"].clone()).expect("main read");
+    let main_write: Vec<String> =
+        serde_json::from_value(main_statements[1]["Resource"].clone()).expect("main write");
+    assert_eq!(main_read, vec![expected_main.clone()]);
+    assert_eq!(main_write, vec![expected_main]);
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let main_pod = created.last().expect("main pod");
+    assert_eq!(
+        env_value(&main_pod["spec"]["containers"][0], "SCCACHE_S3_KEY_PREFIX"),
+        Some(main_prefix.as_str())
+    );
+}
+
+/// @verify=U2.4: an STS rejection or an unusable response leaves the Pod without any cache
+/// sidecar, cache environment or credential, and the job still reaches its real verdict.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one failure fixture asserting the Pod and the verdict.
+async fn sts_failure_runs_uncached_and_job_still_succeeds() {
+    let sts = sts_mock(403, "AccessDenied".to_owned()).await;
+    let stub = stub(StubInner {
+        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
+        log: "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"ok\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let endpoint = sts.endpoint.clone();
+    let sandbox = sandbox_with(&stub, move |cfg| {
+        cfg.cache = Some(cache_config_with_sts(
+            &endpoint,
+            vec!["https://github.com/nonagenticai/coding"],
+        ));
+    })
+    .await;
+    let mut job = claim("job-fallback", JobKind::Test, 30);
+    job.input = json!({
+        "source": { "kind": "inline", "files": [{ "path": "a.txt", "text": "hi" }] }
+    });
+    let result = run_job(&sandbox, job)
+        .await
+        .expect("cache failure must never fail the job");
+    assert_eq!(result["status"], "succeeded");
+    assert_eq!(sts.requests.lock().expect("sts requests").len(), 1);
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    assert_eq!(created.len(), 1);
+    let pod = &created[0];
+    assert!(
+        pod["spec"].get("initContainers").is_none(),
+        "an STS failure means no cache proxy sidecar"
+    );
+    let runner = &pod["spec"]["containers"][0];
+    let names = env_names(runner);
+    assert_eq!(names, vec!["CODING_JOB_SPEC".to_owned()]);
+    assert!(!serde_json::to_string(pod).expect("json").contains("stsa-"));
+}
+
+/// @verify=U2.4: a 200 STS response without credentials also runs uncached.
+#[tokio::test]
+async fn sts_invalid_response_runs_uncached() {
+    let sts = sts_mock(200, "<AssumeRoleResponse></AssumeRoleResponse>".to_owned()).await;
+    let stub = stub(StubInner::default());
+    let endpoint = sts.endpoint.clone();
+    let sandbox = sandbox_with(&stub, move |cfg| {
+        cfg.cache = Some(cache_config_with_sts(
+            &endpoint,
+            vec!["https://github.com/nonagenticai/coding"],
+        ));
+    })
+    .await;
+    sandbox
+        .create_run(
+            "job-bad-sts",
+            "tenant-a",
+            JobKind::Check,
+            &json!({ "deadline_seconds": 60 }),
+        )
+        .await
+        .expect("the Pod is still created");
+    assert_eq!(sts.requests.lock().expect("sts requests").len(), 1);
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let pod = created.last().expect("pod");
+    assert!(pod["spec"].get("initContainers").is_none());
+    assert!(
+        env_names(&pod["spec"]["containers"][0])
+            .iter()
+            .all(|name| name != "RUSTC_WRAPPER" && name != "SCCACHE_BUCKET")
+    );
+}
+
+/// @verify=U2.4: cache configuration without an STS parent identity runs uncached.
+#[tokio::test]
+async fn sts_not_configured_runs_uncached() {
+    let stub = stub(StubInner::default());
+    let mut cache = cache_config_with_sts("http://127.0.0.1:1", Vec::new());
+    cache.sts = None;
+    let sandbox = sandbox_with(&stub, move |cfg| {
+        cfg.cache = Some(cache);
+    })
+    .await;
+    sandbox
+        .create_run(
+            "job-no-sts",
+            "tenant-a",
+            JobKind::Check,
+            &json!({ "deadline_seconds": 60 }),
+        )
+        .await
+        .expect("the Pod is still created");
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let pod = created.last().expect("pod");
+    assert!(pod["spec"].get("initContainers").is_none());
+    let names = env_names(&pod["spec"]["containers"][0]);
+    assert_eq!(names, vec!["CODING_JOB_SPEC".to_owned()]);
 }
 
 /// @verify=U1.3: worker-fixed prefixes isolate tenants, repositories and branches; a branch reads
@@ -707,12 +1142,14 @@ async fn sidecar_lifecycle_and_resource_totals() {
         assert!(mebibytes(&resources["limits"]["memory"]) <= 20 * 1024);
     };
     let sandbox = Sandbox::new(cached_config()).expect("client");
+    let session = test_session();
     let heavy = sandbox
-        .pod_manifest(
+        .pod_manifest_with_session(
             "job-heavy",
             "tenant-a",
             JobKind::Check,
             &json!({ "input": { "source": { "kind": "upload", "id": "u" } } }),
+            Some(&session),
         )
         .expect("manifest");
     let runner = &heavy["spec"]["containers"][0]["resources"];
@@ -749,11 +1186,12 @@ async fn sidecar_lifecycle_and_resource_totals() {
     );
 
     let light = sandbox
-        .pod_manifest(
+        .pod_manifest_with_session(
             "job-light",
             "tenant-a",
             JobKind::Scan,
             &json!({ "input": { "source": { "kind": "upload", "id": "u" } } }),
+            Some(&session),
         )
         .expect("manifest");
     let runner = &light["spec"]["containers"][0]["resources"];
@@ -922,8 +1360,15 @@ fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
             }
         }
     });
+    let session = test_session();
     let manifest = sandbox
-        .pod_manifest("job-disabled", "tenant-disabled", JobKind::Check, &spec)
+        .pod_manifest_with_session(
+            "job-disabled",
+            "tenant-disabled",
+            JobKind::Check,
+            &spec,
+            Some(&session),
+        )
         .expect("manifest");
     let container = &manifest["spec"]["containers"][0];
     // The COMPLETE environment of a cache-disabled Pod: only the job spec. No SCCACHE_*,
@@ -1011,9 +1456,15 @@ fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
         ])
     );
 
-    // An unlisted tenant's Pod still carries the cache environment and Secret references.
+    // An unlisted tenant's Pod still carries the cache environment and session sidecar.
     let other = sandbox
-        .pod_manifest("job-other", "tenant-other", JobKind::Check, &spec)
+        .pod_manifest_with_session(
+            "job-other",
+            "tenant-other",
+            JobKind::Check,
+            &spec,
+            Some(&session),
+        )
         .expect("manifest");
     let other_env = other["spec"]["containers"][0]["env"]
         .as_array()
@@ -1046,24 +1497,27 @@ fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
         "no Secret reference in the unlisted tenant's runner env"
     );
     let other_sidecars = other["spec"]["initContainers"].as_array().expect("sidecar");
-    let proxy_access = other_sidecars[0]["env"]
-        .as_array()
-        .expect("proxy env")
-        .iter()
-        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_ACCESS_KEY_ID")
-        .expect("proxy credential reference");
     assert_eq!(
-        proxy_access["valueFrom"]["secretKeyRef"]["name"],
-        "coding-cache-proxy"
+        env_value(&other_sidecars[0], "CODING_CACHE_PROXY_ACCESS_KEY_ID"),
+        Some("stsa-access-sentinel")
     );
+    assert_eq!(
+        env_value(&other_sidecars[0], "CODING_CACHE_PROXY_SESSION_TOKEN"),
+        Some("stsa-token-sentinel")
+    );
+    let other_serialised = serde_json::to_string(&other).expect("json");
+    assert!(!other_serialised.contains("secretKeyRef"));
+    assert!(!other_serialised.contains("parent-access-sentinel"));
+    assert!(!other_serialised.contains("parent-secret-sentinel"));
 
     // The uuid spelling in the list matches too.
     let uuid = sandbox
-        .pod_manifest(
+        .pod_manifest_with_session(
             "job-uuid",
             "11111111-1111-4111-8111-111111111111",
             JobKind::Check,
             &spec,
+            Some(&session),
         )
         .expect("manifest");
     let uuid_env = uuid["spec"]["containers"][0]["env"]
@@ -1108,8 +1562,9 @@ fn cache_disabled_tenants_config_is_fail_safe() {
     };
     let has_wrapper = |cfg: SandboxConfig, tenant: &str| {
         let sandbox = Sandbox::new(cfg).expect("client");
+        let session = test_session();
         let manifest = sandbox
-            .pod_manifest("job-1", tenant, JobKind::Check, &json!({}))
+            .pod_manifest_with_session("job-1", tenant, JobKind::Check, &json!({}), Some(&session))
             .expect("manifest");
         manifest["spec"]["containers"][0]["env"]
             .as_array()
@@ -1152,6 +1607,7 @@ fn cache_disabled_tenants_config_is_fail_safe() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one complete config fixture with its assertions.
 fn cache_config_defaults_and_normalises_the_write_allowlist() {
     let build = |pairs: &[(&str, &str)]| {
         let pairs: Vec<(String, String)> = pairs
@@ -1183,14 +1639,23 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
     ));
     pairs.push(("CODING_SCCACHE_KEY_PREFIX", "coding"));
     pairs.push(("CODING_SCCACHE_DEFAULT_BRANCH", "refs/heads/trunk"));
-    pairs.push(("CODING_CACHE_PROXY_SECRET", "proxy-secret-name"));
+    pairs.push((CACHE_PROXY_STS_ENDPOINT_ENV, "http://127.0.0.1:9100"));
+    pairs.push((
+        CACHE_PROXY_STS_ROLE_ENV,
+        "arn:aws:iam::000000000000:role/coding-cache-proxy",
+    ));
+    pairs.push((CACHE_PROXY_STS_ACCESS_KEY_ENV, "parent-access"));
+    pairs.push((CACHE_PROXY_STS_SECRET_KEY_ENV, "parent-secret"));
     pairs.push(("CODING_CACHE_PROXY_MAX_OBJECT_BYTES", "1048576"));
     let cache = build(&pairs).expect("config").cache.expect("cache");
     assert_eq!(cache.endpoint, "http://127.0.0.1:9000");
     assert_eq!(cache.region, coding::sandbox::DEFAULT_SCCACHE_REGION);
     assert!(!cache.use_ssl, "a plaintext endpoint is not TLS");
     assert_eq!(cache.key_prefix, "coding/", "the prefix always ends in /");
-    assert_eq!(cache.proxy_secret, "proxy-secret-name");
+    assert!(cache.sts.is_some(), "the STS identity is parsed");
+    let debug = format!("{cache:?}");
+    assert!(!debug.contains("parent-secret"));
+    assert!(!debug.contains("parent-access"));
     assert_eq!(cache.default_branch, "trunk");
     assert_eq!(cache.max_object_bytes, 1_048_576);
     assert_eq!(
@@ -1199,7 +1664,7 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
     );
 
     let defaults = build(&base).expect("config").cache.expect("cache");
-    assert_eq!(defaults.proxy_secret, "coding-cache-proxy");
+    assert!(defaults.sts.is_none(), "STS is off unless configured");
     assert_eq!(defaults.default_branch, "main");
     assert_eq!(
         defaults.max_object_bytes,
@@ -1222,13 +1687,33 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
     broken.push(("CODING_SCCACHE_USE_SSL", "maybe"));
     assert!(build(&broken).is_err());
 
-    // An out-of-range max object size and an invalid Secret name fail closed.
+    // An out-of-range max object size fails closed.
     let mut bad_max = base.to_vec();
     bad_max.push(("CODING_CACHE_PROXY_MAX_OBJECT_BYTES", "0"));
     assert!(build(&bad_max).is_err());
-    let mut bad_secret = base.to_vec();
-    bad_secret.push(("CODING_CACHE_PROXY_SECRET", "bad/name"));
-    assert!(build(&bad_secret).is_err());
+
+    // Partial STS configuration, a bad endpoint and a bad role fail closed.
+    let mut partial = base.to_vec();
+    partial.push((CACHE_PROXY_STS_ENDPOINT_ENV, "http://127.0.0.1:9100"));
+    assert!(build(&partial).is_err(), "partial STS config is refused");
+    for (name, value) in [
+        (CACHE_PROXY_STS_ENDPOINT_ENV, "ftp://127.0.0.1:9100"),
+        (CACHE_PROXY_STS_ROLE_ENV, "not-an-arn"),
+        (CACHE_PROXY_STS_ACCESS_KEY_ENV, "with space"),
+        (CACHE_PROXY_STS_SECRET_KEY_ENV, ""),
+    ] {
+        let mut bad = base.to_vec();
+        bad.push((CACHE_PROXY_STS_ENDPOINT_ENV, "http://127.0.0.1:9100"));
+        bad.push((CACHE_PROXY_STS_ROLE_ENV, "arn:aws:iam::000000000000:role/x"));
+        bad.push((CACHE_PROXY_STS_ACCESS_KEY_ENV, "parent-access"));
+        bad.push((CACHE_PROXY_STS_SECRET_KEY_ENV, "parent-secret"));
+        if let Some(entry) = bad.iter_mut().find(|(key, _)| *key == name) {
+            entry.1 = value;
+        } else {
+            bad.push((name, value));
+        }
+        assert!(build(&bad).is_err(), "{name}={value:?} must be refused");
+    }
 }
 
 #[test]
@@ -1687,19 +2172,16 @@ async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependenc
         log: "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"ok\"}}\n".to_owned(),
         ..Default::default()
     });
+    let sts = sts_success_mock(
+        "stsa-access-sentinel",
+        "stsa-secret-sentinel",
+        "stsa-token-sentinel",
+    )
+    .await;
     let disabled = SccacheDisabledTenants::Listed(BTreeSet::from(["tenant-disabled".to_owned()]));
-    let sandbox = sandbox_with(&stub, |cfg| {
-        cfg.cache = Some(CacheConfig {
-            bucket: "test-bucket".to_owned(),
-            endpoint: "http://127.0.0.1:9000".to_owned(),
-            region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
-            use_ssl: false,
-            key_prefix: "coding/".to_owned(),
-            proxy_secret: "coding-cache-proxy".to_owned(),
-            write_repos: Vec::new(),
-            default_branch: "main".to_owned(),
-            max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
-        });
+    let sts_endpoint = sts.endpoint.clone();
+    let sandbox = sandbox_with(&stub, move |cfg| {
+        cfg.cache = Some(cache_config_with_sts(&sts_endpoint, Vec::new()));
         cfg.sccache_disabled_tenants = disabled;
     })
     .await;
@@ -1746,8 +2228,22 @@ async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependenc
                     .is_some_and(|items| items.len() == 1),
                 "unlisted tenant gets the cache proxy sidecar"
             );
+            let proxy = &pod["spec"]["initContainers"][0];
+            assert_eq!(
+                env_value(proxy, "CODING_CACHE_PROXY_ACCESS_KEY_ID"),
+                Some("stsa-access-sentinel")
+            );
+            assert_eq!(
+                env_value(proxy, "CODING_CACHE_PROXY_SESSION_TOKEN"),
+                Some("stsa-token-sentinel")
+            );
         }
     }
+    assert_eq!(
+        sts.requests.lock().expect("sts requests").len(),
+        1,
+        "only the cache-enabled tenant's job minted a session"
+    );
 }
 
 #[tokio::test]
