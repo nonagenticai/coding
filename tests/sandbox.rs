@@ -1579,8 +1579,17 @@ async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependenc
     });
     let disabled = SccacheDisabledTenants::Listed(BTreeSet::from(["tenant-disabled".to_owned()]));
     let sandbox = sandbox_with(&stub, |cfg| {
-        *cfg = cached_config();
-        cfg.cache.as_mut().expect("cache").write_repos = Vec::new();
+        cfg.cache = Some(CacheConfig {
+            bucket: "test-bucket".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
+            use_ssl: false,
+            key_prefix: "coding/".to_owned(),
+            proxy_secret: "coding-cache-proxy".to_owned(),
+            write_repos: Vec::new(),
+            default_branch: "main".to_owned(),
+            max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
+        });
         cfg.sccache_disabled_tenants = disabled;
     })
     .await;
