@@ -39,7 +39,8 @@ All notable changes to this project are documented here. The format follows
   path are retired. Provisioning the parent storage identity, worker Secret reference/egress,
   new runner image digest and live separate-test-bucket verification is a separate change; CI
   covers the session-policy builder and evaluation matrix, signed STS request vectors, proxy
-  session-token signing and mock-STS Pod tests.
+  session-token signing and mock-STS Pod tests. A retention sweeper identity (delete-only, never
+  issued to job Pods) remains a separate follow-up.
 - Compilation cache storage-signing proxy sidecar. The runner container no longer holds a
   storage credential: its sccache runs in anonymous S3 mode against a loopback native sidecar
   (`cache-proxy`, `initContainers` with `restartPolicy: Always`) that holds the only credential

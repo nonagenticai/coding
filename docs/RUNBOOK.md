@@ -663,6 +663,10 @@ when `CODING_SCCACHE_BUCKET` is set.
   evaluation honours the copy-denial condition. Note that S3 authorizes multipart create/parts
   under `PutObject`, so those stay confined by the exact write-prefix resource rather than by a
   separate action; every request is resource-scoped to the job's prefixes.
+- **Retention sweeper (follow-up, not a job credential).** Expiry and cleanup need their own
+  delete-only identity (`s3:ListBucket`/`s3:DeleteObject` confined to the cache base prefix),
+  never issued to job Pods; quota and retention policy remain a separate follow-up. Job session
+  credentials deliberately carry no list, delete or copy grant.
 - **Same-uid `/proc` hardening.** The runner sets `PR_SET_DUMPABLE=0` at startup so a same-uid
   child cannot read `/proc/<runner>/environ` (the job spec and any remaining job-scoped token).
   Children still run with the explicit environment allowlist. The `/proc` confinement test is
