@@ -219,6 +219,35 @@ impl Write for ChannelWriter {
     }
 }
 
+/// Pack the messages the reader sends until `Finish` or the channel closes.
+fn write_archive(
+    messages: &mut mpsc::Receiver<ArchiveMessage>,
+    body: &mpsc::Sender<Result<Bytes, io::Error>>,
+    cap: u64,
+) -> Result<(), ArchiveError> {
+    let mut stream = PackStream::new(ChannelWriter {
+        tx: body.clone(),
+        written: 0,
+        cap,
+    });
+    while let Some(message) = messages.blocking_recv() {
+        match message {
+            ArchiveMessage::Entries(entries) => {
+                for entry in entries {
+                    stream.append(&entry.path, &entry.data, entry.executable, entry.symlink)?;
+                }
+            }
+            ArchiveMessage::Finish => {
+                stream.finish()?;
+                return Ok(());
+            }
+        }
+    }
+    Err(ArchiveError::Io(
+        "the archive stream closed before it finished".to_owned(),
+    ))
+}
+
 /// Spawn the blocking tar/gzip writer. The task ends when a `Finish` message arrives, the input
 /// channel closes, or an error is sent to the body channel.
 #[must_use]
@@ -228,35 +257,7 @@ pub fn spawn_writer(
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let cap = u64::try_from(limits::MAX_COMPRESSED_BYTES).unwrap_or(u64::MAX);
-        let outcome = (|| -> Result<(), ArchiveError> {
-            let mut stream = PackStream::new(ChannelWriter {
-                tx: body.clone(),
-                written: 0,
-                cap,
-            });
-            while let Some(message) = messages.blocking_recv() {
-                match message {
-                    ArchiveMessage::Entries(entries) => {
-                        for entry in entries {
-                            stream.append(
-                                &entry.path,
-                                &entry.data,
-                                entry.executable,
-                                entry.symlink,
-                            )?;
-                        }
-                    }
-                    ArchiveMessage::Finish => {
-                        stream.finish()?;
-                        return Ok(());
-                    }
-                }
-            }
-            Err(ArchiveError::Io(
-                "the archive stream closed before it finished".to_owned(),
-            ))
-        })();
-        if let Err(error) = outcome {
+        if let Err(error) = write_archive(&mut messages, &body, cap) {
             let _ = body.blocking_send(Err(io::Error::other(error.to_string())));
         }
     })
@@ -299,12 +300,11 @@ pub fn archive_body(rx: mpsc::Receiver<Result<Bytes, io::Error>>) -> axum::body:
 #[must_use]
 pub fn start(
     workspace_id: String,
-    pinned: PinnedRevision,
+    mut pinned: PinnedRevision,
 ) -> mpsc::Receiver<Result<Bytes, io::Error>> {
     let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, io::Error>>(ARCHIVE_CHUNK_QUEUE);
     let (msg_tx, msg_rx) = mpsc::channel::<ArchiveMessage>(ARCHIVE_MESSAGE_DEPTH);
     drop(spawn_writer(msg_rx, body_tx.clone()));
-    let mut pinned = pinned;
     let files = std::mem::take(&mut pinned.files);
     let shared = Arc::new(tokio::sync::Mutex::new(pinned));
     tokio::spawn(async move {
@@ -474,7 +474,7 @@ mod tests {
         let error = writer.write(b"9").expect_err("cap must refuse");
         assert!(error.to_string().contains("compressed cap"), "{error}");
         let chunk = rx.try_recv().expect("queued chunk").expect("ok chunk");
-        assert_eq!(chunk.to_vec(), b"12345678");
+        assert_eq!(&chunk[..], b"12345678".as_slice());
     }
 
     fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {

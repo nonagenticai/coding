@@ -653,11 +653,11 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
     db.finish().await;
 }
 
+type ArchivedEntry = (Vec<u8>, u32, Option<String>);
+
 /// Decode a downloaded gzip tar into `path -> (bytes, mode, symlink target)`. A symlink entry
 /// has empty bytes and its target in the third slot.
-fn decode_archive(
-    bytes: &[u8],
-) -> std::collections::BTreeMap<String, (Vec<u8>, u32, Option<String>)> {
+fn decode_archive(bytes: &[u8]) -> std::collections::BTreeMap<String, ArchivedEntry> {
     let mut out = std::collections::BTreeMap::new();
     let decoder = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
@@ -4280,13 +4280,13 @@ async fn archive_download_matches_tree_checksums_and_blob_contents() {
             "link.txt"
         ]
     );
-    assert_eq!(entries["a.txt"].0, b"alpha\n".to_vec());
+    assert_eq!(entries["a.txt"].0, b"alpha\n");
     assert_eq!(entries["bin.dat"].0, vec![0, 1, 2, 3]);
-    assert_eq!(entries["bin/tool"].0, b"#!/bin/sh\n".to_vec());
+    assert_eq!(entries["bin/tool"].0, b"#!/bin/sh\n");
     assert_eq!(entries["bin/tool"].1 & 0o111, 0o111);
     assert_eq!(entries["a.txt"].1 & 0o111, 0);
-    assert_eq!(entries["dup-one.txt"].0, b"same\n".to_vec());
-    assert_eq!(entries["dup-two.txt"].0, b"same\n".to_vec());
+    assert_eq!(entries["dup-one.txt"].0, b"same\n");
+    assert_eq!(entries["dup-two.txt"].0, b"same\n");
     assert_eq!(entries["link.txt"].2.as_deref(), Some("a.txt"));
 
     // Tree metadata (path, bytes, sha256, mode) matches the archive entries.
@@ -4315,7 +4315,7 @@ async fn archive_download_matches_tree_checksums_and_blob_contents() {
         );
         let expected_mode = if link.is_some() {
             "120000"
-        } else if mode & 0o111 != 0 {
+        } else if *mode & 0o111 != 0 {
             "100755"
         } else {
             "100644"
@@ -4334,7 +4334,7 @@ async fn archive_download_matches_tree_checksums_and_blob_contents() {
         let blob = body_json(resp).await;
         let blob_bytes =
             coding::workspace::base64_decode(blob["data"].as_str().expect("data")).expect("base64");
-        assert_eq!(blob_bytes, content, "{path}");
+        assert_eq!(blob_bytes.as_slice(), content, "{path}");
     }
 
     // The download is byte-identical to `source_archive::pack` over the same tree.
@@ -4417,10 +4417,10 @@ async fn archive_honours_revision_and_validates_it() {
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["a.txt", "bin.dat", "keep.txt", "run.sh"]
     );
-    assert_eq!(entries["a.txt"].0, b"v1\n".to_vec());
+    assert_eq!(entries["a.txt"].0, b"v1\n");
     assert_eq!(entries["bin.dat"].0, vec![0, 1, 2, 3]);
-    assert_eq!(entries["keep.txt"].0, b"same\n".to_vec());
-    assert_eq!(entries["run.sh"].0, b"#!/bin/sh\necho v1\n".to_vec());
+    assert_eq!(entries["keep.txt"].0, b"same\n");
+    assert_eq!(entries["run.sh"].0, b"#!/bin/sh\necho v1\n");
     assert_eq!(entries["run.sh"].1 & 0o111, 0o111);
 
     // Omitting revision archives the current tree (r3).
@@ -4444,9 +4444,9 @@ async fn archive_honours_revision_and_validates_it() {
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["a.txt", "bin.dat", "later.txt", "run.sh"]
     );
-    assert_eq!(entries["a.txt"].0, b"v2\n".to_vec());
+    assert_eq!(entries["a.txt"].0, b"v2\n");
     assert_eq!(entries["bin.dat"].0, vec![4, 5, 6, 7]);
-    assert_eq!(entries["later.txt"].0, b"new\n".to_vec());
+    assert_eq!(entries["later.txt"].0, b"new\n");
 
     // Unknown and negative revisions are typed refusals, never an archive.
     let resp = post_json(
