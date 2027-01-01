@@ -47,6 +47,8 @@ fn sample_job(context: Option<JobContext>) -> Job {
         result: None,
         error: None,
         context,
+        tier: None,
+        escalation: None,
         timings: Timings {
             queued_at: "2026-12-17T10:00:00Z".to_owned(),
             started_at: None,
@@ -270,6 +272,7 @@ fn state_for(pool: &PgPool) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: None,
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 
@@ -312,7 +315,7 @@ fn single_field(key: &str, value: Value) -> Value {
 fn job_body(context: Option<Value>) -> Value {
     let mut body = json!({
         "kind": "test",
-        "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]}}
+        "input": {"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}}
     });
     if let Some(context) = context {
         body["context"] = context;

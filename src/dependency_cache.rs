@@ -373,14 +373,26 @@ fn source_scope(claim: &JobClaim, workspace_ref: Option<&str>) -> Option<String>
     }
 }
 
+/// The ref of workspace `w` in one text: its branch (`$3` when it has none) and its git bases.
+pub(crate) const WORKSPACE_REF_SQL: &str = "jsonb_build_array(
+    COALESCE((SELECT g.current_branch FROM workspace_git_state g WHERE g.workspace_id = w.id),
+             $3::text),
+    (SELECT jsonb_agg(jsonb_build_array(b.repo, b.root, b.git_ref)
+                      ORDER BY b.created_at, b.repo, b.root)
+     FROM workspace_bases b WHERE b.workspace_id = w.id)
+)::text";
+
 /// The ref a workspace's tree stands for: its current branch, and the repositories and refs its
 /// files were imported from, the latest last.
 ///
 /// The branch alone is not enough: switching it does not change the files, and a fetch of another
 /// ref into the same branch does. The order matters: a workspace that imported a fork and then its
-/// own repository again must not get the archive the fork's code could write. `prepared` is the `{id, revision}` list of the trees the worker
-/// packed for this job. `None` for any other source, or when the workspace has moved since: its
-/// ref now may not be the ref of the packed tree.
+/// own repository again must not get the archive the fork's code could write.
+///
+/// `prepared` is the `{id, revision}` list of the trees the worker packed for this job. When the
+/// workspace has moved past that revision, its ref now may not be the ref of the packed tree: then
+/// this is the one recorded when the job was submitted, or `None`. Also `None` for any other
+/// source.
 ///
 /// # Errors
 ///
@@ -404,26 +416,26 @@ pub async fn workspace_ref(
     else {
         return Ok(None);
     };
-    let found: Option<(String,)> = sqlx::query_as(
+    let sql = format!(
         r"
-        SELECT jsonb_build_array(
-                   COALESCE((SELECT g.current_branch FROM workspace_git_state g
-                             WHERE g.workspace_id = w.id), $4::text),
-                   (SELECT jsonb_agg(jsonb_build_array(b.repo, b.root, b.git_ref)
-                                     ORDER BY b.created_at, b.repo, b.root)
-                    FROM workspace_bases b WHERE b.workspace_id = w.id)
-               )::text
-        FROM workspaces w
-        WHERE w.tenant_id = $1 AND w.id = $2::uuid AND w.revision = $3
-        ",
-    )
-    .bind(&claim.tenant_id)
-    .bind(id)
-    .bind(revision)
-    .bind(DEFAULT_BRANCH)
-    .fetch_optional(pool)
-    .await?;
-    Ok(found.map(|(text,)| text))
+        SELECT COALESCE(
+            (SELECT {WORKSPACE_REF_SQL} FROM workspaces w
+             WHERE w.tenant_id = $1 AND w.id = $2::uuid AND w.revision = $4),
+            (SELECT j.workspace_ref FROM jobs j
+             WHERE j.tenant_id = $1 AND j.id = $5::uuid
+               AND (j.workspace_revisions ->> $2::text)::bigint = $4)
+        )
+        "
+    );
+    let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(&claim.tenant_id)
+        .bind(id)
+        .bind(DEFAULT_BRANCH)
+        .bind(revision)
+        .bind(&claim.id)
+        .fetch_one(pool)
+        .await?;
+    Ok(found)
 }
 
 /// The keys to delete: everything last written before `cutoff`, then each tenant's oldest
@@ -636,6 +648,9 @@ mod tests {
             input,
             timeout_seconds: 900,
             attempts: 1,
+            shutdowns: 0,
+            tier: crate::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("worker/1"),
         }
     }

@@ -12,8 +12,8 @@
 //!   evaluation flags, `--git`/install-from-URL forms and any argument carrying a URL are refused;
 //! * argument count, per-argument length, total size and captured stdout/stderr are bounded; the
 //!   whole output also goes to the Pod log, which the worker keeps as the `runner_log` artifact;
-//! * the command runs in the same isolated kata Pod as every other kind, with no credentials
-//!   added beyond the existing sandbox environment;
+//! * the command runs in the same isolated kata Pod as every other kind, in an explicitly
+//!   constructed environment that carries no cache credential, job spec or token;
 //! * `mutates: true` snapshots the source tree before and after and returns changed files in the
 //!   existing gzip+base64 `result.files` contract the workspace apply route already consumes.
 //!

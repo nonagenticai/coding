@@ -108,6 +108,16 @@ struct CheckCmd {
     /// Skip the doctest step of the Rust check plan (the lightweight gate).
     #[arg(long)]
     skip_doc_tests: bool,
+    /// Build, lint and test only this package of a Rust workspace; repeat for more. Packages that
+    /// depend on it are not tested.
+    #[arg(long = "package", short = 'p', value_name = "NAME")]
+    packages: Vec<String>,
+    /// Cargo features to enable, comma-separated: <feature> or <package>/<feature>.
+    #[arg(long, value_delimiter = ',', value_name = "FEATURES")]
+    features: Vec<String>,
+    /// With --kind test, build and run only this integration test target; repeat for more.
+    #[arg(long = "test-target", value_name = "NAME")]
+    test_targets: Vec<String>,
     /// Print the job JSON instead of the human verdict.
     #[arg(long)]
     json: bool,
@@ -210,6 +220,9 @@ async fn main() -> ExitCode {
                 snapshot: cmd.snapshot,
                 timeout_seconds: cmd.timeout,
                 skip_doc_tests: cmd.skip_doc_tests,
+                packages: cmd.packages,
+                features: cmd.features,
+                test_targets: cmd.test_targets,
                 json: cmd.json,
                 dry_run: cmd.dry_run,
                 dir: cmd.dir,
@@ -321,6 +334,7 @@ async fn connect_and_migrate(
 
 async fn serve() -> Result<(), StartupError> {
     let cfg = Config::from_env()?;
+    cfg.admitted_tenants.log_startup();
     let pool = connect_and_migrate(&cfg.database_url, cfg.database_migrate_url.as_deref()).await?;
 
     let github_app = coding::github_app::GitHubApp::from_env()
@@ -382,6 +396,7 @@ async fn serve() -> Result<(), StartupError> {
     let state = AppState {
         pool,
         default_tenant: cfg.default_tenant.clone(),
+        admitted_tenants: cfg.admitted_tenants.clone(),
         source_repos: coding::allowlist::configured_source_repos(),
         output_repos: coding::deliver::configured_output_repos(),
         github_app,

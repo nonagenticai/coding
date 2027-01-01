@@ -66,6 +66,7 @@ fn state_with(pool: &PgPool, mcp_http: Option<Arc<McpHttpConfig>>) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http,
         github_key_root: Some(shared_key_root()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 

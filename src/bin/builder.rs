@@ -200,7 +200,10 @@ async fn run(spec: &RunnerSpec) -> Result<Value, String> {
     let raw_oci = root.join("oci-raw.tar");
     let context_dir = root.join("context");
     let build_args = build_args(build);
-    let mut command = Command::new("buildctl");
+    let mut command = coding::runner::child_env::tokio_command(
+        "buildctl",
+        coding::runner::child_env::Profile::Builder,
+    );
     command
         .arg("--addr")
         .arg(&address)
@@ -291,11 +294,17 @@ async fn ensure_buildkit(started: Instant, deadline_seconds: u64) -> Result<Stri
         .try_clone()
         .map_err(|error| format!("cannot duplicate the BuildKit log handle: {error}"))?;
     let mut command = if Path::new("/usr/local/bin/buildkitd-rootless.sh").exists() {
-        let mut command = Command::new("/usr/local/bin/buildkitd-rootless.sh");
+        let mut command = coding::runner::child_env::tokio_command(
+            "/usr/local/bin/buildkitd-rootless.sh",
+            coding::runner::child_env::Profile::Builder,
+        );
         command.env("XDG_RUNTIME_DIR", "/tmp/run");
         command
     } else if Path::new("/usr/local/bin/rootlesskit").exists() {
-        let mut command = Command::new("/usr/local/bin/rootlesskit");
+        let mut command = coding::runner::child_env::tokio_command(
+            "/usr/local/bin/rootlesskit",
+            coding::runner::child_env::Profile::Builder,
+        );
         command
             .env("XDG_RUNTIME_DIR", "/tmp/run")
             .env("HOME", "/tmp")
@@ -305,7 +314,10 @@ async fn ensure_buildkit(started: Instant, deadline_seconds: u64) -> Result<Stri
             ));
         command
     } else {
-        let mut command = Command::new("buildkitd");
+        let mut command = coding::runner::child_env::tokio_command(
+            "buildkitd",
+            coding::runner::child_env::Profile::Builder,
+        );
         command.args(rootless_buildkitd_args(BUILDKIT_ADDR, "/tmp/buildkit/root"));
         command
     };

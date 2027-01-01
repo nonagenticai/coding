@@ -315,6 +315,9 @@ fn claim(spec: Value, timeout_seconds: i64) -> JobClaim {
         input: Value::Object([("ci_wait".to_owned(), spec)].into_iter().collect()),
         timeout_seconds,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/ci_bridge"),
     }
 }
@@ -902,6 +905,7 @@ fn state_for(pool: &PgPool) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: None,
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 

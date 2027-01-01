@@ -85,6 +85,7 @@ impl Bench {
             github_admin_repos: Vec::new(),
             mcp_http: None,
             github_key_root: Some(keys.path().to_path_buf()),
+            admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
         };
         Self {
             state,
@@ -297,6 +298,9 @@ impl Bench {
             input: json!({"source": source, "output": output}),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: coding::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
         };
         let github = self.state.github_app.as_deref();

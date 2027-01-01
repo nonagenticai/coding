@@ -15,6 +15,7 @@
 //!   and still produce a result, so a cancelled job is data rather than a missing log.
 
 pub mod analysis;
+pub mod child_env;
 pub mod clean_code;
 pub mod command;
 pub mod contracts;
@@ -35,7 +36,9 @@ pub mod redis;
 pub mod reports;
 pub mod result;
 pub mod security;
+pub mod selection;
 pub mod spec;
+pub(crate) mod test_quality;
 pub mod tests;
 pub mod upgrade;
 
@@ -235,7 +238,7 @@ const RUST_TEST_LITE: &[Planned] = &[RUST_NEXTEST];
 
 const RUST_LINT: &[Planned] = &[RUST_FMT, RUST_CLIPPY];
 
-const RUST_BUILD: &[Planned] = &[Planned {
+const RUST_BUILD_STEP: Planned = Planned {
     name: "cargo build",
     program: "cargo",
     args: &["build", "--locked"],
@@ -243,7 +246,8 @@ const RUST_BUILD: &[Planned] = &[Planned {
     needs_redis: false,
     capture_stdout: false,
     fail_on_stdout: false,
-}];
+};
+const RUST_BUILD: &[Planned] = &[RUST_BUILD_STEP];
 
 /// The Python plans mirror the estate's Python archetype command for command (`uv lock --check`,
 /// `uv sync --all-extras`, `ruff check`, `ruff format --check`, `ty check`, `pytest`), so the
@@ -1439,6 +1443,44 @@ pub fn apply_test_run_options(step: &Planned, options: &JobOptions, argv: &mut V
     }
 }
 
+/// Limit a Rust step to `input.options.packages`, `features` and `test_targets`. The formatter
+/// takes the packages, every step that compiles also the features, and the test suite the test
+/// targets. Each name is part of one `--flag=value` element and stands before a `--`.
+pub fn apply_build_selection(step: &Planned, options: &JobOptions, argv: &mut Vec<String>) {
+    let suite = [
+        RUST_NEXTEST.name,
+        RUST_COVERAGE_STEP.name,
+        RUST_TEST_LIST_STEP.name,
+    ]
+    .contains(&step.name);
+    let compiles =
+        suite || [RUST_CLIPPY.name, RUST_DOCTEST.name, RUST_BUILD_STEP.name].contains(&step.name);
+    if !compiles && step.name != RUST_FMT.name {
+        return;
+    }
+    let mut selection: Vec<String> = options
+        .packages
+        .iter()
+        .map(|package| format!("--package={package}"))
+        .collect();
+    if compiles && !options.features.is_empty() {
+        selection.push(format!("--features={}", options.features.join(",")));
+    }
+    if suite {
+        selection.extend(
+            options
+                .test_targets
+                .iter()
+                .map(|target| format!("--test={target}")),
+        );
+    }
+    let at = argv
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(argv.len());
+    argv.splice(at..at, selection);
+}
+
 /// Append the job's allowlisted `input.options.build_args` to a planned step's argv in the
 /// position its tool expects: Go flags right after the subcommand (before package patterns) and
 /// Maven, Gradle and `dotnet` arguments at the end. Entries meant for another tool are skipped.
@@ -1543,6 +1585,21 @@ pub fn plan_with_tree(
     plan_with_toolchains(profile, kind, options, js, c, java)
 }
 
+/// Whether the doctests stay out of a Rust test plan. They run once per job set, in the first
+/// shard; a filter and named test targets select from the suite, and `--doc` cannot be combined
+/// with `--test`.
+fn skips_doctests(options: &JobOptions) -> bool {
+    let later_shard = options
+        .partition
+        .as_deref()
+        .and_then(crate::domain::parse_test_partition)
+        .is_some_and(|(shard, _)| shard > 1);
+    options.skip_doc_tests
+        || options.test_filter.is_some()
+        || !options.test_targets.is_empty()
+        || later_shard
+}
+
 /// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
 /// manager, the marker-selected C/C++ build tool and the marker-selected Java build tool. `None`
 /// means this runner cannot execute it — an unimplemented kind, or a kind the profile has no gate
@@ -1584,15 +1641,7 @@ pub fn plan_with_toolchains(
             Profile::CSharp => return Some(CSHARP_COVERAGE),
         }
     }
-    // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
-    // full doctest compile is the cost a targeted run exists to avoid.
-    // Doctests cannot be partitioned: shard 1 runs them, so N shards equal one whole run.
-    let later_shard = options
-        .partition
-        .as_deref()
-        .and_then(crate::domain::parse_test_partition)
-        .is_some_and(|(shard, _)| shard > 1);
-    let skip_doctests = options.skip_doc_tests || options.test_filter.is_some() || later_shard;
+    let skip_doctests = skips_doctests(options);
     Some(match (profile, kind) {
         (Profile::Rust, JobKind::Test) if skip_doctests => RUST_TEST_LITE,
         (Profile::Rust, JobKind::Check) if skip_doctests => RUST_CHECK_LITE,
@@ -1872,6 +1921,101 @@ mod runner_plan_tests {
         for step in RUST_LINT {
             assert_eq!(argv_with(step, &options), step.args, "{}", step.name);
         }
+    }
+
+    #[test]
+    fn ps1_a_selection_limits_every_rust_step() {
+        let options = JobOptions {
+            packages: vec!["alpha".to_owned(), "beta".to_owned()],
+            features: vec!["tls".to_owned(), "alpha/x".to_owned()],
+            test_targets: vec!["smoke".to_owned()],
+            ..JobOptions::default()
+        };
+        let argv = |step: &Planned| {
+            let mut argv = argv_with(step, &options);
+            apply_build_selection(step, &options, &mut argv);
+            argv.join(" ")
+        };
+        let packages = "--package=alpha --package=beta";
+        let built = format!("{packages} --features=tls,alpha/x");
+        assert_eq!(argv(&RUST_FMT), format!("fmt --check {packages}"));
+        assert_eq!(
+            argv(&RUST_CLIPPY),
+            format!("clippy --all-targets --locked {built} -- -D warnings")
+        );
+        assert_eq!(
+            argv(&RUST_DOCTEST),
+            format!("test --doc --locked {built}"),
+            "cargo refuses --doc together with --test"
+        );
+        assert_eq!(argv(&RUST_BUILD_STEP), format!("build --locked {built}"));
+        for step in [&RUST_NEXTEST, &RUST_COVERAGE_STEP, &RUST_TEST_LIST_STEP] {
+            let argv = argv(step);
+            assert!(argv.ends_with(&format!("{built} --test=smoke")), "{argv}");
+        }
+    }
+
+    #[test]
+    fn ps1_no_selection_leaves_every_step_as_it_was() {
+        for step in [&RUST_FMT, &RUST_CLIPPY, &RUST_DOCTEST, &RUST_NEXTEST] {
+            let mut argv = step_argv(step, None);
+            apply_build_selection(step, &JobOptions::default(), &mut argv);
+            assert_eq!(argv, step.args, "{}", step.name);
+        }
+    }
+
+    #[test]
+    fn ps1_filter_and_shard_apply_inside_the_selection() {
+        let options = JobOptions {
+            packages: vec!["alpha".to_owned()],
+            test_filter: Some("test(needle)".to_owned()),
+            partition: Some("count:1/2".to_owned()),
+            ..JobOptions::default()
+        };
+        let mut argv = step_argv(&RUST_NEXTEST, options.test_filter.as_deref());
+        apply_test_run_options(&RUST_NEXTEST, &options, &mut argv);
+        apply_build_selection(&RUST_NEXTEST, &options, &mut argv);
+        for expected in [
+            "-E",
+            "test(needle)",
+            "--partition=count:1/2",
+            "--package=alpha",
+        ] {
+            assert!(
+                argv.iter().any(|arg| arg == expected),
+                "{expected}: {argv:?}"
+            );
+        }
+
+        // After a `--` cargo hands an argument on to clippy or the test program, which would
+        // build everything and only then complain, or ignore it.
+        let mut argv = step_argv(&RUST_CLIPPY, options.test_filter.as_deref());
+        apply_test_run_options(&RUST_CLIPPY, &options, &mut argv);
+        apply_build_selection(&RUST_CLIPPY, &options, &mut argv);
+        let at = |wanted: &str| argv.iter().position(|arg| arg == wanted);
+        let package = at("--package=alpha").expect("the package");
+        assert!(package < at("--").expect("a separator"), "{argv:?}");
+    }
+
+    #[test]
+    fn ps1_named_test_targets_leave_the_doctests_out() {
+        let names = |options: &JobOptions| -> Vec<&str> {
+            plan_with(Profile::Rust, JobKind::Test, options)
+                .expect("plan")
+                .iter()
+                .map(|step| step.name)
+                .collect()
+        };
+        let targets = JobOptions {
+            test_targets: vec!["smoke".to_owned()],
+            ..JobOptions::default()
+        };
+        assert_eq!(names(&targets), [RUST_NEXTEST.name]);
+        let packages = JobOptions {
+            packages: vec!["alpha".to_owned()],
+            ..JobOptions::default()
+        };
+        assert_eq!(names(&packages), [RUST_DOCTEST.name, RUST_NEXTEST.name]);
     }
 
     #[test]

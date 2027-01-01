@@ -125,12 +125,12 @@ pub async fn create_source(
     // request, including the k8s probes, for the duration of the inflate.
     let validating = body.clone();
     let validated = tokio::task::spawn_blocking(move || {
-        let manifest = source_archive::validate(&validating)?;
+        let (manifest, landmarks) = source_archive::validate_with_landmarks(&validating)?;
         let sha256 = source_archive::sha256_hex(&validating);
-        Ok::<_, source_archive::ArchiveError>((manifest, sha256))
+        Ok::<_, source_archive::ArchiveError>((manifest, landmarks, sha256))
     })
     .await;
-    let (manifest, sha256) = match validated {
+    let (manifest, landmarks, sha256) = match validated {
         Ok(Ok(validated)) => validated,
         Ok(Err(error)) => return AppError::BadRequest(error.to_string()).into_response(),
         Err(error) => {
@@ -150,8 +150,13 @@ pub async fn create_source(
         return AppError::PayloadTooLarge("the archive is too large to record".to_owned())
             .into_response();
     };
-    let created =
-        store::create_source(&state.pool, tenant.as_str(), &sha256, bytes, files, &body).await;
+    let upload = store::UploadedSource {
+        sha256: &sha256,
+        bytes,
+        files,
+        landmarks: crate::submission::recordable(landmarks),
+    };
+    let created = store::create_uploaded_source(&state.pool, tenant.as_str(), &upload, &body).await;
     drop(permit);
 
     match created {

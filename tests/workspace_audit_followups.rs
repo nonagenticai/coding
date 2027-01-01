@@ -291,6 +291,9 @@ async fn pinned_revision_readers_and_dev_container_sync_refuse_a_creating_worksp
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     };
     let error = coding::worker::execute_sandbox(

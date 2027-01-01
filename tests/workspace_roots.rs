@@ -95,6 +95,7 @@ fn state_for(pool: &PgPool) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: None,
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 
@@ -367,6 +368,9 @@ async fn delivery_and_import_refuse_protected_roots() {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     };
     for output_root in [Some("sources/a"), Some("sources/a/app.py")] {

@@ -1103,6 +1103,7 @@ async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Valu
         github_admin_repos: allowed,
         mcp_http: None,
         github_key_root: Some(root.path().to_path_buf()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     };
     let request = Request::builder()
         .method("POST")
@@ -2914,6 +2915,7 @@ async fn repos_list_global_wildcard_is_tenant_scoped_and_keeps_filtering() {
         github_admin_repos: vec!["*/*".to_owned()],
         mcp_http: None,
         github_key_root: Some(root.path().to_path_buf()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     };
 
     // The `*/*` tenant may list any organisation; the returned repositories still pass

@@ -120,6 +120,7 @@ fn state_with_app(pool: &PgPool, github_app: Option<Arc<GitHubApp>>, key_root: &
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: Some(key_root.to_path_buf()),
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 
@@ -1247,6 +1248,9 @@ fn job_claim(id: &str, tenant: &str, kind: JobKind, input: Value) -> JobClaim {
         input,
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }

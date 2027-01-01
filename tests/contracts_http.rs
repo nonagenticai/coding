@@ -106,6 +106,7 @@ fn app_state(pool: &PgPool) -> AppState {
         github_admin_repos: Vec::new(),
         mcp_http: None,
         github_key_root: None,
+        admitted_tenants: coding::tenant::AdmittedTenants::Unrestricted,
     }
 }
 
@@ -214,6 +215,7 @@ fn fast_settings() -> WorkerSettings {
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     }
 }
 

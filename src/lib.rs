@@ -29,9 +29,11 @@ mod github_refusal;
 pub mod hunt;
 pub mod intelligence;
 pub mod intelligence_jobs;
+pub mod job_tier;
 pub mod limits;
 pub mod log_text;
 pub mod mcp;
+pub mod node_memory;
 pub mod parity;
 pub mod parity_behaviour;
 pub mod parity_schema;
@@ -47,6 +49,7 @@ pub mod sandbox_listener;
 pub mod source_archive;
 pub mod source_relay;
 pub mod store;
+pub mod submission;
 pub mod symbols;
 pub mod telemetry;
 pub mod tenant;
@@ -97,6 +100,9 @@ pub struct AppState {
     /// in-cluster callers that have no trusted edge in front of them (conveyor). Unset is
     /// fail-closed: a missing header is 401.
     pub default_tenant: Option<String>,
+    /// `CODING_ADMITTED_TENANTS`: which resolved tenant ids the API admits. `Unrestricted` when
+    /// the variable is unset; `DenyAll` when it is present but empty, unreadable or malformed.
+    pub admitted_tenants: crate::tenant::AdmittedTenants,
     /// `CODING_SOURCE_REPOS`, resolved once at startup: the repositories a read job may read and
     /// a workspace may be imported from (`owner/name` or `owner/*`). The worker re-reads the same
     /// variable at claim time, so a read is refused at the earliest point that can answer without

@@ -86,6 +86,20 @@ jobs:
       - name: scan tracked files
         run: bash scripts/ci/no-private-refs.sh
 
+  # Every production process start must go through the single helper that clears the
+  # environment and applies an explicit allowlist. Tests and the build script are reviewed
+  # exceptions; the self-test proves a new direct spawn is refused.
+  process-start-guard:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: self-test the guard
+        run: python3 scripts/ci/check-process-starts.py --self-test
+      - name: refuse new direct process starts
+        run: python3 scripts/ci/check-process-starts.py
+
   checks:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest

@@ -188,6 +188,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 						max_length: 16,
 					},
 				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_targets',
+					title: 'Test targets',
+					description: 'Rust test only: build and run just these integration test targets.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
 			],
 		},
 		{
@@ -278,6 +303,23 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					required: false,
 					item_kind: 'string',
 				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
 			],
 		},
 		{
@@ -364,6 +406,23 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					title: 'Build args',
 					description:
 						'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
 					kind: 'list',
 					required: false,
 					item_kind: 'string',
@@ -496,6 +555,23 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 						min: 1,
 						max: 8,
 					},
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
 				},
 			],
 		},
@@ -3419,7 +3495,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Tests and coverage analysis',
 			description:
-				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (skipped, assertion-free, untested change, flaky).',
+				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (untested change, flaky, skipped, and tests that cannot fail: no assertion, empty, always true, searching their own source, not awaited, returning early; BDD scenarios whose steps check nothing, only check absence or have no step definition).',
 			target: 'job',
 			binding: {
 				surface: 'analyze',
@@ -5020,7 +5096,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 			group: 'analysis',
 			title: 'Composite code validation',
 			description:
-				"Validate a workspace file's syntax, imports and lint, each tri-state; read-incomplete files are not_computed.",
+				"Validate a workspace file's syntax, imports, lint and tests (tests and .feature scenarios that cannot fail), each tri-state; read-incomplete files are not_computed.",
 			target: 'workspace',
 			binding: {
 				surface: 'route',
@@ -5054,7 +5130,7 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 				{
 					name: 'validation_type',
 					title: 'Validation types',
-					description: 'comma-separated: syntax, imports, lint (or any subset).',
+					description: 'comma-separated: syntax, imports, lint, tests (or any subset).',
 					kind: 'string',
 					required: true,
 				},
@@ -16317,6 +16393,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 						max_length: 16,
 					},
 				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_targets',
+					title: 'Test targets',
+					description: 'Rust test only: build and run just these integration test targets.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
 			],
 		},
 		{
@@ -16428,6 +16529,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 						max: 8,
 					},
 				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_targets',
+					title: 'Test targets',
+					description: 'Rust test only: build and run just these integration test targets.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
 			],
 		},
 		{
@@ -16499,6 +16625,31 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 					kind: 'boolean',
 					required: false,
 					default: true,
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Rust only: build, lint and test just these packages. Packages that depend on them are not tested.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'features',
+					title: 'Features',
+					description: 'Rust only: cargo features to enable, <feature> or <package>/<feature>.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_targets',
+					title: 'Test targets',
+					description: 'Rust test only: build and run just these integration test targets.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
 				},
 			],
 		},

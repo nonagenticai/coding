@@ -222,6 +222,10 @@ omitted from the request for it, so a Rust job sends exactly the body it sent be
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.
 
+On a large Rust workspace, limit what is built: `coding check --gates test --package alpha
+--features tls` builds and tests `alpha` alone (`--package` and `--test-target` repeat). Crates that
+depend on it are not tested, and the result says so.
+
 The Python plan mirrors the estate's Python CI command for command — including `ty check src`, the
 archetype's scope: checking the whole project reports diagnostics in `tests/` that CI never sees,
 and a gate stricter than CI blocks a push CI would accept. Two limits today: the image carries
@@ -299,7 +303,8 @@ The result carries `parity` beside `checks`: `mode`, `counts` (`routes`, `equal`
 `actual`), and `truncated`. The report states what was computed and adds no judgement; it is
 capped at 96 KiB, and the counts always describe the whole comparison.
 
-The worker runs up to `CODING_WORKER_CONCURRENCY` jobs at once (default 4); all workers together never
+The worker runs up to `CODING_WORKER_CONCURRENCY` heavy jobs at once (default 4), and light ones beside
+them (see "Tiers" in `docs/RUNBOOK.md`); all workers together never
 claim more heavy jobs than that, and a job whose worker died still counts. Every claim carries
 its own fencing token, so a slot that lost its lease can never heartbeat, complete, fail or
 cancel the job a newer claim owns, and a slot that panics cannot leave its lease renewing;
