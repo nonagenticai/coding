@@ -3824,6 +3824,9 @@ mod tests {
             }),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: crate::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
         };
         assert!(
