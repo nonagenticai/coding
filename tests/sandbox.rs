@@ -730,11 +730,11 @@ async fn sidecar_lifecycle_and_resource_totals() {
 /// @verify=U1.5: every log read names the runner container (or the builder for builder Pods).
 #[tokio::test]
 async fn log_read_requests_runner_container() {
-    let stub = stub(StubInner {
+    let log_stub = stub(StubInner {
         log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
         ..Default::default()
     });
-    let sandbox = sandbox_for(&stub).await;
+    let sandbox = sandbox_for(&log_stub).await;
     let _ = sandbox.logs("coding-run-job-1", 1000).await.expect("log");
     let _ = sandbox
         .logs_all_capped_in("coding-runs", "coding-run-job-1", LOG_BYTE_CAP)
@@ -744,7 +744,12 @@ async fn log_read_requests_runner_container() {
         .logs_container_in("coding-runs", "coding-run-job-1", "builder", 10)
         .await
         .expect("builder log");
-    let queries = stub.inner.lock().expect("stub lock").log_queries.clone();
+    let queries = log_stub
+        .inner
+        .lock()
+        .expect("stub lock")
+        .log_queries
+        .clone();
     assert_eq!(queries.len(), 3);
     assert!(queries[0].contains("container=runner"), "{queries:?}");
     assert!(queries[0].contains("tailLines=1000"), "{queries:?}");
