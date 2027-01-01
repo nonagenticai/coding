@@ -1374,7 +1374,32 @@ async fn run_units(
     }
 
     if spec.kind == JobKind::Command {
-        return run_command_kind(
+        // A `command` argv is arbitrary: restore and save the dependency cache and report the
+        // compilation-cache statistics only for a single Rust tree (or an argv starting with
+        // `cargo`). Every other command runs untouched, with no cache field. A no-cache job skips
+        // the dependency cache and sccache entirely.
+        let rust_cache = !spec.no_cache && command_uses_dependency_cache(spec, &units);
+        let mut dependency_cache: Option<DependencyCache> = None;
+        if rust_cache
+            && let Some(offer) = &spec.dependency_cache
+            && let Some(unit) = units.first()
+            && let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        {
+            let plan_dir = unit_plan_dir(unit);
+            let layout = Layout {
+                target_dir: target_dir_for(&plan_dir),
+                cargo_home: PathBuf::from(cargo_home),
+            };
+            let opened = DependencyCache::open(offer, &plan_dir, layout, deadline, cancel).await;
+            let Ok(cache) = opened else {
+                result.status = Status::Cancelled;
+                "the job was cancelled while restoring its dependencies"
+                    .clone_into(&mut result.summary);
+                return result;
+            };
+            dependency_cache = cache;
+        }
+        let mut result = run_command_kind(
             spec,
             &units,
             &mut database,
@@ -1384,6 +1409,17 @@ async fn run_units(
             result,
         )
         .await;
+        if rust_cache && !matches!(result.status, Status::Timeout | Status::Cancelled) {
+            report_and_save_cache(
+                &mut result,
+                spec.no_cache,
+                dependency_cache,
+                deadline,
+                cancel,
+            )
+            .await;
+        }
+        return result;
     }
 
     let mut database_url: Option<String> = None;
@@ -2275,12 +2311,31 @@ async fn run_units(
         println!("{diagnostics}");
     }
 
-    // Informational only: the verdict was decided by the checks above, and a cache that is
-    // unreachable, unconfigured or absent leaves this `None` rather than changing the result.
-    // A no-cache job never runs sccache at all — not even `--show-stats` — and reports no cache.
-    if !spec.no_cache
-        && let Some(stats) = sccache_stats().await
-    {
+    report_and_save_cache(
+        &mut result,
+        spec.no_cache,
+        dependency_cache,
+        deadline,
+        cancel,
+    )
+    .await;
+
+    finish(result)
+}
+
+/// Report the compilation-cache statistics and save the restored dependency archive after the
+/// job's checks are decided. Informational only: the verdict was decided by the checks above, and
+/// a cache that is unreachable, unconfigured or absent leaves `cache` `None` rather than changing
+/// the result. A no-cache job never runs sccache at all — not even `--show-stats` — and reports
+/// no cache.
+async fn report_and_save_cache(
+    result: &mut RunnerResult,
+    no_cache: bool,
+    dependency_cache: Option<DependencyCache>,
+    deadline: TokioInstant,
+    cancel: &mut Cancellation,
+) {
+    if !no_cache && let Some(stats) = sccache_stats().await {
         println!(
             "sccache hits={} misses={} errors={}",
             stats.hits, stats.misses, stats.errors
@@ -2291,8 +2346,30 @@ async fn run_units(
     if let Some(cache) = dependency_cache {
         cache.save(deadline, cancel).await;
     }
+}
 
-    finish(result)
+/// Whether a `command` job uses the dependency cache and reports the compilation-cache stats.
+///
+/// The argv of a `command` job is arbitrary, so Rust is detected from the materialised tree as
+/// well as the program: one Rust tree (`Cargo.toml` at its root) or an argv whose program is
+/// `cargo` (the allowlist admits only the bare name). Everything else runs untouched.
+fn command_uses_dependency_cache(spec: &RunnerSpec, units: &[Unit<'_>]) -> bool {
+    if units.len() != 1 || !spec.input.sources.is_empty() {
+        return false;
+    }
+    let Some(unit) = units.first() else {
+        return false;
+    };
+    if unit.source.is_none() || unit.profile != Profile::Rust {
+        return false;
+    }
+    let cargo = spec
+        .input
+        .command
+        .as_ref()
+        .and_then(|command| command.argv.first())
+        .is_some_and(|program| program == "cargo");
+    cargo || Profile::Rust.has_marker(&unit_plan_dir(unit))
 }
 
 /// A test step that produced a report claiming zero executed tests is not a pass.
@@ -5622,5 +5699,94 @@ test-threads = 16
             .expect("the upload retries a broken first connection");
         assert_eq!(manifest.sha256, artifact_sha256_hex(&artifact.bytes));
         server.join().expect("server thread");
+    }
+
+    /// A command job uses the dependency cache only for one Rust tree or an argv starting with
+    /// `cargo`; an arbitrary argv in another tree, another profile or several sources does not.
+    #[test]
+    fn command_dependency_cache_detects_rust_tree_or_cargo_argv() {
+        fn unit<'a>(dir: &Path, profile: Profile, source: Option<&'a Source>) -> Unit<'a> {
+            Unit {
+                name: None,
+                profile,
+                source,
+                dir: dir.to_path_buf(),
+                root: None,
+            }
+        }
+        let base = std::env::temp_dir().join(format!("coding-exec-cache-{}", std::process::id()));
+        let rust = base.join("rust");
+        let other = base.join("other");
+        std::fs::create_dir_all(&rust).expect("rust dir");
+        std::fs::create_dir_all(&other).expect("other dir");
+        std::fs::write(rust.join("Cargo.toml"), "[package]\n").expect("manifest");
+        let source = Source::Inline { files: Vec::new() };
+        let spec_for = |argv: &[&str], profile: Profile| RunnerSpec {
+            job_id: "job".to_owned(),
+            tenant_id: "t".to_owned(),
+            kind: JobKind::Command,
+            attempt: 1,
+            workspace_id: None,
+            deadline_seconds: 60,
+            input: crate::domain::JobInput {
+                profile,
+                source: Some(source.clone()),
+                command: Some(crate::domain::CommandSpec {
+                    argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+                    ..crate::domain::CommandSpec::default()
+                }),
+                ..crate::domain::JobInput::default()
+            },
+            files_upload: None,
+            artifact_upload: None,
+            build_upload: None,
+            dependency_cache: None,
+            no_cache: false,
+        };
+        let cargo = spec_for(&["cargo", "check"], Profile::Rust);
+        let shell_command = spec_for(&["bash", "ok.sh"], Profile::Rust);
+        // A single Rust tree with any argv, and a cargo argv in any tree.
+        assert!(command_uses_dependency_cache(
+            &shell_command,
+            &[unit(&rust, Profile::Rust, Some(&source))]
+        ));
+        assert!(command_uses_dependency_cache(
+            &cargo,
+            &[unit(&other, Profile::Rust, Some(&source))]
+        ));
+        // An arbitrary argv in a non-Rust tree is untouched, as is a non-Rust profile.
+        assert!(!command_uses_dependency_cache(
+            &shell_command,
+            &[unit(&other, Profile::Rust, Some(&source))]
+        ));
+        let python_cargo = spec_for(&["cargo", "check"], Profile::Python);
+        assert!(!command_uses_dependency_cache(
+            &python_cargo,
+            &[unit(&other, Profile::Python, Some(&source))]
+        ));
+        // Several sources, no source, or a multi-source spec never use the command cache.
+        assert!(!command_uses_dependency_cache(
+            &cargo,
+            &[
+                unit(&other, Profile::Rust, Some(&source)),
+                unit(&rust, Profile::Rust, Some(&source)),
+            ]
+        ));
+        assert!(!command_uses_dependency_cache(
+            &cargo,
+            &[unit(&other, Profile::Rust, None)]
+        ));
+        let mut multi = cargo.clone();
+        multi.input.sources = vec![crate::domain::NamedSource {
+            name: "x".to_owned(),
+            profile: Profile::Rust,
+            source: source.clone(),
+            root: None,
+        }];
+        assert!(!command_uses_dependency_cache(
+            &multi,
+            &[unit(&other, Profile::Rust, Some(&source))]
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

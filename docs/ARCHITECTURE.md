@@ -513,6 +513,11 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 - The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
   that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
   the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.
+- When the source is a single Rust tree (`Cargo.toml` at its root) or the argv's program is
+  `cargo`, the job restores the dependency cache before the command, saves the built registry
+  dependencies afterwards and reports `cache {hits, misses, errors}` as a `test` job does. Any
+  other command runs untouched — no archive fetch, no save and no `cache` field — because a
+  command's argv is arbitrary.
 - `services.postgres` / `services.redis` start the existing lazy throwaway PostgreSQL 19 /
   Redis immediately before the command and export `TEST_DATABASE_URL` + `DATABASE_URL` (Postgres)
   and `TEST_REDIS_URL`, `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT` (Redis) to that child only. No

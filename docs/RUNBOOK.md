@@ -541,7 +541,9 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
 - **Two namespaces in one bucket.** A job whose every source is a git repository on
   `CODING_SCCACHE_WRITE_REPOS` writes `<base>git/`; everything else — the commit gate's uploaded
   working tree included — writes `<base>uploads/`. Each is a separate MinIO identity confined to its
-  own subtree, so an upload cannot write an object a trusted build reads.
+  own subtree, so an upload cannot write an object a trusted build reads. A workspace is relayed
+  as an uploaded tree and stays in `uploads/` even when its base repository is on
+  `CODING_SCCACHE_WRITE_REPOS`: its code can be edited without push access.
 - **The credential is an OPTIONAL `secretKeyRef`.** A missing Secret, an unreachable bucket or an
   image without the binary all leave the build uncached; a cache failure is never a failed check.
 - **Credentials stay in the runner.** The Pod's cache variables belong to the runner process,
@@ -615,8 +617,10 @@ crate and starts one wrapper call per unit. The dependency cache stores the buil
 of a workspace, so cargo finds them fresh and does none of that.
 
 - **Scope.** One object per tenant, workspace (or git URL), ref and kind, for `build`, `test`,
-  `check` and `lint` jobs with one Rust source. Uploads and inline trees are not cached: they name
-  no ref the service can check.
+  `check` and `lint` jobs with one Rust source, and for a `command` job whose source is a single
+  Rust tree (`Cargo.toml` at its root) or whose argv starts with `cargo`. Any other command runs
+  untouched: no restore, no save and no `cache` field. Uploads and inline trees are not cached:
+  they name no ref the service can check.
 - **Refs.** A job never restores what another branch left. For a git source the ref is the one the
   job names; for a workspace it is the current branch plus the repositories and refs its files
   were fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the

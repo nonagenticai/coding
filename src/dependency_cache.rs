@@ -197,12 +197,14 @@ impl DependencyCache {
     ///
     /// The claim is the authenticated job row: neither the tenant nor the source identity can be
     /// chosen by the code that runs in the Pod. `workspace_ref` is what [`workspace_ref`] answered
-    /// for a workspace source; without it such a job is not cached.
+    /// for a workspace source; without it such a job is not cached. A `command` claim is offered
+    /// the cache like the four Rust kinds; the runner decides on the materialised tree whether
+    /// the command is a Rust one (a single Rust tree or an argv starting with `cargo`).
     #[must_use]
     pub fn key_for(&self, claim: &JobClaim, workspace_ref: Option<&str>) -> Option<String> {
         if !matches!(
             claim.kind,
-            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint
+            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint | JobKind::Command
         ) {
             return None;
         }
@@ -747,6 +749,75 @@ mod tests {
         // A tenant id is hashed, so it cannot walk to another tenant's path.
         let hostile = key("../b", JobKind::Lint, "w1").expect("cacheable");
         assert!(!hostile.contains(".."), "{hostile}");
+    }
+
+    /// A Rust `command` job gets an archive of its own; any other command claim does not.
+    #[test]
+    fn a_rust_command_is_cacheable_and_other_commands_are_not() {
+        let cache = cache();
+        let command = |input: Value| claim("a", JobKind::Command, input);
+        let workspace_command = |profile: Option<&str>| {
+            let mut input = json!({
+                "source": {"kind": "workspace", "id": "w1"},
+                "command": {"argv": ["cargo", "check", "--locked"]},
+            });
+            if let Some(profile) = profile {
+                input["profile"] = json!(profile);
+            }
+            cache.key_for(&command(input), Some("main"))
+        };
+        let default_profile =
+            workspace_command(None).expect("a default-profile Rust command is cached");
+        assert_eq!(
+            workspace_command(Some("rust")),
+            Some(default_profile.clone())
+        );
+        assert!(
+            default_profile.ends_with("/command.tar.gz"),
+            "{default_profile}"
+        );
+        assert_ne!(
+            workspace_command(Some("rust")),
+            cache.key_for(&claim("a", JobKind::Test, workspace("w1")), Some("main")),
+            "a command archive never shares an object with a test archive"
+        );
+        assert_eq!(
+            workspace_command(Some("python")),
+            None,
+            "a non-Rust profile is not cached"
+        );
+        let git = || {
+            command(json!({
+                "source": {"kind": "git", "url": "https://example.com/o/r", "ref": "main"},
+                "command": {"argv": ["cargo", "check"]},
+            }))
+        };
+        assert!(
+            cache.key_for(&git(), None).is_some(),
+            "a git-sourced Rust command is cached"
+        );
+        let mut from_git = git();
+        from_git.input["profile"] = json!("python");
+        assert_eq!(
+            cache.key_for(&from_git, None),
+            None,
+            "a non-Rust git command"
+        );
+
+        for input in [
+            json!({"source": {"kind": "upload", "id": "u"}, "command": {"argv": ["cargo", "check"]}}),
+            json!({"source": {"kind": "inline", "files": []}, "command": {"argv": ["cargo", "check"]}}),
+            json!({
+                "sources": [{"name": "x", "source": {"kind": "workspace", "id": "w1"}}],
+                "command": {"argv": ["cargo", "check"]},
+            }),
+        ] {
+            assert_eq!(
+                cache.key_for(&command(input.clone()), Some("main")),
+                None,
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

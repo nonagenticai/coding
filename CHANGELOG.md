@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The bounded `command` kind now uses the dependency cache and reports `cache {hits, misses,
+  errors}` like a `test` job when the source is a single Rust tree (`Cargo.toml` at the source
+  root) or the argv's program is `cargo`: the worker offers the same kind of archive (keyed by
+  tenant, source, ref and `command`), the runner restores it before the command and saves the
+  built registry dependencies afterwards. Any other command runs untouched — no archive fetch, no
+  save, no `cache` field. Workspace uploads stay in the `uploads/` sccache namespace; the trusted
+  `git/` namespace remains git-only.
 - No-cache job mode for designated tenants: `CODING_SCCACHE_DISABLED_TENANTS` (worker,
   comma-separated tenant ids/uuid strings) makes those tenants' job Pods carry no cache
   environment, no cache Secret references, no cache volume and no dependency-cache offer, and
