@@ -7013,10 +7013,102 @@ async fn report_states_effective_scope_and_skipped_outside_scope() {
 }
 
 /// @verify=AN-4
+#[allow(clippy::too_many_lines)] // reason: unscoped and languages-only scopes in one regression test.
 #[tokio::test]
 async fn unscoped_analyze_runs_workspace_clippy() {
+    use coding::domain::AnalyzeScope;
     use coding::runner::result::FamilyStatus;
-    let work = WorkDir::new("analyze-scope-an4");
+    let expected = vec![
+        "clippy --message-format=json --all-targets --locked",
+        "clippy --message-format=json --all-targets --locked -- -W clippy::correctness -W \
+         clippy::suspicious -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W \
+         clippy::indexing_slicing -W clippy::arithmetic_side_effects",
+    ];
+    for (tag, scope) in [
+        ("plain", None),
+        (
+            "languages-only",
+            Some(AnalyzeScope {
+                languages: vec!["rust".to_owned()],
+                ..AnalyzeScope::default()
+            }),
+        ),
+    ] {
+        let scoped = scope.is_some();
+        let work = WorkDir::new(&format!("analyze-scope-an4-{tag}"));
+        let tools = tools_with(
+            work.source(),
+            "echo '[]'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '[]'; exit 0",
+        );
+        let log = work.source().join(".tools/cargo-args.log");
+        cargo_logging_tool(
+            &tools,
+            &log,
+            &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+        );
+        let source = inline_source(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn f() {}\n"),
+        ]);
+        let families = vec![AnalyzeFamily::Quality, AnalyzeFamily::Hunts];
+        let runner_spec = match scope {
+            Some(scope) => scoped_analyze_spec(source, families, scope),
+            None => analyze_spec(source, families),
+        };
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &runner_spec, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Succeeded, "{tag}: {result:?}");
+        let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = invocations.lines().collect();
+        assert_eq!(
+            lines, expected,
+            "{tag}: no path_prefix keeps the whole-workspace clippy invocation: {invocations}"
+        );
+        for name in ["quality", "hunts"] {
+            let family = result.analysis[0]
+                .families
+                .iter()
+                .find(|family| family.family == name)
+                .expect("family");
+            assert_eq!(family.status, FamilyStatus::Ran, "{tag} {family:?}");
+            if scoped {
+                assert_eq!(family.scope_applied, Some(false), "{tag} {family:?}");
+                let report = family.scope.as_ref().expect("scope report");
+                assert!(!report.applied, "{tag} {family:?}");
+                assert!(report.path_prefix.is_none(), "{tag} {family:?}");
+                assert!(report.include.is_empty(), "{tag} {family:?}");
+                assert!(report.exclude.is_empty(), "{tag} {family:?}");
+                let note = family.scope_note.as_deref().unwrap_or("");
+                assert!(
+                    note.contains("whole tree"),
+                    "{tag}: scope note must say the family ran over the whole tree: {note}"
+                );
+            } else {
+                assert_eq!(family.scope_applied, None, "{tag} {family:?}");
+                assert!(family.scope.is_none(), "{tag} {family:?}");
+            }
+            let findings = family.findings.as_ref().expect("findings");
+            assert_eq!(findings.count, 1, "{tag} {name}");
+            assert!(!findings.truncated, "{tag} {name}");
+            let item = &findings.items[0];
+            assert_eq!(item.id, "clippy::unwrap_used", "{tag} {name}");
+            assert_eq!(item.title, "used unwrap", "{tag} {name}");
+            assert_eq!(item.path.as_deref(), Some("src/lib.rs"), "{tag} {name}");
+            assert_eq!(item.line, Some(3), "{tag} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_clippy_rebases_crate_relative_finding_paths() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-scope-rebase");
     let tools = tools_with(
         work.source(),
         "echo '[]'; exit 0",
@@ -7028,54 +7120,49 @@ async fn unscoped_analyze_runs_workspace_clippy() {
     cargo_logging_tool(
         &tools,
         &log,
-        &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+        &format!(
+            "cat <<'EOF2'\n{}\nEOF2\nexit 0",
+            clippy_line("src/lib.rs", "clippy::unwrap_used", "used unwrap")
+        ),
     );
     let source = inline_source(&[
         (
             "Cargo.toml",
-            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"root-app\"\nversion = \"0.1.0\"\n",
         ),
-        ("src/lib.rs", "pub fn f() {}\n"),
+        (
+            "scripts/ci/Cargo.toml",
+            "[package]\nname = \"ci-tools\"\nversion = \"0.1.0\"\n",
+        ),
+        ("scripts/ci/src/lib.rs", "pub fn tool() {}\n"),
     ]);
+    let scope = coding::domain::AnalyzeScope {
+        path_prefix: Some("scripts/ci".to_owned()),
+        ..coding::domain::AnalyzeScope::default()
+    };
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(
         &tools,
-        &analyze_spec(source, vec![AnalyzeFamily::Quality, AnalyzeFamily::Hunts]),
+        &scoped_analyze_spec(source, vec![AnalyzeFamily::Quality], scope),
         &mut cancel,
         work.source(),
     )
     .await;
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let invocations = std::fs::read_to_string(&log).unwrap_or_default();
-    let lines: Vec<&str> = invocations.lines().collect();
-    assert_eq!(
-        lines,
-        vec![
-            "clippy --message-format=json --all-targets --locked",
-            "clippy --message-format=json --all-targets --locked -- -W clippy::correctness -W \
-             clippy::suspicious -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic \
-             -W clippy::indexing_slicing -W clippy::arithmetic_side_effects",
-        ],
-        "unscoped analyze keeps the whole-workspace clippy invocation: {invocations}"
+    assert!(
+        invocations.contains("--manifest-path scripts/ci/Cargo.toml"),
+        "{invocations}"
     );
-    for name in ["quality", "hunts"] {
-        let family = result.analysis[0]
-            .families
-            .iter()
-            .find(|family| family.family == name)
-            .expect("family");
-        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
-        assert_eq!(family.scope_applied, None, "{family:?}");
-        assert!(family.scope.is_none(), "{family:?}");
-        let findings = family.findings.as_ref().expect("findings");
-        assert_eq!(findings.count, 1);
-        assert!(!findings.truncated);
-        let item = &findings.items[0];
-        assert_eq!(item.id, "clippy::unwrap_used");
-        assert_eq!(item.title, "used unwrap");
-        assert_eq!(item.path.as_deref(), Some("src/lib.rs"));
-        assert_eq!(item.line, Some(3));
-    }
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+    let item = &family.findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "clippy::unwrap_used");
+    assert_eq!(
+        item.path.as_deref(),
+        Some("scripts/ci/src/lib.rs"),
+        "crate-relative clippy paths are rebased to the tree root so the scope filter keeps them"
+    );
 }
 
 #[allow(clippy::too_many_lines)] // reason: one case per quality tool in a single contract test.

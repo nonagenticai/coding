@@ -400,11 +400,14 @@ known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy con
 `duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
 ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`, `languages`)
 applies to the file-walking families (`structure`, `complexity`, `duplication`) and gates the
-Rust `quality`/`hunts` clippy run: a scoped analyze runs `cargo clippy` only for Rust crate
-manifests inside the path scope (each with `--manifest-path`) and skips the family as `degraded`
-with a reason naming the scope when no crate lies inside it (or include/exclude globs cannot be
-applied), so it never compiles the workspace outside the requested scope; an unscoped analyze
-still runs `cargo clippy --all-targets --locked` over the whole workspace. Each family report
+Rust `quality`/`hunts` clippy run: this gating applies only when `path_prefix` is set — a
+scope without `path_prefix` (for example a languages-only filter) keeps the whole-workspace
+`cargo clippy --all-targets --locked` run as before. When `path_prefix` is set, clippy runs only
+for Rust crate manifests inside the path scope (each with `--manifest-path`) and skips the
+family as `degraded` with a reason naming the scope when no crate lies inside it (including when
+the 50,000-file manifest walk is truncated) or include/exclude globs cannot be applied; on a
+crate failure it reports the completed packages honestly and stops at the failing one, so it
+never compiles the workspace outside the requested scope. Each family report
 records `scope_applied`, `scope_note` and, when a scope was requested, `scope` with `applied`,
 the effective `path_prefix`/`include`/`exclude` and `skipped_outside_scope` entries with reasons;
 filtering happens before the 5,000-file analysis cap (512 KiB per file, 50,000-file raw walk cap). Optional

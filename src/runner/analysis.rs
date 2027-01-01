@@ -3888,7 +3888,14 @@ impl ScopedRustTarget {
     }
 }
 
-/// Resolve the Rust crate manifests inside the requested scope, or why clippy must be skipped.
+/// The Rust crates selected inside a path scope, plus whether the manifest walk hit its cap.
+struct ScopedRustTargets {
+    targets: Vec<ScopedRustTarget>,
+    walk_truncated: bool,
+}
+
+/// Resolve the Rust crate manifests inside the requested path scope, or why clippy must be
+/// skipped.
 ///
 /// Only manifests whose directory lies inside `path_prefix` are ever selected; a scope that
 /// selects no crate (for example a non-Rust subdirectory of a Rust workspace), or carries file
@@ -3897,7 +3904,7 @@ fn scoped_clippy_targets(
     dir: &Path,
     scope: &AnalyzeScope,
     family: &str,
-) -> Result<Vec<ScopedRustTarget>, (String, FamilyScopeSkip)> {
+) -> Result<ScopedRustTargets, (String, FamilyScopeSkip)> {
     let described = scope_description(scope);
     let skip = |detail: String| -> (String, FamilyScopeSkip) {
         let reason = format!(
@@ -3929,7 +3936,7 @@ fn scoped_clippy_targets(
         ));
     };
     let prefix = prefix.trim_end_matches('/');
-    let (files, _truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    let (files, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut targets = Vec::new();
     for path in files {
         if path != "Cargo.toml" && !path.ends_with("/Cargo.toml") {
@@ -3962,9 +3969,19 @@ fn scoped_clippy_targets(
         });
     }
     if targets.is_empty() {
-        return Err(skip(format!(
-            "no Rust crate manifest (Cargo.toml with [package]) lies inside path_prefix `{prefix}`"
-        )));
+        let detail = if walk_truncated {
+            format!(
+                "no Rust crate manifest (Cargo.toml with [package]) was found inside path_prefix \
+                 `{prefix}` within the {MAX_ANALYSIS_WALK_FILES}-file walk cap (walk truncated; \
+                 crates beyond the cap were not selected)"
+            )
+        } else {
+            format!(
+                "no Rust crate manifest (Cargo.toml with [package]) lies inside path_prefix \
+                 `{prefix}`"
+            )
+        };
+        return Err(skip(detail));
     }
     if targets.len() > MAX_SCOPED_CLIPPY_CRATES {
         return Err(skip(format!(
@@ -3972,7 +3989,10 @@ fn scoped_clippy_targets(
             targets.len()
         )));
     }
-    Ok(targets)
+    Ok(ScopedRustTargets {
+        targets,
+        walk_truncated,
+    })
 }
 
 /// Map a scoped crate's clippy finding path back to the tree-root-relative path, so the scope
@@ -4000,11 +4020,15 @@ async fn run_clippy(
     scope: &AnalyzeScope,
 ) -> Result<FamilyRun, security::Verdict> {
     let family = if hunts { "hunts" } else { "quality" };
-    let scoped_targets = if scope.is_empty() {
-        None
-    } else {
+    // Scoping gates clippy only when a path_prefix is actually set: a scope without one (for
+    // example a languages-only filter) keeps the whole-workspace invocation as before.
+    let path_scope = scope.path_prefix.as_deref().is_some_and(|prefix| {
+        let trimmed = prefix.trim_matches('/');
+        !trimmed.is_empty() && trimmed != "."
+    });
+    let scoped_targets = if path_scope {
         match scoped_clippy_targets(dir, scope, family) {
-            Ok(targets) => Some(targets),
+            Ok(selection) => Some(selection),
             Err((reason, skipped)) => {
                 return Ok(FamilyRun {
                     status: FamilyStatus::Degraded,
@@ -4025,6 +4049,8 @@ async fn run_clippy(
                 });
             }
         }
+    } else {
+        None
     };
     if !security::tool_available(tools.cargo) {
         return Ok(FamilyRun::unsupported(tool_missing_reason(
@@ -4061,7 +4087,7 @@ async fn run_clippy(
     } else {
         "analysis:quality"
     };
-    let Some(targets) = scoped_targets else {
+    let Some(selection) = scoped_targets else {
         let args: Vec<&str> = if hunts {
             base.iter().chain(security_lints.iter()).copied().collect()
         } else {
@@ -4080,6 +4106,8 @@ async fn run_clippy(
             started,
         );
     };
+    let targets = selection.targets;
+    let walk_truncated = selection.walk_truncated;
     let filter = match ScopeFilter::from_scope(scope) {
         Ok(filter) => filter,
         Err(reason) => return Ok(FamilyRun::failed(format!("analyze scope: {reason}"))),
@@ -4089,24 +4117,34 @@ async fn run_clippy(
         .map(|target| target.package.as_str())
         .collect();
     let selected = packages.join(", ");
-    let note = format!(
+    let mut note = format!(
         "scope applied: {}; clippy ran only for Rust package(s) inside the scope: {selected}; \
          Rust targets outside the requested scope were not compiled or scanned",
         scope_description(scope)
     );
+    let mut skip_reason = format!(
+        "not compiled or scanned; clippy ran only for {selected} inside the requested scope"
+    );
+    if walk_truncated {
+        let cap_note = format!(
+            "; the scope manifest walk hit the {MAX_ANALYSIS_WALK_FILES}-file cap, so Rust \
+             crates beyond the cap were not selected"
+        );
+        note.push_str(&cap_note);
+        skip_reason.push_str(&cap_note);
+    }
     let skipped = FamilyScopeSkip {
         what: format!(
             "Rust targets outside the requested scope ({})",
             scope_description(scope)
         ),
-        reason: format!(
-            "not compiled or scanned; clippy ran only for {selected} inside the requested scope"
-        ),
+        reason: skip_reason,
     };
     let mut items: Vec<Finding> = Vec::new();
     let mut in_scope_count: usize = 0;
     let mut truncated = false;
     let mut outside_findings: usize = 0;
+    let mut completed: Vec<&str> = Vec::new();
     for target in &targets {
         let mut args: Vec<&str> = base.to_vec();
         args.push("--manifest-path");
@@ -4127,11 +4165,35 @@ async fn run_clippy(
             started,
         )?;
         if run.status != FamilyStatus::Ran {
+            let completed_desc = if completed.is_empty() {
+                "none".to_owned()
+            } else {
+                completed.join(", ")
+            };
+            let partial_note = format!(
+                "scope applied: {}; clippy ran for completed package(s): {completed_desc}, then \
+                 failed for package `{}`; Rust targets outside the requested scope were not \
+                 compiled or scanned",
+                scope_description(scope),
+                target.package
+            );
+            let partial_skip = FamilyScopeSkip {
+                what: format!(
+                    "Rust targets outside the requested scope ({})",
+                    scope_description(scope)
+                ),
+                reason: format!(
+                    "not compiled or scanned; clippy was limited to the selected Rust package(s) \
+                     inside the requested scope and stopped at failing package `{}`",
+                    target.package
+                ),
+            };
             run.scope_applied = Some(true);
-            run.scope_note = Some(note.clone());
-            run.scope_skipped = vec![skipped.clone()];
+            run.scope_note = Some(partial_note);
+            run.scope_skipped = vec![partial_skip];
             return Ok(run);
         }
+        completed.push(target.package.as_str());
         if let Some(findings) = run.findings.take() {
             truncated |= findings.truncated || findings.count > findings.items.len();
             let crate_dir = target.crate_dir();
