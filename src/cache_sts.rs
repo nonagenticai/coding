@@ -98,6 +98,7 @@ impl StsConfig {
         {
             return Err("STS region is invalid".to_owned());
         }
+        let region = region.to_owned();
         let role_arn = role_arn.trim();
         if !role_arn.starts_with("arn:")
             || role_arn.len() > 512
@@ -105,6 +106,7 @@ impl StsConfig {
         {
             return Err("STS role ARN is invalid".to_owned());
         }
+        let role_arn = role_arn.to_owned();
         let access_key = validate_visible_credential(access_key, "STS access key is invalid")?;
         let secret_key = validate_visible_credential(secret_key, "STS secret key is invalid")?;
         Ok(Self {
@@ -872,7 +874,7 @@ mod tests {
         // Cross-tenant, cross-repository, cross-branch and cross-kind reads/writes are refused.
         for (scope, key) in [
             (&main_scope, format!("{tenant_b}/repo-1111/main/x")),
-            (&main_scope, format!("{repo_a2}/main/x")),
+            (&main_scope, format!("{main_a2}x")),
             (&main_scope, format!("{branch_a}x")),
             (&main_scope, format!("{upload_a}x")),
             (&branch_scope, format!("{branch_a2}x")),
