@@ -140,6 +140,7 @@ fn print_help() {
 mod process_hardening {
     use std::os::raw::c_int;
 
+    #[cfg(test)]
     const PR_GET_DUMPABLE: c_int = 3;
     const PR_SET_DUMPABLE: c_int = 4;
 
@@ -153,6 +154,7 @@ mod process_hardening {
         let _status = unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
     }
 
+    #[cfg(test)]
     pub(super) fn dumpable() -> c_int {
         // SAFETY: `prctl(PR_GET_DUMPABLE)` only reads process state and takes no pointers.
         unsafe { prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) }
