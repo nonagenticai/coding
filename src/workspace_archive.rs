@@ -406,11 +406,27 @@ mod tests {
         assert_eq!(next, files.len());
         let mut oversized = files[..3].to_vec();
         oversized[0].size = i64::try_from(ARCHIVE_BATCH_BYTES).unwrap_or(i64::MAX) * 4;
+        let oversized_ranges = batch_ranges(&oversized, ARCHIVE_BATCH_FILES, ARCHIVE_BATCH_BYTES);
         assert_eq!(
-            batch_ranges(&oversized, ARCHIVE_BATCH_FILES, ARCHIVE_BATCH_BYTES),
-            vec![(0, 1), (1, 2), (2, 3)],
-            "a single file over the byte budget is still a batch of its own"
+            oversized_ranges,
+            vec![(0, 1), (1, 3)],
+            "an oversized file is its own batch and the remaining small files share one \
+             batch within the byte budget"
         );
+        let mut next = 0;
+        for (start, end) in oversized_ranges {
+            assert_eq!(start, next, "ranges are contiguous");
+            assert!(end > start && end - start <= ARCHIVE_BATCH_FILES);
+            if start != 0 {
+                let bytes: u64 = oversized[start..end]
+                    .iter()
+                    .map(|file| u64::try_from(file.size).unwrap_or(0))
+                    .sum();
+                assert!(bytes <= ARCHIVE_BATCH_BYTES);
+            }
+            next = end;
+        }
+        assert_eq!(next, oversized.len());
     }
 
     /// @verify=CC-WS-ARCHIVE-06
