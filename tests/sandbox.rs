@@ -674,11 +674,38 @@ fn cache_scope_isolates_tenants_repositories_and_branches() {
     );
 }
 
-/// @verify=U1.5: sidecar lifecycle/resources keep Pod totals unchanged, the sidecar is a native
-/// init container with a liveness probe, and sidecar failure does not change the Pod phase.
+/// @verify=U1.5: sidecar lifecycle/resources keep the Pod limit totals unchanged and meet the
+/// namespace LimitRange request minimums, the sidecar is a native init container with a liveness
+/// probe, and sidecar failure does not change the Pod phase.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 async fn sidecar_lifecycle_and_resource_totals() {
+    let millicores = |value: &Value| -> u64 {
+        value
+            .as_str()
+            .expect("cpu string")
+            .strip_suffix('m')
+            .expect("millicores suffix")
+            .parse()
+            .expect("cpu millicores")
+    };
+    let mebibytes = |value: &Value| -> u64 {
+        value
+            .as_str()
+            .expect("memory string")
+            .strip_suffix("Mi")
+            .expect("Mi suffix")
+            .parse()
+            .expect("memory Mi")
+    };
+    let check_limit_range = |resources: &Value| {
+        // The coding-runs LimitRange min Container is 10m CPU / 32Mi memory and the max is
+        // 6 CPU / 20Gi.
+        assert!(millicores(&resources["requests"]["cpu"]) >= 10);
+        assert!(mebibytes(&resources["requests"]["memory"]) >= 32);
+        assert!(millicores(&resources["limits"]["cpu"]) <= 6000);
+        assert!(mebibytes(&resources["limits"]["memory"]) <= 20 * 1024);
+    };
     let sandbox = Sandbox::new(cached_config()).expect("client");
     let heavy = sandbox
         .pod_manifest(
@@ -695,9 +722,31 @@ async fn sidecar_lifecycle_and_resource_totals() {
     assert_eq!(runner["limits"]["cpu"], "3900m");
     assert_eq!(runner["limits"]["memory"], "19392Mi");
     assert_eq!(proxy["requests"]["cpu"], "10m");
-    assert_eq!(proxy["requests"]["memory"], "16Mi");
+    assert_eq!(proxy["requests"]["memory"], "32Mi");
     assert_eq!(proxy["limits"]["cpu"], "100m");
     assert_eq!(proxy["limits"]["memory"], "64Mi");
+    check_limit_range(runner);
+    check_limit_range(proxy);
+    assert_eq!(
+        millicores(&runner["requests"]["cpu"]) + millicores(&proxy["requests"]["cpu"]),
+        1000,
+        "heavy Pod CPU request total stays 1 CPU"
+    );
+    assert_eq!(
+        mebibytes(&runner["requests"]["memory"]) + mebibytes(&proxy["requests"]["memory"]),
+        2064,
+        "heavy Pod memory request total rises 16Mi above 2Gi to meet the 32Mi sidecar minimum"
+    );
+    assert_eq!(
+        millicores(&runner["limits"]["cpu"]) + millicores(&proxy["limits"]["cpu"]),
+        4000,
+        "heavy Pod CPU limit total stays 4 CPU"
+    );
+    assert_eq!(
+        mebibytes(&runner["limits"]["memory"]) + mebibytes(&proxy["limits"]["memory"]),
+        19 * 1024,
+        "heavy Pod memory limit total stays 19Gi"
+    );
 
     let light = sandbox
         .pod_manifest(
@@ -714,7 +763,30 @@ async fn sidecar_lifecycle_and_resource_totals() {
     assert_eq!(runner["limits"]["cpu"], "900m");
     assert_eq!(runner["limits"]["memory"], "1984Mi");
     assert_eq!(proxy["requests"]["cpu"], "10m");
+    assert_eq!(proxy["requests"]["memory"], "32Mi");
     assert_eq!(proxy["limits"]["memory"], "64Mi");
+    check_limit_range(runner);
+    check_limit_range(proxy);
+    assert_eq!(
+        millicores(&runner["requests"]["cpu"]) + millicores(&proxy["requests"]["cpu"]),
+        500,
+        "light Pod CPU request total stays 500m"
+    );
+    assert_eq!(
+        mebibytes(&runner["requests"]["memory"]) + mebibytes(&proxy["requests"]["memory"]),
+        1040,
+        "light Pod memory request total rises 16Mi above 1Gi to meet the 32Mi sidecar minimum"
+    );
+    assert_eq!(
+        millicores(&runner["limits"]["cpu"]) + millicores(&proxy["limits"]["cpu"]),
+        1000,
+        "light Pod CPU limit total stays 1 CPU"
+    );
+    assert_eq!(
+        mebibytes(&runner["limits"]["memory"]) + mebibytes(&proxy["limits"]["memory"]),
+        2048,
+        "light Pod memory limit total stays 2Gi"
+    );
 
     // Builder Pods are unchanged: no cache sidecar.
     let builder = sandbox

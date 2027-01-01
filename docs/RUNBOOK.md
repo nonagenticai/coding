@@ -616,14 +616,19 @@ when `CODING_SCCACHE_BUCKET` is set.
   server answered `--show-stats`; the job status never derives from cache availability. A no-cache
   tenant's Pod carries no cache environment, no proxy sidecar, no credential Secret reference and
   no cache volume.
-- **Pod resources stay at the existing totals.** The proxy requests 10m CPU / 16Mi and limits
-  100m CPU / 64Mi, with a 256 MiB `emptyDir`. The runner container's limits subtract 64Mi/100m
-  (and requests 16Mi/10m), so the Pod totals remain 19Gi/4 CPU for heavy jobs and 2Gi/1 CPU for
-  light jobs.
+- **Pod resources meet the namespace limits and keep the limit totals.** The proxy requests
+  10m CPU / 32Mi memory and limits 100m CPU / 64Mi, with a 256 MiB `emptyDir`; 32Mi meets the
+  namespace `LimitRange` minimum Container memory of 32Mi (and 10m meets its 10m CPU minimum),
+  and every container stays within the 6 CPU / 20Gi maximum. The runner container's limits
+  subtract 64Mi/100m and its requests subtract 10m CPU / 16Mi memory, so the Pod limit totals
+  remain 19Gi/4 CPU for heavy jobs and 2Gi/1 CPU for light jobs, and the Pod CPU request totals
+  remain 1 CPU (heavy) / 500m (light). The Pod memory request totals are 16Mi above the base tier
+  to cover the sidecar's 32Mi request: 2064Mi heavy (about 2.02Gi) and 1040Mi light (about
+  1.02Gi). The namespace request quota is 8 CPU / 24Gi: eight heavy Pods request 8 CPU and
+  about 16.1Gi, within both caps.
 - **Required provisioning (separate change).** A new Secret in the runs namespace carrying the
   proxy's own `access_key`/`secret_key` (it must not reuse the previous shared cache
-  credentials), the runner image built with `coding-cache-proxy` and pinned by digest, and a
-  review of the namespace `LimitRange` container minimum against the proxy's 16Mi memory request.
+  credentials) and the runner image built with `coding-cache-proxy` and pinned by digest.
 - **Same-uid `/proc` hardening.** The runner sets `PR_SET_DUMPABLE=0` at startup so a same-uid
   child cannot read `/proc/<runner>/environ` (the job spec and any remaining job-scoped token).
   Children still run with the explicit environment allowlist. The `/proc` confinement test is

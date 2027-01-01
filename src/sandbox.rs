@@ -220,7 +220,7 @@ pub const CACHE_PROXY_SIDECAR_NAME: &str = "cache-proxy";
 pub const RUNNER_CONTAINER_NAME: &str = "runner";
 pub const BUILDER_CONTAINER_NAME: &str = "builder";
 pub const CACHE_PROXY_CPU_REQUEST: &str = "10m";
-pub const CACHE_PROXY_MEMORY_REQUEST: &str = "16Mi";
+pub const CACHE_PROXY_MEMORY_REQUEST: &str = "32Mi";
 pub const CACHE_PROXY_CPU_LIMIT: &str = "100m";
 pub const CACHE_PROXY_MEMORY_LIMIT: &str = "64Mi";
 pub const CACHE_PROXY_TMP_VOLUME: &str = "cache-proxy-tmp";
@@ -2557,7 +2557,10 @@ pub fn cache_proxy_resources() -> Value {
 }
 
 /// Runner container resources, reduced by the cache proxy sidecar's share when one is present so
-/// the Pod's request and limit totals stay at the pre-sidecar tiers.
+/// the Pod CPU request totals and all limit totals stay at the pre-sidecar tiers. The sidecar
+/// requests 32Mi memory (meeting the namespace `LimitRange` minimum) while the runner keeps the
+/// earlier 16Mi memory-request reduction, so the Pod memory request total is 16Mi above the base
+/// tier: 2064Mi for heavy jobs and 1040Mi for light jobs.
 #[must_use]
 pub fn runner_resources_for(shape: impl Into<PodShape>, with_cache_proxy: bool) -> Value {
     let shape = shape.into();
@@ -2567,10 +2570,12 @@ pub fn runner_resources_for(shape: impl Into<PodShape>, with_cache_proxy: bool) 
     let (requests_cpu, requests_memory, limits_cpu, limits_memory) = if shape.tier == JobTier::Heavy
     {
         // Base heavy tier: 1 CPU / 2Gi requests, 4 CPU / 19Gi limits.
-        // Subtract the proxy's 10m/16Mi requests and 100m/64Mi limits.
+        // Subtract 10m CPU / 16Mi memory requests and the proxy's 100m/64Mi limits, so Pod
+        // limits stay 4 CPU / 19Gi and CPU requests stay 1 CPU; memory requests total 2064Mi.
         ("990m", "2032Mi", "3900m", "19392Mi")
     } else {
         // Base light tier: 500m / 1Gi requests, 1 CPU / 2Gi limits.
+        // Pod limits stay 1 CPU / 2Gi and CPU requests stay 500m; memory requests total 1040Mi.
         ("490m", "1008Mi", "900m", "1984Mi")
     };
     json!({

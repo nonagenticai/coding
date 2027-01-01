@@ -32,8 +32,10 @@ All notable changes to this project are documented here. The format follows
   `origin` (any caller-supplied origin is stripped), so it keeps the main/branch scope. The runner
   probes the proxy within a bounded readiness window, falls back to uncached execution or one
   wrapper-free retry, and reports cache stats only when its server answered; cache failure never
-  becomes the verdict. The sidecar's 10m/16Mi requests and 100m/64Mi limits are subtracted from the
-  runner container so Pod totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light); the sidecar has its
+  becomes the verdict. The sidecar requests 10m CPU / 32Mi memory (meeting the namespace LimitRange
+  minimum) and limits 100m CPU / 64Mi; the runner container's limits subtract 100m/64Mi so Pod
+  limit totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light), and Pod memory request totals rise
+  16Mi above the base tier (2064Mi heavy, 1040Mi light); the sidecar has its
   own 256 MiB temp volume with at most two concurrent PUT buffers against a 128 MiB object ceiling,
   and liveness `/healthz` stays healthy on the 503 for an unprovisioned optional Secret; worker
   logs read `?container=runner`. The runner sets `PR_SET_DUMPABLE=0` at startup (the `/proc`

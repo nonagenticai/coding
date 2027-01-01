@@ -849,8 +849,11 @@ job carries `no_cache: true` and never runs sccache. Log reads name the `runner`
 tier on the job row: a heavy job requests 1 CPU / 2 GiB and is limited to 4 CPU / 19 GiB on the large
 kata profile (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); a light job
 requests 500m / 1 GiB and is limited to 1 CPU / 2 GiB on the small one. When the cache sidecar is
-present the runner container's request/limit is reduced by the sidecar's share (10m/16Mi requests,
-100m/64Mi limits) so Pod totals stay unchanged. Profile and multi-source capability are refused
+present the runner container's limits are reduced by the sidecar's share (100m CPU / 64Mi memory)
+and its requests by 10m CPU / 16Mi memory, so Pod limit totals stay unchanged and CPU request
+totals stay at the tier; the sidecar requests 10m CPU / 32Mi memory to meet the namespace
+LimitRange minimum, leaving the Pod memory request total 16Mi above the base tier (2064Mi heavy,
+1040Mi light). Profile and multi-source capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`, the bounded
