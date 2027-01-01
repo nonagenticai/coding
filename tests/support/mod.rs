@@ -276,10 +276,9 @@ pub fn sts_success_xml(access_key: &str, secret_key: &str, session_token: &str) 
     )
 }
 
-async fn sts_handler(
-    State(state): State<(u16, String, Arc<Mutex<Vec<StsRequest>>>)>,
-    request: Request<Body>,
-) -> Response {
+type StsState = (u16, String, Arc<Mutex<Vec<StsRequest>>>);
+
+async fn sts_handler(State(state): State<StsState>, request: Request<Body>) -> Response {
     let (status, body, requests) = state;
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();

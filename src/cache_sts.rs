@@ -125,9 +125,11 @@ impl fmt::Debug for StsConfig {
         formatter
             .debug_struct("StsConfig")
             .field("endpoint", &self.endpoint)
+            .field("host_header", &self.host_header)
             .field("region", &self.region)
             .field("role_arn", &self.role_arn)
-            .field("credentials", &"<redacted>")
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
             .finish()
     }
 }
@@ -808,14 +810,16 @@ mod tests {
         let main_a2 = format!("{repo_a2}/main/");
         let parent = parent_policy(BUCKET);
 
-        let main_scope = parse_policy(&session_policy(BUCKET, &[main_a.clone()], &main_a).unwrap());
+        let main_scope =
+            parse_policy(&session_policy(BUCKET, std::slice::from_ref(&main_a), &main_a).unwrap());
         let branch_scope = parse_policy(
             &session_policy(BUCKET, &[branch_a.clone(), main_a.clone()], &branch_a).unwrap(),
         );
-        let upload_scope =
-            parse_policy(&session_policy(BUCKET, &[upload_a.clone()], &upload_a).unwrap());
+        let upload_scope = parse_policy(
+            &session_policy(BUCKET, std::slice::from_ref(&upload_a), &upload_a).unwrap(),
+        );
         let main_b_scope =
-            parse_policy(&session_policy(BUCKET, &[main_b.clone()], &main_b).unwrap());
+            parse_policy(&session_policy(BUCKET, std::slice::from_ref(&main_b), &main_b).unwrap());
 
         let allows = |policy: &Value, action: &str, key: &str, copy_source: bool| {
             effective_allowed(&parent, policy, action, BUCKET, key, copy_source)
@@ -978,7 +982,7 @@ mod tests {
                 "Policy=%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%5D%7D"
             )
         );
-        assert!(!form.contains("{"));
+        assert!(!form.contains('{'));
         assert!(!form.contains('"'));
         assert_eq!(form_encode("a-b.c_d~e f"), "a-b.c_d~e%20f");
         assert_eq!(form_encode("a+b/c="), "a%2Bb%2Fc%3D");
