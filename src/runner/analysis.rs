@@ -4020,12 +4020,14 @@ async fn run_clippy(
     scope: &AnalyzeScope,
 ) -> Result<FamilyRun, security::Verdict> {
     let family = if hunts { "hunts" } else { "quality" };
-    // Scoping gates clippy only when a path_prefix is actually set: a scope without one (for
-    // example a languages-only filter) keeps the whole-workspace invocation as before.
-    let path_scope = scope.path_prefix.as_deref().is_some_and(|prefix| {
+    // Scoping gates clippy when any path restriction (path_prefix, include or exclude) is set;
+    // a scope with none of them (no scope, or a languages-only filter) keeps the whole-workspace
+    // invocation as before.
+    let path_prefix_set = scope.path_prefix.as_deref().is_some_and(|prefix| {
         let trimmed = prefix.trim_matches('/');
         !trimmed.is_empty() && trimmed != "."
     });
+    let path_scope = path_prefix_set || !scope.include.is_empty() || !scope.exclude.is_empty();
     let scoped_targets = if path_scope {
         match scoped_clippy_targets(dir, scope, family) {
             Ok(selection) => Some(selection),

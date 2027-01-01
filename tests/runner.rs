@@ -6868,6 +6868,105 @@ async fn scoped_rust_clippy_is_limited_or_refused_with_reason() {
             .is_empty(),
         "no clippy run for a glob scope it cannot honour"
     );
+
+    // (c) Glob-only scopes without path_prefix still gate clippy: they never run over the whole
+    // workspace; the family is refused with a reason naming the scope.
+    for (tag, scope) in [
+        (
+            "include-only",
+            coding::domain::AnalyzeScope {
+                include: vec!["scripts/ci/**".to_owned()],
+                ..coding::domain::AnalyzeScope::default()
+            },
+        ),
+        (
+            "exclude-only",
+            coding::domain::AnalyzeScope {
+                exclude: vec!["src/other/**".to_owned()],
+                ..coding::domain::AnalyzeScope::default()
+            },
+        ),
+    ] {
+        let work = WorkDir::new(&format!("analyze-scope-an2-{tag}"));
+        let tools = tools_with(
+            work.source(),
+            "echo '[]'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '[]'; exit 0",
+        );
+        let log = work.source().join(".tools/cargo-args.log");
+        cargo_logging_tool(&tools, &log, "exit 0");
+        let source = inline_source(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"root-app\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn root() {}\n"),
+            (
+                "scripts/ci/Cargo.toml",
+                "[package]\nname = \"ci-tools\"\nversion = \"0.1.0\"\n",
+            ),
+            ("scripts/ci/src/lib.rs", "pub fn tool() {}\n"),
+        ]);
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &tools,
+            &scoped_analyze_spec(
+                source,
+                vec![AnalyzeFamily::Structure, AnalyzeFamily::Quality],
+                scope,
+            ),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Succeeded, "{tag}: {result:?}");
+        let quality = result.analysis[0]
+            .families
+            .iter()
+            .find(|family| family.family == "quality")
+            .expect("quality family");
+        assert_eq!(quality.status, FamilyStatus::Degraded, "{tag}: {quality:?}");
+        let reason = quality.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("skipped"), "{tag}: {reason}");
+        assert!(
+            !reason.contains("deadline") && !reason.contains("timeout"),
+            "{tag}: {reason}"
+        );
+        if tag == "include-only" {
+            assert!(
+                reason.contains("include") && reason.contains("scripts/ci"),
+                "{tag}: {reason}"
+            );
+        } else {
+            assert!(
+                reason.contains("exclude") && reason.contains("src/other/**"),
+                "{tag}: {reason}"
+            );
+        }
+        assert!(
+            quality.findings.is_none(),
+            "{tag}: a refused glob scope must not report full-tree findings: {quality:?}"
+        );
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "{tag}: a glob-only scope must not invoke clippy over the whole workspace"
+        );
+        let report = quality.scope.as_ref().expect("scope report");
+        assert!(report.applied, "{tag}");
+        assert!(report.path_prefix.is_none(), "{tag}");
+        if tag == "include-only" {
+            assert_eq!(report.include, vec!["scripts/ci/**".to_owned()], "{tag}");
+            assert!(report.exclude.is_empty(), "{tag}");
+        } else {
+            assert!(report.include.is_empty(), "{tag}");
+            assert_eq!(report.exclude, vec!["src/other/**".to_owned()], "{tag}");
+        }
+    }
 }
 
 /// @verify=AN-3
