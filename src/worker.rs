@@ -1715,7 +1715,10 @@ async fn start_pod(
         )
         .await?;
 
-        if let Some(cache) = crate::dependency_cache::configured() {
+        let cache_disabled = sandbox.sccache_disabled_for(&claim.tenant_id);
+        if let Some(cache) = crate::dependency_cache::configured()
+            && !cache_disabled
+        {
             let workspace_ref = crate::dependency_cache::workspace_ref(
                 pool,
                 claim,
@@ -1726,9 +1729,13 @@ async fn start_pod(
                 tracing::warn!(job_id = %claim.id, %error, "dependency cache: no workspace ref");
                 None
             });
-            if let Some(offer) =
-                cache.offer(claim, workspace_ref.as_deref(), spec.to_string().len())
-            {
+            if let Some(offer) = dependency_cache_offer(
+                Some(cache),
+                cache_disabled,
+                claim,
+                workspace_ref.as_deref(),
+                spec.to_string().len(),
+            ) {
                 spec["dependency_cache"] = offer;
             }
         }
@@ -1922,7 +1929,26 @@ async fn job_spec(
     if let Some(upload) = artifact_upload {
         spec["artifact_upload"] = upload;
     }
+    if sandbox.sccache_disabled_for(&claim.tenant_id) {
+        // The runner reads this as its no-cache marker: no sccache wrapper, no server call,
+        // no dependency-cache offer, and `result.cache` stays absent.
+        spec["no_cache"] = json!(true);
+    }
     Ok(spec)
+}
+
+/// The dependency-cache offer for a job, or `None` for a cache-disabled tenant or no cache.
+fn dependency_cache_offer(
+    cache: Option<&crate::dependency_cache::DependencyCache>,
+    cache_disabled: bool,
+    claim: &JobClaim,
+    workspace_ref: Option<&str>,
+    spec_bytes: usize,
+) -> Option<Value> {
+    if cache_disabled {
+        return None;
+    }
+    cache?.offer(claim, workspace_ref, spec_bytes)
 }
 
 /// Which per-attempt upload capability token to mint for a runner Pod spec.
@@ -2849,6 +2875,7 @@ pub async fn run(
 ) -> Result<(), AppError> {
     let sandbox =
         Sandbox::from_env().map_err(|error| AppError::Unavailable(format!("sandbox: {error}")))?;
+    log_sccache_disabled_tenants(sandbox.sccache_disabled_tenants());
     let worker_id = worker_id.into();
     let github_app = GitHubApp::from_env().map_err(|error| AppError::Unavailable(error.clone()))?;
     if github_app.is_none() {
@@ -2903,6 +2930,24 @@ pub async fn run(
         sandbox,
     )
     .await
+}
+
+/// Log the startup cache-disabled tenant setting: tenant ids only, never a secret value.
+fn log_sccache_disabled_tenants(disabled: &crate::config::SccacheDisabledTenants) {
+    match disabled {
+        crate::config::SccacheDisabledTenants::Unset => tracing::info!(
+            "sccache: CODING_SCCACHE_DISABLED_TENANTS is not set; job Pods keep the cache \
+             environment"
+        ),
+        crate::config::SccacheDisabledTenants::All => tracing::warn!(
+            "sccache: CODING_SCCACHE_DISABLED_TENANTS is present but empty, unreadable or \
+             invalid; the compilation and dependency caches are disabled for every tenant"
+        ),
+        crate::config::SccacheDisabledTenants::Listed(tenants) => tracing::info!(
+            tenants = ?tenants,
+            "sccache: compilation and dependency caches disabled for these tenants"
+        ),
+    }
 }
 
 /// The loop with explicit timings and a substitutable executor (the integration tests use both).
@@ -3755,6 +3800,87 @@ mod tests {
             tier: crate::job_tier::JobTier::Heavy,
             escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
+        }
+    }
+
+    #[test]
+    fn a_cache_disabled_tenant_gets_no_dependency_cache_offer() {
+        let cache = crate::dependency_cache::DependencyCache::from_lookup(|name| match name {
+            "CODING_DEPENDENCY_CACHE_BUCKET" => Some("test-deps".to_owned()),
+            "CODING_DEPENDENCY_CACHE_ENDPOINT" => Some("http://127.0.0.1:9000".to_owned()),
+            "CODING_DEPENDENCY_CACHE_ACCESS_KEY" => Some("test-access".to_owned()),
+            "CODING_DEPENDENCY_CACHE_SECRET_KEY" => Some("test-secret".to_owned()),
+            _ => None,
+        })
+        .expect("valid dependency cache")
+        .expect("configured");
+        let claim = JobClaim {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            tenant_id: "tenant-a".to_owned(),
+            kind: JobKind::Test,
+            workspace_id: None,
+            input: json!({
+                "source": { "kind": "git", "url": "https://example.com/o/r", "ref": "main" }
+            }),
+            timeout_seconds: 60,
+            attempts: 1,
+            shutdowns: 0,
+            tier: crate::job_tier::JobTier::Heavy,
+            escalated: false,
+            lease_owner: LeaseOwner::new("test-worker/unit"),
+        };
+        assert!(
+            dependency_cache_offer(Some(&cache), true, &claim, None, 100).is_none(),
+            "a cache-disabled tenant gets no offer"
+        );
+        assert!(
+            dependency_cache_offer(Some(&cache), false, &claim, None, 100).is_some(),
+            "an unlisted tenant keeps the offer"
+        );
+        assert!(dependency_cache_offer(None, false, &claim, None, 100).is_none());
+    }
+
+    #[tokio::test]
+    async fn job_spec_marks_a_listed_tenant_no_cache_and_leaves_others_unchanged() {
+        let sandbox_for = |disabled: &'static str| {
+            let config = crate::sandbox::SandboxConfig::from_lookup(
+                |key| match key {
+                    "CODING_RUNS_NAMESPACE" => Some("coding-runs".to_owned()),
+                    "CODING_RUNNER_IMAGE" => Some("example@sha256:abc".to_owned()),
+                    "SANDBOX_API_URL" => Some("http://127.0.0.1:1".to_owned()),
+                    "SANDBOX_TOKEN" => Some("test-token".to_owned()),
+                    "CODING_SCCACHE_DISABLED_TENANTS" => Some(disabled.to_owned()),
+                    _ => None,
+                },
+                |_| None,
+            )
+            .expect("valid sandbox config");
+            Sandbox::new(config).expect("client")
+        };
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let input = json!({
+            "source": { "kind": "inline", "files": [{ "path": "a.txt", "text": "ok" }] }
+        });
+        for (tenant, expected) in [("tenant-a", true), ("tenant-b", false)] {
+            let mut claim = claim_with(&json!({}));
+            claim.tenant_id = tenant.to_owned();
+            let spec = job_spec(
+                &sandbox_for("tenant-a"),
+                &pool,
+                None,
+                &claim,
+                JobKind::Test,
+                input.clone(),
+                true,
+            )
+            .await
+            .expect("spec");
+            if expected {
+                assert_eq!(spec["no_cache"], json!(true));
+            } else {
+                assert!(spec.get("no_cache").is_none());
+            }
         }
     }
 

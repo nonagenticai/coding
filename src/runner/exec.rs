@@ -561,7 +561,7 @@ async fn run_test_discovery(
                     dir: &plan_dir,
                     target_dir: &target_dir,
                     env: env.as_slice(),
-                    no_cache: false,
+                    no_cache: spec.no_cache,
                 },
                 deadline,
                 cancel,
@@ -803,7 +803,10 @@ async fn run_units(
         },
     );
 
-    ensure_sccache_server(deadline).await;
+    // A no-cache job never starts or queries sccache.
+    if !spec.no_cache {
+        ensure_sccache_server(deadline).await;
+    }
 
     let mut result = RunnerResult::new(Status::Succeeded, String::new());
     let coverage_requested = spec.kind == JobKind::Test && spec.input.options.coverage;
@@ -1373,8 +1376,9 @@ async fn run_units(
     if spec.kind == JobKind::Command {
         // A `command` argv is arbitrary: restore and save the dependency cache and report the
         // compilation-cache statistics only for a single Rust tree (or an argv starting with
-        // `cargo`). Every other command runs untouched, with no cache field.
-        let rust_cache = command_uses_dependency_cache(spec, &units);
+        // `cargo`). Every other command runs untouched, with no cache field. A no-cache job skips
+        // the dependency cache and sccache entirely.
+        let rust_cache = !spec.no_cache && command_uses_dependency_cache(spec, &units);
         let mut dependency_cache: Option<DependencyCache> = None;
         if rust_cache
             && let Some(offer) = &spec.dependency_cache
@@ -1406,7 +1410,14 @@ async fn run_units(
         )
         .await;
         if rust_cache && !matches!(result.status, Status::Timeout | Status::Cancelled) {
-            report_and_save_cache(&mut result, dependency_cache, deadline, cancel).await;
+            report_and_save_cache(
+                &mut result,
+                spec.no_cache,
+                dependency_cache,
+                deadline,
+                cancel,
+            )
+            .await;
         }
         return result;
     }
@@ -1420,9 +1431,10 @@ async fn run_units(
     let mut private_redis_url: Option<String> = None;
     let mut coverage_reports: Vec<(Option<String>, crate::runner::coverage::CoverageReport)> =
         Vec::new();
-    // Set when the compilation cache failed once: later steps run without `RUSTC_WRAPPER` so a
-    // broken cache can never turn the rest of the plan into failures about the code.
-    let mut cache_disabled = false;
+    // Set when the compilation cache failed once, or from the start for a no-cache job: later
+    // steps run without `RUSTC_WRAPPER` so a broken or absent cache can never turn the rest of
+    // the plan into failures about the code.
+    let mut cache_disabled = spec.no_cache;
     // The restored dependencies of a single-source Rust build; saved again after the checks.
     let mut dependency_cache: Option<DependencyCache> = None;
     // One plan per source, in the order the job declared them. The throwaway Postgres and Redis
@@ -1434,7 +1446,8 @@ async fn run_units(
         // share one, or their builds would race in one directory.
         let plan_dir = unit_plan_dir(unit);
         let target_dir = target_dir_for(&plan_dir);
-        if let Some(offer) = &spec.dependency_cache
+        if !spec.no_cache
+            && let Some(offer) = &spec.dependency_cache
             && units.len() == 1
             && unit.profile == Profile::Rust
             && let Some(cargo_home) = std::env::var_os("CARGO_HOME")
@@ -2298,7 +2311,14 @@ async fn run_units(
         println!("{diagnostics}");
     }
 
-    report_and_save_cache(&mut result, dependency_cache, deadline, cancel).await;
+    report_and_save_cache(
+        &mut result,
+        spec.no_cache,
+        dependency_cache,
+        deadline,
+        cancel,
+    )
+    .await;
 
     finish(result)
 }
@@ -2306,14 +2326,16 @@ async fn run_units(
 /// Report the compilation-cache statistics and save the restored dependency archive after the
 /// job's checks are decided. Informational only: the verdict was decided by the checks above, and
 /// a cache that is unreachable, unconfigured or absent leaves `cache` `None` rather than changing
-/// the result.
+/// the result. A no-cache job never runs sccache at all — not even `--show-stats` — and reports
+/// no cache.
 async fn report_and_save_cache(
     result: &mut RunnerResult,
+    no_cache: bool,
     dependency_cache: Option<DependencyCache>,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) {
-    if let Some(stats) = sccache_stats().await {
+    if !no_cache && let Some(stats) = sccache_stats().await {
         println!(
             "sccache hits={} misses={} errors={}",
             stats.hits, stats.misses, stats.errors
@@ -4326,8 +4348,9 @@ pub(crate) async fn run_child(
         .kill_on_drop(true);
     // A cache that cannot work must never fail a check. Children receive the wrapper only when
     // the runner-owned server started; a step retried after a cache failure drops it too
-    // (`ctx.no_cache`). They get the local server port and never the cache backend settings or
-    // credentials, which stay in the runner process and its server.
+    // (`ctx.no_cache`), and a no-cache job never starts the server at all. They get the local
+    // server port and never the cache backend settings or credentials, which stay in the
+    // runner process and its server.
     if !ctx.no_cache && sccache_client_ready() {
         command.env("RUSTC_WRAPPER", "sccache").env(
             child_env::SCCACHE_SERVER_PORT_ENV,
@@ -5718,6 +5741,7 @@ test-threads = 16
             artifact_upload: None,
             build_upload: None,
             dependency_cache: None,
+            no_cache: false,
         };
         let cargo = spec_for(&["cargo", "check"], Profile::Rust);
         let shell_command = spec_for(&["bash", "ok.sh"], Profile::Rust);

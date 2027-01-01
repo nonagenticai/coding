@@ -184,6 +184,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
+| `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
 | `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
 | `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to this bucket |
 | `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `deps/` and `us-east-1` |
@@ -559,6 +560,55 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
 - **Cold vs warm** is measured on the same commit: the first run after a prefix is empty is cold,
   the next two are warm, and the median of the warm runs is the number that matters to a
   pre-commit gate.
+
+### No-cache job mode
+
+`CODING_SCCACHE_DISABLED_TENANTS` lists tenant ids (comma-separated, trimmed; 1..=128 bytes of
+ASCII alphanumeric, `-` or `_`; uuid strings fit). A job of a listed tenant runs with **no cache
+credential at all**:
+
+- The worker builds the Pod without `cache_env`: no `SCCACHE_*`, `RUSTC_WRAPPER`, cache
+  `CARGO_INCREMENTAL`/`AWS_EC2_METADATA_DISABLED` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+  Secret references. No cache Secret or cache volume is added.
+- The job spec carries `no_cache: true` and no `dependency_cache` offer (no signed cache URLs).
+  The runner never starts or queries sccache for such a job, drops `RUSTC_WRAPPER` from every
+  child, runs the plain compiler/build/test and reports the usual verdict with `result.cache`
+  absent.
+- **Cost:** those tenants' jobs are cold builds — every dependency compiles again in each Pod.
+
+**What `CODING_SCCACHE_DISABLED_TENANTS` means:**
+
+- **Absent** (not in the environment): unchanged; the cache is on for every tenant. The worker
+  logs one info line saying the disabled-tenant list is not set.
+- **Present and valid**: the listed tenants get no cache; other tenants are unchanged. The worker
+  logs the listed tenant ids (ids only, no secrets).
+- **Present but empty, blank, non-UTF-8 (unreadable), or containing an empty/malformed token**:
+  the compilation and dependency caches are disabled for **every** tenant, with a warning log
+  line. It never falls back to cache-on.
+- **Rollout order:** roll the runner image that understands `no_cache` first, then set the
+  variable on the worker. It is an ordinary deployment environment variable and can be set
+  together with `CODING_ADMITTED_TENANTS` in one deployment edit when the designated tenant is
+  known. This repository changes no deployment.
+
+**What remains in a cache-disabled job Pod** (names only; no secret values):
+
+| Part | Contents |
+|---|---|
+| container `env` | `CODING_JOB_SPEC`; optionally `CODING_RUNNER_CARGO_JOBS` (a compile-job count, not a credential) |
+| `volumes` / `volumeMounts` | only the `scratch` `emptyDir` (8 GiB) mounted at `/tmp`; no Secret or cache volume |
+| `envFrom` | absent |
+| `imagePullSecrets` | `registry-pull-secret` (used by the kubelet to pull the image; never mounted into the container) |
+| service-account token | not mounted (`automountServiceAccountToken: false`) |
+| `CODING_JOB_SPEC` fields | `job_id`, `tenant_id`, `kind`, `workspace_id`, `attempt`, `deadline_seconds`, `no_cache`, `input` (source and options), and when the kind needs one, `files_upload` / `artifact_upload` / `build_upload`; **no** `dependency_cache` |
+
+The job's own short-lived capabilities remain in `CODING_JOB_SPEC` (readable by the same uid via
+`/proc`, as for every job Pod): a source fetch capability token (`input.source[].token`, valid
+30 minutes from mint), and for mutating/report/builder kinds an upload capability token
+(`files_upload.token`, `artifact_upload.token`, `build_upload.token`, valid for the job timeout
+plus 300 s). Git sources are fetched worker-side and reach the Pod as upload sources, so no
+GitHub installation token is in the Pod; there is no bucket credential and no signed
+dependency-cache URL. This mode removes cache credentials; it does not remove the job's own
+source/upload capabilities.
 
 ## Dependency cache
 

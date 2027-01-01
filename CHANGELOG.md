@@ -15,6 +15,14 @@ All notable changes to this project are documented here. The format follows
   built registry dependencies afterwards. Any other command runs untouched — no archive fetch, no
   save, no `cache` field. Workspace uploads stay in the `uploads/` sccache namespace; the trusted
   `git/` namespace remains git-only.
+- No-cache job mode for designated tenants: `CODING_SCCACHE_DISABLED_TENANTS` (worker,
+  comma-separated tenant ids/uuid strings) makes those tenants' job Pods carry no cache
+  environment, no cache Secret references, no cache volume and no dependency-cache offer, and
+  the runner runs the plain build/test without starting or querying sccache and with
+  `result.cache` absent. Unset leaves the cache on for every tenant; a present but empty,
+  blank, unreadable or malformed value disables the compilation and dependency caches for every
+  tenant (fail-safe) with a startup log line naming the setting's state (listed tenant ids only,
+  no secrets). Cost: listed tenants' builds are cold. See the runbook's "No-cache job mode".
 - Light lane (#333). Every job has a `tier`, classified from its kind and input and shown on the job.
   On a worker with a memory floor (`CODING_NODE_METRICS_URL` and `CODING_NODE_METRICS_INSTANCE`),
   `test`, `lint`, `check` and `command` with a profile other than Rust, and `analyze` with a path

@@ -113,6 +113,11 @@ pub struct RunnerSpec {
     /// has no lasting source identity.
     #[serde(default)]
     pub dependency_cache: Option<DependencyCacheOffer>,
+    /// Set by the worker when the job's tenant is on the cache-disabled list: the runner must not
+    /// start or query sccache, drops `RUSTC_WRAPPER` from every child, ignores any
+    /// `dependency_cache` offer and leaves `result.cache` absent.
+    #[serde(default)]
+    pub no_cache: bool,
 }
 
 fn default_deadline() -> u64 {
@@ -610,7 +615,31 @@ mod tests {
             artifact_upload: None,
             build_upload: None,
             dependency_cache: None,
+            no_cache: false,
         }
+    }
+
+    #[test]
+    fn no_cache_defaults_to_false_and_accepts_true() {
+        let source = serde_json::json!({
+            "kind": "inline",
+            "files": [{ "path": "a.txt", "text": "ok" }]
+        });
+        let without = serde_json::json!({
+            "job_id": "job-1",
+            "kind": "test",
+            "input": { "source": source }
+        });
+        let defaulted: RunnerSpec = serde_json::from_value(without).expect("parses");
+        assert!(!defaulted.no_cache, "older workers omit the field");
+        let with = serde_json::json!({
+            "job_id": "job-1",
+            "kind": "test",
+            "no_cache": true,
+            "input": { "source": source }
+        });
+        let parsed: RunnerSpec = serde_json::from_value(with).expect("parses no_cache");
+        assert!(parsed.no_cache);
     }
 
     #[test]

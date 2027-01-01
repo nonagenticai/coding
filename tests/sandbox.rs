@@ -4,16 +4,19 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
+use coding::config::SccacheDisabledTenants;
 use coding::domain::JobKind;
 use coding::sandbox::{
-    API_URL_ENV, CREATED_AT_ANNOTATION, IMAGE_ANNOTATION, LOG_BYTE_CAP, LOG_TRUNCATION_MARKER,
-    NAMESPACE_ENV, PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS, RUNNER_IMAGE_ENV,
-    SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV, spec_fingerprint,
+    API_URL_ENV, CREATED_AT_ANNOTATION, CacheConfig, IMAGE_ANNOTATION, LOG_BYTE_CAP,
+    LOG_TRUNCATION_MARKER, NAMESPACE_ENV, PodState, REAP_AT_ANNOTATION, REAP_SLACK_SECONDS,
+    RUNNER_IMAGE_ENV, SPEC_FINGERPRINT_ANNOTATION, Sandbox, SandboxConfig, SandboxError, TOKEN_ENV,
+    spec_fingerprint,
 };
 use coding::store::{JobClaim, LeaseOwner};
 use coding::worker::execute_sandbox;
@@ -361,6 +364,247 @@ fn cache_namespaces_separate_trusted_git_from_uploaded_source() {
         env.iter().all(|entry| entry["name"] != "RUSTC_WRAPPER"),
         "no cache means no wrapper"
     );
+}
+
+fn cached_config_with_disabled(disabled: SccacheDisabledTenants) -> SandboxConfig {
+    let mut cfg = config("http://127.0.0.1:1");
+    cfg.cache = Some(CacheConfig {
+        bucket: "ci-sccache".to_owned(),
+        endpoint: "http://127.0.0.1:9000".to_owned(),
+        region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
+        use_ssl: false,
+        key_prefix: "coding/".to_owned(),
+        secret_git_rw: "coding-sccache-git-rw".to_owned(),
+        secret_uploads_rw: "coding-sccache-uploads-rw".to_owned(),
+        write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
+    });
+    cfg.sccache_disabled_tenants = disabled;
+    cfg
+}
+
+/// CC-NC-02: a Pod for a listed tenant carries no cache environment, no cache Secret reference,
+/// no cache volume and no envFrom, while an unlisted tenant's Pod is unchanged.
+#[test]
+#[allow(clippy::too_many_lines)] // reason: one complete Pod inventory assertion for a listed and an unlisted tenant.
+fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
+    let disabled = SccacheDisabledTenants::Listed(BTreeSet::from([
+        "tenant-disabled".to_owned(),
+        "11111111-1111-4111-8111-111111111111".to_owned(),
+    ]));
+    let sandbox = Sandbox::new(cached_config_with_disabled(disabled)).expect("client");
+    let spec = json!({
+        "job_id": "job-1",
+        "tenant_id": "tenant-disabled",
+        "kind": "check",
+        "deadline_seconds": 300,
+        "input": {
+            "source": {
+                "kind": "upload",
+                "id": "up-1",
+                "url": "http://api.test/api/sources/up-1/blob",
+                "token": "not-a-real-token",
+                "sha256": "abc"
+            }
+        }
+    });
+    let manifest = sandbox
+        .pod_manifest("job-disabled", "tenant-disabled", JobKind::Check, &spec)
+        .expect("manifest");
+    let container = &manifest["spec"]["containers"][0];
+    // The COMPLETE environment of a cache-disabled Pod: only the job spec. No SCCACHE_*,
+    // RUSTC_WRAPPER, CARGO_INCREMENTAL, AWS_EC2_METADATA_DISABLED or AWS credential references.
+    let env = container["env"].as_array().expect("env array");
+    let names: Vec<&str> = env
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("env name"))
+        .collect();
+    assert_eq!(names, vec!["CODING_JOB_SPEC"]);
+    for forbidden in [
+        "SCCACHE_BUCKET",
+        "SCCACHE_ENDPOINT",
+        "SCCACHE_REGION",
+        "SCCACHE_S3_USE_SSL",
+        "SCCACHE_S3_KEY_PREFIX",
+        "SCCACHE_IDLE_TIMEOUT",
+        "SCCACHE_LOG",
+        "RUSTC_WRAPPER",
+        "CARGO_INCREMENTAL",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    ] {
+        assert!(
+            !names.contains(&forbidden),
+            "{forbidden} must not be in a cache-disabled Pod"
+        );
+    }
+    assert!(
+        env.iter().all(|entry| entry.get("valueFrom").is_none()),
+        "no Secret reference in the environment: {env:?}"
+    );
+    assert!(container.get("envFrom").is_none(), "no envFrom Secret");
+    let serialised = serde_json::to_string(&manifest).expect("manifest json");
+    assert!(
+        !serialised.contains("secretKeyRef"),
+        "no Secret reference anywhere in the Pod spec: {serialised}"
+    );
+    assert!(!serialised.contains("coding-sccache"));
+    // No cache volume; only the writable scratch emptyDir.
+    assert_eq!(
+        manifest["spec"]["volumes"],
+        json!([{ "name": "scratch", "emptyDir": { "sizeLimit": "8Gi" } }])
+    );
+    assert_eq!(
+        container["volumeMounts"],
+        json!([{ "name": "scratch", "mountPath": "/tmp" }])
+    );
+    assert_eq!(manifest["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(manifest["spec"]["enableServiceLinks"], false);
+    // The image pull secret is the kubelet's credential, never mounted into the container.
+    assert_eq!(
+        manifest["spec"]["imagePullSecrets"],
+        json!([{ "name": "registry-pull-secret" }])
+    );
+    let annotations = manifest["metadata"]["annotations"]
+        .as_object()
+        .expect("annotations");
+    let annotation_keys: BTreeSet<&str> = annotations.keys().map(String::as_str).collect();
+    assert_eq!(
+        annotation_keys,
+        BTreeSet::from([
+            CREATED_AT_ANNOTATION,
+            SPEC_FINGERPRINT_ANNOTATION,
+            IMAGE_ANNOTATION,
+            REAP_AT_ANNOTATION,
+            "coding.io/tenant",
+            "coding.io/kind",
+        ])
+    );
+
+    // An unlisted tenant's Pod still carries the cache environment and Secret references.
+    let other = sandbox
+        .pod_manifest("job-other", "tenant-other", JobKind::Check, &spec)
+        .expect("manifest");
+    let other_env = other["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("env array");
+    let other_names: BTreeSet<&str> = other_env
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("env name"))
+        .collect();
+    for expected in [
+        "SCCACHE_BUCKET",
+        "SCCACHE_S3_KEY_PREFIX",
+        "RUSTC_WRAPPER",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    ] {
+        assert!(
+            other_names.contains(expected),
+            "unlisted tenant keeps {expected}"
+        );
+    }
+    let reference = other_env
+        .iter()
+        .find(|entry| entry["name"] == "AWS_ACCESS_KEY_ID")
+        .expect("credential reference");
+    assert_eq!(
+        reference["valueFrom"]["secretKeyRef"]["name"],
+        "coding-sccache-uploads-rw"
+    );
+
+    // The uuid spelling in the list matches too.
+    let uuid = sandbox
+        .pod_manifest(
+            "job-uuid",
+            "11111111-1111-4111-8111-111111111111",
+            JobKind::Check,
+            &spec,
+        )
+        .expect("manifest");
+    let uuid_env = uuid["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("env array");
+    assert_eq!(uuid_env.len(), 1);
+    assert_eq!(uuid_env[0]["name"], "CODING_JOB_SPEC");
+}
+
+/// CC-NC-04: a present but empty, blank or malformed value disables the cache for every tenant;
+/// an absent value leaves it on; a valid list logs only via its listed ids.
+#[test]
+fn cache_disabled_tenants_config_is_fail_safe() {
+    let build = |disabled: Option<&str>| {
+        let pairs: Vec<(String, String)> = [
+            ("CODING_RUNS_NAMESPACE", "coding-runs"),
+            ("CODING_RUNNER_IMAGE", IMAGE),
+            ("SANDBOX_API_URL", "http://127.0.0.1:1"),
+            ("SANDBOX_TOKEN", "test-token"),
+            ("CODING_SCCACHE_BUCKET", "ci-sccache"),
+            ("CODING_SCCACHE_ENDPOINT", "http://127.0.0.1:9000"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .chain(disabled.map(|value| {
+            (
+                "CODING_SCCACHE_DISABLED_TENANTS".to_owned(),
+                value.to_owned(),
+            )
+        }))
+        .collect();
+        SandboxConfig::from_lookup(
+            |key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+            },
+            |_| None,
+        )
+        .expect("valid configuration")
+    };
+    let has_wrapper = |cfg: SandboxConfig, tenant: &str| {
+        let sandbox = Sandbox::new(cfg).expect("client");
+        let manifest = sandbox
+            .pod_manifest("job-1", tenant, JobKind::Check, &json!({}))
+            .expect("manifest");
+        manifest["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("env array")
+            .iter()
+            .any(|entry| entry["name"] == "RUSTC_WRAPPER")
+    };
+
+    // Absent: unchanged, cache on for every tenant.
+    let unset = build(None);
+    assert_eq!(
+        unset.sccache_disabled_tenants,
+        SccacheDisabledTenants::Unset
+    );
+    assert!(has_wrapper(unset, "tenant-a"));
+
+    // Present but unusable: cache off for every tenant, never cache-on.
+    for raw in ["", "   ", "tenant-a,", "tenant a", "tenant/a"] {
+        let cfg = build(Some(raw));
+        assert_eq!(
+            cfg.sccache_disabled_tenants,
+            SccacheDisabledTenants::All,
+            "{raw:?}"
+        );
+        assert!(!has_wrapper(cfg, "tenant-a"), "{raw:?}");
+    }
+
+    // A valid list disables only the listed tenants, trimming around commas.
+    let listed = build(Some(" tenant-a , tenant-b "));
+    assert_eq!(
+        listed.sccache_disabled_tenants,
+        SccacheDisabledTenants::Listed(BTreeSet::from([
+            "tenant-a".to_owned(),
+            "tenant-b".to_owned(),
+        ]))
+    );
+    assert!(!has_wrapper(listed, "tenant-a"));
+    let other = build(Some(" tenant-a , tenant-b "));
+    assert!(has_wrapper(other, "tenant-c"));
 }
 
 #[test]
@@ -868,6 +1112,67 @@ async fn succeeded_returns_the_last_coding_result() {
         vec!["coding-run-job-1".to_owned()],
         "the pod is deleted before returning"
     );
+}
+
+/// CC-NC-05: the worker marks a listed tenant's job spec no-cache, omits any dependency-cache
+/// offer and creates a Pod with only the job-spec env; an unlisted tenant's spec is unchanged.
+#[tokio::test]
+async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependency_offer() {
+    let stub = stub(StubInner {
+        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
+        log: "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"ok\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let disabled = SccacheDisabledTenants::Listed(BTreeSet::from(["tenant-disabled".to_owned()]));
+    let sandbox = sandbox_with(&stub, |cfg| {
+        cfg.cache = Some(CacheConfig {
+            bucket: "ci-sccache".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
+            use_ssl: false,
+            key_prefix: "coding/".to_owned(),
+            secret_git_rw: "coding-sccache-git-rw".to_owned(),
+            secret_uploads_rw: "coding-sccache-uploads-rw".to_owned(),
+            write_repos: Vec::new(),
+        });
+        cfg.sccache_disabled_tenants = disabled;
+    })
+    .await;
+
+    let inline = json!({
+        "source": { "kind": "inline", "files": [{ "path": "a.txt", "text": "hi" }] }
+    });
+    for (id, tenant) in [
+        ("job-disabled", "tenant-disabled"),
+        ("job-other", "tenant-other"),
+    ] {
+        let mut job = claim(id, JobKind::Test, 30);
+        job.tenant_id = tenant.to_owned();
+        job.input = inline.clone();
+        run_job(&sandbox, job).await.expect("stub pod succeeds");
+        let created = stub.inner.lock().expect("stub lock").created.clone();
+        let pod = created.last().expect("a Pod was created");
+        let env = pod["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("env array");
+        let spec_text = env[0]["value"].as_str().expect("job spec");
+        let spec: Value = serde_json::from_str(spec_text).expect("spec json");
+        if tenant == "tenant-disabled" {
+            assert_eq!(env.len(), 1, "only CODING_JOB_SPEC: {env:?}");
+            assert_eq!(env[0]["name"], "CODING_JOB_SPEC");
+            assert_eq!(spec["no_cache"], json!(true));
+            assert!(
+                spec.get("dependency_cache").is_none(),
+                "no dependency-cache offer for a listed tenant: {spec}"
+            );
+        } else {
+            assert_eq!(spec.get("no_cache"), None, "unlisted tenant unchanged");
+            assert!(
+                env.iter().any(|entry| entry["name"] == "RUSTC_WRAPPER"),
+                "unlisted tenant keeps the cache environment"
+            );
+        }
+    }
 }
 
 #[tokio::test]

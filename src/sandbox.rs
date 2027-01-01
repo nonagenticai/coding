@@ -26,6 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 
+use crate::config::{
+    SCCACHE_DISABLED_TENANTS_ENV, SccacheDisabledTenants, parse_sccache_disabled_tenants,
+};
 use crate::dev_env::EnvVar;
 use crate::dev_env_build::BUILDER_IMAGE_ENV;
 use crate::domain::{JobKind, Profile};
@@ -641,6 +644,10 @@ pub struct SandboxConfig {
     pub pull_secret: Option<String>,
     /// The compilation cache, when `CODING_SCCACHE_BUCKET` names one.
     pub cache: Option<CacheConfig>,
+    /// Tenants whose job Pods get no cache environment, cache Secret reference or dependency
+    /// cache offer (`CODING_SCCACHE_DISABLED_TENANTS`). [`SccacheDisabledTenants::Unset`] keeps
+    /// the cache on for every tenant; a present but unusable value disables it for every tenant.
+    pub sccache_disabled_tenants: SccacheDisabledTenants,
     /// Cargo compile jobs per job (`CODING_RUNNER_CARGO_JOBS`, 1..=8); `None` leaves the
     /// runner's default of one.
     pub cargo_jobs: Option<u8>,
@@ -656,7 +663,14 @@ impl SandboxConfig {
     /// or CA PEM cannot be read.
     pub fn from_env() -> Result<Self, SandboxError> {
         Self::from_lookup(
-            |key| std::env::var(key).ok(),
+            |key| match std::env::var(key) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                // A present but non-UTF-8 value must not look absent: the NUL sentinel is an
+                // invalid token, so the cache-disabled parser disables the cache for every
+                // tenant (fail-safe) instead of falling back to cache-on.
+                Err(std::env::VarError::NotUnicode(_)) => Some("\u{0}".to_owned()),
+            },
             |path| std::fs::read(path).ok(),
         )
     }
@@ -679,11 +693,16 @@ impl SandboxConfig {
         get: impl Fn(&str) -> Option<String>,
         read_file: impl Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, SandboxError> {
+        // Presence is significant for this one variable: empty or blank (present) must disable
+        // the cache for everybody, while absent leaves it on. Read it before trimming/filtering.
+        let raw_sccache_disabled_tenants = get(SCCACHE_DISABLED_TENANTS_ENV);
         let get = |key: &str| {
             get(key)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
+        let sccache_disabled_tenants =
+            parse_sccache_disabled_tenants(raw_sccache_disabled_tenants.as_deref());
 
         let namespace = get(NAMESPACE_ENV).ok_or(SandboxError::Missing(NAMESPACE_ENV))?;
         let dev_namespace = get(DEV_NAMESPACE_ENV).unwrap_or_else(|| namespace.clone());
@@ -887,6 +906,7 @@ impl SandboxConfig {
             ca_pem,
             pull_secret,
             cache,
+            sccache_disabled_tenants,
             cargo_jobs,
         })
     }
@@ -1198,6 +1218,18 @@ impl Sandbox {
         &self.config.namespace
     }
 
+    /// The configured cache-disabled tenant list (`CODING_SCCACHE_DISABLED_TENANTS`).
+    #[must_use]
+    pub fn sccache_disabled_tenants(&self) -> &SccacheDisabledTenants {
+        &self.config.sccache_disabled_tenants
+    }
+
+    /// Whether this tenant's job Pods carry no cache environment, credential or offer.
+    #[must_use]
+    pub fn sccache_disabled_for(&self, tenant: &str) -> bool {
+        self.config.sccache_disabled_tenants.disables(tenant)
+    }
+
     /// The namespace a Pod of this kind is created in: `dev_env_build` builders run in the
     /// dedicated dev namespace (`CODING_DEV_NAMESPACE`); every other kind runs in
     /// `CODING_RUNS_NAMESPACE`.
@@ -1363,9 +1395,13 @@ impl Sandbox {
         // and the cache variables are appended after it rather than around it. The builder Pod
         // carries NO compilation-cache credential and no pull secret: its image is public and
         // its only capability is the per-job spec (source download + archive upload tokens).
+        // A cache-disabled tenant's Pod carries no cache environment or Secret reference either:
+        // nothing cache-related is left for a job to read or reuse.
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
         if kind != JobKind::DevEnvBuild {
-            env.extend(self.cache_env(spec_json));
+            if !self.sccache_disabled_for(tenant) {
+                env.extend(self.cache_env(spec_json));
+            }
             if let Some(jobs) = self.config.cargo_jobs {
                 env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
             }
