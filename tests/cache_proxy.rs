@@ -328,9 +328,10 @@ async fn proxy_signs_and_forwards_allowed_requests() {
             "{authorization}"
         );
         assert!(authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+        let expected_hash = sha256_hex(b"hello");
         assert_eq!(
             header_value(request, "x-amz-content-sha256"),
-            Some(sha256_hex(b"hello").as_str())
+            Some(expected_hash.as_str())
         );
         assert!(header_value(request, "x-amz-date").is_some());
         assert!(header_value(request, "x-amz-copy-source").is_none());
@@ -666,10 +667,6 @@ async fn proxy_rejects_path_tricks_methods_headers_and_oversize() {
         ),
         (
             get_request(&valid_target, &host, "Range: bytes=0-1\r\n"),
-            400,
-        ),
-        (
-            get_request(&valid_target, &host, "Expect: 100-continue\r\n"),
             400,
         ),
         (

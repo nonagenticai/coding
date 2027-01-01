@@ -33,7 +33,7 @@ use aws_lc_rs::hmac;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderValue};
+use axum::http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, HeaderValue};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::Response;
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -1186,6 +1186,11 @@ mod tests {
             HeaderValue::from_static("/bucket/main/key"),
         );
         assert!(validate_headers(&copy, "127.0.0.1:4227", &Method::PUT, 10).is_err());
+
+        let mut expectation = HeaderMap::new();
+        expectation.insert(HOST, HeaderValue::from_static("127.0.0.1:4227"));
+        expectation.insert(EXPECT, HeaderValue::from_static("100-continue"));
+        assert!(validate_headers(&expectation, "127.0.0.1:4227", &Method::PUT, 10).is_err());
 
         let mut wrong_host = HeaderMap::new();
         wrong_host.insert(HOST, HeaderValue::from_static("evil:4227"));
