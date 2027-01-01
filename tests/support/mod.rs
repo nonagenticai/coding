@@ -10,8 +10,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -240,4 +241,95 @@ pub fn config(api_url: &str) -> SandboxConfig {
         sccache_disabled_tenants: coding::config::SccacheDisabledTenants::Unset,
         cargo_jobs: None,
     }
+}
+
+/// One request captured by the local storage `STS` stand-in.
+#[derive(Clone, Debug)]
+pub struct StsRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// A local storage `STS` endpoint that records requests and answers a canned status and body.
+#[derive(Clone)]
+pub struct StsMock {
+    pub endpoint: String,
+    pub requests: Arc<Mutex<Vec<StsRequest>>>,
+}
+
+/// The `AssumeRole` XML response carrying a test session credential.
+#[must_use]
+pub fn sts_success_xml(access_key: &str, secret_key: &str, session_token: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+         <AssumeRoleResult><Credentials>\
+         <AccessKeyId>{access_key}</AccessKeyId>\
+         <SecretAccessKey>{secret_key}</SecretAccessKey>\
+         <Expiration>2027-01-01T01:00:00Z</Expiration>\
+         <SessionToken>{session_token}</SessionToken>\
+         </Credentials></AssumeRoleResult>\
+         <ResponseMetadata><RequestId>test-request</RequestId></ResponseMetadata>\
+         </AssumeRoleResponse>"
+    )
+}
+
+type StsState = (u16, String, Arc<Mutex<Vec<StsRequest>>>);
+
+async fn sts_handler(State(state): State<StsState>, request: Request<Body>) -> Response {
+    let (status, body, requests) = state;
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let headers = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let bytes = axum::body::to_bytes(request.into_body(), 1_048_576)
+        .await
+        .unwrap_or_default();
+    requests
+        .lock()
+        .expect("sts requests lock")
+        .push(StsRequest {
+            method,
+            path,
+            headers,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        });
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response
+}
+
+/// Start a local storage `STS` stand-in that answers `status` with `response`.
+pub async fn sts_mock(status: u16, response: String) -> StsMock {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sts stub");
+    let address = listener.local_addr().expect("sts stub address");
+    let app = Router::new()
+        .fallback(sts_handler)
+        .with_state((status, response, requests.clone()));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    StsMock {
+        endpoint: format!("http://{address}"),
+        requests,
+    }
+}
+
+/// Start a local storage `STS` stand-in that answers one valid session credential.
+pub async fn sts_success_mock(access_key: &str, secret_key: &str, session_token: &str) -> StsMock {
+    sts_mock(200, sts_success_xml(access_key, secret_key, session_token)).await
 }

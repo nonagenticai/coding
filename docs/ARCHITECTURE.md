@@ -834,13 +834,16 @@ forgotten:
 
 `src/sandbox.rs` builds the Pod: read-only root, one 8 GiB `emptyDir` at `/tmp`, the pinned
 `CODING_RUNNER_IMAGE`, and `CODING_JOB_SPEC` in the environment. When the compilation cache is
-configured and the tenant is not cache-disabled, the Pod also has a native `cache-proxy` sidecar
-(`initContainers` with `restartPolicy: Always`, its own 256 MiB temp `emptyDir` with at most two
-concurrent PUT buffers against a 128 MiB per-object ceiling, its own credential Secret reference
-and worker-fixed read/write prefixes, liveness on `/healthz` where a 503 for an unprovisioned
-optional Secret does not restart the sidecar) and the runner gets only non-secret anonymous cache
-client settings pointing at loopback `127.0.0.1:4227`; the runner container carries no storage
-credential. A GitHub git source is fetched service-side and reaches the Pod as an upload whose
+configured, the tenant is not cache-disabled and the worker minted a per-job storage session via
+STS `AssumeRole` (an inline policy scoped to exactly the job's read/write prefixes with no list,
+delete or copy grant, lifetime beyond the job deadline), the Pod also has a native `cache-proxy`
+sidecar (`initContainers` with `restartPolicy: Always`, its own 256 MiB temp `emptyDir` with at
+most two concurrent PUT buffers against a 128 MiB per-object ceiling, the session credential on
+the sidecar only and worker-fixed read/write prefixes, liveness on `/healthz`) and the runner
+gets only non-secret anonymous cache client settings pointing at loopback `127.0.0.1:4227`; the
+runner container carries no storage credential and the Pod carries no parent identity or Secret
+reference. When STS is unavailable, rejects the request or is not configured, the Pod is created
+without the cache sidecar or any cache environment and the job runs uncached. A GitHub git source is fetched service-side and reaches the Pod as an upload whose
 worker-set `origin` keeps the repository/branch cache scope (caller-supplied origin is stripped). A tenant on `CODING_SCCACHE_DISABLED_TENANTS`
 gets a Pod with only `CODING_JOB_SPEC` (and the optional `CODING_RUNNER_CARGO_JOBS` count), no
 cache environment, sidecar, Secret reference, cache volume or dependency-cache offer; its runner

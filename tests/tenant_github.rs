@@ -25,6 +25,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use tower::ServiceExt;
 
+use coding::cache_sts::StsConfig;
 use coding::domain::{JobInput, JobKind, Source};
 use coding::github_app::GitHubApp;
 use coding::sandbox::{CacheConfig, DEFAULT_SCCACHE_REGION};
@@ -2383,13 +2384,29 @@ async fn github_source_cache_scope_uses_worker_origin_for_main_and_branch() {
         log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
         ..Default::default()
     });
+    let sts = support::sts_success_mock(
+        "stsa-access-sentinel",
+        "stsa-secret-sentinel",
+        "stsa-token-sentinel",
+    )
+    .await;
+    let sts_endpoint = sts.endpoint.clone();
     let cache = CacheConfig {
         bucket: "test-bucket".to_owned(),
         endpoint: "http://127.0.0.1:9000".to_owned(),
         region: DEFAULT_SCCACHE_REGION.to_owned(),
         use_ssl: false,
         key_prefix: "coding/".to_owned(),
-        proxy_secret: "coding-cache-proxy".to_owned(),
+        sts: Some(
+            StsConfig::new(
+                &sts_endpoint,
+                "us-east-1",
+                "arn:aws:iam::000000000000:role/coding-cache-proxy",
+                "parent-access-sentinel",
+                "parent-secret-sentinel",
+            )
+            .expect("test STS config"),
+        ),
         write_repos: vec!["https://github.com/tenant-a/private".to_owned()],
         default_branch: "main".to_owned(),
         max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
@@ -2468,6 +2485,19 @@ async fn github_source_cache_scope_uses_worker_origin_for_main_and_branch() {
             "the GitHub URL and installation token stay out of the Pod spec: {spec_text}"
         );
         assert!(!spec_text.contains("ghs_tenant_installation"));
+        assert_eq!(
+            env_value(proxy, "CODING_CACHE_PROXY_ACCESS_KEY_ID").as_deref(),
+            Some("stsa-access-sentinel"),
+            "the sidecar carries the minted session credential"
+        );
+        assert_eq!(
+            env_value(proxy, "CODING_CACHE_PROXY_SESSION_TOKEN").as_deref(),
+            Some("stsa-token-sentinel")
+        );
+        let pod_json = serde_json::to_string(pod).expect("pod json");
+        assert!(!pod_json.contains("secretKeyRef"));
+        assert!(!pod_json.contains("parent-access-sentinel"));
+        assert!(!pod_json.contains("parent-secret-sentinel"));
         let write_prefix =
             env_value(runner, "SCCACHE_S3_KEY_PREFIX").expect("runner cache write prefix");
         assert_eq!(

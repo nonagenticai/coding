@@ -2,9 +2,10 @@
 //!
 //! The runner keeps sccache in its own container with **no storage credential**: it uses the
 //! anonymous S3 mode against `127.0.0.1:4227`. The separate `cache-proxy` native sidecar holds
-//! the storage credential, validates every request against a fixed bucket and worker-fixed
-//! read/write prefixes, buffers and hashes request bodies in its own private temporary volume,
-//! signs an AWS `SigV4` request for the configured backend, and never runs job code.
+//! the job's short-lived session credential, validates every request against a fixed bucket and
+//! worker-fixed read/write prefixes, buffers and hashes request bodies in its own private temporary
+//! volume, signs an AWS `SigV4` request for the configured backend with that session credential
+//! (including the session token header), and never runs job code.
 //!
 //! The proxy is deliberately small and closed:
 //!
@@ -76,14 +77,17 @@ pub const ENV_READ_PREFIXES: &str = "CODING_CACHE_PROXY_READ_PREFIXES";
 pub const ENV_WRITE_PREFIX: &str = "CODING_CACHE_PROXY_WRITE_PREFIX";
 /// The maximum object size in bytes.
 pub const ENV_MAX_OBJECT_BYTES: &str = "CODING_CACHE_PROXY_MAX_OBJECT_BYTES";
-/// The backend access key id (from the proxy's own Secret reference).
+/// The per-job session access key id (set as a literal value on the proxy sidecar only).
 pub const ENV_ACCESS_KEY_ID: &str = "CODING_CACHE_PROXY_ACCESS_KEY_ID";
-/// The backend secret access key (from the proxy's own Secret reference).
+/// The per-job session secret access key (set as a literal value on the proxy sidecar only).
 pub const ENV_SECRET_ACCESS_KEY: &str = "CODING_CACHE_PROXY_SECRET_ACCESS_KEY";
+/// The per-job session token returned by the storage STS assume-role call.
+pub const ENV_SESSION_TOKEN: &str = "CODING_CACHE_PROXY_SESSION_TOKEN";
 /// The private writable directory for body buffering.
 pub const ENV_TMP_DIR: &str = "CODING_CACHE_PROXY_TMP_DIR";
 
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub(crate) const EMPTY_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ALLOWED_HEADERS: &[&str] = &[
     "host",
     "accept",
@@ -91,15 +95,15 @@ const ALLOWED_HEADERS: &[&str] = &[
     "content-length",
     "content-type",
 ];
-const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The backend credential the proxy signs with. Never formatted or logged.
+/// The per-job temporary session credential the proxy signs with. Never formatted or logged.
 #[derive(Clone)]
 pub struct Credentials {
     access_key: String,
     secret_key: String,
+    session_token: String,
 }
 
 /// The runtime configuration of one cache proxy. Every value is fixed by the worker at Pod
@@ -124,7 +128,7 @@ pub struct ProxyConfig {
     pub write_prefix: String,
     /// The maximum object size in bytes.
     pub max_object_bytes: u64,
-    /// The backend credential, when both secret keys were present.
+    /// The session credential, when all three session fields were present.
     pub credentials: Option<Credentials>,
     /// The private directory body buffering uses.
     pub tmp_dir: PathBuf,
@@ -251,13 +255,15 @@ impl ProxyConfig {
 
         let access_key = get(ENV_ACCESS_KEY_ID);
         let secret_key = get(ENV_SECRET_ACCESS_KEY);
-        let credentials = match (access_key, secret_key) {
-            (Some(access_key), Some(secret_key)) => Some(Credentials {
+        let session_token = get(ENV_SESSION_TOKEN);
+        let credentials = match (access_key, secret_key, session_token) {
+            (Some(access_key), Some(secret_key), Some(session_token)) => Some(Credentials {
                 access_key,
                 secret_key,
+                session_token,
             }),
-            (None, None) => None,
-            _ => return Err("proxy credentials are incomplete".to_owned()),
+            (None, None, None) => None,
+            _ => return Err("proxy session credential is incomplete".to_owned()),
         };
 
         let tmp_dir = get(ENV_TMP_DIR).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
@@ -281,7 +287,7 @@ impl ProxyConfig {
     }
 }
 
-fn valid_bucket(bucket: &str) -> bool {
+pub(crate) fn valid_bucket(bucket: &str) -> bool {
     if bucket.is_empty() || bucket.len() > 63 || bucket.contains("..") {
         return false;
     }
@@ -296,7 +302,7 @@ fn valid_bucket(bucket: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
 }
 
-fn valid_prefix(prefix: &str) -> bool {
+pub(crate) fn valid_prefix(prefix: &str) -> bool {
     if prefix.is_empty() || prefix.len() > 512 || !prefix.ends_with('/') || prefix.starts_with('/')
     {
         return false;
@@ -761,6 +767,7 @@ async fn send_upstream(
     let authorization = authorization_header(&SignInput {
         access_key: &credentials.access_key,
         secret_key: &credentials.secret_key,
+        session_token: &credentials.session_token,
         region: &proxy.config.region,
         method: request.method.as_str(),
         host: &proxy.config.host_header,
@@ -781,6 +788,7 @@ async fn send_upstream(
     builder = builder
         .header("x-amz-content-sha256", request.payload_hash)
         .header("x-amz-date", &amz_date)
+        .header("x-amz-security-token", &credentials.session_token)
         .header("authorization", &authorization);
     if let Some((body, length)) = request.body {
         builder = builder
@@ -918,6 +926,7 @@ impl HttpBody for ChannelBody {
 struct SignInput<'a> {
     access_key: &'a str,
     secret_key: &'a str,
+    session_token: &'a str,
     region: &'a str,
     method: &'a str,
     host: &'a str,
@@ -929,12 +938,13 @@ struct SignInput<'a> {
 
 fn authorization_header(input: &SignInput<'_>) -> String {
     let canonical_headers = format!(
-        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-        input.host, input.payload_hash, input.amz_date
+        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\nx-amz-security-token:{}\n",
+        input.host, input.payload_hash, input.amz_date, input.session_token
     );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token";
     let canonical_request = format!(
         "{}\n{}\n\n{}\n{}\n{}",
-        input.method, input.canonical_uri, canonical_headers, SIGNED_HEADERS, input.payload_hash
+        input.method, input.canonical_uri, canonical_headers, signed_headers, input.payload_hash
     );
     let scope = format!("{}/{}/s3/aws4_request", input.datestamp, input.region);
     let string_to_sign = format!(
@@ -946,12 +956,12 @@ fn authorization_header(input: &SignInput<'_>) -> String {
     let key = signing_key(input.secret_key, input.datestamp, input.region, "s3");
     let signature = hex(&hmac_sha256(&key, string_to_sign.as_bytes()));
     format!(
-        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-        input.access_key, scope, SIGNED_HEADERS, signature
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={signed_headers}, Signature={signature}",
+        input.access_key, scope,
     )
 }
 
-fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Vec<u8> {
+pub(crate) fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Vec<u8> {
     let prefix = format!("AWS4{secret}");
     let date_key = hmac_sha256(prefix.as_bytes(), datestamp.as_bytes());
     let region_key = hmac_sha256(&date_key, region.as_bytes());
@@ -959,16 +969,16 @@ fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Ve
     hmac_sha256(&service_key, b"aws4_request")
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::sign(&hmac_key, data).as_ref().to_vec()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes).as_slice())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -977,7 +987,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn uri_encode_path(path: &str) -> String {
+pub(crate) fn uri_encode_path(path: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(path.len());
     for &byte in path.as_bytes() {
@@ -990,11 +1000,11 @@ fn uri_encode_path(path: &str) -> String {
     out
 }
 
-fn utc_stamp() -> (String, String) {
+pub(crate) fn utc_stamp() -> (String, String) {
     utc_stamp_from(SystemTime::now())
 }
 
-fn utc_stamp_from(time: SystemTime) -> (String, String) {
+pub(crate) fn utc_stamp_from(time: SystemTime) -> (String, String) {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
@@ -1050,6 +1060,7 @@ mod tests {
             (ENV_WRITE_PREFIX, "coding/tenant/repo/branches/abc/"),
             (ENV_ACCESS_KEY_ID, "test-access"),
             (ENV_SECRET_ACCESS_KEY, "test-secret"),
+            (ENV_SESSION_TOKEN, "test-session-token"),
         ]
     }
 
@@ -1075,12 +1086,23 @@ mod tests {
         assert!(config.credentials.is_some());
 
         let mut pairs = base_env();
-        pairs.retain(|(name, _)| *name != ENV_ACCESS_KEY_ID && *name != ENV_SECRET_ACCESS_KEY);
+        pairs.retain(|(name, _)| {
+            *name != ENV_ACCESS_KEY_ID
+                && *name != ENV_SECRET_ACCESS_KEY
+                && *name != ENV_SESSION_TOKEN
+        });
         let no_credentials = config_from(&pairs).expect("credentials are optional for liveness");
         assert!(no_credentials.credentials.is_none());
 
         pairs.push((ENV_ACCESS_KEY_ID, "only-one"));
         assert!(config_from(&pairs).is_err(), "half a credential is refused");
+
+        let mut missing_token = base_env();
+        missing_token.retain(|(name, _)| *name != ENV_SESSION_TOKEN);
+        assert!(
+            config_from(&missing_token).is_err(),
+            "static keys without a session token are refused"
+        );
 
         let mut wrong_write = base_env();
         wrong_write
@@ -1249,6 +1271,7 @@ mod tests {
         let input = SignInput {
             access_key: "test-access",
             secret_key: "test-secret",
+            session_token: "test-session-token",
             region: "us-east-1",
             method: "GET",
             host: "127.0.0.1:9000",
@@ -1259,16 +1282,33 @@ mod tests {
         };
         let header = authorization_header(&input);
         assert!(header.starts_with(
-            "AWS4-HMAC-SHA256 Credential=test-access/20270101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+            "AWS4-HMAC-SHA256 Credential=test-access/20270101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
         ));
         let signature = header.rsplit("Signature=").next().expect("signature");
         assert_eq!(signature.len(), 64);
         assert!(signature.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        // Fixed reference vector computed independently (Python hashlib/hmac over the same
+        // SigV4 canonical request with the session-token header).
+        assert_eq!(
+            signature,
+            "94fb1759999e3adaf4a859ca8ed40a694207f3163ab790697f74b13127398921"
+        );
 
         let other_payload = authorization_header(&SignInput {
             payload_hash: "00",
             ..input
         });
         assert_ne!(header, other_payload);
+        let other_token = authorization_header(&SignInput {
+            session_token: "another-token",
+            ..input
+        });
+        assert_ne!(header, other_token, "the session token is signed");
+        assert!(
+            other_token.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            ),
+            "the token header is in the signed headers"
+        );
     }
 }

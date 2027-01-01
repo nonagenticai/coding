@@ -32,9 +32,11 @@ use crate::cache_proxy::{
     ENV_BUCKET as PROXY_BUCKET_ENV, ENV_ENDPOINT as PROXY_ENDPOINT_ENV, ENV_HOST as PROXY_HOST_ENV,
     ENV_LISTEN as PROXY_LISTEN_ENV, ENV_MAX_OBJECT_BYTES as PROXY_MAX_OBJECT_BYTES_ENV,
     ENV_READ_PREFIXES as PROXY_READ_PREFIXES_ENV, ENV_REGION as PROXY_REGION_ENV,
-    ENV_SECRET_ACCESS_KEY as PROXY_SECRET_ACCESS_KEY_ENV, ENV_TMP_DIR as PROXY_TMP_DIR_ENV,
+    ENV_SECRET_ACCESS_KEY as PROXY_SECRET_ACCESS_KEY_ENV,
+    ENV_SESSION_TOKEN as PROXY_SESSION_TOKEN_ENV, ENV_TMP_DIR as PROXY_TMP_DIR_ENV,
     ENV_WRITE_PREFIX as PROXY_WRITE_PREFIX_ENV, MAX_ALLOWED_OBJECT_BYTES,
 };
+use crate::cache_sts::{CacheSession, StsConfig, assume_role, session_duration};
 use crate::config::{
     SCCACHE_DISABLED_TENANTS_ENV, SccacheDisabledTenants, parse_sccache_disabled_tenants,
 };
@@ -205,9 +207,20 @@ pub const SCCACHE_WRITE_REPOS_ENV: &str = "CODING_SCCACHE_WRITE_REPOS";
 /// `CODING_SCCACHE_DEFAULT_BRANCH`: the protected default branch name for allowlisted
 /// repositories. Default `main`; any other ref gets a branch-scoped prefix.
 pub const SCCACHE_DEFAULT_BRANCH_ENV: &str = "CODING_SCCACHE_DEFAULT_BRANCH";
-/// `CODING_CACHE_PROXY_SECRET`: the Kubernetes Secret name holding the proxy's own
-/// `access_key`/`secret_key`. Never referenced by the runner container.
-pub const CACHE_PROXY_SECRET_ENV: &str = "CODING_CACHE_PROXY_SECRET";
+/// `CODING_CACHE_PROXY_STS_ENDPOINT`: the storage backend `STS` origin the worker calls to mint
+/// per-job session credentials. Required together with the other `STS` variables.
+pub const CACHE_PROXY_STS_ENDPOINT_ENV: &str = "CODING_CACHE_PROXY_STS_ENDPOINT";
+/// `CODING_CACHE_PROXY_STS_REGION`: the region for the `STS` signing scope; defaults to the cache
+/// region.
+pub const CACHE_PROXY_STS_REGION_ENV: &str = "CODING_CACHE_PROXY_STS_REGION";
+/// `CODING_CACHE_PROXY_STS_ROLE`: the role ARN sent with the `AssumeRole` request.
+pub const CACHE_PROXY_STS_ROLE_ENV: &str = "CODING_CACHE_PROXY_STS_ROLE";
+/// `CODING_CACHE_PROXY_STS_ACCESS_KEY`: the worker-only parent identity access key (from a
+/// Secret reference in the worker deployment; never placed in a job Pod).
+pub const CACHE_PROXY_STS_ACCESS_KEY_ENV: &str = "CODING_CACHE_PROXY_STS_ACCESS_KEY";
+/// `CODING_CACHE_PROXY_STS_SECRET_KEY`: the worker-only parent identity secret key (from the
+/// same worker Secret reference; never placed in a job Pod).
+pub const CACHE_PROXY_STS_SECRET_KEY_ENV: &str = "CODING_CACHE_PROXY_STS_SECRET_KEY";
 /// `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`: the proxy's maximum buffered/forwarded object size.
 pub const CACHE_PROXY_MAX_OBJECT_BYTES_ENV: &str = "CODING_CACHE_PROXY_MAX_OBJECT_BYTES";
 
@@ -215,7 +228,9 @@ pub const CACHE_PROXY_MAX_OBJECT_BYTES_ENV: &str = "CODING_CACHE_PROXY_MAX_OBJEC
 pub const DEFAULT_SCCACHE_REGION: &str = "us-east-1";
 pub const DEFAULT_SCCACHE_KEY_PREFIX: &str = "coding/";
 pub const DEFAULT_SCCACHE_DEFAULT_BRANCH: &str = "main";
-pub const DEFAULT_CACHE_PROXY_SECRET: &str = "coding-cache-proxy";
+/// How long the worker waits for the storage `STS` request to connect and answer.
+const STS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const STS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CACHE_PROXY_SIDECAR_NAME: &str = "cache-proxy";
 pub const RUNNER_CONTAINER_NAME: &str = "runner";
 pub const BUILDER_CONTAINER_NAME: &str = "builder";
@@ -534,10 +549,10 @@ pub enum SandboxError {
 /// The compilation-cache settings carried into every runner Pod.
 ///
 /// The runner container gets only non-secret anonymous S3 client settings pointing at the
-/// loopback cache proxy. The proxy native sidecar holds the storage credential (through its own
-/// Secret reference), the backend endpoint/bucket/region and the worker-fixed read/write
-/// prefixes for this job. A missing proxy Secret is not an error: the reference is `optional`,
-/// the proxy reports unhealthy, and the runner runs uncached.
+/// loopback cache proxy. The proxy native sidecar receives the job's short-lived session
+/// credential minted by the worker, the backend endpoint/bucket/region and the worker-fixed
+/// read/write prefixes for this job. Without a configured `STS` parent identity (or when minting
+/// fails) the worker creates the Pod without any cache access and the runner runs uncached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
     pub bucket: String,
@@ -547,8 +562,8 @@ pub struct CacheConfig {
     pub use_ssl: bool,
     /// Base prefix, always ending in `/`.
     pub key_prefix: String,
-    /// The Kubernetes Secret name carrying the proxy's `access_key`/`secret_key`.
-    pub proxy_secret: String,
+    /// The worker-only parent identity used to mint one short-lived session per job Pod.
+    pub sts: Option<StsConfig>,
     /// Normalised repository URLs whose protected default branch may read/write its main scope.
     pub write_repos: Vec<String>,
     /// Protected default branch name (normalised without `refs/heads/`).
@@ -1017,19 +1032,43 @@ impl SandboxConfig {
                         reason: "must be a non-empty branch name".to_owned(),
                     });
                 }
-                let proxy_secret = get(CACHE_PROXY_SECRET_ENV)
-                    .unwrap_or_else(|| DEFAULT_CACHE_PROXY_SECRET.to_owned());
-                if proxy_secret.is_empty()
-                    || proxy_secret.len() > 253
-                    || !proxy_secret
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-                {
-                    return Err(SandboxError::Invalid {
-                        name: CACHE_PROXY_SECRET_ENV,
-                        reason: "must be a valid Secret name".to_owned(),
-                    });
-                }
+                let region =
+                    get(SCCACHE_REGION_ENV).unwrap_or_else(|| DEFAULT_SCCACHE_REGION.to_owned());
+                let sts_requested = [
+                    CACHE_PROXY_STS_ENDPOINT_ENV,
+                    CACHE_PROXY_STS_REGION_ENV,
+                    CACHE_PROXY_STS_ROLE_ENV,
+                    CACHE_PROXY_STS_ACCESS_KEY_ENV,
+                    CACHE_PROXY_STS_SECRET_KEY_ENV,
+                ]
+                .iter()
+                .any(|name| get(name).is_some());
+                let sts = if sts_requested {
+                    let sts_endpoint = get(CACHE_PROXY_STS_ENDPOINT_ENV)
+                        .ok_or(SandboxError::Missing(CACHE_PROXY_STS_ENDPOINT_ENV))?;
+                    let sts_access_key = get(CACHE_PROXY_STS_ACCESS_KEY_ENV)
+                        .ok_or(SandboxError::Missing(CACHE_PROXY_STS_ACCESS_KEY_ENV))?;
+                    let sts_secret_key = get(CACHE_PROXY_STS_SECRET_KEY_ENV)
+                        .ok_or(SandboxError::Missing(CACHE_PROXY_STS_SECRET_KEY_ENV))?;
+                    let sts_role = get(CACHE_PROXY_STS_ROLE_ENV)
+                        .ok_or(SandboxError::Missing(CACHE_PROXY_STS_ROLE_ENV))?;
+                    let sts_region =
+                        get(CACHE_PROXY_STS_REGION_ENV).unwrap_or_else(|| region.clone());
+                    let config = StsConfig::new(
+                        &sts_endpoint,
+                        &sts_region,
+                        &sts_role,
+                        &sts_access_key,
+                        &sts_secret_key,
+                    )
+                    .map_err(|reason| SandboxError::Invalid {
+                        name: CACHE_PROXY_STS_ENDPOINT_ENV,
+                        reason,
+                    })?;
+                    Some(config)
+                } else {
+                    None
+                };
                 let max_object_bytes = match get(CACHE_PROXY_MAX_OBJECT_BYTES_ENV) {
                     Some(raw) => raw
                         .parse::<u64>()
@@ -1046,11 +1085,10 @@ impl SandboxConfig {
                 Some(CacheConfig {
                     bucket,
                     endpoint,
-                    region: get(SCCACHE_REGION_ENV)
-                        .unwrap_or_else(|| DEFAULT_SCCACHE_REGION.to_owned()),
+                    region,
                     use_ssl,
                     key_prefix: prefix,
-                    proxy_secret,
+                    sts,
                     write_repos: repos_from(get(SCCACHE_WRITE_REPOS_ENV).as_deref()),
                     default_branch,
                     max_object_bytes,
@@ -1411,6 +1449,7 @@ pub enum PodState {
 pub struct Sandbox {
     config: SandboxConfig,
     client: Client,
+    sts_client: Client,
 }
 
 impl Sandbox {
@@ -1422,17 +1461,36 @@ impl Sandbox {
     /// `SandboxError::Transport` when the HTTP client cannot be built.
     pub fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
         let mut builder = Client::builder().timeout(REQUEST_TIMEOUT);
+        let mut sts_builder = Client::builder()
+            .timeout(STS_TIMEOUT)
+            .connect_timeout(STS_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(pem) = config.ca_pem.as_deref() {
             let certificate = reqwest::Certificate::from_pem(pem)
                 .map_err(|err| SandboxError::Credential(format!("CA PEM: {err}")))?;
             // Trust ONLY the cluster CA. This is the opposite of merging it into a public
             // bundle: an API server is never authenticated against the public web PKI.
-            builder = builder.tls_certs_only([certificate]);
+            builder = builder.tls_certs_only([certificate.clone()]);
+            sts_builder = sts_builder.tls_certs_only([certificate]);
         }
         let client = builder
             .build()
             .map_err(|err| SandboxError::Transport(err.to_string()))?;
-        Ok(Self { config, client })
+        let sts_client = sts_builder
+            .build()
+            .map_err(|err| SandboxError::Transport(err.to_string()))?;
+        if config
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.sts.is_none())
+        {
+            tracing::warn!("compilation cache: no STS identity configured; job Pods run uncached");
+        }
+        Ok(Self {
+            config,
+            client,
+            sts_client,
+        })
     }
 
     /// Build from the process environment. The fail-closed path is what makes the worker
@@ -1588,6 +1646,30 @@ impl Sandbox {
         shape: impl Into<PodShape>,
         spec_json: &Value,
     ) -> Result<Value, SandboxError> {
+        self.pod_manifest_with_session(job_id, tenant, shape, spec_json, None)
+    }
+
+    /// Render the Pod manifest with a worker-minted per-job cache session.
+    ///
+    /// Without a session (cache off, cache-disabled tenant, builder Pod or a failed `STS` mint)
+    /// the Pod carries no cache sidecar, no cache environment and no credential. When a session
+    /// is present it is placed on the cache-proxy sidecar only; the runner container never
+    /// receives it.
+    ///
+    /// # Errors
+    ///
+    /// `SandboxError::Manifest` when the job id is not a valid label value or the spec cannot
+    /// be serialized, and `SandboxError::SpecTooLarge` when the encoded spec exceeds the
+    /// env-size cap.
+    #[allow(clippy::too_many_lines)] // reason: one declarative Pod manifest with the builder capability branch.
+    pub fn pod_manifest_with_session(
+        &self,
+        job_id: &str,
+        tenant: &str,
+        shape: impl Into<PodShape>,
+        spec_json: &Value,
+        cache_session: Option<&CacheSession>,
+    ) -> Result<Value, SandboxError> {
         let shape = shape.into();
         let kind = shape.kind;
         if !is_label_value(job_id) {
@@ -1631,17 +1713,20 @@ impl Sandbox {
         // its only capability is the per-job spec (source download + archive upload tokens).
         // A cache-disabled tenant's Pod carries no cache environment, sidecar, Secret reference
         // or volume either: nothing cache-related is left for a job to read or reuse.
-        let cache_context: Option<(CacheConfig, CacheScope)> = match kind {
+        let cache_context: Option<(CacheConfig, CacheScope, CacheSession)> = match kind {
             JobKind::DevEnvBuild => None,
             _ if self.sccache_disabled_for(tenant) => None,
-            _ => self.config.cache.as_ref().map(|cache| {
-                let scope = cache.scope_for(tenant, job_id, spec_json);
-                (cache.clone(), scope)
-            }),
+            _ => match (self.config.cache.as_ref(), cache_session) {
+                (Some(cache), Some(session)) => {
+                    let scope = cache.scope_for(tenant, job_id, spec_json);
+                    Some((cache.clone(), scope, session.clone()))
+                }
+                _ => None,
+            },
         };
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
         if kind != JobKind::DevEnvBuild {
-            if let Some((cache, scope)) = &cache_context {
+            if let Some((cache, scope, _)) = &cache_context {
                 env.extend(runner_cache_env(cache, scope));
             }
             if let Some(jobs) = self.config.cargo_jobs {
@@ -1719,9 +1804,9 @@ impl Sandbox {
                 }],
             },
         });
-        if let Some((cache, scope)) = &cache_context {
+        if let Some((cache, scope, session)) = &cache_context {
             manifest["spec"]["initContainers"] =
-                json!([cache_proxy_container(image, cache, scope)]);
+                json!([cache_proxy_container(image, cache, scope, session)]);
             if let Some(volumes) = manifest["spec"]["volumes"].as_array_mut() {
                 volumes.push(json!({
                     "name": CACHE_PROXY_TMP_VOLUME,
@@ -1741,6 +1826,59 @@ impl Sandbox {
     #[must_use]
     pub fn analyze_options_enabled(&self) -> bool {
         self.config.analyze_options
+    }
+
+    /// Mint one short-lived storage session for a job's exact cache scope.
+    ///
+    /// Returns `None` (the Pod runs uncached) when the cache is off, the kind or tenant has no
+    /// cache, no `STS` identity is configured, the job deadline exceeds the session ceiling, or
+    /// the storage `STS` call fails. Cache availability never fails a job.
+    async fn mint_cache_session(
+        &self,
+        job_id: &str,
+        tenant: &str,
+        kind: JobKind,
+        spec_json: &Value,
+    ) -> Option<CacheSession> {
+        if kind == JobKind::DevEnvBuild || self.sccache_disabled_for(tenant) {
+            return None;
+        }
+        let cache = self.config.cache.as_ref()?;
+        let Some(sts) = cache.sts.as_ref() else {
+            tracing::warn!(
+                job_id = %job_id,
+                "cache proxy: no STS identity configured; job runs uncached"
+            );
+            return None;
+        };
+        let scope = cache.scope_for(tenant, job_id, spec_json);
+        let Some(duration) = session_duration(spec_json["deadline_seconds"].as_u64()) else {
+            tracing::warn!(
+                job_id = %job_id,
+                "cache proxy: job deadline exceeds the session ceiling; job runs uncached"
+            );
+            return None;
+        };
+        match assume_role(
+            &self.sts_client,
+            sts,
+            &cache.bucket,
+            &scope.read_prefixes,
+            &scope.write_prefix,
+            duration,
+        )
+        .await
+        {
+            Ok(session) => Some(session),
+            Err(reason) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    reason = %reason,
+                    "cache proxy: STS session unavailable; job runs uncached"
+                );
+                None
+            }
+        }
     }
 
     /// Create the runner Pod for a job, returning its deterministic name.
@@ -1913,7 +2051,16 @@ impl Sandbox {
         {
             return Err(SandboxError::TestRunnerNotEnabled);
         }
-        let manifest = self.pod_manifest(job_id, tenant, shape, spec_json)?;
+        let cache_session = self
+            .mint_cache_session(job_id, tenant, kind, spec_json)
+            .await;
+        let manifest = self.pod_manifest_with_session(
+            job_id,
+            tenant,
+            shape,
+            spec_json,
+            cache_session.as_ref(),
+        )?;
         let name = Self::pod_name(job_id);
         let namespace = self.namespace_for(kind);
         let image = self.image_for(kind)?;
@@ -2483,19 +2630,10 @@ fn runner_cache_env(cache: &CacheConfig, scope: &CacheScope) -> Vec<Value> {
     ]
 }
 
-fn proxy_secret_ref(env_name: &str, secret: &str, key: &str) -> Value {
-    json!({
-        "name": env_name,
-        "valueFrom": {
-            "secretKeyRef": { "name": secret, "key": key, "optional": true }
-        }
-    })
-}
-
 /// The cache proxy sidecar's own environment: backend bucket/endpoint/region, worker-fixed
-/// prefixes and its own credential Secret reference. It never carries the job spec or any job
-/// token.
-fn cache_proxy_env(cache: &CacheConfig, scope: &CacheScope) -> Vec<Value> {
+/// prefixes and the per-job session credential. It never carries the job spec, any job token or
+/// the worker's parent identity.
+fn cache_proxy_env(cache: &CacheConfig, scope: &CacheScope, session: &CacheSession) -> Vec<Value> {
     let read_prefixes = scope.read_prefixes.join(",");
     let host = format!("127.0.0.1:{}", crate::cache_proxy::CACHE_PROXY_PORT);
     vec![
@@ -2508,23 +2646,25 @@ fn cache_proxy_env(cache: &CacheConfig, scope: &CacheScope) -> Vec<Value> {
         json!({ "name": PROXY_WRITE_PREFIX_ENV, "value": &scope.write_prefix }),
         json!({ "name": PROXY_MAX_OBJECT_BYTES_ENV, "value": cache.max_object_bytes.to_string() }),
         json!({ "name": PROXY_TMP_DIR_ENV, "value": "/tmp" }),
-        proxy_secret_ref(PROXY_ACCESS_KEY_ID_ENV, &cache.proxy_secret, "access_key"),
-        proxy_secret_ref(
-            PROXY_SECRET_ACCESS_KEY_ENV,
-            &cache.proxy_secret,
-            "secret_key",
-        ),
+        json!({ "name": PROXY_ACCESS_KEY_ID_ENV, "value": session.access_key() }),
+        json!({ "name": PROXY_SECRET_ACCESS_KEY_ENV, "value": session.secret_key() }),
+        json!({ "name": PROXY_SESSION_TOKEN_ENV, "value": session.session_token() }),
     ]
 }
 
 /// The native sidecar container manifest for the cache proxy.
-fn cache_proxy_container(image: &str, cache: &CacheConfig, scope: &CacheScope) -> Value {
+fn cache_proxy_container(
+    image: &str,
+    cache: &CacheConfig,
+    scope: &CacheScope,
+    session: &CacheSession,
+) -> Value {
     json!({
         "name": CACHE_PROXY_SIDECAR_NAME,
         "image": image,
         "restartPolicy": "Always",
         "command": ["/bin/sh", "-c", CACHE_PROXY_WRAPPER],
-        "env": cache_proxy_env(cache, scope),
+        "env": cache_proxy_env(cache, scope, session),
         "resources": cache_proxy_resources(),
         "securityContext": {
             "runAsNonRoot": true,
