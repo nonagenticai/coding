@@ -752,14 +752,16 @@ mod tests {
     #[test]
     fn a_worker_set_upload_origin_does_not_break_runner_spec_parsing() {
         let raw = r#"{"job_id":"j","tenant_id":"t","kind":"test",
-                      "input":{"source":{"kind":"upload","id":"up-1",
-                      "url":"http://api.test/api/sources/up-1/blob",
-                      "token":"not-a-real-token","sha256":"abc",
+                      "input":{"source":{"kind":"upload",
+                      "id":"11111111-1111-4111-8111-111111111111",
+                      "url":"http://api.test/api/sources/11111111-1111-4111-8111-111111111111/blob",
+                      "token":"0123456789abcdef0123456789abcdef",
+                      "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                       "origin":{"kind":"git","repo":"o/r","ref":"main"}}}}"#;
         let spec = RunnerSpec::from_json(raw).expect("prepared upload source parses");
         assert!(matches!(
             spec.input.source,
-            Some(Source::Upload { id, .. }) if id == "up-1"
+            Some(Source::Upload { id, .. }) if id == "11111111-1111-4111-8111-111111111111"
         ));
     }
 
