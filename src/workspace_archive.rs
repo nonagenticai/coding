@@ -127,10 +127,10 @@ pub fn batch_ranges(files: &[FileMeta], max_files: usize, max_bytes: u64) -> Vec
 /// # Errors
 ///
 /// `workspace_blob_missing` (409) when a referenced blob is absent from `blobs`.
-pub fn stream_entries(
+pub fn stream_entries<S: std::hash::BuildHasher>(
     workspace_id: &str,
     batch: &[FileMeta],
-    mut blobs: HashMap<String, Vec<u8>>,
+    mut blobs: HashMap<String, Vec<u8>, S>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for file in batch {
@@ -285,7 +285,6 @@ impl http_body::Body for ChannelBody {
 }
 
 /// Wrap the archive chunk receiver as an HTTP body.
-#[must_use]
 pub fn archive_body(rx: mpsc::Receiver<Result<Bytes, io::Error>>) -> axum::body::Body {
     axum::body::Body::new(ChannelBody { rx })
 }
@@ -515,17 +514,17 @@ mod tests {
 
         let data = Arc::new(data);
         let calls = Arc::new(AtomicUsize::new(0));
-        let loaded_files = Arc::new(AtomicUsize::new(0));
+        let loaded_count = Arc::new(AtomicUsize::new(0));
         let loader_data = Arc::clone(&data);
         let loader_calls = Arc::clone(&calls);
-        let loader_files = Arc::clone(&loaded_files);
+        let files_counter = Arc::clone(&loaded_count);
         let mut loader: BlobLoader = Box::new(move |shas: Vec<String>| {
             let data = Arc::clone(&loader_data);
             let calls = Arc::clone(&loader_calls);
-            let loaded_files = Arc::clone(&loader_files);
+            let loaded_count = Arc::clone(&files_counter);
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                loaded_files.fetch_add(shas.len(), Ordering::SeqCst);
+                loaded_count.fetch_add(shas.len(), Ordering::SeqCst);
                 let mut out = HashMap::new();
                 for sha in shas {
                     if let Some(bytes) = data.get(&sha) {
@@ -562,7 +561,7 @@ mod tests {
             "the producer loaded the whole tree ({calls_now}/{total_batches} batches)"
         );
         assert!(
-            loaded_files.load(Ordering::SeqCst) < files.len(),
+            loaded_count.load(Ordering::SeqCst) < files.len(),
             "the producer loaded every file while the client was stalled"
         );
 
