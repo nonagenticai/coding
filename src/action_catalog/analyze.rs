@@ -1609,8 +1609,10 @@ pub fn entries() -> Vec<ActionEntry> {
             AnalyzeFamily::Tests,
             "Tests and coverage analysis",
             "Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta \
-             against a base report and test-quality rules (skipped, assertion-free, untested \
-             change, flaky).",
+             against a base report and test-quality rules (untested change, flaky, skipped, and \
+             tests that cannot fail: no assertion, empty, always true, searching their own \
+             source, not awaited, returning early; BDD scenarios whose steps check nothing, \
+             only check absence or have no step definition).",
             build_tests,
         ),
         entry(
@@ -1932,7 +1934,7 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "validation.code",
             "Composite code validation",
-            "Validate a workspace file's syntax, imports and lint, each tri-state; read-incomplete files are not_computed.",
+            "Validate a workspace file's syntax, imports, lint and tests (tests and .feature scenarios that cannot fail), each tri-state; read-incomplete files are not_computed.",
             "/api/validation/code",
             vec![
                 id_field(),
@@ -1946,7 +1948,7 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::string(
                     "validation_type",
                     "Validation types",
-                    "comma-separated: syntax, imports, lint (or any subset).",
+                    "comma-separated: syntax, imports, lint, tests (or any subset).",
                 )
                 .required(),
             ],

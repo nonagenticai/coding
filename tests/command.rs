@@ -6,6 +6,8 @@
 //! need no Python/Node toolchain on the test host. The Postgres test requires `TEST_DATABASE_URL`
 //! in the environment (CI and the estate test harness provide a fresh Postgres 19 database).
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -1199,4 +1201,266 @@ async fn a_partitioned_result_names_its_shard() {
     let result = exec::run_in(&spec, &mut cancel, work.path()).await;
     assert_eq!(result.partition.as_deref(), Some("count:2/4"));
     assert!(result.summary.contains("count:2/4"), "{}", result.summary);
+}
+
+/// The scripts a child prints are names only: a value never enters the test output or the result.
+fn child_env_names_script() -> serde_json::Value {
+    serde_json::json!([
+        {"path": "env.sh", "text": "compgen -e\n"}
+    ])
+}
+
+fn run_runner_with_env(
+    work: &WorkDir,
+    job_spec: &serde_json::Value,
+    extra: &[(&str, &str)],
+) -> serde_json::Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coding-runner"));
+    command
+        .arg("--work-dir")
+        .arg(work.path())
+        .env("CODING_JOB_SPEC", job_spec.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command.output().expect("spawn coding-runner");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("{\"coding_result\""))
+        .unwrap_or_else(|| {
+            panic!(
+                "no result line: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    serde_json::from_str(line).expect("result json")
+}
+
+#[test]
+fn a_command_child_never_sees_runner_credentials_or_the_job_spec() {
+    let work = WorkDir::new("child-env");
+    let job_spec = serde_json::json!({
+        "job_id": format!("job-child-env-{}", std::process::id()),
+        "tenant_id": "tenant-test",
+        "kind": "command",
+        "attempt": 1,
+        "deadline_seconds": 60,
+        "input": {
+            "source": {"kind": "inline", "files": child_env_names_script()},
+            "command": {"argv": ["bash", "env.sh"]}
+        }
+    });
+    let result = run_runner_with_env(
+        &work,
+        &job_spec,
+        &[
+            ("AWS_ACCESS_KEY_ID", "dummy-access-key"),
+            ("AWS_SECRET_ACCESS_KEY", "dummy-secret-key"),
+            ("AWS_SESSION_TOKEN", "dummy-session-token"),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+            ("SCCACHE_BUCKET", "dummy-bucket"),
+            ("SCCACHE_ENDPOINT", "http://127.0.0.1:9000"),
+            ("SCCACHE_REGION", "us-east-1"),
+            ("SCCACHE_S3_USE_SSL", "false"),
+            ("SCCACHE_S3_KEY_PREFIX", "coding/uploads/"),
+            ("SOME_API_TOKEN", "dummy-token"),
+            ("RUSTC_WRAPPER", ""),
+        ],
+    );
+    assert_eq!(result["coding_result"]["status"], "succeeded", "{result}");
+    let stdout = result["coding_result"]["stdout"]
+        .as_str()
+        .expect("captured stdout");
+    let names: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    for forbidden in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_EC2_METADATA_DISABLED",
+        "CODING_JOB_SPEC",
+        "SCCACHE_BUCKET",
+        "SCCACHE_ENDPOINT",
+        "SCCACHE_REGION",
+        "SCCACHE_S3_USE_SSL",
+        "SCCACHE_S3_KEY_PREFIX",
+        "SOME_API_TOKEN",
+        "RUSTC_WRAPPER",
+    ] {
+        assert!(
+            !names.contains(&forbidden),
+            "{forbidden} must not reach a child: {names:?}"
+        );
+    }
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.starts_with("AWS_") && !name.starts_with("SCCACHE_")),
+        "no cache or cloud variable reaches a child when the cache is off: {names:?}"
+    );
+}
+
+fn fake_sccache(bin_dir: &Path, log_path: &Path) -> String {
+    std::fs::create_dir_all(bin_dir).expect("fake bin dir");
+    let escaped = log_path.display().to_string().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           --version) echo 'sccache 0.0-fake'; exit 0 ;;\n\
+           --start-server)\n\
+             log='{escaped}'\n\
+             echo started >> \"$log\"\n\
+             [ -n \"$AWS_ACCESS_KEY_ID\" ] && echo has_access_key >> \"$log\"\n\
+             [ -n \"$AWS_SECRET_ACCESS_KEY\" ] && echo has_secret_key >> \"$log\"\n\
+             [ -n \"$SCCACHE_BUCKET\" ] && echo has_bucket >> \"$log\"\n\
+             [ -n \"$SCCACHE_ENDPOINT\" ] && echo has_endpoint >> \"$log\"\n\
+             [ -n \"$CODING_JOB_SPEC\" ] && echo has_spec >> \"$log\"\n\
+             exit 0 ;;\n\
+           --show-stats)\n\
+             echo '{{\"stats\":{{\"cache_hits\":{{\"counts\":{{\"Rust\":1}}}},\"cache_misses\":{{\"counts\":{{\"Rust\":0}}}}}}}}'\n\
+             exit 0 ;;\n\
+           *) exec \"$@\" ;;\n\
+         esac\n"
+    );
+    let path = bin_dir.join("sccache");
+    std::fs::write(&path, script).expect("write fake sccache");
+    #[cfg(unix)]
+    {
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).expect("chmod fake sccache");
+    }
+    format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[test]
+fn a_configured_cache_starts_runner_side_and_gives_children_only_the_client_port() {
+    let work = WorkDir::new("sccache-env");
+    let bin_dir = work.path().join("bin");
+    let log_path = work.path().join("server.log");
+    let path = fake_sccache(&bin_dir, &log_path);
+    let job_spec = serde_json::json!({
+        "job_id": format!("job-sccache-env-{}", std::process::id()),
+        "tenant_id": "tenant-test",
+        "kind": "command",
+        "attempt": 1,
+        "deadline_seconds": 60,
+        "input": {
+            "source": {"kind": "inline", "files": child_env_names_script()},
+            "command": {"argv": ["bash", "env.sh"]}
+        }
+    });
+    let result = run_runner_with_env(
+        &work,
+        &job_spec,
+        &[
+            ("PATH", path.as_str()),
+            ("RUSTC_WRAPPER", "sccache"),
+            ("AWS_ACCESS_KEY_ID", "dummy-access-key"),
+            ("AWS_SECRET_ACCESS_KEY", "dummy-secret-key"),
+            ("SCCACHE_BUCKET", "dummy-bucket"),
+            ("SCCACHE_ENDPOINT", "http://127.0.0.1:9000"),
+            ("SCCACHE_S3_KEY_PREFIX", "coding/uploads/"),
+        ],
+    );
+    assert_eq!(result["coding_result"]["status"], "succeeded", "{result}");
+    let log = std::fs::read_to_string(&log_path).expect("server log");
+    assert!(log.contains("started"), "{log}");
+    assert!(
+        log.contains("has_access_key"),
+        "the server must get the credential: {log}"
+    );
+    assert!(log.contains("has_secret_key"), "{log}");
+    assert!(log.contains("has_bucket"), "{log}");
+    assert!(log.contains("has_endpoint"), "{log}");
+    assert!(
+        !log.contains("has_spec"),
+        "the server must not get the job spec: {log}"
+    );
+    let stdout = result["coding_result"]["stdout"]
+        .as_str()
+        .expect("captured stdout");
+    let names: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(names.contains(&"RUSTC_WRAPPER"), "{names:?}");
+    assert!(names.contains(&"SCCACHE_SERVER_PORT"), "{names:?}");
+    assert!(
+        names.iter().all(|name| !name.starts_with("AWS_")),
+        "{names:?}"
+    );
+    for backend in [
+        "SCCACHE_BUCKET",
+        "SCCACHE_ENDPOINT",
+        "SCCACHE_S3_KEY_PREFIX",
+    ] {
+        assert!(
+            !names.contains(&backend),
+            "{backend} must not reach a child: {names:?}"
+        );
+    }
+    assert!(!names.contains(&"CODING_JOB_SPEC"), "{names:?}");
+}
+
+#[test]
+fn a_real_build_works_through_the_runner_owned_cache_server() {
+    let work = WorkDir::new("sccache-build");
+    let bin_dir = work.path().join("bin");
+    let log_path = work.path().join("server.log");
+    let path = fake_sccache(&bin_dir, &log_path);
+    let cargo_toml = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let cargo_lock = "# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n";
+    let lib_rs = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+    let job_spec = serde_json::json!({
+        "job_id": format!("job-sccache-build-{}", std::process::id()),
+        "tenant_id": "tenant-test",
+        "kind": "build",
+        "attempt": 1,
+        "deadline_seconds": 120,
+        "input": {
+            "profile": "rust",
+            "source": {"kind": "inline", "files": [
+                {"path": "Cargo.toml", "text": cargo_toml},
+                {"path": "Cargo.lock", "text": cargo_lock},
+                {"path": "src/lib.rs", "text": lib_rs}
+            ]}
+        }
+    });
+    let result = run_runner_with_env(
+        &work,
+        &job_spec,
+        &[
+            ("PATH", path.as_str()),
+            ("RUSTC_WRAPPER", "sccache"),
+            ("AWS_ACCESS_KEY_ID", "dummy-access-key"),
+            ("AWS_SECRET_ACCESS_KEY", "dummy-secret-key"),
+            ("SCCACHE_BUCKET", "dummy-bucket"),
+            ("SCCACHE_ENDPOINT", "http://127.0.0.1:9000"),
+        ],
+    );
+    assert_eq!(result["coding_result"]["status"], "succeeded", "{result}");
+    assert_eq!(
+        result["coding_result"]["cache"]["hits"].as_u64(),
+        Some(1),
+        "the runner-owned server answered the stats client: {result}"
+    );
+    let log = std::fs::read_to_string(&log_path).expect("server log");
+    assert!(
+        log.contains("started") && log.contains("has_access_key"),
+        "{log}"
+    );
 }

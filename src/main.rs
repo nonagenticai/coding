@@ -108,6 +108,16 @@ struct CheckCmd {
     /// Skip the doctest step of the Rust check plan (the lightweight gate).
     #[arg(long)]
     skip_doc_tests: bool,
+    /// Build, lint and test only this package of a Rust workspace; repeat for more. Packages that
+    /// depend on it are not tested.
+    #[arg(long = "package", short = 'p', value_name = "NAME")]
+    packages: Vec<String>,
+    /// Cargo features to enable, comma-separated: <feature> or <package>/<feature>.
+    #[arg(long, value_delimiter = ',', value_name = "FEATURES")]
+    features: Vec<String>,
+    /// With --kind test, build and run only this integration test target; repeat for more.
+    #[arg(long = "test-target", value_name = "NAME")]
+    test_targets: Vec<String>,
     /// Print the job JSON instead of the human verdict.
     #[arg(long)]
     json: bool,
@@ -210,6 +220,9 @@ async fn main() -> ExitCode {
                 snapshot: cmd.snapshot,
                 timeout_seconds: cmd.timeout,
                 skip_doc_tests: cmd.skip_doc_tests,
+                packages: cmd.packages,
+                features: cmd.features,
+                test_targets: cmd.test_targets,
                 json: cmd.json,
                 dry_run: cmd.dry_run,
                 dir: cmd.dir,

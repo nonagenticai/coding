@@ -455,6 +455,9 @@ fn claim_with(source: &Value) -> JobClaim {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }
@@ -653,6 +656,9 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }
@@ -1246,6 +1252,9 @@ async fn multi_root_outputs_deliver_per_repo() {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     };
     let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
@@ -1558,6 +1567,9 @@ async fn delivery_selection_by_owning_root() {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     };
     execute_with_allowlist(&db.pool, Some(&app), scoped_claim, &allow)

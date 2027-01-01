@@ -19,7 +19,7 @@ use crate::intelligence::analyses::AnalysisKind;
 use crate::intelligence::diagrams::{self, DiagramFormat};
 use crate::source_archive;
 use crate::store::{self, JobClaim};
-use crate::worker::{app_to_job, check_revision_pin, invalid_spec};
+use crate::worker::{app_to_job, invalid_spec, load_job_workspace};
 use crate::workspace::{Tree, TreeFile, validate_path};
 use crate::workspace_store;
 
@@ -272,13 +272,10 @@ async fn materialize(
             })
         }
         Source::Workspace { id, revision } => {
-            let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
-                .await
-                .map_err(app_to_job)?;
-            check_revision_pin(id, meta.revision, *revision)?;
+            let (current, tree) = load_job_workspace(pool, claim, id, *revision).await?;
             Ok(Materialized {
                 tree,
-                workspaces: vec![serde_json::json!({"id": id, "revision": meta.revision})],
+                workspaces: vec![serde_json::json!({"id": id, "revision": current})],
                 workspace_id: Some(id.clone()),
             })
         }

@@ -66,6 +66,10 @@ pub struct RunnerCapabilities {
     /// Whether the runner understands `no_fail_fast`, `partition` and `test_threads`.
     /// Deployment gate: worker env `CODING_RUNNER_TEST_RUN_OPTIONS`.
     pub test_run_options: bool,
+    /// Whether the runner understands `packages`, `features` and `test_targets`.
+    /// Deployment gate: env `CODING_RUNNER_BUILD_SELECTION`, set on both the API and the worker.
+    /// This is the API's value; while it is `false` such a job is refused at submission.
+    pub build_selection: bool,
     pub options: bool,
     pub roots: bool,
     pub js: bool,
@@ -465,6 +469,8 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     command: true,
     test_filter: true,
     test_run_options: true,
+    // The document carries the API's own setting: see `capabilities`.
+    build_selection: false,
     options: true,
     roots: true,
     js: true,
@@ -792,15 +798,15 @@ const DESIGN_CAPS: &[LimitCapability] = &[
 const TESTS_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 5_000,
+        value: 20_000,
         unit: "files",
         description: "Maximum eligible files read from one tree.",
     },
     LimitCapability {
         name: "max_file_bytes",
-        value: 524_288,
+        value: 1_048_576,
         unit: "bytes",
-        description: "Maximum size of one source file read (512 KiB).",
+        description: "Maximum size of one source file read (1 MiB).",
     },
     LimitCapability {
         name: "max_finding_items",
@@ -921,8 +927,18 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "tests",
         description: "Tri-state coverage threshold gate, patch coverage on changed lines, \
-                      coverage delta against a base report and test-quality rules (skipped, \
-                      assertion-free, untested change, flaky).",
+                      coverage delta against a base report and test-quality rules: untested \
+                      change, flaky, skipped, and tests that cannot fail (assertion_free, \
+                      empty_test, tautological_assertion, silent_return for Rust, Python, \
+                      JavaScript, TypeScript, Go, Java, C#, C and C++; self_referential_source \
+                      for Rust, Python, JavaScript and TypeScript; unawaited_assertion for \
+                      JavaScript and TypeScript). Gherkin feature files: \
+                      scenario_without_check, step_without_check, absence_only, unbound_step \
+                      (step definitions of playwright-bdd, cucumber-js, pytest-bdd, behave and \
+                      Rust cucumber, or a .coding-bdd.json step list) and unverified_scenario \
+                      (@verify ids in Rust, Python, JavaScript and TypeScript tests; not in Go, \
+                      Java, C#, C, C++ or Svelte files). Keywords are read in English and Dutch; \
+                      tags on an Examples block are not read.",
         result_key: "tests",
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],
@@ -1093,7 +1109,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
     }
 }
 
-/// Static service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds
+/// Service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds
 /// with their execution side, refused kinds, analyze families, scan checks, source limits and
 /// task presets, and code-intelligence schema versions.
 #[utoipa::path(
@@ -1103,7 +1119,9 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
     responses((status = 200, description = "Service capability document"))
 )]
 pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
-    Json(capabilities_doc(&state.source_repos))
+    let mut document = capabilities_doc(&state.source_repos);
+    document.runner_capabilities.build_selection = crate::sandbox::build_selection_enabled();
+    Json(document)
 }
 
 #[cfg(test)]
@@ -1358,6 +1376,10 @@ mod tests {
         assert_eq!(
             limit(tests.caps, "max_files").value,
             u64::try_from(crate::runner::tests::MAX_TESTS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(tests.caps, "max_file_bytes").value,
+            crate::runner::tests::MAX_TESTS_FILE_BYTES
         );
         assert_eq!(
             limit(tests.caps, "max_coverage_report_bytes").value,

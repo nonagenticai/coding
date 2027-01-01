@@ -1315,6 +1315,38 @@ fn merge_tests_metrics(existing: &mut TestsMetrics, incoming: &TestsMetrics) {
     existing.assertion_free_tests = existing
         .assertion_free_tests
         .saturating_add(incoming.assertion_free_tests);
+    existing.tests_found = existing.tests_found.saturating_add(incoming.tests_found);
+    existing.empty_tests = existing.empty_tests.saturating_add(incoming.empty_tests);
+    existing.tautological_tests = existing
+        .tautological_tests
+        .saturating_add(incoming.tautological_tests);
+    existing.self_referential_tests = existing
+        .self_referential_tests
+        .saturating_add(incoming.self_referential_tests);
+    existing.unawaited_tests = existing
+        .unawaited_tests
+        .saturating_add(incoming.unawaited_tests);
+    existing.silent_return_tests = existing
+        .silent_return_tests
+        .saturating_add(incoming.silent_return_tests);
+    existing.scenarios_found = existing
+        .scenarios_found
+        .saturating_add(incoming.scenarios_found);
+    existing.scenarios_without_check = existing
+        .scenarios_without_check
+        .saturating_add(incoming.scenarios_without_check);
+    existing.steps_without_check = existing
+        .steps_without_check
+        .saturating_add(incoming.steps_without_check);
+    existing.absence_only_scenarios = existing
+        .absence_only_scenarios
+        .saturating_add(incoming.absence_only_scenarios);
+    existing.unbound_steps = existing
+        .unbound_steps
+        .saturating_add(incoming.unbound_steps);
+    existing.unverified_scenarios = existing
+        .unverified_scenarios
+        .saturating_add(incoming.unverified_scenarios);
     existing.flaky_tests = existing.flaky_tests.saturating_add(incoming.flaky_tests);
     existing.patch_covered_lines = existing
         .patch_covered_lines
@@ -1429,5 +1461,38 @@ fn merge_check_status(left: FamilyCheckStatus, right: FamilyCheckStatus) -> Fami
             FamilyCheckStatus::NotComputed
         }
         _ => FamilyCheckStatus::Unverified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_reports_add_up_the_tests_that_cannot_fail() {
+        let one = TestsMetrics {
+            tests_found: 10,
+            skipped_tests: 1,
+            assertion_free_tests: 2,
+            empty_tests: 3,
+            tautological_tests: 4,
+            self_referential_tests: 5,
+            unawaited_tests: 6,
+            silent_return_tests: 7,
+            ..TestsMetrics::default()
+        };
+        let mut merged = one.clone();
+        merge_tests_metrics(&mut merged, &one);
+        let found = [
+            merged.tests_found,
+            merged.skipped_tests,
+            merged.assertion_free_tests,
+            merged.empty_tests,
+            merged.tautological_tests,
+            merged.self_referential_tests,
+            merged.unawaited_tests,
+            merged.silent_return_tests,
+        ];
+        assert_eq!(found, [20, 2, 4, 6, 8, 10, 12, 14]);
     }
 }

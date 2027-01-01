@@ -110,7 +110,7 @@ pub async fn execute_with_allowlist(
     .await?;
     let created_body = if created.status.is_success() {
         created.body
-    } else if created.status == StatusCode::UNPROCESSABLE_ENTITY && claim.attempts > 1 {
+    } else if created.status == StatusCode::UNPROCESSABLE_ENTITY && claim.ran_before() {
         // A lease retry after the first attempt created the repository: the POST now answers
         // 422 because the name exists. Read it back and finish as the same success.
         let lookup_path = format!("/repos/{org}/{name}");

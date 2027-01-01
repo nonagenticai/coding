@@ -37,6 +37,9 @@ fn claim(tenant: &str, input: Value) -> JobClaim {
         input,
         timeout_seconds: 900,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/deps"),
     }
 }

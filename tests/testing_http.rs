@@ -403,7 +403,14 @@ async fn discovery_execution_batch_and_parsers() {
 async fn suite_dag_execute_advance_and_failure_paths() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     let suite = post_ok(
         &state,
@@ -1090,7 +1097,14 @@ async fn quality_check_combines_signals_and_persists_trends() {
 async fn testing_execution_job_context_round_trips_and_invalid_context_is_refused() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     let routes = [
         ("/api/testing/tests/run", "testing.run"),
@@ -1260,7 +1274,14 @@ async fn recorded_run_rejects_duplicate_job_and_workspace_mismatch() {
 async fn test_history_never_treats_zero_executed_tests_as_passed() {
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+    let workspace = create_workspace(
+        &state,
+        &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ],
+    )
+    .await;
 
     // An explicitly recorded run whose only case is skipped executed nothing: it is not_run.
     let recorded = post_ok(
@@ -1399,5 +1420,161 @@ async fn test_history_never_treats_zero_executed_tests_as_passed() {
         "{recommendations}"
     );
 
+    db.finish().await;
+}
+
+/// A run limited to one package is stored as that, and its numbers never pass for the project's.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one package run and one full run through every reader.
+async fn ps3_history_and_quality_do_not_take_a_package_run_for_a_full_one() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace = create_workspace(
+        &state,
+        &[(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )],
+    )
+    .await;
+    let scope = json!({"packages": ["demo"], "partial": true, "note": "only this selection"});
+    let result = |percent: f64, scope: Option<&Value>| {
+        let mut result = json!({
+            "status": "succeeded",
+            "checks": [{"name": "cargo clippy", "status": "passed", "exit_code": 0, "duration_ms": 1}],
+            "tests": [{
+                "check": "nextest", "total": 1, "passed": 1, "failed": 0, "skipped": 0,
+                "failures": [], "truncated": false
+            }],
+            "coverage": {
+                "computed": true,
+                "totals": {"lines": {"covered": 1, "total": 1, "percent": percent}},
+                "files": [], "files_clipped": false
+            }
+        });
+        if let Some(scope) = scope {
+            result["build_scope"] = scope.clone();
+        }
+        result
+    };
+    let signal = |document: &Value, name: &str| -> Value {
+        document["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .find(|signal| signal["signal"] == name)
+            .expect("signal")
+            .clone()
+    };
+    let partial = |kind| {
+        insert_finished_job(
+            &db.pool,
+            TENANT,
+            kind,
+            &workspace,
+            result(99.0, Some(&scope)),
+        )
+    };
+    let test_job = partial(JobKind::Test).await;
+    let lint_job = partial(JobKind::Lint).await;
+
+    let ingested = post_ok(
+        &state,
+        "/api/testing/history/ingest",
+        json!({"workspace_id": workspace, "job_id": test_job}),
+    )
+    .await;
+    assert_eq!(ingested["status"], "passed");
+    assert_eq!(ingested["partial"], true, "{ingested}");
+    assert_eq!(ingested["build_scope"], scope, "{ingested}");
+
+    let check = post_ok(
+        &state,
+        "/api/quality/check",
+        json!({"workspace_id": workspace}),
+    )
+    .await;
+    for name in ["lint", "coverage"] {
+        assert_eq!(signal(&check, name)["available"], false, "{check}");
+    }
+    let pinned = post_ok(
+        &state,
+        "/api/quality/check",
+        json!({
+            "workspace_id": workspace, "lint_job_id": lint_job, "coverage_job_id": test_job
+        }),
+    )
+    .await;
+    for name in ["lint", "coverage"] {
+        let signal = signal(&pinned, name);
+        assert_eq!(signal["available"], true, "{signal}");
+        assert_eq!(signal["evidence"]["partial"], true, "{signal}");
+        assert_eq!(signal["evidence"]["build_scope"], scope, "{signal}");
+    }
+
+    let full_job = insert_finished_job(
+        &db.pool,
+        TENANT,
+        JobKind::Test,
+        &workspace,
+        result(60.0, None),
+    )
+    .await;
+    let full = post_ok(
+        &state,
+        "/api/testing/history/ingest",
+        json!({"workspace_id": workspace, "job_id": full_job}),
+    )
+    .await;
+    assert_eq!(full["partial"], false, "{full}");
+    assert!(full.get("build_scope").is_none(), "{full}");
+    // The package run finishes last and still does not replace the full one.
+    let newer_test = partial(JobKind::Test).await;
+    let full_lint = insert_finished_job(
+        &db.pool,
+        TENANT,
+        JobKind::Lint,
+        &workspace,
+        result(60.0, None),
+    )
+    .await;
+    let newer_lint = partial(JobKind::Lint).await;
+    // A refused job ran no check: it gives no score, but the evidence names it.
+    let unchecked_lint = insert_finished_job(
+        &db.pool,
+        TENANT,
+        JobKind::Lint,
+        &workspace,
+        json!({"status": "invalid_spec", "checks": []}),
+    )
+    .await;
+    let check = post_ok(
+        &state,
+        "/api/quality/check",
+        json!({"workspace_id": workspace}),
+    )
+    .await;
+    for (name, used, skipped) in [
+        ("coverage", &full_job, &newer_test),
+        ("lint", &full_lint, &newer_lint),
+    ] {
+        let evidence = &signal(&check, name)["evidence"];
+        assert_eq!(evidence["job_id"], *used, "{check}");
+        assert_eq!(evidence["skipped_partial"]["job_id"], *skipped, "{check}");
+    }
+    assert_eq!(
+        signal(&check, "lint")["evidence"]["skipped_unchecked"]["job_id"],
+        unchecked_lint,
+        "{check}"
+    );
+    let metrics = post_ok(
+        &state,
+        "/api/testing/metrics",
+        json!({"workspace_id": workspace}),
+    )
+    .await;
+    assert_eq!(metrics["runs"], 2, "{metrics}");
+    assert_eq!(metrics["partial_runs"], 1, "{metrics}");
+    assert_eq!(metrics["avg_coverage_percent"], 60.0, "{metrics}");
     db.finish().await;
 }

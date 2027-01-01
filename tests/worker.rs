@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use coding::db;
 use coding::domain::{JobError, JobKind, JobStatus};
 use coding::error::AppError;
-use coding::store::{self, JobClaim, LeaseOwner, Slot};
+use coding::store::{self, JobClaim, LeaseOwner, LightJobs, Slot};
 use coding::worker::{self, ExecutorFuture, JobExecutor, WorkerSettings};
 use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
@@ -29,6 +29,13 @@ mod support;
 use support::{StubInner, sandbox_for, stub};
 
 const TENANT: &str = "worker-test";
+
+const LIGHT_SLOT: Slot<'static> = Slot {
+    light: LightJobs::All,
+    wait: false,
+    heavy_cap: 0,
+    light_kinds: None,
+};
 
 /// The lease tests only need an executor that fails without a cluster; M1's production
 /// executor is the sandbox and is tested separately.
@@ -124,6 +131,7 @@ fn fast_settings() -> WorkerSettings {
         pod_deadline_seconds: 900,
         concurrency: 4,
         light_concurrency: 0,
+        memory_floor: None,
     }
 }
 
@@ -318,6 +326,7 @@ async fn a_killed_worker_lease_is_reaped_and_the_job_completes_on_the_second_att
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     };
 
     let mut worker_fut = Box::pin(worker::run_with(
@@ -884,7 +893,7 @@ async fn a_restricted_claim_skips_other_kinds_and_never_takes_a_row_twice() {
     let formats = enqueue_kind(&db.pool, JobKind::Format, 1).await;
 
     let (light, any) = tokio::join!(
-        store::claim_job_of(&db.pool, "w-a", 60, Slot::Light(worker::LIGHT_KINDS)),
+        store::claim_job_of(&db.pool, "w-a", 60, LIGHT_SLOT),
         store::claim_job(&db.pool, "w-b", 60),
     );
     let light = light.expect("light claim");
@@ -893,18 +902,19 @@ async fn a_restricted_claim_skips_other_kinds_and_never_takes_a_row_twice() {
     assert_eq!(light.expect("a light job").id, formats[0]);
 
     let more = enqueue(&db.pool, 1).await;
-    let none = store::claim_job_of(&db.pool, "w-a", 60, Slot::Light(worker::LIGHT_KINDS))
+    let none = store::claim_job_of(&db.pool, "w-a", 60, LIGHT_SLOT)
         .await
         .expect("light claim");
     assert!(none.is_none(), "a light slot must leave {more:?} queued");
     db.finish().await;
 }
 
-/// What a general slot of a worker with `CODING_WORKER_CONCURRENCY` = `heavy_cap` claims.
+/// What a general slot of a worker without light slots claims; `heavy_cap` is its
+/// `CODING_WORKER_CONCURRENCY`.
 async fn general_claim(pool: &PgPool, worker_id: &str, heavy_cap: usize) -> Option<String> {
-    let slot = Slot::General {
-        light: worker::LIGHT_KINDS,
+    let slot = Slot {
         heavy_cap,
+        ..LIGHT_SLOT
     };
     store::claim_job_of(pool, worker_id, 60, slot)
         .await
@@ -1028,9 +1038,9 @@ async fn an_unknown_kind_counts_as_heavy() {
         .execute(&db.pool)
         .await
         .expect("make the first kind unknown");
-    let slot = Slot::General {
-        light: worker::LIGHT_KINDS,
+    let slot = Slot {
         heavy_cap: 1,
+        ..LIGHT_SLOT
     };
     let refused = store::claim_job_of(&db.pool, "w-a", 60, slot).await;
     assert!(
@@ -1059,6 +1069,51 @@ async fn an_unknown_kind_counts_as_heavy() {
         None,
         "a queued job of an unknown kind waits for a heavy place"
     );
+
+    // The same for a stored tier of a newer build, and for a row without one, on a kind that is
+    // light by itself.
+    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT jobs_tier_check")
+        .execute(&db.pool)
+        .await
+        .expect("allow a newer tier");
+    for tier in [Some("from_a_newer_build"), None] {
+        sqlx::query(
+            "UPDATE jobs SET kind = 'format', tier = $2, status = 'queued', attempts = 0
+             WHERE id = $1::uuid",
+        )
+        .bind(&ids[0])
+        .bind(tier)
+        .execute(&db.pool)
+        .await
+        .expect("store an unknown tier");
+        for light_kinds in [None, Some(coding::job_tier::LIGHT_KINDS)] {
+            let light = Slot {
+                light_kinds,
+                ..LIGHT_SLOT
+            };
+            let general = Slot {
+                heavy_cap: 1,
+                ..light
+            };
+            for slot in [light, general] {
+                let claimed = store::claim_job_of(&db.pool, "w-c", 60, slot)
+                    .await
+                    .expect("claim");
+                assert!(claimed.is_none(), "{tier:?} {slot:?}: {claimed:?}");
+            }
+        }
+    }
+    sqlx::query("UPDATE jobs SET status = 'succeeded' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&db.pool)
+        .await
+        .expect("free the heavy place");
+    let claimed = store::claim_job_of(&db.pool, "w-c", 60, slot)
+        .await
+        .expect("claim")
+        .expect("the heavy place is free");
+    assert_eq!(claimed.id, ids[0]);
+    assert_eq!(claimed.tier, coding::job_tier::JobTier::Heavy);
     db.finish().await;
 }
 
@@ -1317,6 +1372,7 @@ async fn a_panicking_slot_stops_its_heartbeat_and_the_job_is_reclaimed() {
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     };
     let (handle, stop) = spawn_worker(&db.pool, "w-panic", settings, executor);
 
@@ -1350,6 +1406,7 @@ fn quick_lease_settings() -> WorkerSettings {
         pod_deadline_seconds: 900,
         concurrency: 1,
         light_concurrency: 0,
+        memory_floor: None,
     }
 }
 
@@ -1787,6 +1844,9 @@ fn analyze_claim(workspace_id: &str, base_revision: i64) -> JobClaim {
         }),
         timeout_seconds: 60,
         attempts: 1,
+        shutdowns: 0,
+        tier: coding::job_tier::JobTier::Heavy,
+        escalated: false,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
 }
@@ -2118,6 +2178,9 @@ mod read_executor {
             input: json!({ "read": read }),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: coding::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/read"),
         }
     }

@@ -171,6 +171,9 @@ impl Bench {
             }),
             timeout_seconds: 60,
             attempts: 1,
+            shutdowns: 0,
+            tier: coding::job_tier::JobTier::Heavy,
+            escalated: false,
             lease_owner: LeaseOwner::new("test-worker/unit"),
         };
         execute_with_allowlist(&self.pool, Some(&self.github), claim, &[REPO.to_owned()]).await

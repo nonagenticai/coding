@@ -231,6 +231,10 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert_eq!(runner["analyze_exhaustive"], true);
+    assert_eq!(
+        runner["build_selection"], false,
+        "CODING_RUNNER_BUILD_SELECTION is not set, so such a job would be refused"
+    );
     assert_eq!(runner["dependency_upgrade"], true);
     assert_eq!(
         runner["dependency_upgrade_profiles"],
@@ -1956,7 +1960,7 @@ async fn jobs_list_is_tenant_scoped_and_filtered() {
             target,
             serde_json::json!({
                 "kind": kind,
-                "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]}}
+                "input": {"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "x"}]}}
             }),
         )
         .await;
@@ -2041,7 +2045,14 @@ async fn unused_test_run_options_are_not_stored() {
             .expect("stored job");
     let options = input["options"].as_object().expect("options");
     assert_eq!(options["skip_doc_tests"], true, "{input}");
-    for field in ["no_fail_fast", "partition", "test_threads"] {
+    for field in [
+        "no_fail_fast",
+        "partition",
+        "test_threads",
+        "packages",
+        "features",
+        "test_targets",
+    ] {
         assert!(!options.contains_key(field), "{field} was stored: {input}");
     }
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
@@ -2287,12 +2298,12 @@ async fn idempotency_key_request_mismatch_and_terminal_retry() {
     let input_a = serde_json::json!({
         "kind": "test",
         "idempotency_key": "k-1",
-        "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "a"}]}}
+        "input": {"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "a"}]}}
     });
     let input_b = serde_json::json!({
         "kind": "test",
         "idempotency_key": "k-1",
-        "input": {"source": {"kind": "inline", "files": [{"path": "b.txt", "text": "b"}]}}
+        "input": {"source": {"kind": "inline", "files": [{"path": "Cargo.toml", "text": "b"}]}}
     });
     let first = body_json(post_job(state.clone(), &tenant, input_a.clone()).await).await;
     let first_id = first["id"].as_str().expect("id").to_owned();
