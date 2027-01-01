@@ -33,7 +33,7 @@ use aws_lc_rs::hmac;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, HeaderValue};
+use axum::http::header::{CONTENT_LENGTH, HOST, HeaderValue};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::Response;
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -214,7 +214,7 @@ impl ProxyConfig {
 
         let read_raw =
             get(ENV_READ_PREFIXES).ok_or_else(|| "read prefixes are missing".to_owned())?;
-        let mut read_prefixes = Vec::new();
+        let mut read_prefixes: Vec<String> = Vec::new();
         for token in read_raw.split(',') {
             let prefix = token.trim();
             if !valid_prefix(prefix) {
@@ -343,7 +343,7 @@ struct Proxy {
     client: reqwest::Client,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ProxyError {
     status: StatusCode,
     message: &'static str,
@@ -1021,6 +1021,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header::{ACCEPT, CONTENT_TYPE, EXPECT};
 
     fn base_env() -> Vec<(&'static str, &'static str)> {
         vec![

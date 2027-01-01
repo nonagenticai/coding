@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 use crate::domain::{CommandSpec, Profile};
-use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, is_sccache_failure, run_child};
+use crate::runner::exec::{
+    Cancellation, ChildCtx, Mode, Outcome as ExecOutcome, Stop, is_sccache_failure, run_child,
+};
 use crate::runner::mutate;
 use crate::runner::result::{ChangedFile, Check, CheckStatus, MAX_CHECK_OUTPUT_BYTES, Status};
 use crate::runner::spec::MAX_DEADLINE_SECONDS;
@@ -906,7 +908,7 @@ pub fn validate_cwd(cwd: &str) -> Result<(), String> {
 }
 
 /// Whether a command child exited non-zero or was killed by a signal.
-fn command_stopped_failed(outcome: &Outcome) -> bool {
+fn command_stopped_failed(outcome: &ExecOutcome) -> bool {
     match outcome.stop {
         Stop::Exited { code, signal } => code != Some(0) || signal.is_some(),
         Stop::TimedOut | Stop::Cancelled => false,
@@ -915,7 +917,7 @@ fn command_stopped_failed(outcome: &Outcome) -> bool {
 
 /// Whether a failed command's output names an sccache wrapper failure that can be bypassed by
 /// re-running without the wrapper.
-fn command_sccache_failure(outcome: &Outcome) -> bool {
+fn command_sccache_failure(outcome: &ExecOutcome) -> bool {
     let text = format!("{}\n{}\n{}", outcome.stderr, outcome.stdout, outcome.tail);
     is_sccache_failure(&text)
 }
