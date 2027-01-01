@@ -46,19 +46,13 @@ async fn main() -> ExitCode {
         }
     }
 
-    let config = match ProxyConfig::from_env() {
-        Ok(config) => config,
-        Err(_) => {
-            eprintln!("coding-cache-proxy: invalid configuration");
-            return ExitCode::from(2);
-        }
+    let Ok(config) = ProxyConfig::from_env() else {
+        eprintln!("coding-cache-proxy: invalid configuration");
+        return ExitCode::from(2);
     };
-    let listener = match tokio::net::TcpListener::bind(config.listen).await {
-        Ok(listener) => listener,
-        Err(_) => {
-            eprintln!("coding-cache-proxy: could not bind the listen address");
-            return ExitCode::FAILURE;
-        }
+    let Ok(listener) = tokio::net::TcpListener::bind(config.listen).await else {
+        eprintln!("coding-cache-proxy: could not bind the listen address");
+        return ExitCode::FAILURE;
     };
     let app = coding::cache_proxy::router(config);
     if axum::serve(listener, app).await.is_err() {
