@@ -6634,7 +6634,7 @@ async fn scoped_analyze_does_not_compile_outside_scope() {
             "[package]\nname = \"workspace-root\"\nversion = \"0.1.0\"\n",
         ),
         ("src/lib.rs", "pub fn root() -> i32 { 1 }\n"),
-        ("scripts/ci/check.py", "def check():\n    return 1\n"),
+        ("scripts/ci/check.py", "value = 1\n"),
     ]);
     let scope = coding::domain::AnalyzeScope {
         path_prefix: Some("scripts/ci".to_owned()),
