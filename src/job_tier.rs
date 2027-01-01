@@ -185,8 +185,9 @@ fn has_path_scope(input: &Value) -> bool {
         .is_some_and(|prefix| !matches!(prefix.trim_matches('/'), "" | "."))
 }
 
-/// `quality` and `hunts` run clippy over the whole workspace, whatever the scope says. No family
-/// list means every family.
+/// `quality` and `hunts` can run clippy for a Rust tree. A scoped analyze stays heavy here: a
+/// scope that selects a Rust crate still compiles it, and the scope gating lives in the analyze
+/// runner. No family list means every family.
 fn may_run_clippy(input: &Value) -> bool {
     match input["analyze"]["families"].as_array() {
         Some(families) if !families.is_empty() => families

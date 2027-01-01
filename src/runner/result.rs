@@ -2045,6 +2045,33 @@ pub struct DataArchitectureReport {
     pub findings_artifact: Option<FindingsArtifactManifest>,
 }
 
+/// Work one analyze family skipped outside the effective scope, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyScopeSkip {
+    /// What was not analyzed (for example Rust targets outside the path scope).
+    pub what: String,
+    /// Why it was skipped; never a timeout.
+    pub reason: String,
+}
+
+/// The effective analyze scope applied to one family and what it skipped outside that scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyScopeReport {
+    /// Whether this family honored the requested scope (`false` = the family ran over the whole
+    /// tree).
+    pub applied: bool,
+    /// Effective path prefix; present when the family honored it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// Effective include globs.
+    pub include: Vec<String>,
+    /// Effective exclude globs.
+    pub exclude: Vec<String>,
+    /// What this family skipped outside the effective scope, with a reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_outside_scope: Vec<FamilyScopeSkip>,
+}
+
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
@@ -2083,9 +2110,13 @@ pub struct FamilyReport {
     /// for legacy requests with no scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_applied: Option<bool>,
-    /// Short note when scope was requested but not applied by this family.
+    /// Short note when scope was requested: the effective scope, or why it was not applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_note: Option<String>,
+    /// The effective analyze scope applied to this family and what it skipped outside it;
+    /// absent when the request carried no scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<FamilyScopeReport>,
     pub duration_ms: u64,
 }
 
@@ -3498,6 +3529,7 @@ mod tests {
                 data_architecture: None,
                 scope_applied: None,
                 scope_note: None,
+                scope: None,
                 duration_ms: 1,
             }],
         }
