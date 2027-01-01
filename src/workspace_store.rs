@@ -1985,6 +1985,41 @@ pub async fn load_blobs(
     Ok(rows.into_iter().collect())
 }
 
+/// Return one referenced blob hash that is absent from `workspace_blobs`, if any.
+///
+/// Used before a streaming route starts its 200 response, so a missing blob is the same
+/// deterministic `409 workspace_blob_missing` the single-file routes answer instead of a
+/// truncated stream.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub async fn missing_blob(
+    pool: &PgPool,
+    tenant: &str,
+    shas: &BTreeSet<String>,
+) -> Result<Option<String>, AppError> {
+    if shas.is_empty() {
+        return Ok(None);
+    }
+    let list: Vec<String> = shas.iter().cloned().collect();
+    let row: Option<(String,)> = sqlx::query_as(
+        r"
+        SELECT t.sha
+        FROM unnest($2::text[]) AS t(sha)
+        LEFT JOIN workspace_blobs b
+          ON b.tenant_id = $1 AND b.sha256 = t.sha
+        WHERE b.sha256 IS NULL
+        LIMIT 1
+        ",
+    )
+    .bind(tenant)
+    .bind(&list)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(sha,)| sha))
+}
+
 /// A deterministic missing-blob refusal: the workspace's stored tree references a
 /// content-addressed blob absent from `workspace_blobs`. Retrying the same revision can never
 /// succeed, so it is a coded `409 workspace_blob_missing` (non-retryable), not

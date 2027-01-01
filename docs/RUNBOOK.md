@@ -351,6 +351,13 @@ run.
   `truncated` for binaries (capped at 512 KiB inline); a symlink reads as its target text. Use
   static `POST /api/workspaces/blob` with `{id, path, offset?, length?}` for base64 chunks up to
   the 32 MiB file cap (`truncated`, `next_offset`); without `length` a call returns 64 KiB.
+- Bulk download: `POST /api/workspaces/archive` with `{id, revision?}` streams a reproducible
+  gzip tar of the whole tree (current or recorded revision) in one request, with
+  `x-workspace-revision` and `x-workspace-files` headers. It is tenant-scoped, refuses a
+  not-ready workspace (`409 workspace_not_ready`), a missing blob (`409 workspace_blob_missing`)
+  and a tree over the shared caps (`413 workspace_too_large`), and streams in bounded batches
+  rather than buffering the tree. Verify it against `POST /api/workspaces/tree`
+  (path/bytes/sha256 per entry); the route is HTTP-only (not an action-catalog/MCP tool).
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports,
   Bun's JUnit reporter, CTest's `--output-junit` report, Maven surefire / Gradle JUnit XML
   (falling back to their console summaries), Go's `go test -json` stream and dotnet's TRX report

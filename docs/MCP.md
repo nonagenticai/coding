@@ -482,7 +482,11 @@ covers them.
 
 `read_file` and `workspace_blob` accept an optional `revision` to read the workspace's files as
 recorded at that historical revision (omitted reads the current tree; an unknown revision is
-`not_found`, a negative revision `invalid_argument`). Every mutation pins `expected_revision`:
+`not_found`, a negative revision `invalid_argument`). The bulk download
+`POST /api/workspaces/archive` (`{id, revision?}`) streams the whole tree or a recorded revision
+as a reproducible gzip tar (`x-workspace-revision`, `x-workspace-files` headers); it is an
+HTTP-only binary route, not a catalog action or MCP tool (generated tools execute JSON actions).
+Every mutation pins `expected_revision`:
 the argument if given, else the journal's known revision for that workspace, else the
 workspace's current revision fetched once from `/api/workspaces/status`. The successful
 response revision is recorded. Each mutation also gets

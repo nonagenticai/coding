@@ -653,6 +653,39 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
     db.finish().await;
 }
 
+type ArchivedEntry = (Vec<u8>, u32, Option<String>);
+
+/// Decode a downloaded gzip tar into `path -> (bytes, mode, symlink target)`. A symlink entry
+/// has empty bytes and its target in the third slot.
+fn decode_archive(bytes: &[u8]) -> std::collections::BTreeMap<String, ArchivedEntry> {
+    let mut out = std::collections::BTreeMap::new();
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries().expect("tar entries") {
+        let mut entry = entry.expect("tar entry");
+        let path = entry
+            .path()
+            .expect("entry path")
+            .to_string_lossy()
+            .into_owned();
+        let mode = entry.header().mode().expect("entry mode");
+        let link = if entry.header().entry_type().is_symlink() {
+            entry
+                .link_name()
+                .expect("link name")
+                .map(|name| name.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let mut data = Vec::new();
+        if link.is_none() {
+            std::io::Read::read_to_end(&mut entry, &mut data).expect("entry bytes");
+        }
+        out.insert(path, (data, mode, link));
+    }
+    out
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Git import through a stub GitHub API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,6 +895,7 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/tree",
         "/api/workspaces/read",
         "/api/workspaces/blob",
+        "/api/workspaces/archive",
         "/api/workspaces/search",
         "/api/workspaces/apply",
         "/api/workspaces/import",
@@ -4153,5 +4187,364 @@ async fn a_job_change_set_is_applied_whole_or_not_at_all() {
     let (revision, paths) = head_of(&db.pool, &id).await;
     assert_eq!(revision, 3);
     assert_eq!(paths, ["a.txt", "b.txt", "keep.txt"]);
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bulk archive download
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// @verify=CC-WS-ARCHIVE-01
+#[allow(clippy::too_many_lines)] // reason: one fixture checks tar bytes, tree metadata and blob bytes.
+#[tokio::test]
+async fn archive_download_matches_tree_checksums_and_blob_contents() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let mut tree = coding::workspace::Tree::new();
+    tree.insert(
+        "a.txt".to_owned(),
+        coding::workspace::TreeFile::regular(b"alpha\n".to_vec(), false),
+    );
+    tree.insert(
+        "bin.dat".to_owned(),
+        coding::workspace::TreeFile::regular(vec![0, 1, 2, 3], false),
+    );
+    tree.insert(
+        "bin/tool".to_owned(),
+        coding::workspace::TreeFile::regular(b"#!/bin/sh\n".to_vec(), true),
+    );
+    tree.insert(
+        "dup-one.txt".to_owned(),
+        coding::workspace::TreeFile::regular(b"same\n".to_vec(), false),
+    );
+    tree.insert(
+        "dup-two.txt".to_owned(),
+        coding::workspace::TreeFile::regular(b"same\n".to_vec(), false),
+    );
+    tree.insert(
+        "link.txt".to_owned(),
+        coding::workspace::TreeFile::link("a.txt"),
+    );
+    let workspace = coding::workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        coding::workspace_store::NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    let id = workspace.id;
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/archive", json!({"id": id})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/gzip")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-workspace-revision")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-workspace-files")
+            .and_then(|value| value.to_str().ok()),
+        Some("6")
+    );
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("archive body")
+        .to_bytes()
+        .to_vec();
+    let entries = decode_archive(&bytes);
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "a.txt",
+            "bin.dat",
+            "bin/tool",
+            "dup-one.txt",
+            "dup-two.txt",
+            "link.txt"
+        ]
+    );
+    assert_eq!(entries["a.txt"].0, b"alpha\n");
+    assert_eq!(entries["bin.dat"].0, vec![0, 1, 2, 3]);
+    assert_eq!(entries["bin/tool"].0, b"#!/bin/sh\n");
+    assert_eq!(entries["bin/tool"].1 & 0o111, 0o111);
+    assert_eq!(entries["a.txt"].1 & 0o111, 0);
+    assert_eq!(entries["dup-one.txt"].0, b"same\n");
+    assert_eq!(entries["dup-two.txt"].0, b"same\n");
+    assert_eq!(entries["link.txt"].2.as_deref(), Some("a.txt"));
+
+    // Tree metadata (path, bytes, sha256, mode) matches the archive entries.
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tree_json = body_json(resp).await;
+    let tree_entries = tree_json["entries"].as_array().expect("tree entries");
+    assert_eq!(tree_entries.len(), 6);
+    for meta in tree_entries {
+        let path = meta["path"].as_str().expect("path");
+        let (data, mode, link) = &entries[path];
+        let content: &[u8] = match link {
+            Some(target) => target.as_bytes(),
+            None => data.as_slice(),
+        };
+        let expected_sha = coding::workspace::sha256_hex(content);
+        assert_eq!(
+            meta["sha256"].as_str(),
+            Some(expected_sha.as_str()),
+            "{path}"
+        );
+        assert_eq!(
+            meta["bytes"].as_i64(),
+            Some(i64::try_from(content.len()).expect("len fits")),
+            "{path}"
+        );
+        let expected_mode = if link.is_some() {
+            "120000"
+        } else if *mode & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        assert_eq!(meta["mode"].as_str(), Some(expected_mode), "{path}");
+
+        // Every file's bytes agree with the per-file blob route.
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/blob",
+            json!({"id": id, "path": path}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let blob = body_json(resp).await;
+        let blob_bytes =
+            coding::workspace::base64_decode(blob["data"].as_str().expect("data")).expect("base64");
+        assert_eq!(blob_bytes.as_slice(), content, "{path}");
+    }
+
+    // The download is byte-identical to `source_archive::pack` over the same tree.
+    let expected_pack: Vec<PackFile> = tree
+        .iter()
+        .map(|(path, file)| PackFile {
+            path: path.clone(),
+            data: file.data.clone(),
+            executable: file.executable,
+            symlink: file.symlink,
+        })
+        .collect();
+    let expected = source_archive::pack(&expected_pack).expect("pack");
+    assert_eq!(bytes, expected, "the archive matches source_archive::pack");
+    db.finish().await;
+}
+
+/// @verify=CC-WS-ARCHIVE-02
+#[allow(clippy::too_many_lines)] // reason: one fixture walks two revisions and the refusal cases.
+#[tokio::test]
+async fn archive_honours_revision_and_validates_it() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "a.txt", "text": "v1\n"},
+            {"op": "write", "path": "keep.txt", "text": "same\n"},
+            {"op": "write", "path": "run.sh", "text": "#!/bin/sh\necho v1\n", "executable": true},
+            {"op": "write", "path": "bin.dat", "base64": "AAECAw=="}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 2);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "a.txt", "text": "v2\n"},
+            {"op": "delete", "path": "keep.txt"},
+            {"op": "write", "path": "later.txt", "text": "new\n"},
+            {"op": "write", "path": "bin.dat", "base64": "BAUGBw=="}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 3);
+
+    // Revision 2 archives the old tree.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/archive",
+        json!({"id": id, "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-workspace-revision")
+            .and_then(|value| value.to_str().ok()),
+        Some("2")
+    );
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("archive body")
+        .to_bytes()
+        .to_vec();
+    let entries = decode_archive(&bytes);
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["a.txt", "bin.dat", "keep.txt", "run.sh"]
+    );
+    assert_eq!(entries["a.txt"].0, b"v1\n");
+    assert_eq!(entries["bin.dat"].0, vec![0, 1, 2, 3]);
+    assert_eq!(entries["keep.txt"].0, b"same\n");
+    assert_eq!(entries["run.sh"].0, b"#!/bin/sh\necho v1\n");
+    assert_eq!(entries["run.sh"].1 & 0o111, 0o111);
+
+    // Omitting revision archives the current tree (r3).
+    let resp = post_json(&state, TENANT, "/api/workspaces/archive", json!({"id": id})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-workspace-revision")
+            .and_then(|value| value.to_str().ok()),
+        Some("3")
+    );
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("archive body")
+        .to_bytes()
+        .to_vec();
+    let entries = decode_archive(&bytes);
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["a.txt", "bin.dat", "later.txt", "run.sh"]
+    );
+    assert_eq!(entries["a.txt"].0, b"v2\n");
+    assert_eq!(entries["bin.dat"].0, vec![4, 5, 6, 7]);
+    assert_eq!(entries["later.txt"].0, b"new\n");
+
+    // Unknown and negative revisions are typed refusals, never an archive.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/archive",
+        json!({"id": id, "revision": 99}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_not_found");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/archive",
+        json!({"id": id, "revision": -1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "workspace_invalid");
+
+    db.finish().await;
+}
+
+/// @verify=CC-WS-ARCHIVE-03
+#[tokio::test]
+async fn archive_is_tenant_scoped_and_requires_a_ready_workspace() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/workspaces/archive",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_not_found"
+    );
+
+    sqlx::query("UPDATE workspaces SET state = 'creating' WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .expect("mark creating");
+    let resp = post_json(&state, TENANT, "/api/workspaces/archive", json!({"id": id})).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "workspace_not_ready", "{body}");
+    assert_eq!(body["error"]["retryable"], true);
+    db.finish().await;
+}
+
+/// @verify=CC-WS-ARCHIVE-04
+#[tokio::test]
+async fn archive_missing_blob_is_a_deterministic_409() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "gone.txt", "text": "hello\n"}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let sha = coding::workspace::sha256_hex(b"hello\n");
+    // Simulate a corrupt blob store: the revision manifest keeps referencing the hash while its
+    // blob row is gone (drop the FK in this test's private schema, as tests/worker.rs does).
+    sqlx::query(
+        "ALTER TABLE workspace_revision_files \
+         DROP CONSTRAINT workspace_revision_files_tenant_id_sha256_fkey",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("drop revision-blob FK");
+    let deleted = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+        .bind(TENANT)
+        .bind(&sha)
+        .execute(&db.pool)
+        .await
+        .expect("delete blob");
+    assert_eq!(deleted.rows_affected(), 1);
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/archive", json!({"id": id})).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "workspace_blob_missing", "{body}");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains(&sha), "{message}");
+    assert!(message.contains("gone.txt"), "{message}");
     db.finish().await;
 }
