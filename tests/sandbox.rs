@@ -778,7 +778,7 @@ async fn log_read_requests_runner_container() {
             .all(|query| query.contains("container=runner")),
         "{queries:?}"
     );
-    assert!(!queries.is_empty());
+    assert_ne!(queries.len(), 0, "worker success path must read logs");
 }
 
 fn cached_config_with_disabled(disabled: SccacheDisabledTenants) -> SandboxConfig {
