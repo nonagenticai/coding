@@ -92,7 +92,8 @@ async fn start_offer_stub() -> (String, OfferStub) {
     (format!("http://{address}"), stub)
 }
 
-/// A fake `sccache` that answers `--version` and reports fixed stats.
+/// A fake `sccache`: answers the runner's server-start and stats probes, and acts as a
+/// transparent rustc wrapper when cargo invokes it.
 fn fake_sccache(dir: &Path) {
     std::fs::create_dir_all(dir).expect("sccache bin dir");
     let path = dir.join("sccache");
@@ -101,9 +102,10 @@ fn fake_sccache(dir: &Path) {
         "#!/bin/sh\n\
          case \"$1\" in\n\
            --version) echo 'sccache 0.19.0'; exit 0 ;;\n\
+           --start-server) exit 0 ;;\n\
            --show-stats) printf '%s\\n' '{\"stats\":{\"cache_hits\":7,\"cache_misses\":2,\"cache_errors\":1}}'; exit 0 ;;\n\
-         esac\n\
-         exit 0\n",
+           *) exec \"$@\" ;;\n\
+         esac\n",
     )
     .expect("write fake sccache");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod sccache");
@@ -233,6 +235,11 @@ async fn run_runner(
             std::env::var("PATH").unwrap_or_default()
         );
         command.env("PATH", path);
+        // The runner starts and uses its own sccache server only when the Pod environment
+        // enables the wrapper; pointing the runner at the fake binary is not enough.
+        command.env("RUSTC_WRAPPER", "sccache");
+    } else {
+        command.env_remove("RUSTC_WRAPPER");
     }
     let output = command.output().await.expect("run coding-runner");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
