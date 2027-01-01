@@ -321,7 +321,7 @@ async fn proxy_signs_and_forwards_allowed_requests() {
         let request = &requests[0];
         assert_eq!(request.method, "PUT");
         assert_eq!(request.path, format!("/{BUCKET}/{prefix}key1"));
-        assert_eq!(request.body, b"hello");
+        assert_eq!(request.body.as_slice(), &b"hello"[..]);
         let authorization = header_value(request, "authorization").expect("authorization");
         assert!(
             authorization.starts_with(&format!("AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/")),

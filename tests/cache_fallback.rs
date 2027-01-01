@@ -332,8 +332,10 @@ async fn runner_retries_wrapper_failure_and_keeps_verdict() {
     // A genuine build failure after the wrapper retry is reported as the build's failure, never
     // as a cache failure.
     let _ = std::fs::remove_file(&fail_once);
+    let failing_work = scratch.0.join("work-failing");
+    std::fs::create_dir_all(&failing_work).expect("failing work dir");
     let failing = build_spec("job-wrapper-real-failure", BAD_LIB);
-    let run = run_runner(&scratch.0.join("work-failing"), &failing, &env).await;
+    let run = run_runner(&failing_work, &failing, &env).await;
     assert_eq!(run.result["status"], "failed", "{:?}", run.result);
     let summary = run.result["summary"].as_str().unwrap_or_default();
     assert!(
@@ -376,7 +378,9 @@ async fn runner_reports_cache_stats_only_when_server_answers() {
     std::fs::write(&fail_stats, "1").expect("fail-stats marker");
     let mut env = cache_env(&path, &healthy, "coding/tenant-a/repo/main/", 500);
     env.push(("FAKE_SCCACHE_FAIL_STATS", fail_stats.display().to_string()));
-    let run = run_runner(&scratch.0.join("work-stats-failed"), &spec, &env).await;
+    let stats_work = scratch.0.join("work-stats-failed");
+    std::fs::create_dir_all(&stats_work).expect("stats work dir");
+    let run = run_runner(&stats_work, &spec, &env).await;
     assert_eq!(run.result["status"], "succeeded", "{:?}", run.result);
     assert!(
         run.result.get("cache").is_none(),
