@@ -6,6 +6,7 @@
 pub mod action_catalog;
 pub mod allowlist;
 pub mod blob_cache;
+pub mod cache_proxy;
 pub mod change_set;
 pub mod ci_bridge;
 pub mod ci_wait;

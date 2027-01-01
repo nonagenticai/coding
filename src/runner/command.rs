@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 use crate::domain::{CommandSpec, Profile};
-use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
+use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, is_sccache_failure, run_child};
 use crate::runner::mutate;
 use crate::runner::result::{ChangedFile, Check, CheckStatus, MAX_CHECK_OUTPUT_BYTES, Status};
 use crate::runner::spec::MAX_DEADLINE_SECONDS;
@@ -905,6 +905,21 @@ pub fn validate_cwd(cwd: &str) -> Result<(), String> {
     validate_relative_path("command.cwd", cwd)
 }
 
+/// Whether a command child exited non-zero or was killed by a signal.
+fn command_stopped_failed(outcome: &Outcome) -> bool {
+    match outcome.stop {
+        Stop::Exited { code, signal } => code != Some(0) || signal.is_some(),
+        Stop::TimedOut | Stop::Cancelled => false,
+    }
+}
+
+/// Whether a failed command's output names an sccache wrapper failure that can be bypassed by
+/// re-running without the wrapper.
+fn command_sccache_failure(outcome: &Outcome) -> bool {
+    let text = format!("{}\n{}\n{}", outcome.stderr, outcome.stdout, outcome.tail);
+    is_sccache_failure(&text)
+}
+
 /// Run one validated command in `dir`, bounded by the caller's deadline and SIGTERM handling.
 ///
 /// # Errors
@@ -948,13 +963,15 @@ pub async fn run_unit(
         crate::log_text::STEP_MARKER,
         display_argv(&spec.argv)
     );
+    let label = display_argv(&spec.argv);
     let started = Instant::now();
+    let mode = Mode::Bounded {
+        stdout_cap: MAX_STDOUT_BYTES,
+        stderr_cap: MAX_STDERR_BYTES,
+        stream: true,
+    };
     let outcome = match run_child(
-        Mode::Bounded {
-            stdout_cap: MAX_STDOUT_BYTES,
-            stderr_cap: MAX_STDERR_BYTES,
-            stream: true,
-        },
+        mode,
         program,
         &args,
         &ChildCtx {
@@ -978,11 +995,44 @@ pub async fn run_unit(
             );
         }
     };
+    let outcome = if command_stopped_failed(&outcome) && command_sccache_failure(&outcome) {
+        println!("== cache: the compilation cache failed during `{label}`; re-running without it");
+        match run_child(
+            Mode::Bounded {
+                stdout_cap: MAX_STDOUT_BYTES,
+                stderr_cap: MAX_STDERR_BYTES,
+                stream: true,
+            },
+            program,
+            &args,
+            &ChildCtx {
+                dir: &cwd,
+                target_dir,
+                env,
+                no_cache: true,
+            },
+            deadline,
+            cancel,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let message = format!("`{}` could not start: {err}", display_argv(&spec.argv));
+                return Outcome::plain(
+                    Status::Failed,
+                    format!("command `{}` could not start", display_argv(&spec.argv)),
+                    Some(message),
+                );
+            }
+        }
+    } else {
+        outcome
+    };
     let stdout = outcome.stdout;
     let stderr = outcome.stderr;
     let stdout_truncated = outcome.stdout_truncated;
     let stderr_truncated = outcome.stderr_truncated;
-    let label = display_argv(&spec.argv);
     match outcome.stop {
         Stop::TimedOut => Outcome {
             status: Status::Timeout,

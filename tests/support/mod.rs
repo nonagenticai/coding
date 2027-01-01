@@ -50,6 +50,8 @@ pub struct StubInner {
     pub pod_on_create: Option<Value>,
     /// Every Pod manifest the client created, in order — what the worker actually sent.
     pub created: Vec<Value>,
+    /// The query string of every log read, in order.
+    pub log_queries: Vec<String>,
 }
 
 pub fn stub(inner: StubInner) -> Stub {
@@ -141,8 +143,12 @@ async fn get_pod(
 async fn get_log(
     State(stub): State<Stub>,
     Path((_namespace, _name)): Path<(String, String)>,
+    uri: axum::http::Uri,
 ) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
+    let mut inner = stub.inner.lock().expect("stub lock");
+    inner
+        .log_queries
+        .push(uri.query().unwrap_or_default().to_owned());
     if inner.log_status != 0 {
         let status =
             StatusCode::from_u16(inner.log_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

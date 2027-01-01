@@ -112,9 +112,11 @@ never exposed to browser code.
    tokens, URL passwords, bearer and capability tokens and secrets in an environment dump are
    replaced with `[redacted]` (`log_text.rs`); a secret with no recognisable shape or name is not;
    a failed check's `output_tail` carries the first error lines and the tail with an explicit
-   truncation marker when the step wrote more than 32 KiB. A compilation-cache (sccache or cargo
-   cache) failure re-runs the step once without the cache and otherwise ends the job as an
-   infrastructure error, never a failed check.
+   truncation marker when the step wrote more than 32 KiB. An sccache wrapper failure re-runs
+   the step once without the wrapper; a step that then fails is the step's own verdict, never a
+   cache-failure result. A cargo registry/scratch cache failure remains an infrastructure error.
+   Cache unavailability never changes the job verdict, and `result.cache` is reported only when
+   the runner-owned sccache server answered its statistics query.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
 and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,
@@ -831,16 +833,21 @@ forgotten:
 ## Sandbox
 
 `src/sandbox.rs` builds the Pod: read-only root, one 8 GiB `emptyDir` at `/tmp`, the pinned
-`CODING_RUNNER_IMAGE`, and `CODING_JOB_SPEC` in the environment (plus the compilation-cache
-environment and optional Secret references when a cache is configured). A tenant on
-`CODING_SCCACHE_DISABLED_TENANTS` gets a Pod with only `CODING_JOB_SPEC` (and the optional
-`CODING_RUNNER_CARGO_JOBS` count), no cache environment, Secret reference, cache volume or
-dependency-cache offer; its runner job carries `no_cache: true` and never runs sccache.
-Resources follow the
+`CODING_RUNNER_IMAGE`, and `CODING_JOB_SPEC` in the environment. When the compilation cache is
+configured and the tenant is not cache-disabled, the Pod also has a native `cache-proxy` sidecar
+(`initContainers` with `restartPolicy: Always`, its own 256 MiB temp `emptyDir`, its own
+credential Secret reference and worker-fixed read/write prefixes, liveness on `/healthz`) and the
+runner gets only non-secret anonymous cache client settings pointing at loopback `127.0.0.1:4227`;
+the runner container carries no storage credential. A tenant on `CODING_SCCACHE_DISABLED_TENANTS`
+gets a Pod with only `CODING_JOB_SPEC` (and the optional `CODING_RUNNER_CARGO_JOBS` count), no
+cache environment, sidecar, Secret reference, cache volume or dependency-cache offer; its runner
+job carries `no_cache: true` and never runs sccache. Log reads name the `runner` container
+(`?container=runner`). Resources follow the
 tier on the job row: a heavy job requests 1 CPU / 2 GiB and is limited to 4 CPU / 19 GiB on the large
 kata profile (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); a light job
-requests 500m / 1 GiB and is limited to 1 CPU / 2 GiB on the small one. Profile and multi-source
-capability are refused
+requests 500m / 1 GiB and is limited to 1 CPU / 2 GiB on the small one. When the cache sidecar is
+present the runner container's request/limit is reduced by the sidecar's share (10m/16Mi requests,
+100m/64Mi limits) so Pod totals stay unchanged. Profile and multi-source capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`, the bounded

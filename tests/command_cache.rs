@@ -214,6 +214,22 @@ fn generate_lock(cargo_home: &Path, version: &str, scratch: &Path) -> String {
     std::fs::read_to_string(dir.join("Cargo.lock")).expect("generated lock")
 }
 
+/// A local `/healthz` endpoint for the runner's bounded cache proxy readiness probe.
+fn start_health_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health stub");
+    let address = listener.local_addr().expect("health stub address");
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut stream in listener.incoming().flatten() {
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    format!("http://{address}")
+}
+
 /// Run the real runner binary on one command spec, returning its stdout and result object.
 async fn run_runner(
     work: &Path,
@@ -236,8 +252,16 @@ async fn run_runner(
         );
         command.env("PATH", path);
         // The runner starts and uses its own sccache server only when the Pod environment
-        // enables the wrapper; pointing the runner at the fake binary is not enough.
+        // enables the wrapper; pointing the runner at the fake binary is not enough. The runner
+        // probes the cache proxy `/healthz` before starting its server.
         command.env("RUSTC_WRAPPER", "sccache");
+        command.env("SCCACHE_ENDPOINT", start_health_server());
+        command.env("SCCACHE_BUCKET", "test-bucket");
+        command.env("SCCACHE_REGION", "us-east-1");
+        command.env("SCCACHE_S3_KEY_PREFIX", "coding/test/");
+        command.env("SCCACHE_S3_NO_CREDENTIALS", "true");
+        command.env_remove("AWS_ACCESS_KEY_ID");
+        command.env_remove("AWS_SECRET_ACCESS_KEY");
     } else {
         command.env_remove("RUSTC_WRAPPER");
     }

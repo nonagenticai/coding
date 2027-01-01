@@ -36,6 +36,12 @@ path = "src/bin/builder.rs"
 name = "coding-mcp"
 path = "src/bin/coding_mcp.rs"
 
+# The storage-only signing proxy native sidecar in a job Pod: reads its fixed environment and
+# serves the closed loopback cache-proxy policy. Built into the same runner image as the runner.
+[[bin]]
+name = "coding-cache-proxy"
+path = "src/bin/cache_proxy.rs"
+
 [dependencies]
 tokio = { version = "1.55.0", features = ["full"] }
 axum = "0.8.9"

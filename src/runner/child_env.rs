@@ -4,8 +4,9 @@
 //! spawned with an explicitly constructed environment: the runner's non-secret toolchain settings
 //! plus the variables the step needs. Credentials, per-job tokens, the job spec and the
 //! compilation-cache backend configuration never enter a child's environment. The runner starts
-//! the cache server with its own credentials; children receive only the non-secret client setting
-//! that names the server's local port.
+//! the cache server with the anonymous client settings and no storage credential; children
+//! receive only the non-secret client settings that name the local server port and the client
+//! I/O-error fallback.
 
 use std::ffi::{OsStr, OsString};
 
@@ -36,6 +37,8 @@ impl Profile {
 
 /// `SCCACHE_SERVER_PORT`: the local port on which the runner-owned sccache server listens.
 pub const SCCACHE_SERVER_PORT_ENV: &str = "SCCACHE_SERVER_PORT";
+/// `SCCACHE_IGNORE_SERVER_IO_ERROR`: sccache client fallback to the local compiler on server I/O.
+pub const SCCACHE_IGNORE_SERVER_IO_ERROR_ENV: &str = "SCCACHE_IGNORE_SERVER_IO_ERROR";
 /// The loopback port the runner-owned sccache server listens on. Every Pod has its own network
 /// namespace, and the server and its clients are given this value explicitly.
 pub const SCCACHE_SERVER_PORT: u16 = 4226;
@@ -156,17 +159,36 @@ pub fn tokio_command(program: impl AsRef<OsStr>, profile: Profile) -> tokio::pro
     command
 }
 
-/// The environment of the runner-owned sccache server: the base allowlist plus the cache backend
-/// configuration (`SCCACHE_*`) and credentials (`AWS_*`). Never passed to a child process.
+/// The anonymous cache client settings the runner passes to its own sccache server. A storage
+/// credential (`AWS_*`) is never passed: the server uses anonymous S3 mode against the loopback
+/// cache proxy, which holds the only storage credential.
+const SCCACHE_SERVER_ENV: &[&str] = &[
+    "SCCACHE_BUCKET",
+    "SCCACHE_ENDPOINT",
+    "SCCACHE_REGION",
+    "SCCACHE_S3_USE_SSL",
+    "SCCACHE_S3_KEY_PREFIX",
+    "SCCACHE_S3_NO_CREDENTIALS",
+    "SCCACHE_IDLE_TIMEOUT",
+    "SCCACHE_LOG",
+];
+
+/// The environment of the runner-owned sccache server: the base allowlist plus only the
+/// anonymous cache client settings. Never passed to a child process and never carrying a storage
+/// credential.
 #[must_use]
 pub fn sccache_server_environment() -> Vec<(String, OsString)> {
-    let mut env = base_environment();
-    for (key, value) in std::env::vars_os() {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if name.starts_with("SCCACHE_") || name.starts_with("AWS_") {
-            env.push((name.to_owned(), value));
+    sccache_server_environment_from(&|name| std::env::var_os(name))
+}
+
+fn sccache_server_environment_from<F>(lookup: &F) -> Vec<(String, OsString)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut env = inherited(Profile::RunnerInternal, lookup);
+    for name in SCCACHE_SERVER_ENV {
+        if let Some(value) = lookup(name) {
+            env.push(((*name).to_owned(), value));
         }
     }
     // One explicit listener: the same local port every child is told to use.
@@ -250,6 +272,45 @@ mod tests {
                 .find(|(key, _)| key.as_str() == SCCACHE_SERVER_PORT_ENV)
                 .map(|(_, value)| value.clone());
             assert_eq!(value, Some(port.clone()));
+        }
+    }
+
+    #[test]
+    fn the_cache_server_environment_is_anonymous_and_never_carries_credentials() {
+        let fake: BTreeMap<&str, &str> = BTreeMap::from([
+            ("PATH", "/usr/bin"),
+            ("AWS_ACCESS_KEY_ID", "sentinel-access"),
+            ("AWS_SECRET_ACCESS_KEY", "sentinel-secret"),
+            ("AWS_SESSION_TOKEN", "sentinel-token"),
+            ("SCCACHE_BUCKET", "test-bucket"),
+            ("SCCACHE_ENDPOINT", "http://127.0.0.1:4227"),
+            ("SCCACHE_REGION", "us-east-1"),
+            ("SCCACHE_S3_USE_SSL", "false"),
+            ("SCCACHE_S3_KEY_PREFIX", "coding/t/r/main/"),
+            ("SCCACHE_S3_NO_CREDENTIALS", "true"),
+            ("SCCACHE_IDLE_TIMEOUT", "0"),
+            ("SCCACHE_LOG", "warn"),
+            ("SCCACHE_UNRELATED", "ignored"),
+            ("SOME_API_TOKEN", "ignored"),
+        ]);
+        let env = sccache_server_environment_from(&|name| {
+            fake.get(name).map(|value| OsString::from(*value))
+        });
+        let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"PATH"));
+        assert!(names.contains(&"SCCACHE_BUCKET"));
+        assert!(names.contains(&"SCCACHE_S3_NO_CREDENTIALS"));
+        for forbidden in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "SCCACHE_UNRELATED",
+            "SOME_API_TOKEN",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "{forbidden} must not reach the cache server"
+            );
         }
     }
 

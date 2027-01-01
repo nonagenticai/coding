@@ -2217,6 +2217,7 @@ async fn poll_pod(
     // spent starting is added to the job's deadline, up to STARTUP_GRACE.
     let mut pending_since: Option<tokio::time::Instant> = None;
     let mut progress = Progress::new();
+    let log_container = log_container_for(claim.kind);
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
@@ -2259,7 +2260,7 @@ async fn poll_pod(
         }
         match sandbox.state_in(namespace, pod).await {
             Ok(PodState::Succeeded { exit_code }) => {
-                let log = match read_log(sandbox, namespace, pod).await {
+                let log = match read_log(sandbox, namespace, pod, log_container).await {
                     Ok(log) => log,
                     Err(error) => {
                         // The Pod says it succeeded, but without its log the verdict line cannot
@@ -2333,7 +2334,7 @@ async fn poll_pod(
                 // whole retained log, classify the failure, log a warning and persist the last
                 // status with the log tail so an infrastructure failure is never mistaken for a
                 // verdict about the code.
-                let log = match read_log_full(sandbox, namespace, pod).await {
+                let log = match read_log_full(sandbox, namespace, pod, log_container).await {
                     Ok(log) => log,
                     Err(error) => {
                         tracing::warn!(
@@ -2475,7 +2476,7 @@ impl Progress {
             return;
         }
         let written = tokio::time::timeout(PROGRESS_TIMEOUT, async {
-            let log = read_log(sandbox, namespace, pod).await?;
+            let log = read_log(sandbox, namespace, pod, log_container_for(claim.kind)).await?;
             let Some(payload) = self.next_payload(&log) else {
                 return Ok(());
             };
@@ -2525,7 +2526,9 @@ async fn save_unfinished_log(
     namespace: &str,
     pod: &str,
 ) -> Option<Value> {
-    let log = read_log_full(sandbox, namespace, pod).await.ok()?;
+    let log = read_log_full(sandbox, namespace, pod, log_container_for(claim.kind))
+        .await
+        .ok()?;
     if log.trim().is_empty() {
         return None;
     }
@@ -2546,23 +2549,43 @@ fn startup_extension(pending: Duration) -> Duration {
     pending.min(STARTUP_GRACE)
 }
 
+/// The container whose log is the job's log: the builder for `dev_env_build`, the runner for
+/// every other kind. A multi-container Pod requires naming the container explicitly.
+fn log_container_for(kind: JobKind) -> &'static str {
+    if kind == JobKind::DevEnvBuild {
+        crate::sandbox::BUILDER_CONTAINER_NAME
+    } else {
+        crate::sandbox::RUNNER_CONTAINER_NAME
+    }
+}
+
 /// Read the log once, at the end.
 ///
 /// A read failure never turns a *failed* Pod into a different verdict: the Pod already decided
 /// that, and the tail is only the explanation. On the success path the log IS the verdict, so the
 /// caller must classify a read failure as infrastructure rather than inventing `runner_failed`.
-async fn read_log(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
+async fn read_log(
+    sandbox: &Sandbox,
+    namespace: &str,
+    pod: &str,
+    container: &str,
+) -> Result<String, String> {
     sandbox
-        .logs_in(namespace, pod, LOG_TAIL_LINES)
+        .logs_container_in(namespace, pod, container, LOG_TAIL_LINES)
         .await
         .map_err(|error| error.to_string())
 }
 
 /// Read the whole Pod log (no line limit), bounded at [`MAX_RETAINED_LOG_BYTES`]. The END is
 /// kept and a cut read starts with the truncation marker.
-async fn read_log_full(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
+async fn read_log_full(
+    sandbox: &Sandbox,
+    namespace: &str,
+    pod: &str,
+    container: &str,
+) -> Result<String, String> {
     sandbox
-        .logs_all_capped_in(namespace, pod, MAX_RETAINED_LOG_BYTES)
+        .logs_all_capped_in_container(namespace, pod, container, MAX_RETAINED_LOG_BYTES)
         .await
         .map_err(|error| error.to_string())
 }
@@ -2632,24 +2655,25 @@ async fn attach_log_evidence(
     tail_log: &str,
     mut result: Value,
 ) -> Value {
-    let (truncated, artifact) = match read_log_full(sandbox, namespace, pod).await {
-        Ok(full) => {
-            let truncated = log_truncated(&full, claim);
-            let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
-            (truncated, artifact)
-        }
-        Err(error) => {
-            tracing::warn!(
-                job_id = %claim.id,
-                pod = %pod,
-                error = %error,
-                "sandbox: could not read the full pod log; retaining the tail"
-            );
-            let truncated = log_truncated(tail_log, claim);
-            let artifact = retain_log_artifact(pool, claim, tail_log, truncated).await;
-            (truncated, artifact)
-        }
-    };
+    let (truncated, artifact) =
+        match read_log_full(sandbox, namespace, pod, log_container_for(claim.kind)).await {
+            Ok(full) => {
+                let truncated = log_truncated(&full, claim);
+                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+                (truncated, artifact)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    pod = %pod,
+                    error = %error,
+                    "sandbox: could not read the full pod log; retaining the tail"
+                );
+                let truncated = log_truncated(tail_log, claim);
+                let artifact = retain_log_artifact(pool, claim, tail_log, truncated).await;
+                (truncated, artifact)
+            }
+        };
     if let Value::Object(object) = &mut result {
         let has_log = object.get("log").is_some_and(Value::is_object);
         if has_log || truncated == Some(true) || artifact.is_some() {

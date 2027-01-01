@@ -8,6 +8,27 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Compilation cache storage-signing proxy sidecar. The runner container no longer holds a
+  storage credential: its sccache runs in anonymous S3 mode against a loopback native sidecar
+  (`cache-proxy`, `initContainers` with `restartPolicy: Always`) that holds the only credential
+  (its own Secret reference), accepts only GET/HEAD/PUT on one bucket and worker-fixed
+  per-tenant/repository prefixes plus internal `/healthz`, rejects queries (list/delete/copy/
+  multipart), `x-amz-*` and unknown headers, absolute targets, other Host values, traversal and
+  double-encoded paths and oversize objects, and forwards signed SigV4 requests. Default-branch
+  allowlisted jobs read/write `<base><tenant>/<repo>/main/`; branch jobs read their own prefix
+  first with a main-prefix read fallback and write only their own branch prefix; uploaded,
+  foreign and inline jobs are isolated to a per-job `uploads/` prefix. The runner probes the
+  proxy within a bounded readiness window, falls back to uncached execution or one wrapper-free
+  retry, and reports cache stats only when its server answered; cache failure never becomes the
+  verdict. The sidecar's 10m/16Mi requests and 100m/64Mi limits are subtracted from the runner
+  container so Pod totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light); the sidecar has its own
+  256 MiB temp volume and liveness `/healthz`; worker logs read `?container=runner`. The runner
+  sets `PR_SET_DUMPABLE=0` at startup. New worker/runner settings:
+  `CODING_CACHE_PROXY_SECRET` (default `coding-cache-proxy`), `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`
+  (default 64 MiB), `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and
+  `CODING_CACHE_READY_TIMEOUT_MS` (default 3000 ms). Provisioning a proxy-only storage identity
+  and the new runner image digest is a separate change; the existing shared cache credentials
+  are no longer referenced by job Pods.
 - The bounded `command` kind now uses the dependency cache and reports `cache {hits, misses,
   errors}` like a `test` job when the source is a single Rust tree (`Cargo.toml` at the source
   root) or the argv's program is `cargo`: the worker offers the same kind of archive (keyed by

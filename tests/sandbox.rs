@@ -265,119 +265,516 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(scan["limits"]["memory"], "2048Mi");
 }
 
-#[test]
-fn cache_namespaces_separate_trusted_git_from_uploaded_source() {
+fn cached_config() -> SandboxConfig {
     let mut cfg = config("http://127.0.0.1:1");
-    cfg.cache = Some(coding::sandbox::CacheConfig {
-        bucket: "ci-sccache".to_owned(),
+    cfg.cache = Some(CacheConfig {
+        bucket: "test-bucket".to_owned(),
         endpoint: "http://127.0.0.1:9000".to_owned(),
         region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
         use_ssl: false,
         key_prefix: "coding/".to_owned(),
-        secret_git_rw: "coding-sccache-git-rw".to_owned(),
-        secret_uploads_rw: "coding-sccache-uploads-rw".to_owned(),
+        proxy_secret: "coding-cache-proxy".to_owned(),
         write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
+        default_branch: "main".to_owned(),
+        max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
     });
-    let sandbox = Sandbox::new(cfg).expect("client");
+    cfg
+}
 
-    let env_of = |spec: Value| -> Vec<Value> {
-        sandbox
-            .pod_manifest("job-1", "tenant-a", JobKind::Check, &spec)
-            .expect("manifest")["spec"]["containers"][0]["env"]
-            .as_array()
-            .expect("env array")
-            .clone()
-    };
-    let find = |env: &[Value], name: &str| -> Value {
-        env.iter()
-            .find(|entry| entry["name"] == name)
-            .unwrap_or_else(|| panic!("{name} is in the pod env"))
-            .clone()
-    };
-    let creds = |env: &[Value]| -> String {
-        find(env, "AWS_ACCESS_KEY_ID")["valueFrom"]["secretKeyRef"]["name"]
-            .as_str()
-            .expect("secret name")
-            .to_owned()
-    };
-
-    // The commit gate uploads the working tree: it gets the uploads namespace, whose credential
-    // cannot write the git subtree. This is the namespace that makes a warm pre-commit possible.
-    let upload = env_of(json!({
-        "deadline_seconds": 60,
-        "input": { "source": { "kind": "upload", "id": "abc" } }
-    }));
-    assert_eq!(creds(&upload), "coding-sccache-uploads-rw");
-    let reference = find(&upload, "AWS_ACCESS_KEY_ID");
-    assert_eq!(reference["valueFrom"]["secretKeyRef"]["key"], "access_key");
-    assert_eq!(reference["valueFrom"]["secretKeyRef"]["optional"], true);
-    assert_eq!(
-        find(&upload, "SCCACHE_S3_KEY_PREFIX")["value"],
-        "coding/uploads/"
-    );
-    assert_eq!(find(&upload, "SCCACHE_BUCKET")["value"], "ci-sccache");
-    // The credential is a reference; no key ever rides in the manifest.
-    assert!(
-        reference["value"].is_null(),
-        "the value is never in the spec"
-    );
-
-    // An allowlisted git repository uses the git namespace — the `.git` spelling must not miss
-    // the allowlist, and the two namespaces must never share a prefix.
-    let git = env_of(json!({
-        "deadline_seconds": 60,
-        "input": { "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding.git", "ref": "main" } }
-    }));
-    assert_eq!(creds(&git), "coding-sccache-git-rw");
-    assert_eq!(find(&git, "SCCACHE_S3_KEY_PREFIX")["value"], "coding/git/");
-
-    // One untrusted source is enough to take the whole job out of the git namespace.
-    let mixed = env_of(json!({
-        "deadline_seconds": 60,
-        "input": {
-            "sources": [
-                { "name": "target", "profile": "rust",
-                  "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "main" } },
-                { "name": "other", "profile": "rust",
-                  "source": { "kind": "upload", "id": "abc" } }
-            ]
-        }
-    }));
-    assert_eq!(creds(&mixed), "coding-sccache-uploads-rw");
-
-    // A git repository outside the allowlist — a fork, say — is not trusted either.
-    let foreign = env_of(json!({
-        "deadline_seconds": 60,
-        "input": { "source": { "kind": "git", "url": "https://github.com/someone/else", "ref": "main" } }
-    }));
-    assert_eq!(creds(&foreign), "coding-sccache-uploads-rw");
-
-    // Cache disabled: the Pod carries no wrapper at all, so a plain build is all it can do.
-    let plain = Sandbox::new(config("http://127.0.0.1:1")).expect("client");
-    let env = plain
-        .pod_manifest("job-2", "tenant-a", JobKind::Check, &json!({}))
-        .expect("manifest")["spec"]["containers"][0]["env"]
+fn env_names(container: &Value) -> Vec<String> {
+    container["env"]
         .as_array()
         .expect("env array")
-        .clone();
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("env name").to_owned())
+        .collect()
+}
+
+fn env_value<'a>(container: &'a Value, name: &str) -> Option<&'a str> {
+    container["env"]
+        .as_array()
+        .expect("env array")
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .and_then(|entry| entry["value"].as_str())
+}
+
+/// @verify=U1.1: the runner container carries only non-secret client settings pointing at the
+/// loopback proxy; the native sidecar holds the credential reference and the worker-fixed
+/// prefixes; a cache-disabled or cache-off Pod has no sidecar at all.
+#[test]
+fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
+    let cfg = cached_config();
+    let scope = cfg
+        .cache
+        .as_ref()
+        .expect("cache")
+        .scope_for("tenant-a", "job-1", &json!({
+            "input": { "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "main" } }
+        }));
+    let sandbox = Sandbox::new(cfg).expect("client");
+    let manifest = sandbox
+        .pod_manifest(
+            "job-1",
+            "tenant-a",
+            JobKind::Check,
+            &json!({
+                "deadline_seconds": 60,
+                "input": { "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding.git", "ref": "main" } }
+            }),
+        )
+        .expect("manifest");
+
+    let runner = &manifest["spec"]["containers"][0];
+    assert_eq!(runner["name"], "runner");
+    let runner_names = env_names(runner);
+    assert_eq!(runner_names[0], "CODING_JOB_SPEC");
+    for expected in [
+        "RUSTC_WRAPPER",
+        "SCCACHE_BUCKET",
+        "SCCACHE_ENDPOINT",
+        "SCCACHE_REGION",
+        "SCCACHE_S3_USE_SSL",
+        "SCCACHE_S3_KEY_PREFIX",
+        "SCCACHE_S3_NO_CREDENTIALS",
+    ] {
+        assert!(
+            runner_names.contains(&expected.to_owned()),
+            "runner keeps {expected}"
+        );
+    }
+    assert_eq!(
+        env_value(runner, "SCCACHE_ENDPOINT"),
+        Some("http://127.0.0.1:4227")
+    );
+    assert_eq!(env_value(runner, "SCCACHE_S3_NO_CREDENTIALS"), Some("true"));
+    assert_eq!(env_value(runner, "SCCACHE_S3_USE_SSL"), Some("false"));
+    assert_eq!(env_value(runner, "SCCACHE_BUCKET"), Some("test-bucket"));
+    assert_eq!(
+        env_value(runner, "SCCACHE_S3_KEY_PREFIX"),
+        Some(scope.write_prefix.as_str())
+    );
+    for forbidden in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_EC2_METADATA_DISABLED",
+    ] {
+        assert!(
+            !runner_names.contains(&forbidden.to_owned()),
+            "{forbidden} must not be in the runner"
+        );
+    }
     assert!(
-        env.iter().all(|entry| entry["name"] != "RUSTC_WRAPPER"),
-        "no cache means no wrapper"
+        runner["env"]
+            .as_array()
+            .expect("env")
+            .iter()
+            .all(|entry| entry.get("valueFrom").is_none()),
+        "the runner has no Secret reference: {runner}"
+    );
+
+    let sidecars = manifest["spec"]["initContainers"]
+        .as_array()
+        .expect("native sidecar init container");
+    assert_eq!(sidecars.len(), 1);
+    let proxy = &sidecars[0];
+    assert_eq!(proxy["name"], "cache-proxy");
+    assert_eq!(proxy["image"], IMAGE);
+    assert_eq!(proxy["restartPolicy"], "Always");
+    let proxy_names = env_names(proxy);
+    assert!(proxy_names.contains(&"CODING_CACHE_PROXY_READ_PREFIXES".to_owned()));
+    assert!(proxy_names.contains(&"CODING_CACHE_PROXY_WRITE_PREFIX".to_owned()));
+    assert!(!proxy_names.contains(&"CODING_JOB_SPEC".to_owned()));
+    assert!(!proxy_names.contains(&"RUSTC_WRAPPER".to_owned()));
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_WRITE_PREFIX"),
+        Some(scope.write_prefix.as_str())
+    );
+    let read_prefixes = scope.read_prefixes.join(",");
+    assert_eq!(
+        env_value(proxy, "CODING_CACHE_PROXY_READ_PREFIXES"),
+        Some(read_prefixes.as_str())
+    );
+    let access = proxy["env"]
+        .as_array()
+        .expect("proxy env")
+        .iter()
+        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_ACCESS_KEY_ID")
+        .expect("access key ref");
+    assert_eq!(
+        access["valueFrom"]["secretKeyRef"]["name"],
+        "coding-cache-proxy"
+    );
+    assert_eq!(access["valueFrom"]["secretKeyRef"]["key"], "access_key");
+    assert_eq!(access["valueFrom"]["secretKeyRef"]["optional"], true);
+    let secret = proxy["env"]
+        .as_array()
+        .expect("proxy env")
+        .iter()
+        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_SECRET_ACCESS_KEY")
+        .expect("secret key ref");
+    assert_eq!(secret["valueFrom"]["secretKeyRef"]["key"], "secret_key");
+    assert!(
+        access.get("value").is_none(),
+        "no credential value in the manifest"
+    );
+
+    let security = &proxy["securityContext"];
+    assert_eq!(security["runAsNonRoot"], true);
+    assert_eq!(security["runAsUser"], 65532);
+    assert_eq!(security["readOnlyRootFilesystem"], true);
+    assert_eq!(security["allowPrivilegeEscalation"], false);
+    assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+    assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+    assert_eq!(
+        proxy["volumeMounts"],
+        json!([{ "name": "cache-proxy-tmp", "mountPath": "/tmp" }]),
+        "the proxy gets only its private temp volume, never the runner scratch or job files"
+    );
+    assert_eq!(
+        proxy["livenessProbe"]["exec"]["command"],
+        json!(["/usr/local/bin/coding-cache-proxy", "--healthcheck"])
+    );
+    assert!(
+        manifest["spec"]["volumes"]
+            .as_array()
+            .expect("volumes")
+            .iter()
+            .any(|volume| volume["name"] == "cache-proxy-tmp"
+                && volume["emptyDir"]["sizeLimit"] == "256Mi")
+    );
+
+    // Cache off: no sidecar and no cache env.
+    let plain = Sandbox::new(config("http://127.0.0.1:1")).expect("client");
+    let plain_manifest = plain
+        .pod_manifest("job-2", "tenant-a", JobKind::Check, &json!({}))
+        .expect("manifest");
+    assert!(plain_manifest["spec"].get("initContainers").is_none());
+    assert!(
+        env_names(&plain_manifest["spec"]["containers"][0])
+            .iter()
+            .all(|name| name != "RUSTC_WRAPPER")
     );
 }
 
-fn cached_config_with_disabled(disabled: SccacheDisabledTenants) -> SandboxConfig {
-    let mut cfg = config("http://127.0.0.1:1");
-    cfg.cache = Some(CacheConfig {
-        bucket: "ci-sccache".to_owned(),
-        endpoint: "http://127.0.0.1:9000".to_owned(),
-        region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
-        use_ssl: false,
-        key_prefix: "coding/".to_owned(),
-        secret_git_rw: "coding-sccache-git-rw".to_owned(),
-        secret_uploads_rw: "coding-sccache-uploads-rw".to_owned(),
-        write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
+/// @verify=U1.3: worker-fixed prefixes isolate tenants, repositories and branches; a branch reads
+/// its own prefix first with a main-prefix read fallback and writes only its own prefix; uploads,
+/// foreign and inline sources are isolated to a per-job uploads prefix.
+#[test]
+fn cache_scope_isolates_tenants_repositories_and_branches() {
+    let mut cfg = cached_config();
+    let cache = cfg.cache.as_ref().expect("cache").clone();
+    let git = |url: &str, git_ref: &str| json!({ "input": { "source": { "kind": "git", "url": url, "ref": git_ref } } });
+    let main_scope = cache.scope_for(
+        "tenant-a",
+        "job-main",
+        &git("https://github.com/nonagenticai/coding", "main"),
+    );
+    assert!(main_scope.write_prefix.starts_with("coding/tenant-a/"));
+    assert!(main_scope.write_prefix.ends_with("/main/"));
+    assert_eq!(
+        main_scope.read_prefixes,
+        vec![main_scope.write_prefix.clone()]
+    );
+
+    let branch_scope = cache.scope_for(
+        "tenant-a",
+        "job-branch",
+        &git("https://github.com/nonagenticai/coding", "feature/x"),
+    );
+    assert!(branch_scope.write_prefix.contains("/branches/"));
+    assert_ne!(branch_scope.write_prefix, main_scope.write_prefix);
+    assert_eq!(
+        branch_scope.read_prefixes,
+        vec![
+            branch_scope.write_prefix.clone(),
+            main_scope.write_prefix.clone()
+        ],
+        "a branch reads its own prefix first then the repository main prefix"
+    );
+    assert!(
+        !branch_scope
+            .write_prefix
+            .starts_with(&main_scope.write_prefix),
+        "a branch can never write the main prefix"
+    );
+    // `refs/heads/main` is the same protected default branch.
+    let refs_main = cache.scope_for(
+        "tenant-a",
+        "job-refs-main",
+        &git("https://github.com/nonagenticai/coding", "refs/heads/main"),
+    );
+    assert_eq!(refs_main.write_prefix, main_scope.write_prefix);
+    // A different ref gets a different, deterministic branch prefix.
+    let other_branch = cache.scope_for(
+        "tenant-a",
+        "job-other-branch",
+        &git("https://github.com/nonagenticai/coding", "feature/y"),
+    );
+    assert_ne!(other_branch.write_prefix, branch_scope.write_prefix);
+    assert_eq!(
+        other_branch.write_prefix,
+        cache
+            .scope_for(
+                "tenant-a",
+                "job-other-branch-2",
+                &git("https://github.com/nonagenticai/coding", "feature/y"),
+            )
+            .write_prefix
+    );
+
+    // Tenant and repository separation.
+    let other_tenant = cache.scope_for(
+        "tenant-b",
+        "job-main",
+        &git("https://github.com/nonagenticai/coding", "main"),
+    );
+    assert_ne!(other_tenant.write_prefix, main_scope.write_prefix);
+    let mut two_repos = cache.clone();
+    two_repos
+        .write_repos
+        .push("https://github.com/nonagenticai/other".to_owned());
+    let other_repo = two_repos.scope_for(
+        "tenant-a",
+        "job-other",
+        &git("https://github.com/nonagenticai/other", "main"),
+    );
+    assert_ne!(other_repo.write_prefix, main_scope.write_prefix);
+
+    // Uploaded, inline, foreign and mixed sources are isolated per job under uploads/.
+    let upload_scope = cache.scope_for(
+        "tenant-a",
+        "job-upload",
+        &json!({ "input": { "source": { "kind": "upload", "id": "up-1" } } }),
+    );
+    assert!(
+        upload_scope
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/")
+    );
+    assert_eq!(
+        upload_scope.read_prefixes,
+        vec![upload_scope.write_prefix.clone()]
+    );
+    let inline_scope = cache.scope_for(
+        "tenant-a",
+        "job-inline",
+        &json!({ "input": { "source": { "kind": "inline", "files": [] } } }),
+    );
+    assert!(
+        inline_scope
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/")
+    );
+    assert_ne!(inline_scope.write_prefix, upload_scope.write_prefix);
+    let foreign_scope = cache.scope_for(
+        "tenant-a",
+        "job-foreign",
+        &git("https://github.com/someone/else", "main"),
+    );
+    assert!(
+        foreign_scope
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/")
+    );
+    assert!(!foreign_scope.write_prefix.contains("/main/"));
+    let mixed_scope = cache.scope_for(
+        "tenant-a",
+        "job-mixed",
+        &json!({ "input": { "sources": [
+            { "name": "target", "profile": "rust",
+              "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "main" } },
+            { "name": "other", "profile": "rust", "source": { "kind": "upload", "id": "abc" } }
+        ] } }),
+    );
+    assert!(
+        mixed_scope
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/")
+    );
+    let two_source_branches = cache.scope_for(
+        "tenant-a",
+        "job-two-refs",
+        &json!({ "input": { "sources": [
+            { "name": "a", "profile": "rust",
+              "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "main" } },
+            { "name": "b", "profile": "rust",
+              "source": { "kind": "git", "url": "https://github.com/nonagenticai/coding", "ref": "feature/x" } }
+        ] } }),
+    );
+    assert!(
+        two_source_branches
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/")
+    );
+
+    // A configured protected branch other than `main` changes which ref gets the main scope.
+    cfg.cache.as_mut().expect("cache").default_branch = "trunk".to_owned();
+    let trunk = cfg.cache.as_ref().expect("cache");
+    assert_eq!(
+        trunk
+            .scope_for(
+                "tenant-a",
+                "j",
+                &git("https://github.com/nonagenticai/coding", "trunk")
+            )
+            .write_prefix,
+        main_scope.write_prefix
+    );
+    assert!(
+        trunk
+            .scope_for(
+                "tenant-a",
+                "j",
+                &git("https://github.com/nonagenticai/coding", "main")
+            )
+            .write_prefix
+            .contains("/branches/")
+    );
+}
+
+/// @verify=U1.5: sidecar lifecycle/resources keep Pod totals unchanged, the sidecar is a native
+/// init container with a liveness probe, and sidecar failure does not change the Pod phase.
+#[tokio::test]
+async fn sidecar_lifecycle_and_resource_totals() {
+    let sandbox = Sandbox::new(cached_config()).expect("client");
+    let heavy = sandbox
+        .pod_manifest(
+            "job-heavy",
+            "tenant-a",
+            JobKind::Check,
+            &json!({ "input": { "source": { "kind": "upload", "id": "u" } } }),
+        )
+        .expect("manifest");
+    let runner = &heavy["spec"]["containers"][0]["resources"];
+    let proxy = &heavy["spec"]["initContainers"][0]["resources"];
+    assert_eq!(runner["requests"]["cpu"], "990m");
+    assert_eq!(runner["requests"]["memory"], "2032Mi");
+    assert_eq!(runner["limits"]["cpu"], "3900m");
+    assert_eq!(runner["limits"]["memory"], "19392Mi");
+    assert_eq!(proxy["requests"]["cpu"], "10m");
+    assert_eq!(proxy["requests"]["memory"], "16Mi");
+    assert_eq!(proxy["limits"]["cpu"], "100m");
+    assert_eq!(proxy["limits"]["memory"], "64Mi");
+
+    let light = sandbox
+        .pod_manifest(
+            "job-light",
+            "tenant-a",
+            JobKind::Scan,
+            &json!({ "input": { "source": { "kind": "upload", "id": "u" } } }),
+        )
+        .expect("manifest");
+    let runner = &light["spec"]["containers"][0]["resources"];
+    let proxy = &light["spec"]["initContainers"][0]["resources"];
+    assert_eq!(runner["requests"]["cpu"], "490m");
+    assert_eq!(runner["requests"]["memory"], "1008Mi");
+    assert_eq!(runner["limits"]["cpu"], "900m");
+    assert_eq!(runner["limits"]["memory"], "1984Mi");
+    assert_eq!(proxy["requests"]["cpu"], "10m");
+    assert_eq!(proxy["limits"]["memory"], "64Mi");
+
+    // Builder Pods are unchanged: no cache sidecar.
+    let builder = sandbox
+        .pod_manifest("job-builder", "tenant-a", JobKind::DevEnvBuild, &json!({}))
+        .expect("manifest");
+    assert!(builder["spec"].get("initContainers").is_none());
+
+    // A sidecar OOM/restart never changes the Pod phase or the main container's exit code.
+    let sidecar_failed = stub(StubInner {
+        pod: Some(json!({
+            "status": {
+                "phase": "Running",
+                "initContainerStatuses": [{
+                    "name": "cache-proxy",
+                    "restartCount": 4,
+                    "state": { "terminated": { "exitCode": 137, "reason": "OOMKilled" } }
+                }],
+                "containerStatuses": [{ "name": "runner", "state": { "running": {} } }]
+            }
+        })),
+        ..Default::default()
     });
+    let client = sandbox_for(&sidecar_failed).await;
+    assert_eq!(
+        client.state("coding-run-job-1").await.expect("state"),
+        PodState::Running
+    );
+    let sidecar_failed_success = stub(StubInner {
+        pod: Some(json!({
+            "status": {
+                "phase": "Succeeded",
+                "initContainerStatuses": [{
+                    "name": "cache-proxy",
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                }],
+                "containerStatuses": [{
+                    "name": "runner",
+                    "state": { "terminated": { "exitCode": 0 } }
+                }]
+            }
+        })),
+        ..Default::default()
+    });
+    let client = sandbox_for(&sidecar_failed_success).await;
+    assert_eq!(
+        client.state("coding-run-job-1").await.expect("state"),
+        PodState::Succeeded { exit_code: Some(0) }
+    );
+}
+
+/// @verify=U1.5: every log read names the runner container (or the builder for builder Pods).
+#[tokio::test]
+async fn log_read_requests_runner_container() {
+    let stub = stub(StubInner {
+        log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let _ = sandbox.logs("coding-run-job-1", 1000).await.expect("log");
+    let _ = sandbox
+        .logs_all_capped_in("coding-runs", "coding-run-job-1", LOG_BYTE_CAP)
+        .await
+        .expect("full log");
+    let _ = sandbox
+        .logs_container_in("coding-runs", "coding-run-job-1", "builder", 10)
+        .await
+        .expect("builder log");
+    let queries = stub.inner.lock().expect("stub lock").log_queries.clone();
+    assert_eq!(queries.len(), 3);
+    assert!(queries[0].contains("container=runner"), "{queries:?}");
+    assert!(queries[0].contains("tailLines=1000"), "{queries:?}");
+    assert!(queries[1].contains("container=runner"), "{queries:?}");
+    assert!(queries[2].contains("container=builder"), "{queries:?}");
+
+    // The worker's success path reads the runner container too.
+    let worker_stub = stub(StubInner {
+        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
+        log: "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"ok\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let worker_sandbox = sandbox_for(&worker_stub).await;
+    run_job(&worker_sandbox, claim("job-log", JobKind::Test, 30))
+        .await
+        .expect("job succeeds");
+    let queries = worker_stub
+        .inner
+        .lock()
+        .expect("stub lock")
+        .log_queries
+        .clone();
+    assert!(
+        queries
+            .iter()
+            .all(|query| query.contains("container=runner")),
+        "{queries:?}"
+    );
+    assert!(!queries.is_empty());
+}
+
+fn cached_config_with_disabled(disabled: SccacheDisabledTenants) -> SandboxConfig {
+    let mut cfg = cached_config();
     cfg.sccache_disabled_tenants = disabled;
     cfg
 }
@@ -449,6 +846,21 @@ fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
         "no Secret reference anywhere in the Pod spec: {serialised}"
     );
     assert!(!serialised.contains("coding-sccache"));
+    assert!(
+        !serialised.contains("coding-cache-proxy"),
+        "no proxy secret reference in a cache-disabled Pod"
+    );
+    assert!(
+        manifest["spec"].get("initContainers").is_none(),
+        "a cache-disabled tenant gets no cache proxy sidecar"
+    );
+    assert_eq!(
+        manifest["spec"]["containers"]
+            .as_array()
+            .expect("containers")
+            .len(),
+        1
+    );
     // No cache volume; only the writable scratch emptyDir.
     assert_eq!(
         manifest["spec"]["volumes"],
@@ -495,22 +907,36 @@ fn a_cache_disabled_tenant_pod_carries_nothing_cache_related() {
     for expected in [
         "SCCACHE_BUCKET",
         "SCCACHE_S3_KEY_PREFIX",
+        "SCCACHE_S3_NO_CREDENTIALS",
         "RUSTC_WRAPPER",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
     ] {
         assert!(
             other_names.contains(expected),
             "unlisted tenant keeps {expected}"
         );
     }
-    let reference = other_env
+    for forbidden in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
+        assert!(
+            !other_names.contains(forbidden),
+            "the runner never receives {forbidden}"
+        );
+    }
+    assert!(
+        other_env
+            .iter()
+            .all(|entry| entry.get("valueFrom").is_none()),
+        "no Secret reference in the unlisted tenant's runner env"
+    );
+    let other_sidecars = other["spec"]["initContainers"].as_array().expect("sidecar");
+    let proxy_access = other_sidecars[0]["env"]
+        .as_array()
+        .expect("proxy env")
         .iter()
-        .find(|entry| entry["name"] == "AWS_ACCESS_KEY_ID")
-        .expect("credential reference");
+        .find(|entry| entry["name"] == "CODING_CACHE_PROXY_ACCESS_KEY_ID")
+        .expect("proxy credential reference");
     assert_eq!(
-        reference["valueFrom"]["secretKeyRef"]["name"],
-        "coding-sccache-uploads-rw"
+        proxy_access["valueFrom"]["secretKeyRef"]["name"],
+        "coding-cache-proxy"
     );
 
     // The uuid spelling in the list matches too.
@@ -629,7 +1055,7 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
         ("CODING_RUNNER_IMAGE", IMAGE),
         ("SANDBOX_API_URL", "http://127.0.0.1:1"),
         ("SANDBOX_TOKEN", "test-token"),
-        ("CODING_SCCACHE_BUCKET", "ci-sccache"),
+        ("CODING_SCCACHE_BUCKET", "test-bucket"),
         ("CODING_SCCACHE_ENDPOINT", "http://127.0.0.1:9000"),
     ];
     let mut pairs = base.to_vec();
@@ -638,16 +1064,28 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
         "https://github.com/o/a.git, https://github.com/o/b/",
     ));
     pairs.push(("CODING_SCCACHE_KEY_PREFIX", "coding"));
+    pairs.push(("CODING_SCCACHE_DEFAULT_BRANCH", "refs/heads/trunk"));
+    pairs.push(("CODING_CACHE_PROXY_SECRET", "proxy-secret-name"));
+    pairs.push(("CODING_CACHE_PROXY_MAX_OBJECT_BYTES", "1048576"));
     let cache = build(&pairs).expect("config").cache.expect("cache");
     assert_eq!(cache.endpoint, "http://127.0.0.1:9000");
     assert_eq!(cache.region, coding::sandbox::DEFAULT_SCCACHE_REGION);
     assert!(!cache.use_ssl, "a plaintext endpoint is not TLS");
     assert_eq!(cache.key_prefix, "coding/", "the prefix always ends in /");
-    assert_eq!(cache.secret_git_rw, "coding-sccache-git-rw");
-    assert_eq!(cache.secret_uploads_rw, "coding-sccache-uploads-rw");
+    assert_eq!(cache.proxy_secret, "proxy-secret-name");
+    assert_eq!(cache.default_branch, "trunk");
+    assert_eq!(cache.max_object_bytes, 1_048_576);
     assert_eq!(
         cache.write_repos,
         vec!["https://github.com/o/a", "https://github.com/o/b"]
+    );
+
+    let defaults = build(&base).expect("config").cache.expect("cache");
+    assert_eq!(defaults.proxy_secret, "coding-cache-proxy");
+    assert_eq!(defaults.default_branch, "main");
+    assert_eq!(
+        defaults.max_object_bytes,
+        coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES
     );
 
     // An unset bucket is the off switch — and then no endpoint is needed either.
@@ -665,6 +1103,14 @@ fn cache_config_defaults_and_normalises_the_write_allowlist() {
     let mut broken = base.to_vec();
     broken.push(("CODING_SCCACHE_USE_SSL", "maybe"));
     assert!(build(&broken).is_err());
+
+    // An out-of-range max object size and an invalid Secret name fail closed.
+    let mut bad_max = base.to_vec();
+    bad_max.push(("CODING_CACHE_PROXY_MAX_OBJECT_BYTES", "0"));
+    assert!(build(&bad_max).is_err());
+    let mut bad_secret = base.to_vec();
+    bad_secret.push(("CODING_CACHE_PROXY_SECRET", "bad/name"));
+    assert!(build(&bad_secret).is_err());
 }
 
 #[test]
@@ -1125,16 +1571,8 @@ async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependenc
     });
     let disabled = SccacheDisabledTenants::Listed(BTreeSet::from(["tenant-disabled".to_owned()]));
     let sandbox = sandbox_with(&stub, |cfg| {
-        cfg.cache = Some(CacheConfig {
-            bucket: "ci-sccache".to_owned(),
-            endpoint: "http://127.0.0.1:9000".to_owned(),
-            region: coding::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
-            use_ssl: false,
-            key_prefix: "coding/".to_owned(),
-            secret_git_rw: "coding-sccache-git-rw".to_owned(),
-            secret_uploads_rw: "coding-sccache-uploads-rw".to_owned(),
-            write_repos: Vec::new(),
-        });
+        *cfg = cached_config();
+        cfg.cache.as_mut().expect("cache").write_repos = Vec::new();
         cfg.sccache_disabled_tenants = disabled;
     })
     .await;
@@ -1165,11 +1603,21 @@ async fn the_worker_marks_a_listed_tenants_spec_no_cache_and_omits_the_dependenc
                 spec.get("dependency_cache").is_none(),
                 "no dependency-cache offer for a listed tenant: {spec}"
             );
+            assert!(
+                pod["spec"].get("initContainers").is_none(),
+                "no cache sidecar for a listed tenant"
+            );
         } else {
             assert_eq!(spec.get("no_cache"), None, "unlisted tenant unchanged");
             assert!(
                 env.iter().any(|entry| entry["name"] == "RUSTC_WRAPPER"),
                 "unlisted tenant keeps the cache environment"
+            );
+            assert!(
+                pod["spec"]["initContainers"]
+                    .as_array()
+                    .is_some_and(|items| items.len() == 1),
+                "unlisted tenant gets the cache proxy sidecar"
             );
         }
     }
