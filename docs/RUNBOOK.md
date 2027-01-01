@@ -185,7 +185,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; each job gets a worker-fixed scope under `<base><tenant>/...` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs allowed to use their protected-default-branch main scope; everything else uses an isolated per-job `uploads/` prefix |
 | `CODING_SCCACHE_DEFAULT_BRANCH` | worker | protected default branch name for allowlisted repositories; default `main` |
-| `CODING_CACHE_PROXY_STS_ENDPOINT`, `CODING_CACHE_PROXY_STS_ROLE`, `CODING_CACHE_PROXY_STS_ACCESS_KEY`, `CODING_CACHE_PROXY_STS_SECRET_KEY`, `CODING_CACHE_PROXY_STS_REGION` | worker | worker-only parent storage identity and STS endpoint used to mint one short-lived, prefix-scoped storage session per job Pod. Endpoint, role and both parent credentials are required together; region defaults to the cache region. The parent credential comes from a Secret reference in the worker namespace and is never placed in a job Pod. Absent (or incomplete) configuration leaves the cache unavailable: job Pods run uncached. `CODING_CACHE_PROXY_SECRET` is no longer used. |
+| `CODING_CACHE_PROXY_STS_ENDPOINT`, `CODING_CACHE_PROXY_STS_ROLE`, `CODING_CACHE_PROXY_STS_ACCESS_KEY`, `CODING_CACHE_PROXY_STS_SECRET_KEY`, `CODING_CACHE_PROXY_STS_REGION` | worker | worker-only parent storage identity and STS endpoint used to mint one short-lived, prefix-scoped storage session per job Pod. Endpoint, role and both parent credentials are required together; region defaults to the cache region. The parent credential comes from a Secret reference in the worker namespace and is never placed in a job Pod. Absent configuration leaves the cache unavailable (job Pods run uncached); partial or invalid configuration is a startup error. `CODING_CACHE_PROXY_SECRET` is no longer used. |
 | `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` | worker | maximum buffered/forwarded object size for the proxy; default 64 MiB, ceiling 128 MiB (two concurrent PUT buffers fit the 256 MiB sidecar temp volume) |
 | `CODING_CACHE_READY_TIMEOUT_MS` | runner | bounded readiness window for the proxy `/healthz` and cache server start; default 3000 ms, max 10000 ms |
 | `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
@@ -601,7 +601,9 @@ when `CODING_SCCACHE_BUCKET` is set.
   sidecar (`initContainers` entry with `restartPolicy: Always`) in the job Pod, built from the
   same digest-pinned runner image. Its sidecar-only environment receives the minted session as
   literal values `CODING_CACHE_PROXY_ACCESS_KEY_ID`, `CODING_CACHE_PROXY_SECRET_ACCESS_KEY` and
-  `CODING_CACHE_PROXY_SESSION_TOKEN` (no Secret reference, no parent identity), plus the backend
+  `CODING_CACHE_PROXY_SESSION_TOKEN` (no Secret reference, no parent identity; a short-lived,
+  prefix-scoped literal avoids per-job Secret objects and worker RBAC, while a mounted file
+  would be visible to the same namespace readers), plus the backend
   `CODING_CACHE_PROXY_ENDPOINT`, `CODING_CACHE_PROXY_BUCKET`, `CODING_CACHE_PROXY_REGION`, ordered
   `CODING_CACHE_PROXY_READ_PREFIXES`, `CODING_CACHE_PROXY_WRITE_PREFIX`,
   `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` and `CODING_CACHE_PROXY_TMP_DIR=/tmp` (a private 256 MiB
