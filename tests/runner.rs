@@ -6607,6 +6607,7 @@ fn clippy_line(path: &str, code: &str, message: &str) -> String {
 }
 
 /// @verify=AN-1
+#[allow(clippy::too_many_lines)] // reason: one scoped analyze fixture with all assertions.
 #[tokio::test]
 async fn scoped_analyze_does_not_compile_outside_scope() {
     use coding::runner::result::FamilyStatus;

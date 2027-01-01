@@ -2048,7 +2048,7 @@ pub struct DataArchitectureReport {
 /// Work one analyze family skipped outside the effective scope, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyScopeSkip {
-    /// What was not analyzed (e.g. `Rust targets outside path_prefix \`scripts/ci\``).
+    /// What was not analyzed (for example Rust targets outside the path scope).
     pub what: String,
     /// Why it was skipped; never a timeout.
     pub reason: String,

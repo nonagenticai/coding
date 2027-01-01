@@ -3988,7 +3988,7 @@ fn scoped_clippy_finding_path(path: &str, crate_dir: &str) -> String {
     format!("{crate_dir}/{}", path.trim_start_matches("./"))
 }
 
-#[allow(clippy::too_many_arguments)] // reason: one clippy runner shared by quality and hunts.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: one clippy runner shared by quality and hunts.
 async fn run_clippy(
     tools: &Tools,
     dir: &Path,
