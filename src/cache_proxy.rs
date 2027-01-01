@@ -321,6 +321,10 @@ fn is_unreserved(byte: u8) -> bool {
 }
 
 /// Build the router that serves one configured cache proxy.
+///
+/// # Panics
+///
+/// Panics only if the process cannot build its HTTP client for the fixed backend.
 #[must_use]
 pub fn router(config: ProxyConfig) -> Router {
     let client = reqwest::Client::builder()
@@ -722,7 +726,7 @@ async fn buffer_body(
     }
     file.flush().await.map_err(|_| internal_error())?;
     drop(file);
-    let digest = hex(&hasher.finalize());
+    let digest = hex(hasher.finalize().as_slice());
     Ok((guard, digest))
 }
 
@@ -948,7 +952,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    hex(Sha256::digest(bytes).as_slice())
 }
 
 fn hex(bytes: &[u8]) -> String {

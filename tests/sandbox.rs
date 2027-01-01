@@ -303,6 +303,7 @@ fn env_value<'a>(container: &'a Value, name: &str) -> Option<&'a str> {
 /// loopback proxy; the native sidecar holds the credential reference and the worker-fixed
 /// prefixes; a cache-disabled or cache-off Pod has no sidecar at all.
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
     let cfg = cached_config();
     let scope = cfg
@@ -462,6 +463,7 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
 /// its own prefix first with a main-prefix read fallback and writes only its own prefix; uploads,
 /// foreign and inline sources are isolated to a per-job uploads prefix.
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 fn cache_scope_isolates_tenants_repositories_and_branches() {
     let mut cfg = cached_config();
     let cache = cfg.cache.as_ref().expect("cache").clone();
@@ -637,6 +639,7 @@ fn cache_scope_isolates_tenants_repositories_and_branches() {
 /// @verify=U1.5: sidecar lifecycle/resources keep Pod totals unchanged, the sidecar is a native
 /// init container with a liveness probe, and sidecar failure does not change the Pod phase.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 async fn sidecar_lifecycle_and_resource_totals() {
     let sandbox = Sandbox::new(cached_config()).expect("client");
     let heavy = sandbox

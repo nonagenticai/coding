@@ -377,6 +377,7 @@ async fn proxy_signs_and_forwards_allowed_requests() {
 /// @verify=U1.3: a branch reads its own prefix first then the repository main prefix, writes only
 /// its own prefix, and cannot write main; main and uploads scopes stay separated.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 async fn branch_reads_own_then_main_and_writes_own_only() {
     let main_prefix = "coding/tenant-a/repo/main/";
     let branch_prefix = "coding/tenant-a/repo/branches/b1/";

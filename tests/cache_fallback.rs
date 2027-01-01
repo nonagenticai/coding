@@ -229,6 +229,7 @@ fn cache_env(
 /// @verify=U1.4: proxy down, slow/hung or sccache start failure leaves the job verdict intact,
 /// bounds the readiness wait, and reports no cache field.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one complete fixture with its assertions.
 async fn runner_runs_uncached_when_cache_unavailable() {
     let scratch = Scratch::new("unavailable");
     let bin_dir = scratch.0.join("bin");
@@ -500,14 +501,14 @@ proxy='{proxy_base}'
 bucket='{bucket}'
 main='{main_prefix}'
 branch='{branch_prefix}'
-put_own=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'own-data' "$proxy/$bucket/$branch/ownkey")
-own_body=$(curl -sS "$proxy/$bucket/$branch/ownkey")
-main_body=$(curl -sS "$proxy/$bucket/$branch/shared")
-put_main=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'poison' "$proxy/$bucket/$main/owned")
-list_code=$(curl -sS -o /dev/null -w '%{{http_code}}' "$proxy/$bucket/$branch?list-type=2")
-copy_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'x' -H "x-amz-copy-source: /$bucket/$main/shared" "$proxy/$bucket/$branch/copy")
-host_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: evil.invalid' "$proxy/$bucket/$branch/ownkey")
-delete_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -X DELETE "$proxy/$bucket/$branch/ownkey")
+put_own=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'own-data' "$proxy/$bucket/${{branch}}ownkey")
+own_body=$(curl -sS "$proxy/$bucket/${{branch}}ownkey")
+main_body=$(curl -sS "$proxy/$bucket/${{branch}}shared")
+put_main=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'poison' "$proxy/$bucket/${{main}}owned")
+list_code=$(curl -sS -o /dev/null -w '%{{http_code}}' "$proxy/$bucket/${{branch}}ownkey?list-type=2")
+copy_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -X PUT --data 'x' -H "x-amz-copy-source: /$bucket/${{main}}shared" "$proxy/$bucket/${{branch}}copy")
+host_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: evil.invalid' "$proxy/$bucket/${{branch}}ownkey")
+delete_code=$(curl -sS -o /dev/null -w '%{{http_code}}' -X DELETE "$proxy/$bucket/${{branch}}ownkey")
 env_leak=$(compgen -e | grep -E '^(AWS_|CODING_CACHE_PROXY_|SCCACHE_BUCKET$|SCCACHE_ENDPOINT$|SCCACHE_S3_KEY_PREFIX$|CODING_JOB_SPEC$)' | tr '\n' ',' || true)
 proc_leak=no
 for f in /proc/[0-9]*/environ; do
