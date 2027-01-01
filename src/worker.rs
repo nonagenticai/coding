@@ -977,6 +977,11 @@ async fn prepare_source(
     source: &mut Value,
     mode: PrepareMode,
 ) -> Result<Option<Value>, JobError> {
+    // `origin` is worker metadata attached to a prepared GitHub upload source for the cache
+    // scope. A caller-supplied one is discarded so a job can never choose its own cache scope.
+    if let Some(object) = source.as_object_mut() {
+        object.remove("origin");
+    }
     match source.get("kind").and_then(Value::as_str) {
         // The fingerprint normalizes a published upload source to its `kind`, so an upload
         // needs neither its minted token nor its hash for the probe.
@@ -1028,13 +1033,14 @@ async fn prepare_source(
                     details: None,
                     retryable: false,
                 })?;
+                let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
                 if mode == PrepareMode::FingerprintOnly {
                     // The fingerprint normalizes a published upload to its kind; skip the
-                    // clone and the archive publish.
-                    *source = json!({ "kind": "upload" });
+                    // clone and the archive publish. The worker-set origin matches the published
+                    // form so both sides fingerprint identically and keep the git cache scope.
+                    *source = attach_git_origin(json!({ "kind": "upload" }), &repo, git_ref);
                     return Ok(None);
                 }
-                let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
                 let fetched =
                     crate::workspace_git::fetch_tree(Some(app), source_repos, &repo, git_ref)
                         .await
@@ -1049,12 +1055,25 @@ async fn prepare_source(
                     mode,
                 )
                 .await?;
-                *source = uploaded;
+                *source = attach_git_origin(uploaded, &repo, git_ref);
             }
             Ok(None)
         }
         _ => Ok(None),
     }
+}
+
+/// Attach the worker-validated git origin to a prepared upload source. The cache scope reads
+/// `origin` to keep a GitHub-fetched source on its repository/branch prefixes; the worker strips
+/// any caller-supplied `origin` before preparation and only attaches its own.
+fn attach_git_origin(mut source: Value, repo: &str, git_ref: &str) -> Value {
+    if let Some(object) = source.as_object_mut() {
+        object.insert(
+            "origin".to_owned(),
+            json!({ "kind": "git", "repo": repo, "ref": git_ref }),
+        );
+    }
+    source
 }
 
 /// Snapshot a workspace tree as a stored upload source and return its prepared upload value.
@@ -2191,6 +2210,7 @@ async fn poll_pod(
     // spent starting is added to the job's deadline, up to STARTUP_GRACE.
     let mut pending_since: Option<tokio::time::Instant> = None;
     let mut progress = Progress::new();
+    let log_container = log_container_for(claim.kind);
     loop {
         // A cancel is checked on every tick, so the Pod dies within one interval rather than
         // running to its deadline. The caller sees `cancelled` and `execute_claim` records the
@@ -2233,7 +2253,7 @@ async fn poll_pod(
         }
         match sandbox.state_in(namespace, pod).await {
             Ok(PodState::Succeeded { exit_code }) => {
-                let log = match read_log(sandbox, namespace, pod).await {
+                let log = match read_log(sandbox, namespace, pod, log_container).await {
                     Ok(log) => log,
                     Err(error) => {
                         // The Pod says it succeeded, but without its log the verdict line cannot
@@ -2307,7 +2327,7 @@ async fn poll_pod(
                 // whole retained log, classify the failure, log a warning and persist the last
                 // status with the log tail so an infrastructure failure is never mistaken for a
                 // verdict about the code.
-                let log = match read_log_full(sandbox, namespace, pod).await {
+                let log = match read_log_full(sandbox, namespace, pod, log_container).await {
                     Ok(log) => log,
                     Err(error) => {
                         tracing::warn!(
@@ -2449,7 +2469,7 @@ impl Progress {
             return;
         }
         let written = tokio::time::timeout(PROGRESS_TIMEOUT, async {
-            let log = read_log(sandbox, namespace, pod).await?;
+            let log = read_log(sandbox, namespace, pod, log_container_for(claim.kind)).await?;
             let Some(payload) = self.next_payload(&log) else {
                 return Ok(());
             };
@@ -2499,7 +2519,9 @@ async fn save_unfinished_log(
     namespace: &str,
     pod: &str,
 ) -> Option<Value> {
-    let log = read_log_full(sandbox, namespace, pod).await.ok()?;
+    let log = read_log_full(sandbox, namespace, pod, log_container_for(claim.kind))
+        .await
+        .ok()?;
     if log.trim().is_empty() {
         return None;
     }
@@ -2520,23 +2542,43 @@ fn startup_extension(pending: Duration) -> Duration {
     pending.min(STARTUP_GRACE)
 }
 
+/// The container whose log is the job's log: the builder for `dev_env_build`, the runner for
+/// every other kind. A multi-container Pod requires naming the container explicitly.
+fn log_container_for(kind: JobKind) -> &'static str {
+    if kind == JobKind::DevEnvBuild {
+        crate::sandbox::BUILDER_CONTAINER_NAME
+    } else {
+        crate::sandbox::RUNNER_CONTAINER_NAME
+    }
+}
+
 /// Read the log once, at the end.
 ///
 /// A read failure never turns a *failed* Pod into a different verdict: the Pod already decided
 /// that, and the tail is only the explanation. On the success path the log IS the verdict, so the
 /// caller must classify a read failure as infrastructure rather than inventing `runner_failed`.
-async fn read_log(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
+async fn read_log(
+    sandbox: &Sandbox,
+    namespace: &str,
+    pod: &str,
+    container: &str,
+) -> Result<String, String> {
     sandbox
-        .logs_in(namespace, pod, LOG_TAIL_LINES)
+        .logs_container_in(namespace, pod, container, LOG_TAIL_LINES)
         .await
         .map_err(|error| error.to_string())
 }
 
 /// Read the whole Pod log (no line limit), bounded at [`MAX_RETAINED_LOG_BYTES`]. The END is
 /// kept and a cut read starts with the truncation marker.
-async fn read_log_full(sandbox: &Sandbox, namespace: &str, pod: &str) -> Result<String, String> {
+async fn read_log_full(
+    sandbox: &Sandbox,
+    namespace: &str,
+    pod: &str,
+    container: &str,
+) -> Result<String, String> {
     sandbox
-        .logs_all_capped_in(namespace, pod, MAX_RETAINED_LOG_BYTES)
+        .logs_all_capped_in_container(namespace, pod, container, MAX_RETAINED_LOG_BYTES)
         .await
         .map_err(|error| error.to_string())
 }
@@ -2606,24 +2648,25 @@ async fn attach_log_evidence(
     tail_log: &str,
     mut result: Value,
 ) -> Value {
-    let (truncated, artifact) = match read_log_full(sandbox, namespace, pod).await {
-        Ok(full) => {
-            let truncated = log_truncated(&full, claim);
-            let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
-            (truncated, artifact)
-        }
-        Err(error) => {
-            tracing::warn!(
-                job_id = %claim.id,
-                pod = %pod,
-                error = %error,
-                "sandbox: could not read the full pod log; retaining the tail"
-            );
-            let truncated = log_truncated(tail_log, claim);
-            let artifact = retain_log_artifact(pool, claim, tail_log, truncated).await;
-            (truncated, artifact)
-        }
-    };
+    let (truncated, artifact) =
+        match read_log_full(sandbox, namespace, pod, log_container_for(claim.kind)).await {
+            Ok(full) => {
+                let truncated = log_truncated(&full, claim);
+                let artifact = retain_log_artifact(pool, claim, &full, truncated).await;
+                (truncated, artifact)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    pod = %pod,
+                    error = %error,
+                    "sandbox: could not read the full pod log; retaining the tail"
+                );
+                let truncated = log_truncated(tail_log, claim);
+                let artifact = retain_log_artifact(pool, claim, tail_log, truncated).await;
+                (truncated, artifact)
+            }
+        };
     if let Value::Object(object) = &mut result {
         let has_log = object.get("log").is_some_and(Value::is_object);
         if has_log || truncated == Some(true) || artifact.is_some() {
@@ -4119,6 +4162,130 @@ mod tests {
             panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");
+    }
+
+    fn worker_cache_config() -> crate::sandbox::CacheConfig {
+        crate::sandbox::CacheConfig {
+            bucket: "test-bucket".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            region: crate::sandbox::DEFAULT_SCCACHE_REGION.to_owned(),
+            use_ssl: false,
+            key_prefix: "coding/".to_owned(),
+            proxy_secret: "coding-cache-proxy".to_owned(),
+            write_repos: vec!["https://github.com/nonagenticai/coding".to_owned()],
+            default_branch: "main".to_owned(),
+            max_object_bytes: crate::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_github_git_source_keeps_its_cache_scope_through_preparation() {
+        let app = GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| Ok(vec![1u8; 256]));
+        let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
+            .expect("lazy pool");
+        let cache = worker_cache_config();
+        let mut main_prefix: Option<String> = None;
+        for git_ref in ["main", "feature/x"] {
+            let claim = claim_with(&json!({
+                "kind": "git",
+                "url": "https://github.com/nonagenticai/coding.git",
+                "ref": git_ref
+            }));
+            let prepared = prepare_input(
+                &pool,
+                None,
+                Some(&app),
+                &["nonagenticai/*".to_owned()],
+                &Transfer::default(),
+                &claim,
+                PrepareMode::FingerprintOnly,
+            )
+            .await
+            .expect("github source prepared");
+            assert_eq!(prepared.input["source"]["kind"], "upload");
+            assert_eq!(
+                prepared.input["source"]["origin"],
+                json!({"kind": "git", "repo": "nonagenticai/coding", "ref": git_ref})
+            );
+            let scope = cache.scope_for("tenant-a", &claim.id, &json!({ "input": prepared.input }));
+            if git_ref == "main" {
+                assert!(scope.write_prefix.starts_with("coding/tenant-a/"));
+                assert!(scope.write_prefix.ends_with("/main/"));
+                assert_eq!(scope.read_prefixes, vec![scope.write_prefix.clone()]);
+                main_prefix = Some(scope.write_prefix);
+            } else {
+                let main = main_prefix.clone().expect("main scope visited first");
+                assert!(scope.write_prefix.contains("/branches/"));
+                assert_eq!(
+                    scope.read_prefixes,
+                    vec![scope.write_prefix.clone(), main.clone()],
+                    "a branch reads its own prefix then the main fallback"
+                );
+                assert!(!scope.write_prefix.starts_with(&main));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_supplied_origin_is_discarded_before_scope_derivation() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
+            .expect("lazy pool");
+        let cache = worker_cache_config();
+        let mut claim = claim_with(&json!({
+            "kind": "upload",
+            "id": "up-1",
+            "origin": {"kind": "git", "repo": "nonagenticai/coding", "ref": "main"}
+        }));
+        let prepared = prepare_input(
+            &pool,
+            None,
+            None,
+            &[],
+            &Transfer::default(),
+            &claim,
+            PrepareMode::FingerprintOnly,
+        )
+        .await
+        .expect("upload source prepared");
+        assert!(
+            prepared.input["source"].get("origin").is_none(),
+            "caller origin stripped: {}",
+            prepared.input["source"]
+        );
+        let scope = cache.scope_for("tenant-a", &claim.id, &json!({ "input": prepared.input }));
+        assert!(
+            scope.write_prefix.starts_with("coding/tenant-a/uploads/"),
+            "a forged origin never gets a repository prefix: {}",
+            scope.write_prefix
+        );
+
+        claim.input = json!({"sources": [{
+            "name": "target",
+            "profile": "rust",
+            "source": {
+                "kind": "upload",
+                "id": "up-1",
+                "origin": {"kind": "git", "repo": "nonagenticai/coding", "ref": "main"}
+            }
+        }]});
+        let prepared = prepare_input(
+            &pool,
+            None,
+            None,
+            &[],
+            &Transfer::default(),
+            &claim,
+            PrepareMode::FingerprintOnly,
+        )
+        .await
+        .expect("named upload source prepared");
+        assert!(
+            prepared.input["sources"][0]["source"]
+                .get("origin")
+                .is_none(),
+            "caller origin stripped from a named source: {}",
+            prepared.input["sources"][0]["source"]
+        );
     }
 
     #[test]

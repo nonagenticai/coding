@@ -25,7 +25,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use crate::cache_proxy::{
+    CACHE_PROXY_URL, DEFAULT_MAX_OBJECT_BYTES, ENV_ACCESS_KEY_ID as PROXY_ACCESS_KEY_ID_ENV,
+    ENV_BUCKET as PROXY_BUCKET_ENV, ENV_ENDPOINT as PROXY_ENDPOINT_ENV, ENV_HOST as PROXY_HOST_ENV,
+    ENV_LISTEN as PROXY_LISTEN_ENV, ENV_MAX_OBJECT_BYTES as PROXY_MAX_OBJECT_BYTES_ENV,
+    ENV_READ_PREFIXES as PROXY_READ_PREFIXES_ENV, ENV_REGION as PROXY_REGION_ENV,
+    ENV_SECRET_ACCESS_KEY as PROXY_SECRET_ACCESS_KEY_ENV, ENV_TMP_DIR as PROXY_TMP_DIR_ENV,
+    ENV_WRITE_PREFIX as PROXY_WRITE_PREFIX_ENV, MAX_ALLOWED_OBJECT_BYTES,
+};
 use crate::config::{
     SCCACHE_DISABLED_TENANTS_ENV, SccacheDisabledTenants, parse_sccache_disabled_tenants,
 };
@@ -189,19 +198,35 @@ pub const SCCACHE_USE_SSL_ENV: &str = "CODING_SCCACHE_USE_SSL";
 /// The CI runners share the same bucket and write at the root
 /// (`.github/workflows/rust-library.yml`).
 pub const SCCACHE_KEY_PREFIX_ENV: &str = "CODING_SCCACHE_KEY_PREFIX";
-/// `CODING_SCCACHE_SECRET_GIT_RW`: the write credential scoped to the git namespace.
-pub const SCCACHE_SECRET_GIT_RW_ENV: &str = "CODING_SCCACHE_SECRET_GIT_RW";
-/// `CODING_SCCACHE_SECRET_UPLOADS_RW`: the write credential scoped to the uploads namespace.
-pub const SCCACHE_SECRET_UPLOADS_RW_ENV: &str = "CODING_SCCACHE_SECRET_UPLOADS_RW";
-/// `CODING_SCCACHE_WRITE_REPOS`: comma-separated repository URLs whose jobs use the **git**
-/// namespace, with the write credential. Empty is the safe default: every job uses `uploads/`.
+/// `CODING_SCCACHE_WRITE_REPOS`: comma-separated repository URLs whose jobs may use the trusted
+/// per-repository cache scope. Empty is the safe default: every job uses an isolated uploads
+/// prefix.
 pub const SCCACHE_WRITE_REPOS_ENV: &str = "CODING_SCCACHE_WRITE_REPOS";
+/// `CODING_SCCACHE_DEFAULT_BRANCH`: the protected default branch name for allowlisted
+/// repositories. Default `main`; any other ref gets a branch-scoped prefix.
+pub const SCCACHE_DEFAULT_BRANCH_ENV: &str = "CODING_SCCACHE_DEFAULT_BRANCH";
+/// `CODING_CACHE_PROXY_SECRET`: the Kubernetes Secret name holding the proxy's own
+/// `access_key`/`secret_key`. Never referenced by the runner container.
+pub const CACHE_PROXY_SECRET_ENV: &str = "CODING_CACHE_PROXY_SECRET";
+/// `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`: the proxy's maximum buffered/forwarded object size.
+pub const CACHE_PROXY_MAX_OBJECT_BYTES_ENV: &str = "CODING_CACHE_PROXY_MAX_OBJECT_BYTES";
 
 /// `MinIO` ignores the region, but the S3 client requires a syntactically valid one.
 pub const DEFAULT_SCCACHE_REGION: &str = "us-east-1";
-pub const DEFAULT_SCCACHE_SECRET_GIT_RW: &str = "coding-sccache-git-rw";
-pub const DEFAULT_SCCACHE_SECRET_UPLOADS_RW: &str = "coding-sccache-uploads-rw";
 pub const DEFAULT_SCCACHE_KEY_PREFIX: &str = "coding/";
+pub const DEFAULT_SCCACHE_DEFAULT_BRANCH: &str = "main";
+pub const DEFAULT_CACHE_PROXY_SECRET: &str = "coding-cache-proxy";
+pub const CACHE_PROXY_SIDECAR_NAME: &str = "cache-proxy";
+pub const RUNNER_CONTAINER_NAME: &str = "runner";
+pub const BUILDER_CONTAINER_NAME: &str = "builder";
+pub const CACHE_PROXY_CPU_REQUEST: &str = "10m";
+pub const CACHE_PROXY_MEMORY_REQUEST: &str = "32Mi";
+pub const CACHE_PROXY_CPU_LIMIT: &str = "100m";
+pub const CACHE_PROXY_MEMORY_LIMIT: &str = "64Mi";
+pub const CACHE_PROXY_TMP_VOLUME: &str = "cache-proxy-tmp";
+pub const CACHE_PROXY_TMP_SIZE_LIMIT: &str = "256Mi";
+pub const CACHE_PROXY_WRAPPER: &str =
+    "while :; do /usr/local/bin/coding-cache-proxy >/dev/null 2>&1; sleep 1; done";
 /// `SANDBOX_API_URL`: overrides the in-cluster API address (tests use a local stub).
 pub const API_URL_ENV: &str = "SANDBOX_API_URL";
 /// `SANDBOX_TOKEN`: overrides the mounted service-account token.
@@ -508,39 +533,173 @@ pub enum SandboxError {
 
 /// The compilation-cache settings carried into every runner Pod.
 ///
-/// Two namespaces, two write identities: a trusted git build uses `<prefix>git/` with a credential
-/// the `MinIO` policy confines to that subtree, and everything else — uploaded working trees and
-/// inline files — uses `<prefix>uploads/` with its own confined credential. Neither builder can
-/// write the other's subtree, and neither reads the other's objects.
-///
-/// The credential travels as a `secretKeyRef`, never as a value in the spec. A missing Secret is
-/// not an error: the references are `optional`, so the Pod starts and compiles without a cache.
+/// The runner container gets only non-secret anonymous S3 client settings pointing at the
+/// loopback cache proxy. The proxy native sidecar holds the storage credential (through its own
+/// Secret reference), the backend endpoint/bucket/region and the worker-fixed read/write
+/// prefixes for this job. A missing proxy Secret is not an error: the reference is `optional`,
+/// the proxy reports unhealthy, and the runner runs uncached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
     pub bucket: String,
+    /// Backend S3-compatible endpoint the proxy signs requests for.
     pub endpoint: String,
     pub region: String,
     pub use_ssl: bool,
     /// Base prefix, always ending in `/`.
     pub key_prefix: String,
-    pub secret_git_rw: String,
-    pub secret_uploads_rw: String,
-    /// Normalised repository URLs whose jobs use the git namespace and its write credential.
+    /// The Kubernetes Secret name carrying the proxy's `access_key`/`secret_key`.
+    pub proxy_secret: String,
+    /// Normalised repository URLs whose protected default branch may read/write its main scope.
     pub write_repos: Vec<String>,
+    /// Protected default branch name (normalised without `refs/heads/`).
+    pub default_branch: String,
+    /// Maximum object size the proxy buffers/forwards.
+    pub max_object_bytes: u64,
+}
+
+/// The worker-fixed cache prefixes one job Pod uses. `read_prefixes` is ordered: the job's own
+/// write prefix first, then any read fallback (a branch reads its own prefix then the repository
+/// main prefix). `write_prefix` is the only prefix PUT may target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheScope {
+    pub read_prefixes: Vec<String>,
+    pub write_prefix: String,
 }
 
 impl CacheConfig {
-    /// The namespace and credential for one job: `(prefix, Secret name)`.
-    fn namespace(&self, trusted_git: bool) -> (String, &str) {
-        if trusted_git {
-            (format!("{}git/", self.key_prefix), &self.secret_git_rw)
+    /// Derive the worker-fixed cache scope for one job at Pod creation. Nothing comes from a
+    /// caller-supplied cache field; the job's sources and ref are validated against the worker's
+    /// allowlist and protected default branch.
+    #[must_use]
+    pub fn scope_for(&self, tenant: &str, job_id: &str, spec_json: &Value) -> CacheScope {
+        let base = if self.key_prefix.ends_with('/') {
+            self.key_prefix.clone()
         } else {
-            (
-                format!("{}uploads/", self.key_prefix),
-                &self.secret_uploads_rw,
-            )
+            format!("{}/", self.key_prefix)
+        };
+        let tenant_segment = safe_segment(tenant);
+        let input = &spec_json["input"];
+        let named_count = input
+            .get("sources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let sources = source_objects(spec_json);
+        if named_count > 0 && sources.len() != named_count {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        }
+        if sources.is_empty() || self.write_repos.is_empty() {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        }
+        let mut repository: Option<String> = None;
+        let mut refs: Vec<String> = Vec::new();
+        for source in &sources {
+            let Some((url, raw_ref)) = cache_git_origin(source) else {
+                return Self::upload_scope(&base, &tenant_segment, job_id);
+            };
+            let normalised = normalise_repo(&url);
+            if !self.write_repos.contains(&normalised) {
+                return Self::upload_scope(&base, &tenant_segment, job_id);
+            }
+            match &repository {
+                None => repository = Some(normalised),
+                Some(first) if first == &normalised => {}
+                Some(_) => return Self::upload_scope(&base, &tenant_segment, job_id),
+            }
+            refs.push(normalise_ref(&raw_ref));
+        }
+        let Some(repository) = repository else {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        };
+        let Some(ref_name) = refs.first().map(String::as_str) else {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        };
+        if refs.iter().any(|other| other != ref_name) {
+            return Self::upload_scope(&base, &tenant_segment, job_id);
+        }
+        let repo_segment = repo_segment(&repository);
+        let main_prefix = format!("{base}{tenant_segment}/{repo_segment}/main/");
+        if normalise_ref(ref_name) == self.default_branch {
+            CacheScope {
+                read_prefixes: vec![main_prefix.clone()],
+                write_prefix: main_prefix,
+            }
+        } else {
+            let branch_prefix = format!(
+                "{base}{tenant_segment}/{repo_segment}/branches/{}/",
+                short_hash(ref_name.as_bytes(), 16)
+            );
+            CacheScope {
+                read_prefixes: vec![branch_prefix.clone(), main_prefix],
+                write_prefix: branch_prefix,
+            }
         }
     }
+
+    fn upload_scope(base: &str, tenant_segment: &str, job_id: &str) -> CacheScope {
+        let job_segment = safe_segment(job_id);
+        let prefix = format!("{base}{tenant_segment}/uploads/{job_segment}/");
+        CacheScope {
+            read_prefixes: vec![prefix.clone()],
+            write_prefix: prefix,
+        }
+    }
+}
+
+/// A path segment from a tenant or job id: safe unreserved characters only, with a hash fallback
+/// when the input could be ambiguous or is outside the safe set.
+fn safe_segment(raw: &str) -> String {
+    let valid = !raw.is_empty()
+        && raw.len() <= 64
+        && raw != "."
+        && raw != ".."
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if valid {
+        raw.to_owned()
+    } else {
+        format!("seg-{}", short_hash(raw.as_bytes(), 16))
+    }
+}
+
+/// Repository identity segment: a readable slug plus a short hash of the canonical URL so two
+/// allowlisted repositories can never collide on the same prefix.
+fn repo_segment(normalised_url: &str) -> String {
+    let mut slug = String::with_capacity(normalised_url.len());
+    for character in normalised_url.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else if matches!(character, '.' | '_') {
+            slug.push(character);
+        } else {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "repo" } else { slug };
+    format!("{slug}-{}", short_hash(normalised_url.as_bytes(), 8))
+}
+
+/// A git ref normalised for protected-branch comparison and prefix hashing.
+fn normalise_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+    trimmed.trim_start_matches('/').to_owned()
+}
+
+/// The first `characters` lower-case hex characters of SHA-256 of `bytes`.
+fn short_hash(bytes: &[u8], characters: usize) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(characters);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+        if out.len() >= characters {
+            break;
+        }
+    }
+    out.truncate(characters);
+    out
 }
 
 /// The sandbox client's configuration. Built from env in a pod, from a lookup in tests.
@@ -844,6 +1003,46 @@ impl SandboxConfig {
                 } else {
                     format!("{prefix}/")
                 };
+                let default_branch = get(SCCACHE_DEFAULT_BRANCH_ENV)
+                    .unwrap_or_else(|| DEFAULT_SCCACHE_DEFAULT_BRANCH.to_owned());
+                let default_branch = normalise_ref(&default_branch);
+                if default_branch.is_empty()
+                    || default_branch.len() > 255
+                    || default_branch
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                {
+                    return Err(SandboxError::Invalid {
+                        name: SCCACHE_DEFAULT_BRANCH_ENV,
+                        reason: "must be a non-empty branch name".to_owned(),
+                    });
+                }
+                let proxy_secret = get(CACHE_PROXY_SECRET_ENV)
+                    .unwrap_or_else(|| DEFAULT_CACHE_PROXY_SECRET.to_owned());
+                if proxy_secret.is_empty()
+                    || proxy_secret.len() > 253
+                    || !proxy_secret
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+                {
+                    return Err(SandboxError::Invalid {
+                        name: CACHE_PROXY_SECRET_ENV,
+                        reason: "must be a valid Secret name".to_owned(),
+                    });
+                }
+                let max_object_bytes = match get(CACHE_PROXY_MAX_OBJECT_BYTES_ENV) {
+                    Some(raw) => raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|value| *value > 0 && *value <= MAX_ALLOWED_OBJECT_BYTES)
+                        .ok_or_else(|| SandboxError::Invalid {
+                            name: CACHE_PROXY_MAX_OBJECT_BYTES_ENV,
+                            reason: format!(
+                                "must be an integer between 1 and {MAX_ALLOWED_OBJECT_BYTES}"
+                            ),
+                        })?,
+                    None => DEFAULT_MAX_OBJECT_BYTES,
+                };
                 Some(CacheConfig {
                     bucket,
                     endpoint,
@@ -851,11 +1050,10 @@ impl SandboxConfig {
                         .unwrap_or_else(|| DEFAULT_SCCACHE_REGION.to_owned()),
                     use_ssl,
                     key_prefix: prefix,
-                    secret_git_rw: get(SCCACHE_SECRET_GIT_RW_ENV)
-                        .unwrap_or_else(|| DEFAULT_SCCACHE_SECRET_GIT_RW.to_owned()),
-                    secret_uploads_rw: get(SCCACHE_SECRET_UPLOADS_RW_ENV)
-                        .unwrap_or_else(|| DEFAULT_SCCACHE_SECRET_UPLOADS_RW.to_owned()),
+                    proxy_secret,
                     write_repos: repos_from(get(SCCACHE_WRITE_REPOS_ENV).as_deref()),
+                    default_branch,
+                    max_object_bytes,
                 })
             }
             None => None,
@@ -1015,6 +1213,42 @@ fn repos_from(value: Option<&str>) -> Vec<String> {
 fn normalise_repo(url: &str) -> String {
     let url = url.trim().trim_end_matches('/').to_lowercase();
     url.strip_suffix(".git").unwrap_or(&url).to_owned()
+}
+
+/// The git repository and ref a source contributes to the cache scope. A source still in `git`
+/// form carries its own URL. A GitHub git source is fetched by the worker and reaches the Pod as
+/// an `upload` whose worker-set `origin` names the validated repository and ref; the worker
+/// strips any caller-supplied `origin` before attaching its own, so this metadata never comes
+/// from the job input.
+fn cache_git_origin(source: &Value) -> Option<(String, String)> {
+    match source.get("kind").and_then(Value::as_str)? {
+        "git" => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
+            Some((url.to_owned(), git_ref.to_owned()))
+        }
+        "upload" => {
+            let origin = source.get("origin")?;
+            if origin.get("kind").and_then(Value::as_str) != Some("git") {
+                return None;
+            }
+            let repo = origin.get("repo").and_then(Value::as_str)?;
+            let (owner, name) = repo.split_once('/')?;
+            if owner.is_empty()
+                || name.is_empty()
+                || name.contains('/')
+                || !owner
+                    .bytes()
+                    .chain(name.bytes())
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
+                return None;
+            }
+            let git_ref = origin.get("ref").and_then(Value::as_str).unwrap_or("main");
+            Some((format!("https://github.com/{repo}"), git_ref.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 /// Every `Source` object a job spec carries, in either wire form.
@@ -1395,12 +1629,20 @@ impl Sandbox {
         // and the cache variables are appended after it rather than around it. The builder Pod
         // carries NO compilation-cache credential and no pull secret: its image is public and
         // its only capability is the per-job spec (source download + archive upload tokens).
-        // A cache-disabled tenant's Pod carries no cache environment or Secret reference either:
-        // nothing cache-related is left for a job to read or reuse.
+        // A cache-disabled tenant's Pod carries no cache environment, sidecar, Secret reference
+        // or volume either: nothing cache-related is left for a job to read or reuse.
+        let cache_context: Option<(CacheConfig, CacheScope)> = match kind {
+            JobKind::DevEnvBuild => None,
+            _ if self.sccache_disabled_for(tenant) => None,
+            _ => self.config.cache.as_ref().map(|cache| {
+                let scope = cache.scope_for(tenant, job_id, spec_json);
+                (cache.clone(), scope)
+            }),
+        };
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
         if kind != JobKind::DevEnvBuild {
-            if !self.sccache_disabled_for(tenant) {
-                env.extend(self.cache_env(spec_json));
+            if let Some((cache, scope)) = &cache_context {
+                env.extend(runner_cache_env(cache, scope));
             }
             if let Some(jobs) = self.config.cargo_jobs {
                 env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
@@ -1408,9 +1650,9 @@ impl Sandbox {
         }
 
         let container_name = if kind == JobKind::DevEnvBuild {
-            "builder"
+            BUILDER_CONTAINER_NAME
         } else {
-            "runner"
+            RUNNER_CONTAINER_NAME
         };
         // The builder runs rootless BuildKit inside the kata VM: rootlesskit's `newuidmap` needs
         // CAP_SETUID/CAP_SETGID to map the image's subordinate ID range, and on the kata guest
@@ -1459,7 +1701,7 @@ impl Sandbox {
                     "name": container_name,
                     "image": image,
                     "env": env,
-                    "resources": resources_for(shape),
+                    "resources": runner_resources_for(shape, cache_context.is_some()),
                     "securityContext": {
                         "runAsNonRoot": true,
                         "runAsUser": RUN_AS_ID,
@@ -1477,77 +1719,21 @@ impl Sandbox {
                 }],
             },
         });
+        if let Some((cache, scope)) = &cache_context {
+            manifest["spec"]["initContainers"] =
+                json!([cache_proxy_container(image, cache, scope)]);
+            if let Some(volumes) = manifest["spec"]["volumes"].as_array_mut() {
+                volumes.push(json!({
+                    "name": CACHE_PROXY_TMP_VOLUME,
+                    "emptyDir": { "sizeLimit": CACHE_PROXY_TMP_SIZE_LIMIT },
+                }));
+            }
+        }
         if kind != JobKind::DevEnvBuild {
             manifest["spec"]["imagePullSecrets"] =
                 pull_secrets_json(self.config.pull_secret.as_deref());
         }
         Ok(manifest)
-    }
-
-    /// The cache environment for one job, or nothing when the cache is disabled.
-    ///
-    /// Every name is the one `.github/workflows/rust-library.yml` already uses for the CI cache,
-    /// so one sccache dialect serves both. The job's namespace — `git/` or `uploads/` — decides
-    /// both the object prefix and which write credential is referenced, and the reference is
-    /// `optional: true`: a missing Secret leaves the variable unset and the build runs uncached,
-    /// which is the only failure mode a gate may have. These variables belong to the runner
-    /// process; every repository-controlled child is spawned with an explicit environment that
-    /// carries none of them.
-    fn cache_env(&self, spec_json: &Value) -> Vec<Value> {
-        let Some(cache) = self.config.cache.as_ref() else {
-            return Vec::new();
-        };
-        let (prefix, secret) = cache.namespace(self.cache_trusted_git(spec_json));
-        let reference = |env_name: &str, secret_key: &str| {
-            json!({
-                "name": env_name,
-                "valueFrom": {
-                    "secretKeyRef": { "name": secret, "key": secret_key, "optional": true }
-                }
-            })
-        };
-        let use_ssl = if cache.use_ssl { "true" } else { "false" };
-        vec![
-            json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }),
-            json!({ "name": "CARGO_INCREMENTAL", "value": "0" }),
-            json!({ "name": "SCCACHE_BUCKET", "value": &cache.bucket }),
-            json!({ "name": "SCCACHE_ENDPOINT", "value": &cache.endpoint }),
-            json!({ "name": "SCCACHE_REGION", "value": &cache.region }),
-            json!({ "name": "SCCACHE_S3_USE_SSL", "value": use_ssl }),
-            json!({ "name": "SCCACHE_S3_KEY_PREFIX", "value": prefix }),
-            json!({ "name": "SCCACHE_IDLE_TIMEOUT", "value": "0" }),
-            json!({ "name": "SCCACHE_LOG", "value": "warn" }),
-            json!({ "name": "AWS_EC2_METADATA_DISABLED", "value": "true" }),
-            reference("AWS_ACCESS_KEY_ID", "access_key"),
-            reference("AWS_SECRET_ACCESS_KEY", "secret_key"),
-        ]
-    }
-
-    /// Whether this job belongs in the **trusted git** namespace.
-    ///
-    /// A Pod holding a write key can PUT arbitrary objects regardless of how sccache derives its
-    /// own keys, so the git namespace is reserved for jobs whose every source is a git repository
-    /// on the allowlist — a repository code cannot enter without push access. Anything else
-    /// (uploaded working trees, inline files, a fork's URL) uses the uploads namespace, whose
-    /// credential cannot write the git subtree at all.
-    fn cache_trusted_git(&self, spec_json: &Value) -> bool {
-        let Some(cache) = self.config.cache.as_ref() else {
-            return false;
-        };
-        if cache.write_repos.is_empty() {
-            return false;
-        }
-        let sources = source_objects(spec_json);
-        if sources.is_empty() {
-            return false;
-        }
-        sources.iter().all(|source| {
-            source.get("kind").and_then(Value::as_str) == Some("git")
-                && source
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|url| cache.write_repos.contains(&normalise_repo(url)))
-        })
     }
 
     /// Whether this worker's runner image understands the additive analyze scope/duplication
@@ -1883,7 +2069,23 @@ impl Sandbox {
         name: &str,
         tail_lines: u32,
     ) -> Result<String, SandboxError> {
-        self.logs_capped_in(namespace, name, Some(tail_lines), LOG_BYTE_CAP)
+        self.logs_container_in(namespace, name, RUNNER_CONTAINER_NAME, tail_lines)
+            .await
+    }
+
+    /// Read one named container's log in a Pod, bounded by [`LOG_BYTE_CAP`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::logs`].
+    pub async fn logs_container_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        container: &str,
+        tail_lines: u32,
+    ) -> Result<String, SandboxError> {
+        self.logs_capped_in(namespace, name, container, Some(tail_lines), LOG_BYTE_CAP)
             .await
     }
 
@@ -1900,21 +2102,51 @@ impl Sandbox {
         name: &str,
         byte_cap: usize,
     ) -> Result<String, SandboxError> {
-        self.logs_capped_in(namespace, name, None, byte_cap).await
+        self.logs_all_capped_in_container(namespace, name, RUNNER_CONTAINER_NAME, byte_cap)
+            .await
+    }
+
+    /// Read one named container's whole log in a Pod, bounded by `byte_cap` bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::logs`].
+    pub async fn logs_all_capped_in_container(
+        &self,
+        namespace: &str,
+        name: &str,
+        container: &str,
+        byte_cap: usize,
+    ) -> Result<String, SandboxError> {
+        self.logs_capped_in(namespace, name, container, None, byte_cap)
+            .await
     }
 
     async fn logs_capped_in(
         &self,
         namespace: &str,
         name: &str,
+        container: &str,
         tail_lines: Option<u32>,
         byte_cap: usize,
     ) -> Result<String, SandboxError> {
+        if container.is_empty()
+            || container.len() > 63
+            || !container
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(SandboxError::Manifest(format!(
+                "invalid log container {container:?}"
+            )));
+        }
         let path = match tail_lines {
             Some(lines) => {
-                format!("/api/v1/namespaces/{namespace}/pods/{name}/log?tailLines={lines}")
+                format!(
+                    "/api/v1/namespaces/{namespace}/pods/{name}/log?container={container}&tailLines={lines}"
+                )
             }
-            None => format!("/api/v1/namespaces/{namespace}/pods/{name}/log"),
+            None => format!("/api/v1/namespaces/{namespace}/pods/{name}/log?container={container}"),
         };
         let mut response = self
             .client
@@ -2231,6 +2463,125 @@ fn pod_finished(pod: &Value) -> bool {
         pod["status"]["phase"].as_str(),
         Some("Succeeded" | "Failed")
     )
+}
+
+/// The non-secret cache client environment the runner container receives. The runner's sccache
+/// runs in anonymous S3 mode against the loopback cache proxy: no storage credential and no
+/// credential Secret reference is ever placed in the runner container.
+fn runner_cache_env(cache: &CacheConfig, scope: &CacheScope) -> Vec<Value> {
+    vec![
+        json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }),
+        json!({ "name": "CARGO_INCREMENTAL", "value": "0" }),
+        json!({ "name": "SCCACHE_BUCKET", "value": &cache.bucket }),
+        json!({ "name": "SCCACHE_ENDPOINT", "value": CACHE_PROXY_URL }),
+        json!({ "name": "SCCACHE_REGION", "value": &cache.region }),
+        json!({ "name": "SCCACHE_S3_USE_SSL", "value": "false" }),
+        json!({ "name": "SCCACHE_S3_KEY_PREFIX", "value": &scope.write_prefix }),
+        json!({ "name": "SCCACHE_S3_NO_CREDENTIALS", "value": "true" }),
+        json!({ "name": "SCCACHE_IDLE_TIMEOUT", "value": "0" }),
+        json!({ "name": "SCCACHE_LOG", "value": "warn" }),
+    ]
+}
+
+fn proxy_secret_ref(env_name: &str, secret: &str, key: &str) -> Value {
+    json!({
+        "name": env_name,
+        "valueFrom": {
+            "secretKeyRef": { "name": secret, "key": key, "optional": true }
+        }
+    })
+}
+
+/// The cache proxy sidecar's own environment: backend bucket/endpoint/region, worker-fixed
+/// prefixes and its own credential Secret reference. It never carries the job spec or any job
+/// token.
+fn cache_proxy_env(cache: &CacheConfig, scope: &CacheScope) -> Vec<Value> {
+    let read_prefixes = scope.read_prefixes.join(",");
+    let host = format!("127.0.0.1:{}", crate::cache_proxy::CACHE_PROXY_PORT);
+    vec![
+        json!({ "name": PROXY_LISTEN_ENV, "value": &host }),
+        json!({ "name": PROXY_HOST_ENV, "value": &host }),
+        json!({ "name": PROXY_ENDPOINT_ENV, "value": &cache.endpoint }),
+        json!({ "name": PROXY_BUCKET_ENV, "value": &cache.bucket }),
+        json!({ "name": PROXY_REGION_ENV, "value": &cache.region }),
+        json!({ "name": PROXY_READ_PREFIXES_ENV, "value": read_prefixes }),
+        json!({ "name": PROXY_WRITE_PREFIX_ENV, "value": &scope.write_prefix }),
+        json!({ "name": PROXY_MAX_OBJECT_BYTES_ENV, "value": cache.max_object_bytes.to_string() }),
+        json!({ "name": PROXY_TMP_DIR_ENV, "value": "/tmp" }),
+        proxy_secret_ref(PROXY_ACCESS_KEY_ID_ENV, &cache.proxy_secret, "access_key"),
+        proxy_secret_ref(
+            PROXY_SECRET_ACCESS_KEY_ENV,
+            &cache.proxy_secret,
+            "secret_key",
+        ),
+    ]
+}
+
+/// The native sidecar container manifest for the cache proxy.
+fn cache_proxy_container(image: &str, cache: &CacheConfig, scope: &CacheScope) -> Value {
+    json!({
+        "name": CACHE_PROXY_SIDECAR_NAME,
+        "image": image,
+        "restartPolicy": "Always",
+        "command": ["/bin/sh", "-c", CACHE_PROXY_WRAPPER],
+        "env": cache_proxy_env(cache, scope),
+        "resources": cache_proxy_resources(),
+        "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": RUN_AS_ID,
+            "runAsGroup": RUN_AS_ID,
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": { "drop": ["ALL"] },
+            "seccompProfile": { "type": "RuntimeDefault" },
+        },
+        "volumeMounts": [{ "name": CACHE_PROXY_TMP_VOLUME, "mountPath": "/tmp" }],
+        "livenessProbe": {
+            "exec": { "command": ["/usr/local/bin/coding-cache-proxy", "--healthcheck"] },
+            "initialDelaySeconds": 2,
+            "periodSeconds": 3,
+            "timeoutSeconds": 2,
+            "failureThreshold": 2,
+            "successThreshold": 1,
+        },
+    })
+}
+
+/// The cache proxy sidecar's resource request and limit.
+#[must_use]
+pub fn cache_proxy_resources() -> Value {
+    json!({
+        "requests": { "cpu": CACHE_PROXY_CPU_REQUEST, "memory": CACHE_PROXY_MEMORY_REQUEST },
+        "limits": { "cpu": CACHE_PROXY_CPU_LIMIT, "memory": CACHE_PROXY_MEMORY_LIMIT },
+    })
+}
+
+/// Runner container resources, reduced by the cache proxy sidecar's share when one is present so
+/// the Pod CPU request totals and all limit totals stay at the pre-sidecar tiers. The sidecar
+/// requests 32Mi memory (meeting the namespace `LimitRange` minimum) while the runner keeps the
+/// earlier 16Mi memory-request reduction, so the Pod memory request total is 16Mi above the base
+/// tier: 2064Mi for heavy jobs and 1040Mi for light jobs.
+#[must_use]
+pub fn runner_resources_for(shape: impl Into<PodShape>, with_cache_proxy: bool) -> Value {
+    let shape = shape.into();
+    if !with_cache_proxy {
+        return resources_for(shape);
+    }
+    let (requests_cpu, requests_memory, limits_cpu, limits_memory) = if shape.tier == JobTier::Heavy
+    {
+        // Base heavy tier: 1 CPU / 2Gi requests, 4 CPU / 19Gi limits.
+        // Subtract 10m CPU / 16Mi memory requests and the proxy's 100m/64Mi limits, so Pod
+        // limits stay 4 CPU / 19Gi and CPU requests stay 1 CPU; memory requests total 2064Mi.
+        ("990m", "2032Mi", "3900m", "19392Mi")
+    } else {
+        // Base light tier: 500m / 1Gi requests, 1 CPU / 2Gi limits.
+        // Pod limits stay 1 CPU / 2Gi and CPU requests stay 500m; memory requests total 1040Mi.
+        ("490m", "1008Mi", "900m", "1984Mi")
+    };
+    json!({
+        "requests": { "cpu": requests_cpu, "memory": requests_memory },
+        "limits": { "cpu": limits_cpu, "memory": limits_memory },
+    })
 }
 
 /// The per-kind resource table. Test and build legs compile things and get the larger tier;

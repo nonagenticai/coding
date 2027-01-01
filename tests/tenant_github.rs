@@ -27,6 +27,7 @@ use tower::ServiceExt;
 
 use coding::domain::{JobInput, JobKind, Source};
 use coding::github_app::GitHubApp;
+use coding::sandbox::{CacheConfig, DEFAULT_SCCACHE_REGION};
 use coding::store::{JobClaim, LeaseOwner};
 use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
@@ -318,7 +319,10 @@ async fn gh_handler(State(stub): State<GhStub>, request: Request) -> Response {
         };
         return Json(body).into_response();
     }
-    if method == Method::GET && path == "/repos/tenant-a/private/commits/main" {
+    if method == Method::GET
+        && (path == "/repos/tenant-a/private/commits/main"
+            || path == "/repos/tenant-a/private/commits/feature")
+    {
         return Json(json!({"sha": FETCHED_COMMIT})).into_response();
     }
     if method == Method::GET && path == "/repos/tenant-a/admin" {
@@ -2345,6 +2349,170 @@ async fn no_token_in_pod_and_full_audit() {
         "denial trace event present: {events:?}"
     );
 
+    db.finish().await;
+}
+
+/// @verify=U1.3: a GitHub git source is fetched server-side and reaches the Pod as an upload
+/// carrying the worker-set origin, so the worker-fixed cache scope keeps the repository
+/// main/branch prefixes instead of isolating every job under `uploads/`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: two jobs through prepare, fetch, publish and manifest.
+async fn github_source_cache_scope_uses_worker_origin_for_main_and_branch() {
+    let db = TestDb::new().await;
+    let stub = GhStub::default();
+    let api = serve_gh_stub(stub.clone()).await;
+    let legacy = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let key_root = TestKeyRoot::new("u1-cache-scope");
+    let key_ref = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    seed_rows(
+        &db.pool,
+        TENANT_A,
+        "1",
+        "2",
+        &key_ref,
+        &["tenant-a/private"],
+        &["tenant-a/private"],
+        None,
+        &[],
+    )
+    .await;
+    let k8s = support::stub(support::StubInner {
+        pod: Some(json!({"status": {"phase": "Succeeded"}})),
+        log: "{\"coding_result\":{\"status\":\"succeeded\"}}\n".to_owned(),
+        ..Default::default()
+    });
+    let cache = CacheConfig {
+        bucket: "test-bucket".to_owned(),
+        endpoint: "http://127.0.0.1:9000".to_owned(),
+        region: DEFAULT_SCCACHE_REGION.to_owned(),
+        use_ssl: false,
+        key_prefix: "coding/".to_owned(),
+        proxy_secret: "coding-cache-proxy".to_owned(),
+        write_repos: vec!["https://github.com/tenant-a/private".to_owned()],
+        default_branch: "main".to_owned(),
+        max_object_bytes: coding::cache_proxy::DEFAULT_MAX_OBJECT_BYTES,
+    };
+    let cache_for_pod = cache.clone();
+    let sandbox = support::sandbox_with(&k8s, move |cfg| {
+        cfg.cache = Some(cache_for_pod);
+    })
+    .await;
+    let jobs = [
+        ("44444444-4444-8444-8444-444444444441", "main"),
+        ("44444444-4444-8444-8444-444444444442", "feature"),
+    ];
+    {
+        let _env_guard = ENV_LOCK.lock().await;
+        // SAFETY: serialised by ENV_LOCK in this test binary; no other test reads this variable
+        // concurrently.
+        unsafe {
+            std::env::set_var("CODING_GITHUB_TENANT_KEY_ROOT", key_root.path());
+        }
+        for (job_id, git_ref) in jobs {
+            let claim = job_claim(
+                job_id,
+                TENANT_A,
+                JobKind::Test,
+                json!({"source": {
+                    "kind": "git",
+                    "url": "https://github.com/tenant-a/private.git",
+                    "ref": git_ref
+                }}),
+            );
+            coding::worker::execute_sandbox(
+                &sandbox,
+                &db.pool,
+                Some("http://coding.example.test:8687"),
+                Some(legacy.as_ref()),
+                claim,
+            )
+            .await
+            .expect("the allowlisted repository job succeeds");
+        }
+    }
+    let created = k8s.inner.lock().expect("k8s stub").created.clone();
+    assert_eq!(created.len(), 2, "two Pods created");
+    let env_value = |container: &Value, name: &str| -> Option<String> {
+        container["env"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::to_owned)
+    };
+    let mut scopes = Vec::new();
+    for (index, (job_id, git_ref)) in jobs.iter().copied().enumerate() {
+        let pod = &created[index];
+        let runner = &pod["spec"]["containers"][0];
+        assert_eq!(runner["name"], "runner");
+        let proxy = pod["spec"]["initContainers"]
+            .as_array()
+            .expect("initContainers")
+            .iter()
+            .find(|container| container["name"] == "cache-proxy")
+            .expect("cache-proxy sidecar");
+        let spec_text = runner["env"][0]["value"]
+            .as_str()
+            .expect("CODING_JOB_SPEC value");
+        let spec: Value = serde_json::from_str(spec_text).expect("job spec json");
+        let source = &spec["input"]["source"];
+        assert_eq!(source["kind"], "upload", "{source}");
+        assert_eq!(
+            source["origin"],
+            json!({"kind": "git", "repo": "tenant-a/private", "ref": git_ref})
+        );
+        assert!(
+            !spec_text.contains("github.com/tenant-a/private"),
+            "the GitHub URL and installation token stay out of the Pod spec: {spec_text}"
+        );
+        assert!(!spec_text.contains("ghs_tenant_installation"));
+        let write_prefix =
+            env_value(runner, "SCCACHE_S3_KEY_PREFIX").expect("runner cache write prefix");
+        assert_eq!(
+            env_value(proxy, "CODING_CACHE_PROXY_WRITE_PREFIX"),
+            Some(write_prefix.clone()),
+            "the sidecar writes where the runner points: {write_prefix}"
+        );
+        let read_prefixes = env_value(proxy, "CODING_CACHE_PROXY_READ_PREFIXES")
+            .expect("sidecar read prefixes")
+            .split(',')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cache.scope_for(TENANT_A, job_id, &spec).write_prefix,
+            write_prefix,
+            "the manifest prefixes come from scope_for on the prepared spec"
+        );
+        scopes.push((git_ref.to_owned(), write_prefix, read_prefixes));
+    }
+    let (_, main_prefix, main_reads) = &scopes[0];
+    assert!(main_prefix.starts_with("coding/tenant-a/"));
+    assert!(main_prefix.ends_with("/main/"));
+    assert_eq!(main_reads.len(), 1, "main reads only the main prefix");
+    assert_eq!(&main_reads[0], main_prefix);
+    let (_, branch_prefix, branch_reads) = &scopes[1];
+    assert!(branch_prefix.contains("/branches/"));
+    assert_ne!(branch_prefix, main_prefix);
+    assert_eq!(
+        branch_reads.len(),
+        2,
+        "a branch reads its own prefix then the main fallback"
+    );
+    assert_eq!(&branch_reads[0], branch_prefix);
+    assert_eq!(&branch_reads[1], main_prefix);
+    assert!(
+        !branch_prefix.starts_with(main_prefix),
+        "a branch never writes the main prefix"
+    );
+    let repo_base = main_prefix
+        .strip_suffix("main/")
+        .expect("main prefix suffix");
+    assert!(
+        branch_prefix.starts_with(repo_base),
+        "main and branch scopes share the repository base"
+    );
     db.finish().await;
 }
 

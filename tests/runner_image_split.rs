@@ -346,8 +346,11 @@ fn runner_dockerfile_is_thin_and_pins_the_base_digest() {
 
     for needle in [
         "cargo build --release --locked --bin coding-runner",
+        "--bin coding-cache-proxy",
         "COPY --from=build /out/coding-runner /usr/local/bin/coding-runner",
+        "COPY --from=build /out/coding-cache-proxy /usr/local/bin/coding-cache-proxy",
         "RUN coding-runner --version",
+        "coding-cache-proxy --version",
         "ENTRYPOINT [\"/usr/local/bin/coding-runner\"]",
     ] {
         assert!(

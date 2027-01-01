@@ -18,6 +18,33 @@ All notable changes to this project are documented here. The format follows
   grow with the tree (~30k files / 580 MB). The bytes equal `source_archive::pack` over the same
   tree and verify against `POST /api/workspaces/tree` checksums. HTTP-only binary route (not a
   catalog/MCP action).
+- Compilation cache storage-signing proxy sidecar. The runner container no longer holds a
+  storage credential: its sccache runs in anonymous S3 mode against a loopback native sidecar
+  (`cache-proxy`, `initContainers` with `restartPolicy: Always`) that holds the only credential
+  (its own Secret reference), accepts only GET/HEAD/PUT on one bucket and worker-fixed
+  per-tenant/repository prefixes plus internal `/healthz`, rejects queries (list/delete/copy/
+  multipart), `x-amz-*` and unknown headers, absolute targets, other Host values, traversal and
+  double-encoded paths and oversize objects, and forwards signed SigV4 requests. Default-branch
+  allowlisted jobs read/write `<base><tenant>/<repo>/main/`; branch jobs read their own prefix
+  first with a main-prefix read fallback and write only their own branch prefix; uploaded,
+  foreign and inline jobs are isolated to a per-job `uploads/` prefix. A GitHub git source is
+  fetched service-side and handed over as an upload with the worker-set validated repository/ref
+  `origin` (any caller-supplied origin is stripped), so it keeps the main/branch scope. The runner
+  probes the proxy within a bounded readiness window, falls back to uncached execution or one
+  wrapper-free retry, and reports cache stats only when its server answered; cache failure never
+  becomes the verdict. The sidecar requests 10m CPU / 32Mi memory (meeting the namespace LimitRange
+  minimum) and limits 100m CPU / 64Mi; the runner container's limits subtract 100m/64Mi so Pod
+  limit totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light), and Pod memory request totals rise
+  16Mi above the base tier (2064Mi heavy, 1040Mi light); the sidecar has its
+  own 256 MiB temp volume with at most two concurrent PUT buffers against a 128 MiB object ceiling,
+  and liveness `/healthz` stays healthy on the 503 for an unprovisioned optional Secret; worker
+  logs read `?container=runner`. The runner sets `PR_SET_DUMPABLE=0` at startup (the `/proc`
+  confinement test is meaningful on Linux CI only). New worker/runner settings:
+  `CODING_CACHE_PROXY_SECRET` (default `coding-cache-proxy`), `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`
+  (default 64 MiB, ceiling 128 MiB), `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and
+  `CODING_CACHE_READY_TIMEOUT_MS` (default 3000 ms). Provisioning a proxy-only storage identity
+  and the new runner image digest is a separate change; the existing shared cache credentials
+  are no longer referenced by job Pods.
 - The bounded `command` kind now uses the dependency cache and reports `cache {hits, misses,
   errors}` like a `test` job when the source is a single Rust tree (`Cargo.toml` at the source
   root) or the argv's program is `cargo`: the worker offers the same kind of archive (keyed by

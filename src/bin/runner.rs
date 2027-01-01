@@ -17,6 +17,11 @@ use coding::runner::spec::{RunnerSpec, SPEC_ENV};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Harden the runner process for same-uid readers before reading the job spec: with
+    // PR_SET_DUMPABLE=0 a same-uid child cannot read `/proc/<runner>/environ` (which carries the
+    // job spec and any remaining job-scoped tokens). Children also get an explicit environment
+    // allowlist; this closes the `/proc` read path as well.
+    process_hardening::disable_dumpable();
     let mut arguments = std::env::args().skip(1);
     let mut work_dir = PathBuf::from(exec::WORK_DIR);
     if let Some(first) = arguments.next() {
@@ -123,4 +128,49 @@ fn print_help() {
          coding-runner --version         print the version (image smoke test)\n",
         version = env!("CARGO_PKG_VERSION"),
     );
+}
+
+/// Same-uid `/proc` hardening for the runner process.
+///
+/// The runner executes repository-controlled children as the same uid. Without
+/// `PR_SET_DUMPABLE=0` a child can read `/proc/<runner-pid>/environ` and recover the job spec or
+/// any token the runner holds. Setting the process non-dumpable makes those proc entries owned by
+/// root and inaccessible to the same-uid child; it is set once at startup, best effort.
+#[cfg(target_os = "linux")]
+mod process_hardening {
+    use std::os::raw::c_int;
+
+    #[cfg(test)]
+    const PR_GET_DUMPABLE: c_int = 3;
+    const PR_SET_DUMPABLE: c_int = 4;
+
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    pub(super) fn disable_dumpable() {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes integer option/argument values only and does
+        // not dereference pointers; the call is Linux-specific and has no memory side effects.
+        let _status = unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn dumpable() -> c_int {
+        // SAFETY: `prctl(PR_GET_DUMPABLE)` only reads process state and takes no pointers.
+        unsafe { prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod process_hardening {
+    pub(super) fn disable_dumpable() {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn runner_sets_dumpable_zero() {
+        super::process_hardening::disable_dumpable();
+        assert_eq!(super::process_hardening::dumpable(), 0);
+    }
 }

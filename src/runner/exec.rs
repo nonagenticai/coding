@@ -60,8 +60,12 @@ const MAX_ERROR_BODY: usize = 4096;
 /// How long sccache's own server may take to answer `--show-stats` before the job stops caring.
 /// The stats are informational; a wedged server must never cost a passing job its result line.
 const SCCACHE_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// How long the runner-owned sccache server may take to start before the job runs uncached.
-const SCCACHE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Default bounded readiness window for the cache proxy health check and sccache server start.
+const DEFAULT_CACHE_READY_TIMEOUT_MS: u64 = 3_000;
+/// The largest accepted cache readiness window.
+const MAX_CACHE_READY_TIMEOUT_MS: u64 = 10_000;
+/// `CODING_CACHE_READY_TIMEOUT_MS`: overrides the bounded cache readiness window.
+const CACHE_READY_TIMEOUT_ENV: &str = "CODING_CACHE_READY_TIMEOUT_MS";
 /// Whether the runner-owned sccache server is running for this process. Set only after
 /// `sccache --start-server` succeeded with the runner's own cache environment; never inferred
 /// from the presence of the binary.
@@ -1957,11 +1961,12 @@ async fn run_units(
                             );
                             continue 'attempt;
                         }
-                        // A compilation-cache failure (sccache or cargo's cache) is
-                        // infrastructure, never a verdict about the code. sccache can be
-                        // bypassed: re-run the step once without the wrapper; a failure that
-                        // persists, or a cargo-cache failure, is an infrastructure result (the
-                        // client exits 3 and fails open, never "your code is wrong").
+                        // A compilation-cache failure is never a verdict about the code. An
+                        // sccache wrapper failure is bypassed by re-running the step once without
+                        // the wrapper; if the step then fails again, the failure is the step's
+                        // own verdict, never a "cache failed" result. A cargo registry/disk
+                        // failure (scratch or download) cannot be bypassed and stays an
+                        // infrastructure result.
                         let cache_failure = is_cache_failure(&outcome.tail)
                             || outcome.first_error.as_deref().is_some_and(is_cache_failure);
                         let wrapper_failure = is_sccache_failure(&outcome.tail)
@@ -1969,12 +1974,8 @@ async fn run_units(
                                 .first_error
                                 .as_deref()
                                 .is_some_and(is_sccache_failure);
-                        if failed && cache_failure {
-                            if wrapper_failure
-                                && !cache_disabled
-                                && sccache_available()
-                                && !cache_retry_used
-                            {
+                        if failed && cache_failure && wrapper_failure {
+                            if !cache_disabled && sccache_available() && !cache_retry_used {
                                 cache_disabled = true;
                                 cache_retry_used = true;
                                 // Do not spend a service-restart attempt on the cache retry.
@@ -1985,6 +1986,7 @@ async fn run_units(
                                 );
                                 continue 'attempt;
                             }
+                        } else if failed && cache_failure {
                             result.status = Status::Failed;
                             result.summary = format!("the compilation cache failed during {label}");
                             result.error = Some(format!(
@@ -2313,7 +2315,7 @@ async fn run_units(
 
     report_and_save_cache(
         &mut result,
-        spec.no_cache,
+        spec.no_cache || cache_disabled,
         dependency_cache,
         deadline,
         cancel,
@@ -2325,9 +2327,9 @@ async fn run_units(
 
 /// Report the compilation-cache statistics and save the restored dependency archive after the
 /// job's checks are decided. Informational only: the verdict was decided by the checks above, and
-/// a cache that is unreachable, unconfigured or absent leaves `cache` `None` rather than changing
-/// the result. A no-cache job never runs sccache at all — not even `--show-stats` — and reports
-/// no cache.
+/// a cache that is unreachable, unconfigured, disabled or absent leaves `cache` `None` rather
+/// than changing the result. A no-cache job never runs sccache at all — not even `--show-stats`
+/// — and reports no cache.
 async fn report_and_save_cache(
     result: &mut RunnerResult,
     no_cache: bool,
@@ -4147,7 +4149,7 @@ fn matches_any_marker(output: &str, markers: &[&str]) -> bool {
 
 /// Whether the failure is specifically the sccache wrapper, which a retry without the wrapper can
 /// bypass.
-fn is_sccache_failure(output: &str) -> bool {
+pub(crate) fn is_sccache_failure(output: &str) -> bool {
     matches_any_marker(output, SCCACHE_FAILURE_MARKERS)
 }
 
@@ -4177,16 +4179,77 @@ fn sccache_client_ready() -> bool {
     SCCACHE_SERVER_READY.load(Ordering::Relaxed)
 }
 
+/// The bounded cache readiness window from `CODING_CACHE_READY_TIMEOUT_MS`.
+fn cache_ready_timeout() -> std::time::Duration {
+    cache_ready_timeout_from(std::env::var(CACHE_READY_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn cache_ready_timeout_from(raw: Option<&str>) -> std::time::Duration {
+    let millis = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_CACHE_READY_TIMEOUT_MS)
+        .min(MAX_CACHE_READY_TIMEOUT_MS);
+    std::time::Duration::from_millis(millis)
+}
+
+/// Probe the loopback cache proxy's `/healthz` until it answers or `ready_by` passes. The probe is
+/// bounded by the job deadline and the configured readiness window, and a failed probe simply
+/// means the job runs uncached.
+async fn cache_proxy_ready(ready_by: TokioInstant) -> bool {
+    let Ok(endpoint) = std::env::var("SCCACHE_ENDPOINT") else {
+        return false;
+    };
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return false;
+    }
+    let url = format!("{endpoint}/healthz");
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+    else {
+        return false;
+    };
+    loop {
+        let now = TokioInstant::now();
+        if now >= ready_by {
+            return false;
+        }
+        let attempt = (ready_by - now).min(std::time::Duration::from_millis(500));
+        let response = tokio::time::timeout(attempt, client.get(&url).send()).await;
+        if let Ok(Ok(response)) = response
+            && response.status().is_success()
+        {
+            return true;
+        }
+        let now = TokioInstant::now();
+        if now >= ready_by {
+            return false;
+        }
+        let pause = (ready_by - now).min(std::time::Duration::from_millis(50));
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Start the runner-owned sccache server once, when the Pod's environment enables the cache.
 ///
-/// The server gets the cache backend settings and credentials from this process's environment; it
-/// is the runner's own child, never spawned with a repository-controlled environment. Every
-/// repository-controlled child only receives the non-secret client setting naming its local port.
+/// The runner's sccache runs in anonymous S3 mode against the loopback cache proxy; it receives
+/// only non-secret client settings and never a storage credential. Before starting it the runner
+/// probes the proxy's `/healthz` within the bounded readiness window; an unhealthy proxy means the
+/// job runs uncached. The server is the runner's own child, never spawned with a repository-
+/// controlled environment.
 async fn ensure_sccache_server(deadline: TokioInstant) {
     if sccache_client_ready() {
         return;
     }
     if std::env::var("RUSTC_WRAPPER").ok().as_deref() != Some("sccache") {
+        return;
+    }
+    let ready_by = deadline.min(TokioInstant::now() + cache_ready_timeout());
+    if !cache_proxy_ready(ready_by).await {
+        println!("== cache: cache proxy is not ready; running without the compilation cache");
         return;
     }
     if !sccache_available() {
@@ -4203,7 +4266,7 @@ async fn ensure_sccache_server(deadline: TokioInstant) {
     for (key, value) in child_env::sccache_server_environment() {
         command.env(key, value);
     }
-    let limit = deadline.min(TokioInstant::now() + SCCACHE_START_TIMEOUT);
+    let limit = ready_by;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -4352,10 +4415,13 @@ pub(crate) async fn run_child(
     // server port and never the cache backend settings or credentials, which stay in the
     // runner process and its server.
     if !ctx.no_cache && sccache_client_ready() {
-        command.env("RUSTC_WRAPPER", "sccache").env(
-            child_env::SCCACHE_SERVER_PORT_ENV,
-            child_env::SCCACHE_SERVER_PORT.to_string(),
-        );
+        command
+            .env("RUSTC_WRAPPER", "sccache")
+            .env(
+                child_env::SCCACHE_SERVER_PORT_ENV,
+                child_env::SCCACHE_SERVER_PORT.to_string(),
+            )
+            .env(child_env::SCCACHE_IGNORE_SERVER_IO_ERROR_ENV, "1");
     }
     // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
     // expect; prepend it to the inherited PATH (which carries the image's global binaries) for
@@ -5239,6 +5305,30 @@ test-threads = 16
             test_step_status(false, false, 0),
             CheckStatus::Passed,
             "a non-test step with no test report keeps its exit-code verdict"
+        );
+    }
+
+    #[test]
+    fn cache_ready_timeout_is_defaulted_capped_and_positive() {
+        assert_eq!(
+            cache_ready_timeout_from(None),
+            std::time::Duration::from_millis(DEFAULT_CACHE_READY_TIMEOUT_MS)
+        );
+        assert_eq!(
+            cache_ready_timeout_from(Some("not-a-number")),
+            std::time::Duration::from_millis(DEFAULT_CACHE_READY_TIMEOUT_MS)
+        );
+        assert_eq!(
+            cache_ready_timeout_from(Some("0")),
+            std::time::Duration::from_millis(DEFAULT_CACHE_READY_TIMEOUT_MS)
+        );
+        assert_eq!(
+            cache_ready_timeout_from(Some("250")),
+            std::time::Duration::from_millis(250)
+        );
+        assert_eq!(
+            cache_ready_timeout_from(Some("999999")),
+            std::time::Duration::from_millis(MAX_CACHE_READY_TIMEOUT_MS)
         );
     }
 

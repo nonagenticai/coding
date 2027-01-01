@@ -181,9 +181,13 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_GITHUB_API_BASE` | worker | optional; GitHub Enterprise API base |
 | `CODING_GITHUB_TENANT_KEY_ROOT` | api, worker | directory holding per-tenant GitHub App PEM keys as `<root>/<tenant>/<relative path>`; a tenant `private_key_ref` file path must be relative and resolve inside its own tenant directory (canonicalized; `..` and symlinks cannot escape); unset refuses tenant file key references. A tenant `env:` reference may only name `CODING_TENANT_GITHUB_KEY_<HEX>` (uppercase hex of the tenant id bytes); stored tenant rows from the old contract must be re-saved under the root, and the bootstrapped tenants' legacy env view is read-only |
 | `CODING_SCCACHE_BUCKET` | worker | unset/empty disables the compilation cache |
-| `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
-| `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
-| `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
+| `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the backend S3 endpoint the cache proxy signs requests for (this repo is public, so no default address is compiled in) |
+| `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; each job gets a worker-fixed scope under `<base><tenant>/...` |
+| `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs allowed to use their protected-default-branch main scope; everything else uses an isolated per-job `uploads/` prefix |
+| `CODING_SCCACHE_DEFAULT_BRANCH` | worker | protected default branch name for allowlisted repositories; default `main` |
+| `CODING_CACHE_PROXY_SECRET` | worker | Kubernetes Secret name referenced only by the cache-proxy sidecar, keys `access_key`/`secret_key`; default `coding-cache-proxy` |
+| `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` | worker | maximum buffered/forwarded object size for the proxy; default 64 MiB, ceiling 128 MiB (two concurrent PUT buffers fit the 256 MiB sidecar temp volume) |
+| `CODING_CACHE_READY_TIMEOUT_MS` | runner | bounded readiness window for the proxy `/healthz` and cache server start; default 3000 ms, max 10000 ms |
 | `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
 | `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
 | `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to this bucket |
@@ -255,7 +259,7 @@ external `$ref`, a malformed node), not infrastructure.
 | 400 / 422 `invalid_job_input` | the closed contract refused the body; read the message |
 | `sandbox_not_configured` | the job needs a runner capability whose flag is off |
 | `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
-| exit 3 | a throwaway PostgreSQL/Redis died or never started, or the compilation cache (sccache/cargo cache) failed — infrastructure, not the code |
+| exit 3 | a throwaway PostgreSQL/Redis died or never started, or a cargo registry/scratch cache failure occurred — infrastructure, not the code (an sccache wrapper failure is retried once without the wrapper and never becomes the verdict) |
 | `runner_infrastructure` | the Pod failed with exit 255 (kata shim `Dead agent`), 137 (SIGKILL) or 143 (SIGTERM); retryable, requeued within `max_attempts`; `error.details.pod_status` holds the terminated container's reason/exitCode/startedAt/finishedAt, conditions, node name and pod UID, with `log_tail` |
 | `out_of_memory` | a light job, or a process in it, was killed for memory; no verdict about the code. It is retried once, as a heavy job, and never silently: `escalation` on the job and in its result, and the `retrying` event, say so. When that retry runs out of memory too, or no attempt is left, the job ends with this code |
 | `source_unavailable` | the runner could not fetch its source archive (for example because the worker that held it restarted); nothing ran. Retryable: requeued once within `max_attempts`, after the old Pod is gone. The worker's address and the cause are in the API's log (`source relay: no archive`), not in the job |
@@ -556,23 +560,85 @@ this service's git-tree jobs do not provide. The scan/analyze kinds above do not
 ## Compilation cache (sccache)
 
 A run Pod has only an `emptyDir`, so without a cache every job recompiles its dependencies. The
-runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUCKET` is set.
+runner image carries sccache and the `coding-cache-proxy` binary; the worker switches the cache on
+when `CODING_SCCACHE_BUCKET` is set.
 
-- **Two namespaces in one bucket.** A job whose every source is a git repository on
-  `CODING_SCCACHE_WRITE_REPOS` writes `<base>git/`; everything else — the commit gate's uploaded
-  working tree included — writes `<base>uploads/`. Each is a separate MinIO identity confined to its
-  own subtree, so an upload cannot write an object a trusted build reads. A workspace is relayed
-  as an uploaded tree and stays in `uploads/` even when its base repository is on
-  `CODING_SCCACHE_WRITE_REPOS`: its code can be edited without push access.
-- **The credential is an OPTIONAL `secretKeyRef`.** A missing Secret, an unreachable bucket or an
-  image without the binary all leave the build uncached; a cache failure is never a failed check.
-- **Credentials stay in the runner.** The Pod's cache variables belong to the runner process,
-  which starts the sccache server before any step. Every repository-controlled child (build
-  script, compiler, test binary, package manager, bounded command, parity side service) runs
-  with an explicitly constructed environment that carries only the non-secret client setting
-  naming the local server port — never a cache credential, the job spec or a token. Every
-  production process start goes through one helper; a CI guard refuses new direct starts (the
-  build script is the reviewed build-time exception).
+- **The runner holds no storage credential.** The runner's sccache runs in anonymous S3 mode
+  against a loopback cache proxy (`SCCACHE_ENDPOINT=http://127.0.0.1:4227`,
+  `SCCACHE_S3_NO_CREDENTIALS=true`, plus the worker-fixed bucket/region/prefix). The runner
+  container carries no storage credential, no `AWS_*` environment and no credential Secret
+  reference. Before starting its sccache server the runner probes the proxy's `/healthz` within a
+  bounded readiness window (default 3 s); an absent, slow or unhealthy proxy means the job runs
+  uncached.
+- **Worker-fixed per-tenant/repository prefixes.** The worker computes the scope at Pod creation
+  from the job's tenant, repository and ref, never from a caller-supplied cache field:
+  - an allowlisted git repository (`CODING_SCCACHE_WRITE_REPOS`) on its protected default branch
+    (`CODING_SCCACHE_DEFAULT_BRANCH`, default `main`) reads and writes
+    `<base><tenant>/<repo>/main/`;
+  - a non-default ref (an unmerged branch) reads its own
+    `<base><tenant>/<repo>/branches/<hash(ref)>/` prefix first with a read fallback to the
+    repository main prefix, and may write only its own branch prefix;
+  - uploaded, workspace, inline and non-allowlisted git sources are isolated to
+    `<base><tenant>/uploads/<job>/`, reading and writing only that prefix.
+  The repository segment includes a short hash of the canonical repository URL so two
+  repositories cannot share a prefix. The prefixes always end with `/` and are boundary checked.
+  A GitHub git source is fetched service-side and handed to the Pod as an upload transport, so
+  the worker attaches the validated repository and ref as `origin` metadata on that prepared
+  source; `scope_for` reads that origin (or a direct git source) and a caller-supplied `origin`
+  is stripped before preparation, so a job can never choose its prefix.
+- **The native sidecar proxy.** A separate `cache-proxy` container runs as a Kubernetes native
+  sidecar (`initContainers` entry with `restartPolicy: Always`) in the job Pod, built from the
+  same digest-pinned runner image. It holds the storage credential through optional `secretKeyRef`s
+  `CODING_CACHE_PROXY_ACCESS_KEY_ID` (`access_key`) and `CODING_CACHE_PROXY_SECRET_ACCESS_KEY`
+  (`secret_key`) from the Secret named by `CODING_CACHE_PROXY_SECRET` (default
+  `coding-cache-proxy`), receives the backend `CODING_CACHE_PROXY_ENDPOINT`,
+  `CODING_CACHE_PROXY_BUCKET`, `CODING_CACHE_PROXY_REGION`, ordered
+  `CODING_CACHE_PROXY_READ_PREFIXES`, `CODING_CACHE_PROXY_WRITE_PREFIX`,
+  `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` and `CODING_CACHE_PROXY_TMP_DIR=/tmp` (a private 256 MiB
+  `emptyDir`), listens only on `127.0.0.1:4227`, and runs restricted: non-root, read-only root
+  filesystem, all capabilities dropped, no service-account token, no job files and no job spec.
+  It accepts only `GET`, `HEAD` and `PUT` on the exact bucket and prefixes plus internal
+  `GET /healthz`; it rejects query strings (no list/delete/copy/multipart), `x-amz-*` and
+  non-allowlisted headers, absolute targets and other `Host` values, traversal and
+  double-encoded paths, and objects over the size cap. Request bodies are buffered and hashed in
+  its private temp volume before SigV4 signing and forwarding, with at most two concurrent PUT
+  buffers (2 × the 128 MiB ceiling fits the 256 MiB volume) and temp files removed on every exit;
+  error bodies and logs carry no credential or backend configuration. `/healthz` answers 503
+  while the optional credential Secret is unprovisioned (the runner then runs uncached) and 200
+  when ready. Its liveness probe runs `/usr/local/bin/coding-cache-proxy --healthcheck` (GET
+  `/healthz`), which treats both 200 and 503 as alive so an unprovisioned Secret does not restart
+  the sidecar in a loop. A sidecar crash, OOM or restart never changes the Pod phase, and the
+  worker reads only the `runner` container log.
+- **Failure behaviour never changes the verdict.** An sccache wrapper failure re-runs the step
+  once without the wrapper; if the step fails after that, that failure is the step's own verdict,
+  never a cache-failure result. A cargo registry/scratch cache failure stays an infrastructure
+  result. `result.cache` (`{hits, misses, errors}`) is present only when the runner-owned sccache
+  server answered `--show-stats`; the job status never derives from cache availability. A no-cache
+  tenant's Pod carries no cache environment, no proxy sidecar, no credential Secret reference and
+  no cache volume.
+- **Pod resources meet the namespace limits and keep the limit totals.** The proxy requests
+  10m CPU / 32Mi memory and limits 100m CPU / 64Mi, with a 256 MiB `emptyDir`; 32Mi meets the
+  namespace `LimitRange` minimum Container memory of 32Mi (and 10m meets its 10m CPU minimum),
+  and every container stays within the 6 CPU / 20Gi maximum. The runner container's limits
+  subtract 64Mi/100m and its requests subtract 10m CPU / 16Mi memory, so the Pod limit totals
+  remain 19Gi/4 CPU for heavy jobs and 2Gi/1 CPU for light jobs, and the Pod CPU request totals
+  remain 1 CPU (heavy) / 500m (light). The Pod memory request totals are 16Mi above the base tier
+  to cover the sidecar's 32Mi request: 2064Mi heavy (about 2.02Gi) and 1040Mi light (about
+  1.02Gi). The namespace request quota is 8 CPU / 24Gi: eight heavy Pods request 8 CPU and
+  about 16.1Gi, within both caps.
+- **Required provisioning (separate change).** A new Secret in the runs namespace carrying the
+  proxy's own `access_key`/`secret_key` (it must not reuse the previous shared cache
+  credentials) and the runner image built with `coding-cache-proxy` and pinned by digest.
+- **Same-uid `/proc` hardening.** The runner sets `PR_SET_DUMPABLE=0` at startup so a same-uid
+  child cannot read `/proc/<runner>/environ` (the job spec and any remaining job-scoped token).
+  Children still run with the explicit environment allowlist. The `/proc` confinement test is
+  meaningful on Linux (the CI target) only; on a host without `/proc` that probe is vacuous.
+- **Credentials stay in the sidecar.** Every repository-controlled child (build script, compiler,
+  test binary, package manager, bounded command, parity side service) runs with an explicitly
+  constructed environment that carries only the non-secret client settings naming the local
+  sccache server port and the client I/O-error fallback — never a cache backend setting, cache
+  credential, the job spec or a token. Every production process start goes through one helper; a
+  CI guard refuses new direct starts (the build script is the reviewed build-time exception).
 - **Verify it actually cached.** The result carries `cache {hits, misses, errors}` when sccache
   answered, and the Pod log prints `sccache hits=… misses=… errors=…`. ⛔ Never take the job's exit
   code as evidence: sccache logs a cache error and compiles anyway, so a broken cache looks exactly
@@ -587,9 +653,9 @@ runner image carries sccache; the worker switches it on when `CODING_SCCACHE_BUC
 ASCII alphanumeric, `-` or `_`; uuid strings fit). A job of a listed tenant runs with **no cache
 credential at all**:
 
-- The worker builds the Pod without `cache_env`: no `SCCACHE_*`, `RUSTC_WRAPPER`, cache
-  `CARGO_INCREMENTAL`/`AWS_EC2_METADATA_DISABLED` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
-  Secret references. No cache Secret or cache volume is added.
+- The worker builds the Pod without cache environment and without the `cache-proxy` sidecar:
+  no `SCCACHE_*`, `RUSTC_WRAPPER`, cache `CARGO_INCREMENTAL` or credential Secret references. No
+  cache Secret, cache volume or proxy temp volume is added.
 - The job spec carries `no_cache: true` and no `dependency_cache` offer (no signed cache URLs).
   The runner never starts or queries sccache for such a job, drops `RUSTC_WRAPPER` from every
   child, runs the plain compiler/build/test and reports the usual verdict with `result.cache`
@@ -615,20 +681,22 @@ credential at all**:
 | Part | Contents |
 |---|---|
 | container `env` | `CODING_JOB_SPEC`; optionally `CODING_RUNNER_CARGO_JOBS` (a compile-job count, not a credential) |
+| `initContainers` | absent (no cache proxy sidecar) |
 | `volumes` / `volumeMounts` | only the `scratch` `emptyDir` (8 GiB) mounted at `/tmp`; no Secret or cache volume |
 | `envFrom` | absent |
 | `imagePullSecrets` | `registry-pull-secret` (used by the kubelet to pull the image; never mounted into the container) |
 | service-account token | not mounted (`automountServiceAccountToken: false`) |
 | `CODING_JOB_SPEC` fields | `job_id`, `tenant_id`, `kind`, `workspace_id`, `attempt`, `deadline_seconds`, `no_cache`, `input` (source and options), and when the kind needs one, `files_upload` / `artifact_upload` / `build_upload`; **no** `dependency_cache` |
 
-The job's own short-lived capabilities remain in `CODING_JOB_SPEC` (readable by the same uid via
-`/proc`, as for every job Pod): a source fetch capability token (`input.source[].token`, valid
-30 minutes from mint), and for mutating/report/builder kinds an upload capability token
-(`files_upload.token`, `artifact_upload.token`, `build_upload.token`, valid for the job timeout
-plus 300 s). Git sources are fetched worker-side and reach the Pod as upload sources, so no
-GitHub installation token is in the Pod; there is no bucket credential and no signed
-dependency-cache URL. This mode removes cache credentials; it does not remove the job's own
-source/upload capabilities.
+The job's own short-lived capabilities remain in `CODING_JOB_SPEC`: a source fetch capability
+token (`input.source[].token`, valid 30 minutes from mint), and for mutating/report/builder kinds
+an upload capability token (`files_upload.token`, `artifact_upload.token`, `build_upload.token`,
+valid for the job timeout plus 300 s). The runner sets `PR_SET_DUMPABLE=0` at startup so a
+same-uid child cannot read `/proc/<runner>/environ`; children see only their explicit environment
+allowlist. Git sources are fetched worker-side and reach the Pod as upload sources, so no GitHub
+installation token is in the Pod; there is no bucket credential and no signed dependency-cache
+URL. This mode removes cache credentials; it does not remove the job's own source/upload
+capabilities, which are protected by the child environment allowlist and the non-dumpable runner.
 
 ## Dependency cache
 

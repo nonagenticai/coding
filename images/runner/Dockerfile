@@ -37,15 +37,18 @@ COPY src ./src
 # compile time; the build context carries it beside `src`.
 COPY data ./data
 COPY migrations ./migrations
-# Only the runner binary is built: the image carries no control-plane code paths.
+# Only the runner and cache-proxy binaries are built: the image carries no control-plane code
+# paths. `coding-cache-proxy` is the storage-only signing proxy native sidecar in a job Pod.
 RUN --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin coding-runner \
-    && install -D -m 0755 target/release/coding-runner /out/coding-runner
+    cargo build --release --locked --bin coding-runner --bin coding-cache-proxy \
+    && install -D -m 0755 target/release/coding-runner /out/coding-runner \
+    && install -D -m 0755 target/release/coding-cache-proxy /out/coding-cache-proxy
 
-# Runtime stage: the same pinned base, plus the one binary layer and a near-empty smoke layer.
+# Runtime stage: the same pinned base, plus the binary layer and a near-empty smoke layer.
 FROM ${RUNNER_BASE_IMAGE}
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
-# The one property this image must have at build time: the binary execs against this base's glibc.
-RUN coding-runner --version
+COPY --from=build /out/coding-cache-proxy /usr/local/bin/coding-cache-proxy
+# The one property this image must have at build time: both binaries exec against this base's glibc.
+RUN coding-runner --version && coding-cache-proxy --version
 ENTRYPOINT ["/usr/local/bin/coding-runner"]
