@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::github_app::TENANT_KEY_ROOT_ENV;
 use crate::mcp::filter::{TOOLS_ENV, ToolFilter};
+use crate::tenant::{ADMITTED_TENANTS_ENV, AdmittedTenants};
 
 const SANDBOX_BIND_ADDR_ENV: &str = "CODING_SANDBOX_BIND_ADDR";
 
@@ -124,6 +125,10 @@ pub struct Config {
     /// `CODING_GITHUB_TENANT_KEY_ROOT` (optional): root directory for per-tenant GitHub App
     /// key files (`<root>/<tenant>/<relative path>`). Unset refuses tenant file key references.
     pub github_key_root: Option<PathBuf>,
+    /// `CODING_ADMITTED_TENANTS` (optional): comma-separated tenant ids the API admits. Unset
+    /// admits every valid tenant (and logs that at startup); present but empty, blank,
+    /// unreadable (non-UTF-8) or malformed admits nobody.
+    pub admitted_tenants: AdmittedTenants,
 }
 
 impl Config {
@@ -134,16 +139,26 @@ impl Config {
     /// `ConfigError::Missing` when `DATABASE_URL` or `BIND_ADDR` is unset or empty, and
     /// `ConfigError::Invalid` when `BIND_ADDR` is not a `host:port` socket address.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        let admitted_tenants = admitted_from_var(std::env::var(ADMITTED_TENANTS_ENV));
+        Self::from_lookup_with(|k| std::env::var(k).ok(), admitted_tenants)
     }
 
-    /// Testable core of [`Config::from_env`]. Empty values count as unset.
+    /// Testable core of [`Config::from_env`]. Empty values count as unset, except
+    /// `CODING_ADMITTED_TENANTS`, where a present-but-empty value denies every tenant.
     ///
     /// # Errors
     ///
     /// `ConfigError::Missing` when `DATABASE_URL` or `BIND_ADDR` is unset or empty, and
     /// `ConfigError::Invalid` when `BIND_ADDR` is not a `host:port` socket address.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let admitted_tenants = AdmittedTenants::parse(get(ADMITTED_TENANTS_ENV).as_deref());
+        Self::from_lookup_with(get, admitted_tenants)
+    }
+
+    fn from_lookup_with(
+        get: impl Fn(&str) -> Option<String>,
+        admitted_tenants: AdmittedTenants,
+    ) -> Result<Self, ConfigError> {
         let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
         let database_url = get("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
         let bind_raw = get("BIND_ADDR").ok_or(ConfigError::Missing("BIND_ADDR"))?;
@@ -189,7 +204,20 @@ impl Config {
             mcp_task_ttl_ms,
             mcp_tools,
             github_key_root,
+            admitted_tenants,
         })
+    }
+}
+
+/// Map the `CODING_ADMITTED_TENANTS` environment lookup into the admission policy.
+///
+/// A present value is parsed. A value present but not valid UTF-8 is unreadable, so it admits
+/// nobody rather than being mistaken for unset (which would admit everyone).
+fn admitted_from_var(result: Result<String, std::env::VarError>) -> AdmittedTenants {
+    match result {
+        Ok(raw) => AdmittedTenants::parse(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => AdmittedTenants::Unrestricted,
+        Err(std::env::VarError::NotUnicode(_)) => AdmittedTenants::DenyAll,
     }
 }
 
@@ -271,6 +299,46 @@ mod tests {
         assert_eq!(
             cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", " ")]).unwrap_err(),
             ConfigError::Missing("BIND_ADDR")
+        );
+    }
+
+    #[test]
+    fn parses_the_admitted_tenant_list_fail_closed() {
+        let base = [("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "0.0.0.0:9")];
+        let unset = cfg(&base).unwrap();
+        assert_eq!(unset.admitted_tenants, AdmittedTenants::Unrestricted);
+
+        let listed = cfg(&[
+            base[0],
+            base[1],
+            (ADMITTED_TENANTS_ENV, " tenant-a ,tenant-b "),
+        ])
+        .unwrap();
+        assert!(listed.admitted_tenants.admits("tenant-a"));
+        assert!(listed.admitted_tenants.admits("tenant-b"));
+        assert!(!listed.admitted_tenants.admits("tenant-c"));
+
+        for raw in ["", "   ", "tenant-a,", "tenant-a tenant-b", "../x"] {
+            let policy = cfg(&[base[0], base[1], (ADMITTED_TENANTS_ENV, raw)])
+                .unwrap()
+                .admitted_tenants;
+            assert_eq!(policy, AdmittedTenants::DenyAll, "{raw:?}");
+            assert!(!policy.admits("tenant-a"), "{raw:?}");
+        }
+
+        assert_eq!(
+            admitted_from_var(Err(std::env::VarError::NotPresent)),
+            AdmittedTenants::Unrestricted
+        );
+        assert_eq!(
+            admitted_from_var(Err(std::env::VarError::NotUnicode(
+                std::ffi::OsString::from("x")
+            ))),
+            AdmittedTenants::DenyAll
+        );
+        assert_eq!(
+            admitted_from_var(Ok(String::new())),
+            AdmittedTenants::DenyAll
         );
     }
 
