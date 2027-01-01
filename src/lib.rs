@@ -57,6 +57,7 @@ pub mod tenant;
 pub mod tenant_github;
 pub mod worker;
 pub mod workspace;
+pub mod workspace_archive;
 pub mod workspace_git;
 pub mod workspace_search;
 pub mod workspace_store;
@@ -244,6 +245,7 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_tree))
         .routes(routes!(routes::workspaces::workspace_read))
         .routes(routes!(routes::workspaces::workspace_blob))
+        .routes(routes!(routes::workspaces::workspace_archive))
         .routes(routes!(routes::workspaces::workspace_search))
         .routes(routes!(routes::workspaces::workspace_apply))
         .routes(routes!(routes::workspaces::workspace_import))

@@ -934,7 +934,8 @@ the JSON body):
   takes the job and tenant from its per-job token; tenant headers have no effect there.
 - **github**: `POST /api/github` (typed gateway, 94 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
-  `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,
+  `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/archive`
+  (streaming gzip tar of the tree at the current or a chosen `revision`), `/search`,
   `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`, `/revisions`,
   `/checkpoint`, `/graph`, `/architecture`, `/diagrams`, `/traceability`, `/impact`.
 - **projects**: `POST /api/projects` (create), `/api/projects/list`, `/get`, `/delete`,
@@ -1148,6 +1149,19 @@ ingest.
   expose the optional `revision` field, and the MCP `read_file`/`workspace_blob` tools accept it.
   A workspace file whose content-addressed blob is missing from `workspace_blobs` answers
   `409 workspace_blob_missing` (deterministic, non-retryable), never a transient `503`.
+- `POST /api/workspaces/archive` downloads a workspace's whole working tree, or one recorded
+  revision (`{id, revision?}`), as a streaming, reproducible `application/gzip` tar with
+  `x-workspace-revision` and `x-workspace-files` headers. It pins the revision through
+  `workspace_transfer::PinnedRevision`, checks the shared entry/per-file/workspace caps before
+  streaming (`413 workspace_too_large`) and a missing blob (`409 workspace_blob_missing`), and then
+  packs through `source_archive::PackStream` on a blocking thread: blobs are loaded in bounded
+  batches (256 files / 8 MiB), queued through depth-2 message and depth-4 chunk channels, and
+  written to an `http_body::Body` over a bounded `tokio::sync::mpsc` channel, so memory is bounded
+  by the batch and channel sizes rather than the tree (~580 MB / 30k files downloads in one
+  request). Entries are sorted by path with normalised headers, so the bytes equal
+  `source_archive::pack` over the same tree; `POST /api/workspaces/tree` stays the checksum
+  manifest (path, bytes, sha256) and the route is tenant-scoped and ready-checked like the other
+  workspace routes. It is an HTTP-only binary route (not an action-catalog entry).
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
   one transaction under the workspace row lock. `expected_revision` turns a lost
