@@ -826,7 +826,12 @@ forgotten:
 ## Sandbox
 
 `src/sandbox.rs` builds the Pod: read-only root, one 8 GiB `emptyDir` at `/tmp`, the pinned
-`CODING_RUNNER_IMAGE`, and only `CODING_JOB_SPEC` in the environment. Resources follow the
+`CODING_RUNNER_IMAGE`, and `CODING_JOB_SPEC` in the environment (plus the compilation-cache
+environment and optional Secret references when a cache is configured). A tenant on
+`CODING_SCCACHE_DISABLED_TENANTS` gets a Pod with only `CODING_JOB_SPEC` (and the optional
+`CODING_RUNNER_CARGO_JOBS` count), no cache environment, Secret reference, cache volume or
+dependency-cache offer; its runner job carries `no_cache: true` and never runs sccache.
+Resources follow the
 tier on the job row: a heavy job requests 1 CPU / 2 GiB and is limited to 4 CPU / 19 GiB on the large
 kata profile (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); a light job
 requests 500m / 1 GiB and is limited to 1 CPU / 2 GiB on the small one. Profile and multi-source

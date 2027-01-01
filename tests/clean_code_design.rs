@@ -49,6 +49,7 @@ fn analyze_spec(source: Source, options: DesignOptions) -> RunnerSpec {
         artifact_upload: None,
         build_upload: None,
         dependency_cache: None,
+        no_cache: false,
     }
 }
 

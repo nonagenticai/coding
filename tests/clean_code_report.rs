@@ -914,6 +914,7 @@ fn analyze_spec(files: &[(&str, &str)], families: Vec<AnalyzeFamily>) -> RunnerS
         artifact_upload: None,
         build_upload: None,
         dependency_cache: None,
+        no_cache: false,
     }
 }
 

@@ -50,6 +50,7 @@ async fn analyze(name: &str, source: Source) -> TestsReport {
         artifact_upload: None,
         build_upload: None,
         dependency_cache: None,
+        no_cache: false,
     };
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, &work).await;

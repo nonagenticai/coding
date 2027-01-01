@@ -52,6 +52,7 @@ async fn analyze_scoped(name: &str, files: &[(&str, &str)], scope: AnalyzeScope)
         artifact_upload: None,
         build_upload: None,
         dependency_cache: None,
+        no_cache: false,
     };
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, &work).await;
