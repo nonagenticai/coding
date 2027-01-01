@@ -33,6 +33,7 @@ use crate::sandbox::{
 use crate::source_archive::{self, PackFile};
 use crate::store::{self, JobClaim, LeaseOwner, LightJobs, Slot};
 use crate::workspace::{self, Tree};
+use crate::workspace_archive::batch_ranges;
 use crate::workspace_store;
 use crate::workspace_transfer::{PackedArchive, Published, Transfer};
 
@@ -1222,33 +1223,6 @@ fn spool_path(claim: &JobClaim) -> PathBuf {
         std::process::id(),
         claim.id
     ))
-}
-
-/// Split `files` (sorted by path) into batches bounded by file count and declared bytes. A file
-/// whose own size exceeds the byte budget still lands in a batch of its own.
-fn batch_ranges(
-    files: &[workspace_store::FileMeta],
-    max_files: usize,
-    max_bytes: u64,
-) -> Vec<(usize, usize)> {
-    let max_files = max_files.max(1);
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < files.len() {
-        let mut end = start;
-        let mut bytes: u64 = 0;
-        while end < files.len() && end - start < max_files {
-            let size = u64::try_from(files[end].size.max(0)).unwrap_or(u64::MAX);
-            if end > start && bytes.saturating_add(size) > max_bytes {
-                break;
-            }
-            bytes = bytes.saturating_add(size);
-            end += 1;
-        }
-        ranges.push((start, end));
-        start = end;
-    }
-    ranges
 }
 
 /// Turn one batch's metadata and loaded blobs into entries ready for the packer, moving a blob
@@ -3785,6 +3759,7 @@ async fn pod_reap_loop(sandbox: Sandbox, period: Duration, older_than: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_archive::batch_ranges;
     use serde_json::json;
 
     fn claim_with(source: &serde_json::Value) -> JobClaim {

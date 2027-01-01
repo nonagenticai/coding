@@ -1479,6 +1479,100 @@ pub async fn workspace_blob(
     }))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Archive
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveRequest {
+    pub id: String,
+    /// Archive the files as recorded at this revision; omitted archives the current revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+}
+
+/// Download a workspace's working tree, or one recorded revision, as a streaming reproducible
+/// gzip tar. Static-path `POST` with the id in the body, like every workspace route; the
+/// response is `application/gzip` with `x-workspace-revision` and `x-workspace-files` headers.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) for a missing or foreign workspace, `revision_not_found` (404)
+/// for an unknown revision, `workspace_not_ready` (409) while the workspace is creating or
+/// failed, `workspace_blob_missing` (409) when a referenced blob is absent,
+/// `workspace_too_large` (413) over the shared archive caps, `workspace_invalid` (400) for a
+/// negative revision, and `AppError::BadRequest` for a malformed body.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/archive",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ArchiveRequest,
+    responses(
+        (status = 200, description = "Streaming gzip tar of the workspace tree", content_type = "application/gzip"),
+        (status = 400, description = "Invalid body or revision"),
+        (status = 404, description = "Workspace or revision not found"),
+        (status = 409, description = "Workspace not ready or a blob is missing"),
+        (status = 413, description = "Tree over the workspace archive caps"),
+    )
+)]
+pub async fn workspace_archive(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ArchiveRequest>, JsonRejection>,
+) -> Result<Response, AppError> {
+    let req = parse_body(payload)?;
+    validate_requested_revision(req.revision)?;
+    let pinned = crate::workspace_transfer::Transfer::default()
+        .open(&state.pool, tenant.as_str(), &req.id, req.revision)
+        .await?;
+    crate::workspace_archive::check_limits(&pinned.files)?;
+    let shas: BTreeSet<String> = pinned
+        .files
+        .iter()
+        .map(|file| file.sha256.clone())
+        .collect();
+    if let Some(sha) = workspace_store::missing_blob(&state.pool, tenant.as_str(), &shas).await? {
+        let path = pinned
+            .files
+            .iter()
+            .find(|file| file.sha256 == sha)
+            .map_or("", |file| file.path.as_str());
+        return Err(workspace_store::blob_missing(&req.id, Some(&sha), path));
+    }
+    let revision = pinned.revision;
+    let files = pinned.files.len();
+    let rx = crate::workspace_archive::start(req.id.clone(), pinned);
+    let mut response = Response::new(crate::workspace_archive::archive_body(rx));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/gzip"),
+    );
+    let filename = format!("attachment; filename=\"workspace-{}.tar.gz\"", req.id);
+    headers.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_str(&filename).map_err(|_| {
+            AppError::Unavailable("could not build the archive response".to_owned())
+        })?,
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-workspace-revision"),
+        axum::http::HeaderValue::from_str(&revision.to_string()).map_err(|_| {
+            AppError::Unavailable("could not build the archive response".to_owned())
+        })?,
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-workspace-files"),
+        axum::http::HeaderValue::from_str(&files.to_string()).map_err(|_| {
+            AppError::Unavailable("could not build the archive response".to_owned())
+        })?,
+    );
+    Ok(response)
+}
+
 /// Slice `text` to 1-based inclusive lines, bounded to `max_bytes`.
 ///
 /// Returns `(text, actual_start_line, actual_end_line, truncated, total_line_count)`.

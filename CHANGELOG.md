@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `POST /api/workspaces/archive` (`{id, revision?}`) downloads a workspace's whole working tree,
+  or one recorded revision, as a streaming, reproducible `application/gzip` tar with
+  `x-workspace-revision` and `x-workspace-files` headers — one request instead of tens of
+  thousands of per-file `/api/workspaces/blob` calls. It is tenant-scoped and ready-checked like
+  the other workspace routes, refuses a missing blob (`409 workspace_blob_missing`) and a tree
+  over the shared caps (`413 workspace_too_large`) before streaming, and packs through
+  `source_archive::PackStream` in bounded blob batches over bounded channels so memory does not
+  grow with the tree (~30k files / 580 MB). The bytes equal `source_archive::pack` over the same
+  tree and verify against `POST /api/workspaces/tree` checksums. HTTP-only binary route (not a
+  catalog/MCP action).
 - The bounded `command` kind now uses the dependency cache and reports `cache {hits, misses,
   errors}` like a `test` job when the source is a single Rust tree (`Cargo.toml` at the source
   root) or the argv's program is `cargo`: the worker offers the same kind of archive (keyed by
