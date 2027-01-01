@@ -445,6 +445,11 @@ fn cache_proxy_sidecar_holds_storage_credential_and_runner_has_none() {
             .any(|volume| volume["name"] == "cache-proxy-tmp"
                 && volume["emptyDir"]["sizeLimit"] == "256Mi")
     );
+    assert_eq!(
+        coding::cache_proxy::MAX_ALLOWED_OBJECT_BYTES * 2,
+        256 * 1024 * 1024,
+        "the proxy's two concurrent PUT buffers fit the sidecar tmp volume"
+    );
 
     // Cache off: no sidecar and no cache env.
     let plain = Sandbox::new(config("http://127.0.0.1:1")).expect("client");
@@ -500,6 +505,39 @@ fn cache_scope_isolates_tenants_repositories_and_branches() {
             .write_prefix
             .starts_with(&main_scope.write_prefix),
         "a branch can never write the main prefix"
+    );
+    // A GitHub git source reaches the Pod as an upload with a worker-set origin; the scope
+    // follows that origin exactly as it follows a direct git source.
+    let prepared = |git_ref: &str| {
+        json!({ "input": { "source": {
+            "kind": "upload",
+            "id": "up-1",
+            "url": "http://api.test/api/sources/up-1/blob",
+            "token": "not-a-real-token",
+            "sha256": "abc",
+            "origin": { "kind": "git", "repo": "nonagenticai/coding", "ref": git_ref }
+        } } })
+    };
+    let prepared_main = cache.scope_for("tenant-a", "job-prepared-main", &prepared("main"));
+    assert_eq!(prepared_main.write_prefix, main_scope.write_prefix);
+    let prepared_branch =
+        cache.scope_for("tenant-a", "job-prepared-branch", &prepared("feature/x"));
+    assert_eq!(prepared_branch.write_prefix, branch_scope.write_prefix);
+    assert_eq!(prepared_branch.read_prefixes, branch_scope.read_prefixes);
+    let forged_origin = cache.scope_for(
+        "tenant-a",
+        "job-forged-origin",
+        &json!({ "input": { "source": {
+            "kind": "upload",
+            "id": "up-1",
+            "origin": { "kind": "git", "repo": "someone/else", "ref": "main" }
+        } } }),
+    );
+    assert!(
+        forged_origin
+            .write_prefix
+            .starts_with("coding/tenant-a/uploads/"),
+        "a non-allowlisted origin never gets a repository prefix"
     );
     // `refs/heads/main` is the same protected default branch.
     let refs_main = cache.scope_for(

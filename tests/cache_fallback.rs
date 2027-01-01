@@ -456,6 +456,10 @@ async fn start_upstream() -> (String, UpstreamState) {
 
 /// @verify=U1.6 / U1.3: a malicious command job sees no credential, cannot read the runner's
 /// `/proc/<pid>/environ`, and direct calls to the proxy port cannot escape the branch scope.
+///
+/// The `/proc` environment-isolation and `PR_SET_DUMPABLE=0` probes are meaningful on Linux (the
+/// CI target) only; on a host without `/proc` the scan finds nothing and those probes are
+/// trivially clean, while the env, proxy-policy and scope assertions remain active.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one end-to-end malicious-job fixture and assertions.
 async fn malicious_job_cannot_read_credentials_or_escape_scope() {

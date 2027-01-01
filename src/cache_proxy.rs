@@ -39,7 +39,7 @@ use axum::response::Response;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 /// The loopback port the cache proxy listens on inside the job Pod.
 pub const CACHE_PROXY_PORT: u16 = 4227;
@@ -49,8 +49,12 @@ pub const CACHE_PROXY_URL: &str = "http://127.0.0.1:4227";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:4227";
 /// Default maximum object size the proxy buffers or forwards (64 MiB).
 pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
-/// Hard ceiling for the configured maximum object size (256 MiB).
-pub const MAX_ALLOWED_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling for the configured maximum object size (128 MiB): two concurrent buffered PUT
+/// bodies fit in the sidecar's 256 MiB private temporary volume.
+pub const MAX_ALLOWED_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
+/// Concurrent PUT bodies that may hold a temp file at once; `2 * MAX_ALLOWED_OBJECT_BYTES` equals
+/// the sidecar temp volume cap.
+const PUT_BUFFER_SLOTS: usize = 2;
 /// The largest decoded object key the proxy accepts.
 const MAX_KEY_BYTES: usize = 2048;
 /// The largest single decoded path segment the proxy accepts.
@@ -332,14 +336,17 @@ pub fn router(config: ProxyConfig) -> Router {
         .timeout(UPSTREAM_TIMEOUT)
         .build()
         .expect("cache proxy HTTP client builds");
-    Router::new()
-        .fallback(handle)
-        .with_state(Arc::new(Proxy { config, client }))
+    Router::new().fallback(handle).with_state(Arc::new(Proxy {
+        config,
+        client,
+        put_slots: Semaphore::new(PUT_BUFFER_SLOTS),
+    }))
 }
 
 struct Proxy {
     config: ProxyConfig,
     client: reqwest::Client,
+    put_slots: Semaphore,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -451,6 +458,13 @@ async fn dispatch(proxy: &Proxy, request: Request<Body>) -> Result<Response, Pro
             return Err(forbidden());
         }
         let length = declared_length.ok_or_else(bad_request)?;
+        // Bound concurrent temp files to the private volume's capacity; the permit is held until
+        // the upload finishes and the guarded temp file is removed.
+        let _slot = proxy
+            .put_slots
+            .acquire()
+            .await
+            .map_err(|_| service_unavailable())?;
         let (temp, payload_hash) = buffer_body(body, &proxy.config, length).await?;
         let file = std::fs::File::open(&temp.path).map_err(|_| internal_error())?;
         let file_body = reqwest::Body::wrap(FileBody {
@@ -1093,8 +1107,14 @@ mod tests {
         assert!(config_from(&non_loopback).is_err(), "bind must be loopback");
 
         let mut oversized = base_env();
-        assert_eq!(MAX_ALLOWED_OBJECT_BYTES, 268_435_456);
-        oversized.push((ENV_MAX_OBJECT_BYTES, "268435457"));
+        assert_eq!(MAX_ALLOWED_OBJECT_BYTES, 134_217_728);
+        assert_eq!(PUT_BUFFER_SLOTS, 2);
+        assert!(
+            MAX_ALLOWED_OBJECT_BYTES * u64::try_from(PUT_BUFFER_SLOTS).unwrap_or(u64::MAX)
+                <= 256 * 1024 * 1024,
+            "concurrent PUT buffers must fit the sidecar tmp volume"
+        );
+        oversized.push((ENV_MAX_OBJECT_BYTES, "134217729"));
         assert!(config_from(&oversized).is_err());
     }
 

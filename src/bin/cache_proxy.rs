@@ -33,7 +33,7 @@ async fn main() -> ExitCode {
                      In a Pod: reads its fixed environment and serves the loopback cache proxy.\n\n\
                      Usage:\n  \
                      coding-cache-proxy               run the proxy\n  \
-                     coding-cache-proxy --healthcheck  probe GET /healthz and exit 0 when ready\n  \
+                     coding-cache-proxy --healthcheck  probe GET /healthz and exit 0 when answered\n  \
                      coding-cache-proxy --version      print the version\n",
                     version = env!("CARGO_PKG_VERSION"),
                 );
@@ -94,5 +94,29 @@ async fn healthcheck() -> bool {
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1));
-    status == Some("200")
+    proxy_answered(status)
+}
+
+/// Liveness only asks whether the proxy loop answers. `/healthz` itself reports readiness: a
+/// missing optional credential Secret makes it answer 503, and the runner then runs uncached.
+/// Treating that degraded answer as alive keeps the native sidecar's liveness probe from
+/// restarting (and spamming) while the Secret is unprovisioned.
+fn proxy_answered(status: Option<&str>) -> bool {
+    matches!(status, Some("200" | "503"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_answered;
+
+    #[test]
+    fn liveness_accepts_ready_and_degraded_responses() {
+        assert!(proxy_answered(Some("200")));
+        assert!(
+            proxy_answered(Some("503")),
+            "an unprovisioned optional credential Secret is degraded, not dead"
+        );
+        assert!(!proxy_answered(Some("500")));
+        assert!(!proxy_answered(None));
+    }
 }

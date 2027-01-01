@@ -593,13 +593,10 @@ impl CacheConfig {
         let mut repository: Option<String> = None;
         let mut refs: Vec<String> = Vec::new();
         for source in &sources {
-            if source.get("kind").and_then(Value::as_str) != Some("git") {
-                return Self::upload_scope(&base, &tenant_segment, job_id);
-            }
-            let Some(url) = source.get("url").and_then(Value::as_str) else {
+            let Some((url, raw_ref)) = cache_git_origin(source) else {
                 return Self::upload_scope(&base, &tenant_segment, job_id);
             };
-            let normalised = normalise_repo(url);
+            let normalised = normalise_repo(&url);
             if !self.write_repos.contains(&normalised) {
                 return Self::upload_scope(&base, &tenant_segment, job_id);
             }
@@ -608,8 +605,7 @@ impl CacheConfig {
                 Some(first) if first == &normalised => {}
                 Some(_) => return Self::upload_scope(&base, &tenant_segment, job_id),
             }
-            let raw_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
-            refs.push(normalise_ref(raw_ref));
+            refs.push(normalise_ref(&raw_ref));
         }
         let Some(repository) = repository else {
             return Self::upload_scope(&base, &tenant_segment, job_id);
@@ -1217,6 +1213,42 @@ fn repos_from(value: Option<&str>) -> Vec<String> {
 fn normalise_repo(url: &str) -> String {
     let url = url.trim().trim_end_matches('/').to_lowercase();
     url.strip_suffix(".git").unwrap_or(&url).to_owned()
+}
+
+/// The git repository and ref a source contributes to the cache scope. A source still in `git`
+/// form carries its own URL. A GitHub git source is fetched by the worker and reaches the Pod as
+/// an `upload` whose worker-set `origin` names the validated repository and ref; the worker
+/// strips any caller-supplied `origin` before attaching its own, so this metadata never comes
+/// from the job input.
+fn cache_git_origin(source: &Value) -> Option<(String, String)> {
+    match source.get("kind").and_then(Value::as_str)? {
+        "git" => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
+            Some((url.to_owned(), git_ref.to_owned()))
+        }
+        "upload" => {
+            let origin = source.get("origin")?;
+            if origin.get("kind").and_then(Value::as_str) != Some("git") {
+                return None;
+            }
+            let repo = origin.get("repo").and_then(Value::as_str)?;
+            let (owner, name) = repo.split_once('/')?;
+            if owner.is_empty()
+                || name.is_empty()
+                || name.contains('/')
+                || !owner
+                    .bytes()
+                    .chain(name.bytes())
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
+                return None;
+            }
+            let git_ref = origin.get("ref").and_then(Value::as_str).unwrap_or("main");
+            Some((format!("https://github.com/{repo}"), git_ref.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 /// Every `Source` object a job spec carries, in either wire form.

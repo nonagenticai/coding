@@ -186,7 +186,7 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs allowed to use their protected-default-branch main scope; everything else uses an isolated per-job `uploads/` prefix |
 | `CODING_SCCACHE_DEFAULT_BRANCH` | worker | protected default branch name for allowlisted repositories; default `main` |
 | `CODING_CACHE_PROXY_SECRET` | worker | Kubernetes Secret name referenced only by the cache-proxy sidecar, keys `access_key`/`secret_key`; default `coding-cache-proxy` |
-| `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` | worker | maximum buffered/forwarded object size for the proxy; default 64 MiB, ceiling 256 MiB |
+| `CODING_CACHE_PROXY_MAX_OBJECT_BYTES` | worker | maximum buffered/forwarded object size for the proxy; default 64 MiB, ceiling 128 MiB (two concurrent PUT buffers fit the 256 MiB sidecar temp volume) |
 | `CODING_CACHE_READY_TIMEOUT_MS` | runner | bounded readiness window for the proxy `/healthz` and cache server start; default 3000 ms, max 10000 ms |
 | `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
 | `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
@@ -569,6 +569,10 @@ when `CODING_SCCACHE_BUCKET` is set.
     `<base><tenant>/uploads/<job>/`, reading and writing only that prefix.
   The repository segment includes a short hash of the canonical repository URL so two
   repositories cannot share a prefix. The prefixes always end with `/` and are boundary checked.
+  A GitHub git source is fetched service-side and handed to the Pod as an upload transport, so
+  the worker attaches the validated repository and ref as `origin` metadata on that prepared
+  source; `scope_for` reads that origin (or a direct git source) and a caller-supplied `origin`
+  is stripped before preparation, so a job can never choose its prefix.
 - **The native sidecar proxy.** A separate `cache-proxy` container runs as a Kubernetes native
   sidecar (`initContainers` entry with `restartPolicy: Always`) in the job Pod, built from the
   same digest-pinned runner image. It holds the storage credential through optional `secretKeyRef`s
@@ -584,10 +588,14 @@ when `CODING_SCCACHE_BUCKET` is set.
   `GET /healthz`; it rejects query strings (no list/delete/copy/multipart), `x-amz-*` and
   non-allowlisted headers, absolute targets and other `Host` values, traversal and
   double-encoded paths, and objects over the size cap. Request bodies are buffered and hashed in
-  its private temp volume before SigV4 signing and forwarding; error bodies and logs carry no
-  credential or backend configuration. Its liveness probe runs
-  `/usr/local/bin/coding-cache-proxy --healthcheck` (GET `/healthz`). A sidecar crash, OOM or
-  restart never changes the Pod phase, and the worker reads only the `runner` container log.
+  its private temp volume before SigV4 signing and forwarding, with at most two concurrent PUT
+  buffers (2 × the 128 MiB ceiling fits the 256 MiB volume) and temp files removed on every exit;
+  error bodies and logs carry no credential or backend configuration. `/healthz` answers 503
+  while the optional credential Secret is unprovisioned (the runner then runs uncached) and 200
+  when ready. Its liveness probe runs `/usr/local/bin/coding-cache-proxy --healthcheck` (GET
+  `/healthz`), which treats both 200 and 503 as alive so an unprovisioned Secret does not restart
+  the sidecar in a loop. A sidecar crash, OOM or restart never changes the Pod phase, and the
+  worker reads only the `runner` container log.
 - **Failure behaviour never changes the verdict.** An sccache wrapper failure re-runs the step
   once without the wrapper; if the step fails after that, that failure is the step's own verdict,
   never a cache-failure result. A cargo registry/scratch cache failure stays an infrastructure
@@ -605,7 +613,8 @@ when `CODING_SCCACHE_BUCKET` is set.
   review of the namespace `LimitRange` container minimum against the proxy's 16Mi memory request.
 - **Same-uid `/proc` hardening.** The runner sets `PR_SET_DUMPABLE=0` at startup so a same-uid
   child cannot read `/proc/<runner>/environ` (the job spec and any remaining job-scoped token).
-  Children still run with the explicit environment allowlist.
+  Children still run with the explicit environment allowlist. The `/proc` confinement test is
+  meaningful on Linux (the CI target) only; on a host without `/proc` that probe is vacuous.
 - **Credentials stay in the sidecar.** Every repository-controlled child (build script, compiler,
   test binary, package manager, bounded command, parity side service) runs with an explicitly
   constructed environment that carries only the non-secret client settings naming the local

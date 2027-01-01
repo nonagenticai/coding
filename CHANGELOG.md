@@ -27,15 +27,19 @@ All notable changes to this project are documented here. The format follows
   double-encoded paths and oversize objects, and forwards signed SigV4 requests. Default-branch
   allowlisted jobs read/write `<base><tenant>/<repo>/main/`; branch jobs read their own prefix
   first with a main-prefix read fallback and write only their own branch prefix; uploaded,
-  foreign and inline jobs are isolated to a per-job `uploads/` prefix. The runner probes the
-  proxy within a bounded readiness window, falls back to uncached execution or one wrapper-free
-  retry, and reports cache stats only when its server answered; cache failure never becomes the
-  verdict. The sidecar's 10m/16Mi requests and 100m/64Mi limits are subtracted from the runner
-  container so Pod totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light); the sidecar has its own
-  256 MiB temp volume and liveness `/healthz`; worker logs read `?container=runner`. The runner
-  sets `PR_SET_DUMPABLE=0` at startup. New worker/runner settings:
+  foreign and inline jobs are isolated to a per-job `uploads/` prefix. A GitHub git source is
+  fetched service-side and handed over as an upload with the worker-set validated repository/ref
+  `origin` (any caller-supplied origin is stripped), so it keeps the main/branch scope. The runner
+  probes the proxy within a bounded readiness window, falls back to uncached execution or one
+  wrapper-free retry, and reports cache stats only when its server answered; cache failure never
+  becomes the verdict. The sidecar's 10m/16Mi requests and 100m/64Mi limits are subtracted from the
+  runner container so Pod totals stay 19Gi/4 CPU (heavy) and 2Gi/1 CPU (light); the sidecar has its
+  own 256 MiB temp volume with at most two concurrent PUT buffers against a 128 MiB object ceiling,
+  and liveness `/healthz` stays healthy on the 503 for an unprovisioned optional Secret; worker
+  logs read `?container=runner`. The runner sets `PR_SET_DUMPABLE=0` at startup (the `/proc`
+  confinement test is meaningful on Linux CI only). New worker/runner settings:
   `CODING_CACHE_PROXY_SECRET` (default `coding-cache-proxy`), `CODING_CACHE_PROXY_MAX_OBJECT_BYTES`
-  (default 64 MiB), `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and
+  (default 64 MiB, ceiling 128 MiB), `CODING_SCCACHE_DEFAULT_BRANCH` (default `main`) and
   `CODING_CACHE_READY_TIMEOUT_MS` (default 3000 ms). Provisioning a proxy-only storage identity
   and the new runner image digest is a separate change; the existing shared cache credentials
   are no longer referenced by job Pods.
