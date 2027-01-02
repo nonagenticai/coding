@@ -819,9 +819,9 @@ impl DependencyCache {
     ) -> Result<u64, Halt> {
         let limits = Limits::new(self.offer.max_bytes);
         let (layout, archive) = (self.layout.clone(), self.archive_path());
-        // Packing reads the local scratch volume only; give it the save floor, bounded by the
-        // job deadline reserve.
-        let pack_limit = latest.min(TokioInstant::now() + SAVE_FLOOR);
+        // Packing reads the local scratch volume only; it is bounded by the save ceiling and the
+        // job deadline reserve, and the upload after it is sized from the compressed archive.
+        let pack_limit = latest.min(TokioInstant::now() + SAVE_CEILING);
         let bytes = blocking(pack_limit, cancel, {
             let archive = archive.clone();
             move |stop| pack(&layout, &keep, &manifest, &archive, limits, stop)
