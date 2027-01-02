@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(read_statements[0]["Effect"], "Allow");
         assert_eq!(read_statements[0]["Action"], json!(["s3:GetObject"]));
         assert_eq!(resources(&read, "Allow"), vec![arn.clone()]);
-        assert!(actions(&read, "Deny").is_empty());
+        assert_eq!(actions(&read, "Deny"), Vec::<String>::new());
         assert!(evaluate(&read, "s3:GetObject", &arn, false));
         assert!(!evaluate(&read, "s3:PutObject", &arn, false));
         assert!(!evaluate(&read, "s3:GetObject", &sibling, false));
@@ -1537,7 +1537,7 @@ mod tests {
         );
     }
 
-    /// @verify=R3.2: a caller-built session policy is sent as a signed AssumeRole request and the
+    /// @verify=R3.2: a caller-built session policy is sent as a signed `AssumeRole` request and the
     /// returned credential is the parsed session.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // reason: one end-to-end STS request/form assertion fixture.

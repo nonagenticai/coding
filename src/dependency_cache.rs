@@ -1266,6 +1266,27 @@ mod tests {
 
         let recorded = requests.lock().expect("requests").clone();
         assert_eq!(recorded.len(), 2, "one read and one write STS call");
+        for request in &recorded {
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(
+                header("content-type"),
+                Some("application/x-www-form-urlencoded")
+            );
+            let authorization = header("authorization").expect("authorization header");
+            assert!(
+                authorization.starts_with("AWS4-HMAC-SHA256 Credential=worker/"),
+                "STS is signed with the parent identity: {authorization}"
+            );
+            assert!(!authorization.contains("not-a-secret-sentinel"));
+            assert!(!authorization.contains("read-access"));
+            assert!(!authorization.contains("write-access"));
+        }
         assert!(
             recorded[0].body.contains("%22s3%3AGetObject%22"),
             "read session grants GetObject only"
