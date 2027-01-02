@@ -66,10 +66,14 @@ const SAVE_FLOOR: Duration = Duration::from_secs(180);
 const SAVE_CEILING: Duration = Duration::from_mins(15);
 /// The part of the job's deadline a save never touches, so the result line is always written.
 const SAVE_RESERVE: Duration = Duration::from_secs(45);
-/// The conservative transfer rate the size-aware allowances assume. Measured save throughput on a
-/// large archive was about 7.7 MB/s, so 4 MiB/s leaves room for a slower link and for the fixed
-/// work around the transfer (unpack, install, pack).
-const MIN_TRANSFER_RATE_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+/// The conservative save transfer rate. Measured save throughput on a large archive was about
+/// 7.7 MB/s, so 4 MiB/s leaves room for a slower link and for the fixed work around the upload
+/// (pack).
+const SAVE_TRANSFER_RATE_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+/// The conservative restore transfer rate. The download, unpack and install share one allowance,
+/// and a measured warm restore of a 616 MiB archive still hit the time limit at 4 MiB/s, so the
+/// restore direction is assumed at least 1 MiB/s.
+const RESTORE_TRANSFER_RATE_BYTES_PER_SEC: u64 = 1024 * 1024;
 /// One read of the archive while it is uploaded.
 const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The registry directories worth keeping. `registry/src` is left out: cargo unpacks it again.
@@ -568,25 +572,73 @@ struct Restored {
     generation: u32,
 }
 
-/// The time an archive of `bytes` needs at [`MIN_TRANSFER_RATE_BYTES_PER_SEC`], with a floor for
-/// the fixed work around it, capped at `ceiling`.
-fn transfer_allowance(bytes: u64, floor: Duration, ceiling: Duration) -> Duration {
-    let seconds = bytes / MIN_TRANSFER_RATE_BYTES_PER_SEC;
+/// How long each restore phase took, in milliseconds. A phase that was not reached stays 0.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PhaseTimings {
+    /// The GET response body downloaded to the archive file.
+    download_ms: u128,
+    /// The unpack of the archive and install of the restored files.
+    unpack_ms: u128,
+}
+
+/// The outcome of one restore and the phase timings it reached.
+struct RestoreReport {
+    outcome: Result<(Restored, u64), Halt>,
+    timings: PhaseTimings,
+}
+
+/// The Pod log line of a successful restore: non-secret numbers only.
+fn restored_line(
+    units: usize,
+    bytes: u64,
+    generation: u32,
+    millis: u128,
+    timings: PhaseTimings,
+) -> String {
+    format!(
+        "== dependency cache: restored units={units} bytes={bytes} generation={generation} \
+         ms={millis} download_ms={} unpack_ms={}",
+        timings.download_ms, timings.unpack_ms
+    )
+}
+
+/// The Pod log line of a restore that put nothing in place: non-secret numbers only.
+fn not_restored_line(reason: &str, millis: u128, timings: PhaseTimings) -> String {
+    format!(
+        "== dependency cache: not restored ({reason}) ms={millis} download_ms={} unpack_ms={}",
+        timings.download_ms, timings.unpack_ms
+    )
+}
+
+/// The time an archive of `bytes` needs at `rate`, with a floor for the fixed work around it,
+/// capped at `ceiling`.
+fn transfer_allowance(bytes: u64, rate: u64, floor: Duration, ceiling: Duration) -> Duration {
+    let seconds = bytes / rate;
     floor
         .saturating_add(Duration::from_secs(seconds))
         .min(ceiling)
 }
 
 /// How long a restore of an archive of `archive_bytes` may take: the floor plus transfer time at
-/// the conservative rate, no more than the ceiling.
+/// the conservative restore rate, no more than the ceiling.
 fn restore_allowance(archive_bytes: u64) -> Duration {
-    transfer_allowance(archive_bytes, RESTORE_FLOOR, RESTORE_CEILING)
+    transfer_allowance(
+        archive_bytes,
+        RESTORE_TRANSFER_RATE_BYTES_PER_SEC,
+        RESTORE_FLOOR,
+        RESTORE_CEILING,
+    )
 }
 
 /// How long a save of an archive of `archive_bytes` may take: the floor plus transfer time at
-/// the conservative rate, no more than the ceiling.
+/// the conservative save rate, no more than the ceiling.
 fn save_allowance(archive_bytes: u64) -> Duration {
-    transfer_allowance(archive_bytes, SAVE_FLOOR, SAVE_CEILING)
+    transfer_allowance(
+        archive_bytes,
+        SAVE_TRANSFER_RATE_BYTES_PER_SEC,
+        SAVE_FLOOR,
+        SAVE_CEILING,
+    )
 }
 
 /// The archive size to size a restore allowance from: the declared Content-Length when the
@@ -651,21 +703,26 @@ impl DependencyCache {
             restored: None,
         };
         let started = TokioInstant::now();
-        let outcome = cache.restore(started, deadline, cancel).await;
+        let RestoreReport { outcome, timings } = cache.restore(started, deadline, cancel).await;
         let _ = std::fs::remove_file(cache.archive_path());
         let _ = std::fs::remove_dir_all(cache.staging_path());
         let millis = started.elapsed().as_millis();
         match outcome {
             Ok((restored, bytes)) => {
                 println!(
-                    "== dependency cache: restored units={} bytes={bytes} generation={} ms={millis}",
-                    restored.units.len(),
-                    restored.generation
+                    "{}",
+                    restored_line(
+                        restored.units.len(),
+                        bytes,
+                        restored.generation,
+                        millis,
+                        timings,
+                    )
                 );
                 cache.restored = Some(restored);
             }
             Err(Halt::Failed(reason)) => {
-                println!("== dependency cache: not restored ({reason}) ms={millis}");
+                println!("{}", not_restored_line(&reason, millis, timings));
             }
             Err(Halt::Cancelled) => return Err(Interrupted),
         }
@@ -704,36 +761,47 @@ impl DependencyCache {
         started: TokioInstant,
         deadline: TokioInstant,
         cancel: &mut Cancellation,
-    ) -> Result<(Restored, u64), Halt> {
-        let archive = self.archive_path();
-        // The request and its headers wait at most the floor. Once the response is in, the
-        // download, unpack and install share one allowance sized from the declared archive
-        // length (or the offer's `max_bytes` when the server declares none), always bounded by
-        // the job deadline.
-        let header_limit = deadline.min(started + RESTORE_FLOOR);
-        let response = bounded(self.get(), header_limit, cancel).await??;
-        let size = restore_size(response.content_length(), self.offer.max_bytes);
-        let limit = restore_limit(started, deadline, size);
-        let bytes = bounded(self.download(response, &archive), limit, cancel).await??;
-        let staging = self.staging_path();
-        let _ = std::fs::remove_dir_all(&staging);
-        let limits = Limits::new(self.offer.max_bytes);
-        let (layout, identity) = (self.layout.clone(), self.identity.clone());
-        let (manifest, placed) = blocking(limit, cancel, move |stop| {
-            let manifest = unpack(&archive, &staging, &identity, limits, stop)?;
-            if manifest.generation >= MAX_GENERATIONS {
-                return Err(io::Error::other("the archive is due for a fresh start"));
-            }
-            let placed = install(&staging, &layout)?;
-            Ok((manifest, placed))
-        })
-        .await?;
-        let restored = Restored {
-            placed,
-            units: units(&self.layout.target_dir, &self.keep()),
-            generation: manifest.generation,
-        };
-        Ok((restored, bytes))
+    ) -> RestoreReport {
+        let mut timings = PhaseTimings::default();
+        let outcome: Result<(Restored, u64), Halt> = async {
+            let archive = self.archive_path();
+            // The request and its headers wait at most the floor. Once the response is in, the
+            // download, unpack and install share one allowance sized from the declared archive
+            // length (or the offer's `max_bytes` when the server declares none), always bounded
+            // by the job deadline.
+            let header_limit = deadline.min(started + RESTORE_FLOOR);
+            let response = bounded(self.get(), header_limit, cancel).await??;
+            let size = restore_size(response.content_length(), self.offer.max_bytes);
+            let limit = restore_limit(started, deadline, size);
+            let download_started = TokioInstant::now();
+            let downloaded = bounded(self.download(response, &archive), limit, cancel).await;
+            timings.download_ms = download_started.elapsed().as_millis();
+            let bytes = downloaded??;
+            let staging = self.staging_path();
+            let _ = std::fs::remove_dir_all(&staging);
+            let limits = Limits::new(self.offer.max_bytes);
+            let (layout, identity) = (self.layout.clone(), self.identity.clone());
+            let unpack_started = TokioInstant::now();
+            let unpacked = blocking(limit, cancel, move |stop| {
+                let manifest = unpack(&archive, &staging, &identity, limits, stop)?;
+                if manifest.generation >= MAX_GENERATIONS {
+                    return Err(io::Error::other("the archive is due for a fresh start"));
+                }
+                let placed = install(&staging, &layout)?;
+                Ok((manifest, placed))
+            })
+            .await;
+            timings.unpack_ms = unpack_started.elapsed().as_millis();
+            let (manifest, placed) = unpacked?;
+            let restored = Restored {
+                placed,
+                units: units(&self.layout.target_dir, &self.keep()),
+                generation: manifest.generation,
+            };
+            Ok((restored, bytes))
+        }
+        .await;
+        RestoreReport { outcome, timings }
     }
 
     /// Send the GET request and check its status. The response's declared length sizes the
@@ -1197,20 +1265,22 @@ mod tests {
 
     #[test]
     fn large_archive_restore_allowance_fits_the_transfer() {
-        // 616 MiB at 4 MiB/s is 154 s on top of the 90 s floor: well past the old fixed cap.
+        // 616 MiB at 1 MiB/s is 616 s on top of the 90 s floor: 706 s, well past the 243 s
+        // allowance that timed out the measured warm restore.
         let shared = restore_allowance(616 * MIB);
-        assert_eq!(shared, Duration::from_secs(244));
+        assert_eq!(shared, Duration::from_secs(706));
+        assert!(shared >= Duration::from_secs(700), "{shared:?}");
         let maximum = restore_allowance(1536 * MIB);
-        assert_eq!(maximum, Duration::from_secs(474));
-        assert!(maximum >= Duration::from_secs(450), "{maximum:?}");
+        assert_eq!(maximum, RESTORE_CEILING);
         assert!(maximum <= RESTORE_CEILING, "{maximum:?}");
     }
 
     #[test]
     fn restore_allowance_has_a_floor_and_ceiling() {
         assert_eq!(restore_allowance(0), RESTORE_FLOOR);
-        assert_eq!(restore_allowance(MIB), RESTORE_FLOOR);
-        assert_eq!(restore_allowance(1536 * MIB), Duration::from_secs(90 + 384));
+        assert_eq!(restore_allowance(MIB / 2), RESTORE_FLOOR);
+        assert_eq!(restore_allowance(MIB), Duration::from_secs(91));
+        assert_eq!(restore_allowance(1536 * MIB), RESTORE_CEILING);
         assert_eq!(restore_allowance(u64::MAX), RESTORE_CEILING);
     }
 
@@ -1226,6 +1296,12 @@ mod tests {
             restore_allowance(restore_size(None, max_bytes)),
             restore_allowance(max_bytes)
         );
+        // A declared zero length stays zero and gets the floor.
+        assert_eq!(restore_size(Some(0), max_bytes), 0);
+        assert_eq!(
+            restore_allowance(restore_size(Some(0), max_bytes)),
+            RESTORE_FLOOR
+        );
     }
 
     #[test]
@@ -1240,9 +1316,48 @@ mod tests {
         let long = started + Duration::from_secs(4000);
         assert_eq!(
             restore_limit(started, long, 616 * MIB),
-            started + restore_allowance(616 * MIB)
+            started + Duration::from_secs(706)
         );
-        assert!(restore_limit(started, long, u64::MAX) <= started + RESTORE_CEILING);
+        assert_eq!(
+            restore_limit(started, long, u64::MAX),
+            started + RESTORE_CEILING
+        );
+    }
+
+    #[test]
+    fn restore_log_lines_include_phase_timings() {
+        let timings = PhaseTimings {
+            download_ms: 301_500,
+            unpack_ms: 47_250,
+        };
+        let restored = restored_line(637, 645_861_471, 0, 350_000, timings);
+        assert_eq!(
+            restored,
+            "== dependency cache: restored units=637 bytes=645861471 generation=0 ms=350000 \
+             download_ms=301500 unpack_ms=47250"
+        );
+
+        let timed_out = not_restored_line(
+            "time limit",
+            243_129,
+            PhaseTimings {
+                download_ms: 243_000,
+                unpack_ms: 0,
+            },
+        );
+        assert_eq!(
+            timed_out,
+            "== dependency cache: not restored (time limit) ms=243129 \
+             download_ms=243000 unpack_ms=0"
+        );
+
+        let missing = not_restored_line("no archive yet", 168, PhaseTimings::default());
+        assert_eq!(
+            missing,
+            "== dependency cache: not restored (no archive yet) ms=168 download_ms=0 unpack_ms=0"
+        );
+        assert!(restored.starts_with("== dependency cache: restored "));
+        assert!(timed_out.starts_with("== dependency cache: not restored (time limit)"));
     }
 
     #[test]
@@ -1287,6 +1402,120 @@ mod tests {
         format!("http://{address}/object")
     }
 
+    /// A server that sends response headers and then never sends the body.
+    async fn stalled_body_bucket() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        if request
+                            .windows(4)
+                            .any(|window| window == b"\r\n\r\n".as_slice())
+                        {
+                            break;
+                        }
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                        .await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        format!("http://{address}/object")
+    }
+
+    #[tokio::test]
+    async fn restore_reports_phase_timings_for_a_downloaded_archive() {
+        let store = Store::default();
+        let url = bucket(Arc::clone(&store)).await;
+        let mut job = Job::new("timings", &url);
+        let cache = job.open().await;
+        job.build("dep", "h1");
+        job.save(cache).await;
+        job.forget();
+        let layout = Layout {
+            target_dir: job.root.join("src.target"),
+            cargo_home: job.root.join("cargo"),
+        };
+        let source = job.root.join("src");
+        let identity = identity(&source, &layout).await.expect("identity");
+        let cache = DependencyCache {
+            offer: job.offer.clone(),
+            layout,
+            lock: job.root.join("src/Cargo.lock"),
+            identity,
+            restored: None,
+        };
+        let started = TokioInstant::now();
+        let deadline = started + Duration::from_secs(600);
+        let report = cache.restore(started, deadline, &mut job.cancel).await;
+        let Ok((restored, bytes)) = report.outcome else {
+            panic!("the saved archive should restore");
+        };
+        assert_eq!(restored.generation, 0);
+        assert!(bytes > 0);
+        let elapsed = started.elapsed().as_millis();
+        assert!(
+            report.timings.download_ms <= elapsed,
+            "{:?}",
+            report.timings
+        );
+        assert!(report.timings.unpack_ms <= elapsed, "{:?}", report.timings);
+        assert!(
+            report.timings.download_ms + report.timings.unpack_ms <= elapsed,
+            "{:?} took longer than {elapsed} ms",
+            report.timings
+        );
+        let _ = std::fs::remove_dir_all(&job.root);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_times_out_with_the_download_elapsed_and_no_unpack() {
+        let url = stalled_body_bucket().await;
+        let mut job = Job::new("stalled-body", &url);
+        let cache = DependencyCache {
+            offer: job.offer.clone(),
+            layout: Layout {
+                target_dir: job.root.join("src.target"),
+                cargo_home: job.root.join("cargo"),
+            },
+            lock: job.root.join("src/Cargo.lock"),
+            identity: "test".to_owned(),
+            restored: None,
+        };
+        let started = TokioInstant::now();
+        let deadline = started + Duration::from_millis(500);
+        let report = cache.restore(started, deadline, &mut job.cancel).await;
+        let Err(Halt::Failed(reason)) = report.outcome else {
+            panic!("expected the time-limit reason");
+        };
+        assert_eq!(reason, "time limit");
+        assert!(
+            report.timings.download_ms >= 200,
+            "the download phase elapsed was not measured: {:?}",
+            report.timings
+        );
+        assert_eq!(report.timings.unpack_ms, 0, "unpack was not reached");
+        assert!(report.timings.download_ms <= started.elapsed().as_millis());
+        let _ = std::fs::remove_dir_all(&job.root);
+    }
+
     #[tokio::test]
     async fn a_stalled_restore_ends_with_the_time_limit_reason_and_keeps_the_job_uncached() {
         let url = stalled_bucket().await;
@@ -1305,11 +1534,16 @@ mod tests {
         // A restore bounded by a short job deadline ends as a time limit, not a hang.
         let started = TokioInstant::now();
         let deadline = started + Duration::from_millis(200);
-        let outcome = cache.restore(started, deadline, &mut job.cancel).await;
-        let Err(Halt::Failed(reason)) = outcome else {
+        let report = cache.restore(started, deadline, &mut job.cancel).await;
+        let Err(Halt::Failed(reason)) = report.outcome else {
             panic!("expected the time-limit reason");
         };
         assert_eq!(reason, "time limit");
+        assert_eq!(
+            report.timings,
+            PhaseTimings::default(),
+            "the header wait came before any download"
+        );
         // Through open, a stalled restore is a job without a cache, never an error.
         let source = job.root.join("src");
         let deadline = TokioInstant::now() + Duration::from_millis(200);
