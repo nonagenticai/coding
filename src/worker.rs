@@ -1728,7 +1728,9 @@ async fn start_pod(
                 claim,
                 workspace_ref.as_deref(),
                 spec.to_string().len(),
-            ) {
+            )
+            .await
+            {
                 spec["dependency_cache"] = offer;
             }
         }
@@ -1931,7 +1933,7 @@ async fn job_spec(
 }
 
 /// The dependency-cache offer for a job, or `None` for a cache-disabled tenant or no cache.
-fn dependency_cache_offer(
+async fn dependency_cache_offer(
     cache: Option<&crate::dependency_cache::DependencyCache>,
     cache_disabled: bool,
     claim: &JobClaim,
@@ -1941,7 +1943,7 @@ fn dependency_cache_offer(
     if cache_disabled {
         return None;
     }
-    cache?.offer(claim, workspace_ref, spec_bytes)
+    cache?.offer(claim, workspace_ref, spec_bytes).await
 }
 
 /// Which per-attempt upload capability token to mint for a runner Pod spec.
@@ -3821,11 +3823,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_cache_disabled_tenant_gets_no_dependency_cache_offer() {
-        let cache = crate::dependency_cache::DependencyCache::from_lookup(|name| match name {
+    #[tokio::test]
+    async fn a_cache_disabled_tenant_gets_no_dependency_cache_offer() {
+        async fn sts_ok() -> &'static str {
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials>\
+             <AccessKeyId>stub-access</AccessKeyId>\
+             <SecretAccessKey>stub-secret</SecretAccessKey>\
+             <SessionToken>stub-token</SessionToken>\
+             </Credentials></AssumeRoleResult></AssumeRoleResponse>"
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sts stub");
+        let address = listener.local_addr().expect("sts stub address");
+        let app = axum::Router::new().fallback(sts_ok);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let endpoint = format!("http://{address}");
+        let cache = crate::dependency_cache::DependencyCache::from_lookup(move |name| match name {
             "CODING_DEPENDENCY_CACHE_BUCKET" => Some("test-deps".to_owned()),
-            "CODING_DEPENDENCY_CACHE_ENDPOINT" => Some("http://127.0.0.1:9000".to_owned()),
+            "CODING_DEPENDENCY_CACHE_ENDPOINT" => Some(endpoint.clone()),
             "CODING_DEPENDENCY_CACHE_ACCESS_KEY" => Some("test-access".to_owned()),
             "CODING_DEPENDENCY_CACHE_SECRET_KEY" => Some("test-secret".to_owned()),
             _ => None,
@@ -3848,14 +3866,22 @@ mod tests {
             lease_owner: LeaseOwner::new("test-worker/unit"),
         };
         assert!(
-            dependency_cache_offer(Some(&cache), true, &claim, None, 100).is_none(),
+            dependency_cache_offer(Some(&cache), true, &claim, None, 100)
+                .await
+                .is_none(),
             "a cache-disabled tenant gets no offer"
         );
         assert!(
-            dependency_cache_offer(Some(&cache), false, &claim, None, 100).is_some(),
+            dependency_cache_offer(Some(&cache), false, &claim, None, 100)
+                .await
+                .is_some(),
             "an unlisted tenant keeps the offer"
         );
-        assert!(dependency_cache_offer(None, false, &claim, None, 100).is_none());
+        assert!(
+            dependency_cache_offer(None, false, &claim, None, 100)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
