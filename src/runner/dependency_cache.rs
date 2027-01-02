@@ -59,11 +59,11 @@ const MAX_GENERATIONS: u32 = 12;
 /// The shortest a restore may take: connect, headers, a small archive, unpack and install.
 const RESTORE_FLOOR: Duration = Duration::from_secs(90);
 /// The longest a restore may take regardless of archive size.
-const RESTORE_CEILING: Duration = Duration::from_secs(900);
+const RESTORE_CEILING: Duration = Duration::from_mins(15);
 /// The shortest a save may take: pack a small archive and upload it.
 const SAVE_FLOOR: Duration = Duration::from_secs(180);
 /// The longest a save may take after the checks are done, regardless of archive size.
-const SAVE_CEILING: Duration = Duration::from_secs(900);
+const SAVE_CEILING: Duration = Duration::from_mins(15);
 /// The part of the job's deadline a save never touches, so the result line is always written.
 const SAVE_RESERVE: Duration = Duration::from_secs(45);
 /// The conservative transfer rate the size-aware allowances assume. Measured save throughput on a
@@ -1199,9 +1199,9 @@ mod tests {
     fn large_archive_restore_allowance_fits_the_transfer() {
         // 616 MiB at 4 MiB/s is 154 s on top of the 90 s floor: well past the old fixed cap.
         let shared = restore_allowance(616 * MIB);
-        assert!(shared >= Duration::from_secs(240), "{shared:?}");
-        assert!(shared > Duration::from_secs(90));
+        assert_eq!(shared, Duration::from_secs(244));
         let maximum = restore_allowance(1536 * MIB);
+        assert_eq!(maximum, Duration::from_secs(474));
         assert!(maximum >= Duration::from_secs(450), "{maximum:?}");
         assert!(maximum <= RESTORE_CEILING, "{maximum:?}");
     }
@@ -1231,13 +1231,13 @@ mod tests {
     #[test]
     fn restore_limit_never_passes_the_job_deadline() {
         let started = TokioInstant::now();
-        let short = started + Duration::from_secs(60);
+        let short = started + Duration::from_secs(61);
         assert_eq!(
             restore_limit(started, short, 1536 * MIB),
             short,
             "the job deadline bounds a large archive"
         );
-        let long = started + Duration::from_secs(3600);
+        let long = started + Duration::from_secs(4000);
         assert_eq!(
             restore_limit(started, long, 616 * MIB),
             started + restore_allowance(616 * MIB)
@@ -1250,8 +1250,9 @@ mod tests {
         assert_eq!(save_allowance(0), SAVE_FLOOR);
         assert_eq!(save_allowance(MIB), SAVE_FLOOR);
         let large = save_allowance(616 * MIB);
-        assert!(large >= Duration::from_secs(300), "{large:?}");
+        assert_eq!(large, Duration::from_secs(334));
         let maximum = save_allowance(1536 * MIB);
+        assert_eq!(maximum, Duration::from_secs(564));
         assert!(maximum >= Duration::from_secs(450), "{maximum:?}");
         assert!(maximum <= SAVE_CEILING, "{maximum:?}");
         assert_eq!(save_allowance(u64::MAX), SAVE_CEILING);

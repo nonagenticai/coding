@@ -16,8 +16,8 @@ All notable changes to this project are documented here. The format follows
   still wait at most 90 s. A save packs under a bounded allowance (at most the 900 s ceiling)
   and then uploads within `180 s + archive_size / 4 MiB/s` (capped at 900 s) sized from the
   compressed archive, still stopping 45 s before the job deadline. A stalled or over-limit
-  transfer remains
-  `not restored (time limit)` / `not saved (time limit)` and never changes the job verdict.
+  transfer remains `not restored (time limit)` / `not saved (time limit)` and never changes
+  the job verdict.
 
 ### Added
 
