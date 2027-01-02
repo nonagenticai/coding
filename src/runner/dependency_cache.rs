@@ -56,12 +56,20 @@ const MAX_ENTRIES: u64 = 400_000;
 /// A changed dependency leaves its old unit in the archive. After this many saves on top of each
 /// other the next job starts empty, which drops them.
 const MAX_GENERATIONS: u32 = 12;
-/// How long a restore may take before the job goes on without it.
-const RESTORE_LIMIT: Duration = Duration::from_secs(90);
-/// How long a save may take after the checks are done.
-const SAVE_LIMIT: Duration = Duration::from_secs(180);
+/// The shortest a restore may take: connect, headers, a small archive, unpack and install.
+const RESTORE_FLOOR: Duration = Duration::from_secs(90);
+/// The longest a restore may take regardless of archive size.
+const RESTORE_CEILING: Duration = Duration::from_mins(15);
+/// The shortest a save may take: pack a small archive and upload it.
+const SAVE_FLOOR: Duration = Duration::from_secs(180);
+/// The longest a save may take after the checks are done, regardless of archive size.
+const SAVE_CEILING: Duration = Duration::from_mins(15);
 /// The part of the job's deadline a save never touches, so the result line is always written.
 const SAVE_RESERVE: Duration = Duration::from_secs(45);
+/// The conservative transfer rate the size-aware allowances assume. Measured save throughput on a
+/// large archive was about 7.7 MB/s, so 4 MiB/s leaves room for a slower link and for the fixed
+/// work around the transfer (unpack, install, pack).
+const MIN_TRANSFER_RATE_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
 /// One read of the archive while it is uploaded.
 const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The registry directories worth keeping. `registry/src` is left out: cargo unpacks it again.
@@ -560,6 +568,49 @@ struct Restored {
     generation: u32,
 }
 
+/// The time an archive of `bytes` needs at [`MIN_TRANSFER_RATE_BYTES_PER_SEC`], with a floor for
+/// the fixed work around it, capped at `ceiling`.
+fn transfer_allowance(bytes: u64, floor: Duration, ceiling: Duration) -> Duration {
+    let seconds = bytes / MIN_TRANSFER_RATE_BYTES_PER_SEC;
+    floor
+        .saturating_add(Duration::from_secs(seconds))
+        .min(ceiling)
+}
+
+/// How long a restore of an archive of `archive_bytes` may take: the floor plus transfer time at
+/// the conservative rate, no more than the ceiling.
+fn restore_allowance(archive_bytes: u64) -> Duration {
+    transfer_allowance(archive_bytes, RESTORE_FLOOR, RESTORE_CEILING)
+}
+
+/// How long a save of an archive of `archive_bytes` may take: the floor plus transfer time at
+/// the conservative rate, no more than the ceiling.
+fn save_allowance(archive_bytes: u64) -> Duration {
+    transfer_allowance(archive_bytes, SAVE_FLOOR, SAVE_CEILING)
+}
+
+/// The archive size to size a restore allowance from: the declared Content-Length when the
+/// server sent one, otherwise the largest archive the offer allows. A declaration over the offer
+/// limit is clamped to it, since the download never reads more than that.
+fn restore_size(content_length: Option<u64>, max_bytes: u64) -> u64 {
+    content_length.map_or(max_bytes, |length| length.min(max_bytes))
+}
+
+/// The latest instant a restore may run to: no later than the job deadline and no later than the
+/// size-aware allowance from `started`.
+fn restore_limit(
+    started: TokioInstant,
+    deadline: TokioInstant,
+    archive_bytes: u64,
+) -> TokioInstant {
+    deadline.min(started + restore_allowance(archive_bytes))
+}
+
+/// The latest instant a save may run to: it never touches the last [`SAVE_RESERVE`] of the job.
+fn save_deadline(deadline: TokioInstant, now: TokioInstant) -> TokioInstant {
+    deadline.checked_sub(SAVE_RESERVE).unwrap_or(now)
+}
+
 /// The dependency cache of one job.
 pub(crate) struct DependencyCache {
     offer: DependencyCacheOffer,
@@ -600,8 +651,7 @@ impl DependencyCache {
             restored: None,
         };
         let started = TokioInstant::now();
-        let limit = deadline.min(started + RESTORE_LIMIT);
-        let outcome = cache.restore(limit, cancel).await;
+        let outcome = cache.restore(started, deadline, cancel).await;
         let _ = std::fs::remove_file(cache.archive_path());
         let _ = std::fs::remove_dir_all(cache.staging_path());
         let millis = started.elapsed().as_millis();
@@ -651,11 +701,20 @@ impl DependencyCache {
 
     async fn restore(
         &self,
-        limit: TokioInstant,
+        started: TokioInstant,
+        deadline: TokioInstant,
         cancel: &mut Cancellation,
     ) -> Result<(Restored, u64), Halt> {
         let archive = self.archive_path();
-        let bytes = bounded(self.download(&archive), limit, cancel).await??;
+        // The request and its headers wait at most the floor. Once the response is in, the
+        // download, unpack and install share one allowance sized from the declared archive
+        // length (or the offer's `max_bytes` when the server declares none), always bounded by
+        // the job deadline.
+        let header_limit = deadline.min(started + RESTORE_FLOOR);
+        let response = bounded(self.get(), header_limit, cancel).await??;
+        let size = restore_size(response.content_length(), self.offer.max_bytes);
+        let limit = restore_limit(started, deadline, size);
+        let bytes = bounded(self.download(response, &archive), limit, cancel).await??;
         let staging = self.staging_path();
         let _ = std::fs::remove_dir_all(&staging);
         let limits = Limits::new(self.offer.max_bytes);
@@ -677,9 +736,10 @@ impl DependencyCache {
         Ok((restored, bytes))
     }
 
-    /// Fetch the archive to a file, never more than the limit.
-    async fn download(&self, archive: &Path) -> Result<u64, Halt> {
-        let mut response = client()?
+    /// Send the GET request and check its status. The response's declared length sizes the
+    /// restore allowance.
+    async fn get(&self) -> Result<reqwest::Response, Halt> {
+        let response = client()?
             .get(&self.offer.get_url)
             .send()
             .await
@@ -690,6 +750,11 @@ impl DependencyCache {
         if !response.status().is_success() {
             return Err(Halt::Failed(format!("HTTP {}", response.status())));
         }
+        Ok(response)
+    }
+
+    /// Fetch the archive to a file, never more than the limit.
+    async fn download(&self, mut response: reqwest::Response, archive: &Path) -> Result<u64, Halt> {
         let mut file = tokio::fs::File::create(archive).await.map_err(failed)?;
         let mut bytes = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(|error| transport(&error))? {
@@ -722,17 +787,14 @@ impl DependencyCache {
             return;
         }
         let started = TokioInstant::now();
-        let limit = deadline
-            .checked_sub(SAVE_RESERVE)
-            .unwrap_or(started)
-            .min(started + SAVE_LIMIT);
-        if limit <= started {
+        let latest = save_deadline(deadline, started);
+        if latest <= started {
             println!("== dependency cache: not saved (no time left)");
             return;
         }
         let generation = self.restored.as_ref().map_or(0, |old| old.generation + 1);
         let manifest = Manifest::new(&self.identity, generation);
-        let outcome = self.store(keep, manifest, limit, cancel).await;
+        let outcome = self.store(keep, manifest, latest, cancel).await;
         let _ = std::fs::remove_file(self.archive_path());
         let millis = started.elapsed().as_millis();
         match outcome {
@@ -752,12 +814,15 @@ impl DependencyCache {
         &self,
         keep: BTreeSet<String>,
         manifest: Manifest,
-        limit: TokioInstant,
+        latest: TokioInstant,
         cancel: &mut Cancellation,
     ) -> Result<u64, Halt> {
         let limits = Limits::new(self.offer.max_bytes);
         let (layout, archive) = (self.layout.clone(), self.archive_path());
-        let bytes = blocking(limit, cancel, {
+        // Packing reads the local scratch volume only; it is bounded by the save ceiling and the
+        // job deadline reserve, and the upload after it is sized from the compressed archive.
+        let pack_limit = latest.min(TokioInstant::now() + SAVE_CEILING);
+        let bytes = blocking(pack_limit, cancel, {
             let archive = archive.clone();
             move |stop| pack(&layout, &keep, &manifest, &archive, limits, stop)
         })
@@ -771,7 +836,9 @@ impl DependencyCache {
             .header(reqwest::header::CONTENT_LENGTH, bytes)
             .body(reqwest::Body::wrap(body))
             .send();
-        let response = bounded(request, limit, cancel)
+        // The upload allowance is sized from the compressed archive, bounded by the job deadline.
+        let upload_limit = latest.min(TokioInstant::now() + save_allowance(bytes));
+        let response = bounded(request, upload_limit, cancel)
             .await?
             .map_err(|error| transport(&error))?;
         if !response.status().is_success() {
@@ -1123,6 +1190,134 @@ mod tests {
         assert!(!job.root.join("src.target").exists());
         assert!(!job.root.join("cargo/registry/index").exists());
         assert!(own.exists());
+        let _ = std::fs::remove_dir_all(&job.root);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn large_archive_restore_allowance_fits_the_transfer() {
+        // 616 MiB at 4 MiB/s is 154 s on top of the 90 s floor: well past the old fixed cap.
+        let shared = restore_allowance(616 * MIB);
+        assert_eq!(shared, Duration::from_secs(244));
+        let maximum = restore_allowance(1536 * MIB);
+        assert_eq!(maximum, Duration::from_secs(474));
+        assert!(maximum >= Duration::from_secs(450), "{maximum:?}");
+        assert!(maximum <= RESTORE_CEILING, "{maximum:?}");
+    }
+
+    #[test]
+    fn restore_allowance_has_a_floor_and_ceiling() {
+        assert_eq!(restore_allowance(0), RESTORE_FLOOR);
+        assert_eq!(restore_allowance(MIB), RESTORE_FLOOR);
+        assert_eq!(restore_allowance(1536 * MIB), Duration::from_secs(90 + 384));
+        assert_eq!(restore_allowance(u64::MAX), RESTORE_CEILING);
+    }
+
+    #[test]
+    fn restore_size_uses_content_length_and_max_bytes_fallback() {
+        let max_bytes = 1536 * MIB;
+        assert_eq!(restore_size(Some(616 * MIB), max_bytes), 616 * MIB);
+        assert_eq!(restore_size(None, max_bytes), max_bytes);
+        assert_eq!(restore_size(Some(max_bytes), max_bytes), max_bytes);
+        assert_eq!(restore_size(Some(max_bytes + 1), max_bytes), max_bytes);
+        // Without Content-Length the allowance is the one for the offer's max_bytes.
+        assert_eq!(
+            restore_allowance(restore_size(None, max_bytes)),
+            restore_allowance(max_bytes)
+        );
+    }
+
+    #[test]
+    fn restore_limit_never_passes_the_job_deadline() {
+        let started = TokioInstant::now();
+        let short = started + Duration::from_secs(61);
+        assert_eq!(
+            restore_limit(started, short, 1536 * MIB),
+            short,
+            "the job deadline bounds a large archive"
+        );
+        let long = started + Duration::from_secs(4000);
+        assert_eq!(
+            restore_limit(started, long, 616 * MIB),
+            started + restore_allowance(616 * MIB)
+        );
+        assert!(restore_limit(started, long, u64::MAX) <= started + RESTORE_CEILING);
+    }
+
+    #[test]
+    fn save_allowance_scales_for_large_archives_and_is_bounded() {
+        assert_eq!(save_allowance(0), SAVE_FLOOR);
+        assert_eq!(save_allowance(MIB), SAVE_FLOOR);
+        let large = save_allowance(616 * MIB);
+        assert_eq!(large, Duration::from_secs(334));
+        let maximum = save_allowance(1536 * MIB);
+        assert_eq!(maximum, Duration::from_secs(564));
+        assert!(maximum >= Duration::from_secs(450), "{maximum:?}");
+        assert!(maximum <= SAVE_CEILING, "{maximum:?}");
+        assert_eq!(save_allowance(u64::MAX), SAVE_CEILING);
+    }
+
+    #[test]
+    fn save_deadline_keeps_the_reserve() {
+        let now = TokioInstant::now();
+        let deadline = now + Duration::from_secs(600);
+        assert_eq!(save_deadline(deadline, now), deadline - SAVE_RESERVE);
+        // A deadline inside the reserve leaves no time to save.
+        let tight = now + Duration::from_secs(10);
+        assert!(
+            save_deadline(tight, now) <= now,
+            "less than the reserve leaves no time"
+        );
+    }
+
+    async fn stalled_bucket() -> String {
+        let app = axum::Router::new().route(
+            "/object",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{address}/object")
+    }
+
+    #[tokio::test]
+    async fn a_stalled_restore_ends_with_the_time_limit_reason_and_keeps_the_job_uncached() {
+        let url = stalled_bucket().await;
+        let mut job = Job::new("stalled", &url);
+        let layout = Layout {
+            target_dir: job.root.join("src.target"),
+            cargo_home: job.root.join("cargo"),
+        };
+        let cache = DependencyCache {
+            offer: job.offer.clone(),
+            layout: layout.clone(),
+            lock: job.root.join("src/Cargo.lock"),
+            identity: "test".to_owned(),
+            restored: None,
+        };
+        // A restore bounded by a short job deadline ends as a time limit, not a hang.
+        let started = TokioInstant::now();
+        let deadline = started + Duration::from_millis(200);
+        let outcome = cache.restore(started, deadline, &mut job.cancel).await;
+        let Err(Halt::Failed(reason)) = outcome else {
+            panic!("expected the time-limit reason");
+        };
+        assert_eq!(reason, "time limit");
+        // Through open, a stalled restore is a job without a cache, never an error.
+        let source = job.root.join("src");
+        let deadline = TokioInstant::now() + Duration::from_millis(200);
+        let opened = DependencyCache::open(&job.offer, &source, layout, deadline, &mut job.cancel)
+            .await
+            .expect("not interrupted")
+            .expect("the toolchain answers");
+        assert!(!opened.is_restored());
         let _ = std::fs::remove_dir_all(&job.root);
     }
 }
