@@ -9,7 +9,7 @@
 //! are not granted. The returned session credential is handed to the cache-proxy sidecar only.
 
 use std::fmt;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -31,6 +31,14 @@ pub const MAX_SESSION_POLICY_BYTES: usize = 2048;
 const MAX_STS_RESPONSE_BYTES: usize = 64 * 1024;
 const STS_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const STS_SIGNED_HEADERS: &str = "content-type;host;x-amz-content-sha256;x-amz-date";
+/// The longest the worker waits for one `AssumeRole` answer (connect timeout is set on the client).
+const STS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest object key a session policy may name.
+const MAX_OBJECT_KEY_BYTES: usize = 1024;
+/// The most segments an object key may have.
+const MAX_OBJECT_KEY_SEGMENTS: usize = 128;
+/// The longest segment of an object key.
+const MAX_OBJECT_KEY_SEGMENT_BYTES: usize = 1024;
 
 /// The worker-only parent identity and endpoint used to mint per-job storage sessions.
 ///
@@ -269,6 +277,110 @@ fn object_arn(bucket: &str, prefix: &str) -> String {
     format!("arn:aws:s3:::{bucket}/{prefix}*")
 }
 
+fn object_arn_exact(bucket: &str, key: &str) -> String {
+    format!("arn:aws:s3:::{bucket}/{key}")
+}
+
+/// Build an inline session policy for exact object keys: read-only grants, write-only grants or
+/// both, with no wildcard resources.
+///
+/// Read grants allow `s3:GetObject` on each read key only; write grants allow `s3:PutObject` on
+/// each write key only and deny `s3:PutObject` requests that carry `x-amz-copy-source`. Either
+/// list may be empty, but not both. There is no list, delete, copy, multipart or bucket action
+/// grant.
+///
+/// # Errors
+///
+/// A reason string when the bucket or a key is malformed, a list is duplicated, both lists are
+/// empty, or the compact policy exceeds the storage backend's inline policy limit.
+pub fn session_policy_for(
+    bucket: &str,
+    reads: &[String],
+    writes: &[String],
+) -> Result<String, String> {
+    if !valid_bucket(bucket) {
+        return Err("cache bucket is invalid".to_owned());
+    }
+    if reads.is_empty() && writes.is_empty() {
+        return Err("session policy grants no action".to_owned());
+    }
+    let read_resources = exact_resources(bucket, reads, "cache read key")?;
+    let write_resources = exact_resources(bucket, writes, "cache write key")?;
+    let mut statements = Vec::new();
+    if !read_resources.is_empty() {
+        statements.push(json!({
+            "Effect": "Allow",
+            "Action": ["s3:GetObject"],
+            "Resource": read_resources,
+        }));
+    }
+    if !write_resources.is_empty() {
+        statements.push(json!({
+            "Effect": "Allow",
+            "Action": ["s3:PutObject"],
+            "Resource": write_resources,
+        }));
+        statements.push(json!({
+            "Effect": "Deny",
+            "Action": ["s3:PutObject"],
+            "Resource": write_resources,
+            "Condition": {
+                "Null": { "s3:x-amz-copy-source": "false" }
+            },
+        }));
+    }
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": statements,
+    });
+    let text = serde_json::to_string(&policy)
+        .map_err(|_| "session policy serialization failed".to_owned())?;
+    if text.len() > MAX_SESSION_POLICY_BYTES {
+        return Err("session policy is too large".to_owned());
+    }
+    Ok(text)
+}
+
+fn exact_resources(bucket: &str, keys: &[String], what: &str) -> Result<Vec<Value>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resources = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !valid_object_key(key) {
+            return Err(format!("{what} is invalid"));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(format!("{what}s are duplicated"));
+        }
+        resources.push(Value::String(object_arn_exact(bucket, key)));
+    }
+    Ok(resources)
+}
+
+fn valid_object_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.len() > MAX_OBJECT_KEY_BYTES
+        || key.starts_with('/')
+        || key.ends_with('/')
+    {
+        return false;
+    }
+    let mut segments = 0_usize;
+    for segment in key.split('/') {
+        segments += 1;
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.len() > MAX_OBJECT_KEY_SEGMENT_BYTES
+            || !segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            })
+        {
+            return false;
+        }
+    }
+    segments <= MAX_OBJECT_KEY_SEGMENTS
+}
+
 fn form_encode(value: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(value.len());
@@ -351,10 +463,40 @@ pub async fn assume_role(
         return Err("STS session duration is out of range".to_owned());
     }
     let policy = session_policy(bucket, read_prefixes, write_prefix)?;
-    let body = assume_role_form(&policy, duration_seconds, &config.role_arn);
+    assume_role_with_policy(client, config, &policy, duration_seconds).await
+}
+
+/// Mint one short-lived storage session from a caller-built inline session policy.
+///
+/// The request is signed with the parent identity in `config`; the policy is passed through
+/// unchanged. Errors are generic and never contain a credential, a URL or an error response
+/// body: a rejected request reports only the HTTP status and a sanitized XML `<Code>`.
+///
+/// # Errors
+///
+/// A reason string when the duration is out of range, the policy is invalid or too large, the
+/// `STS` endpoint is unreachable or rejects the request, the call times out, or the response
+/// lacks a valid session credential.
+pub async fn assume_role_with_policy(
+    client: &reqwest::Client,
+    config: &StsConfig,
+    policy: &str,
+    duration_seconds: u64,
+) -> Result<CacheSession, String> {
+    if !(STS_DURATION_MIN_SECONDS..=STS_DURATION_MAX_SECONDS).contains(&duration_seconds) {
+        return Err("STS session duration is out of range".to_owned());
+    }
+    if policy.is_empty() || policy.len() > MAX_SESSION_POLICY_BYTES {
+        return Err("session policy is invalid".to_owned());
+    }
+    if serde_json::from_str::<Value>(policy).is_err() {
+        return Err("session policy is invalid".to_owned());
+    }
+    let body = assume_role_form(policy, duration_seconds, &config.role_arn);
     let signed = build_signed_request(config, body, SystemTime::now());
     let response = client
         .post(&signed.url)
+        .timeout(STS_REQUEST_TIMEOUT)
         .header("content-type", STS_CONTENT_TYPE)
         .header("x-amz-content-sha256", &signed.payload_hash)
         .header("x-amz-date", &signed.amz_date)
@@ -365,10 +507,21 @@ pub async fn assume_role(
         .map_err(|_| "STS request failed".to_owned())?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "STS request was rejected (HTTP {})",
-            status.as_u16()
-        ));
+        let code = response
+            .bytes()
+            .await
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_STS_RESPONSE_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+            .and_then(|text| extract_tag(&text, "Code"))
+            .and_then(|code| sanitize_error_code(&code));
+        return Err(match code {
+            Some(code) => format!(
+                "STS request was rejected (HTTP {}, code {code})",
+                status.as_u16()
+            ),
+            None => format!("STS request was rejected (HTTP {})", status.as_u16()),
+        });
     }
     let bytes = response
         .bytes()
@@ -379,6 +532,20 @@ pub async fn assume_role(
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| "STS response is not UTF-8".to_owned())?;
     parse_session_response(text)
+}
+
+/// Keep an XML error code to a short visible token so no response text can reach a log.
+fn sanitize_error_code(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(code.to_owned())
 }
 
 /// Parse the storage backend's `AssumeRole` XML response into a session credential.
@@ -424,11 +591,127 @@ fn decode_xml_entities(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, UNIX_EPOCH};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{Request, StatusCode};
+    use axum::response::Response;
 
     use super::*;
 
     const BUCKET: &str = "test-bucket";
+
+    #[derive(Clone, Debug)]
+    struct RecordedSts {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    #[derive(Clone)]
+    struct StsStubState {
+        status: u16,
+        response: String,
+        requests: Arc<Mutex<Vec<RecordedSts>>>,
+    }
+
+    async fn sts_stub_handler(
+        State(state): State<StsStubState>,
+        request: Request<Body>,
+    ) -> Response {
+        let method = request.method().as_str().to_owned();
+        let path = request.uri().path().to_owned();
+        let headers = request
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let bytes = axum::body::to_bytes(request.into_body(), 1_048_576)
+            .await
+            .unwrap_or_default();
+        state
+            .requests
+            .lock()
+            .expect("sts requests lock")
+            .push(RecordedSts {
+                method,
+                path,
+                headers,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        let mut response = Response::new(Body::from(state.response.clone()));
+        *response.status_mut() =
+            StatusCode::from_u16(state.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        response
+    }
+
+    async fn sts_stub(status: u16, response: String) -> (String, Arc<Mutex<Vec<RecordedSts>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sts stub");
+        let address = listener.local_addr().expect("sts stub address");
+        let app = Router::new()
+            .fallback(sts_stub_handler)
+            .with_state(StsStubState {
+                status,
+                response,
+                requests: requests.clone(),
+            });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    fn success_xml(access_key: &str, secret_key: &str, session_token: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+             <AssumeRoleResult><Credentials>\
+             <AccessKeyId>{access_key}</AccessKeyId>\
+             <SecretAccessKey>{secret_key}</SecretAccessKey>\
+             <Expiration>2027-01-01T01:00:00Z</Expiration>\
+             <SessionToken>{session_token}</SessionToken>\
+             </Credentials></AssumeRoleResult>\
+             </AssumeRoleResponse>"
+        )
+    }
+
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex_digit = |byte: u8| char::from(byte).to_digit(16).expect("hex digit");
+                let high = u8::try_from(hex_digit(bytes[index + 1])).expect("high nibble");
+                let low = u8::try_from(hex_digit(bytes[index + 2])).expect("low nibble");
+                out.push((high << 4) | low);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(out).expect("decoded utf8")
+    }
+
+    fn form_field(body: &str, name: &str) -> Option<String> {
+        body.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| percent_decode(value))
+        })
+    }
 
     fn config() -> StsConfig {
         StsConfig::new(
@@ -1068,5 +1351,399 @@ mod tests {
             "<AccessKeyId>a\nb</AccessKeyId><SecretAccessKey>x</SecretAccessKey><SessionToken>y</SessionToken>",
         );
         assert!(control.is_err());
+    }
+
+    fn exact_key() -> String {
+        format!("deps/v1/{}/{}/lint.tar.gz", "a".repeat(64), "b".repeat(64))
+    }
+
+    /// @verify=R3.1: read-only and write-only session policies scope exactly one object key,
+    /// with no wildcard, no list/delete/copy/multipart/bucket action, and the copy-source deny.
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one exhaustive exact-key authorization matrix.
+    fn session_policy_for_read_only_and_write_only_exact_key() {
+        let key = exact_key();
+        let arn = format!("arn:aws:s3:::{BUCKET}/{key}");
+        let sibling = format!("arn:aws:s3:::{BUCKET}/{key}.sibling");
+        let other_tenant = format!(
+            "arn:aws:s3:::{BUCKET}/deps/v1/{}/{}/lint.tar.gz",
+            "c".repeat(64),
+            "d".repeat(64)
+        );
+
+        let read_text =
+            session_policy_for(BUCKET, std::slice::from_ref(&key), &[]).expect("read policy");
+        assert!(
+            !read_text.contains('*'),
+            "no wildcard resource: {read_text}"
+        );
+        let read = parse_policy(&read_text);
+        assert_eq!(read["Version"], "2012-10-17");
+        let read_statements = read["Statement"].as_array().expect("statements");
+        assert_eq!(read_statements.len(), 1);
+        assert_eq!(read_statements[0]["Effect"], "Allow");
+        assert_eq!(read_statements[0]["Action"], json!(["s3:GetObject"]));
+        assert_eq!(resources(&read, "Allow"), vec![arn.clone()]);
+        assert_eq!(actions(&read, "Deny"), Vec::<String>::new());
+        assert!(evaluate(&read, "s3:GetObject", &arn, false));
+        assert!(!evaluate(&read, "s3:PutObject", &arn, false));
+        assert!(!evaluate(&read, "s3:GetObject", &sibling, false));
+        assert!(!evaluate(&read, "s3:GetObject", &other_tenant, false));
+        assert!(!evaluate(
+            &read,
+            "s3:GetObject",
+            &format!("arn:aws:s3:::{BUCKET}/{key}2"),
+            false
+        ));
+        for forbidden in [
+            "s3:ListBucket",
+            "s3:ListBucketMultipartUploads",
+            "s3:DeleteObject",
+            "s3:DeleteObjects",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+            "s3:CopyObject",
+        ] {
+            assert!(
+                !evaluate(&read, forbidden, &arn, false),
+                "{forbidden} must not be granted by a read session"
+            );
+        }
+        assert!(!evaluate(
+            &read,
+            "s3:ListBucket",
+            &format!("arn:aws:s3:::{BUCKET}"),
+            false
+        ));
+
+        let write_text =
+            session_policy_for(BUCKET, &[], std::slice::from_ref(&key)).expect("write policy");
+        assert!(
+            !write_text.contains('*'),
+            "no wildcard resource: {write_text}"
+        );
+        let write = parse_policy(&write_text);
+        let write_statements = write["Statement"].as_array().expect("statements");
+        assert_eq!(write_statements.len(), 2);
+        assert_eq!(write_statements[0]["Effect"], "Allow");
+        assert_eq!(write_statements[0]["Action"], json!(["s3:PutObject"]));
+        assert_eq!(resources(&write, "Allow"), vec![arn.clone()]);
+        assert_eq!(write_statements[1]["Effect"], "Deny");
+        assert_eq!(write_statements[1]["Action"], json!(["s3:PutObject"]));
+        assert_eq!(resources(&write, "Deny"), vec![arn.clone()]);
+        assert_eq!(
+            write_statements[1]["Condition"]["Null"]["s3:x-amz-copy-source"],
+            "false"
+        );
+        assert!(evaluate(&write, "s3:PutObject", &arn, false));
+        assert!(
+            !evaluate(&write, "s3:PutObject", &arn, true),
+            "a copy request with x-amz-copy-source is denied"
+        );
+        assert!(!evaluate(&write, "s3:GetObject", &arn, false));
+        assert!(!evaluate(&write, "s3:PutObject", &sibling, false));
+        assert!(!evaluate(&write, "s3:PutObject", &other_tenant, false));
+        for forbidden in [
+            "s3:ListBucket",
+            "s3:DeleteObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+            "s3:CopyObject",
+        ] {
+            assert!(
+                !evaluate(&write, forbidden, &arn, false),
+                "{forbidden} must not be granted by a write session"
+            );
+        }
+
+        let both_text = session_policy_for(
+            BUCKET,
+            std::slice::from_ref(&key),
+            std::slice::from_ref(&key),
+        )
+        .expect("both policy");
+        let both = parse_policy(&both_text);
+        assert_eq!(both["Statement"].as_array().expect("statements").len(), 3);
+        assert!(evaluate(&both, "s3:GetObject", &arn, false));
+        assert!(evaluate(&both, "s3:PutObject", &arn, false));
+        assert!(!evaluate(&both, "s3:PutObject", &arn, true));
+
+        for policy in [&read, &write, &both] {
+            let serialized = serde_json::to_string(policy).expect("serialize");
+            assert!(serialized.len() <= MAX_SESSION_POLICY_BYTES);
+            let mut all_actions = actions(policy, "Allow");
+            all_actions.extend(actions(policy, "Deny"));
+            all_actions.sort();
+            all_actions.dedup();
+            assert!(
+                all_actions
+                    .iter()
+                    .all(|action| action == "s3:GetObject" || action == "s3:PutObject"),
+                "{all_actions:?}"
+            );
+        }
+    }
+
+    /// @verify=R3.1: malformed buckets, keys, empty grant sets and oversized policies are refused.
+    #[test]
+    fn session_policy_for_rejects_malformed_shapes() {
+        let key = exact_key();
+        assert!(session_policy_for("", std::slice::from_ref(&key), &[]).is_err());
+        assert!(session_policy_for("bad bucket", std::slice::from_ref(&key), &[]).is_err());
+        assert!(session_policy_for(BUCKET, &[], &[]).is_err());
+        for bad in [
+            "",
+            "/deps/a",
+            "deps/a/",
+            "deps//a",
+            "deps/./a",
+            "deps/../a",
+            "deps/*",
+            "deps/a?b",
+            "deps/a b",
+            "deps/a\\b",
+            "deps/a\n",
+        ] {
+            assert!(
+                session_policy_for(BUCKET, &[bad.to_owned()], &[]).is_err(),
+                "read key {bad:?}"
+            );
+            assert!(
+                session_policy_for(BUCKET, &[], &[bad.to_owned()]).is_err(),
+                "write key {bad:?}"
+            );
+        }
+        assert!(
+            session_policy_for(BUCKET, &[key.clone(), key.clone()], &[]).is_err(),
+            "duplicate read keys"
+        );
+        assert!(
+            session_policy_for(BUCKET, &[], &[key.clone(), key.clone()]).is_err(),
+            "duplicate write keys"
+        );
+        let too_large = ["a".repeat(1000), "b".repeat(1000)];
+        assert!(too_large.iter().all(|key| valid_object_key(key)));
+        assert!(
+            session_policy_for(BUCKET, &too_large, &[]).is_err(),
+            "a policy over the inline size limit is refused"
+        );
+        assert!(
+            session_policy_for(BUCKET, std::slice::from_ref(&key), &[]).is_ok(),
+            "a read-only exact-key policy is accepted"
+        );
+        assert!(
+            session_policy_for(BUCKET, &[], std::slice::from_ref(&key)).is_ok(),
+            "a write-only exact-key policy is accepted"
+        );
+    }
+
+    /// @verify=R3.2: a caller-built session policy is sent as a signed `AssumeRole` request and the
+    /// returned credential is the parsed session.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // reason: one end-to-end STS request/form assertion fixture.
+    async fn assume_role_with_policy_mints_a_session() {
+        let (endpoint, requests) = sts_stub(
+            200,
+            success_xml(
+                "session-access",
+                "session-secret-sentinel",
+                "session-token+x",
+            ),
+        )
+        .await;
+        let config = StsConfig::new(
+            &endpoint,
+            "us-east-1",
+            "arn:aws:iam::1:role/dependency-cache",
+            "parent-access-sentinel",
+            "parent-secret-sentinel",
+        )
+        .expect("valid STS config");
+        let key = exact_key();
+        let read_policy =
+            session_policy_for(BUCKET, std::slice::from_ref(&key), &[]).expect("read policy");
+        let write_policy =
+            session_policy_for(BUCKET, &[], std::slice::from_ref(&key)).expect("write policy");
+        let client = reqwest::Client::new();
+
+        let session = assume_role_with_policy(&client, &config, &read_policy, 960)
+            .await
+            .expect("session");
+        assert_eq!(
+            session,
+            CacheSession::new(
+                "session-access",
+                "session-secret-sentinel",
+                "session-token+x"
+            )
+        );
+        let write_session = assume_role_with_policy(&client, &config, &write_policy, 960)
+            .await
+            .expect("write session");
+        assert_eq!(write_session, session);
+
+        let recorded = requests.lock().expect("requests").clone();
+        assert_eq!(recorded.len(), 2);
+        for (index, policy) in [&read_policy, &write_policy].iter().enumerate() {
+            let request = &recorded[index];
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/");
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(
+                header("content-type"),
+                Some("application/x-www-form-urlencoded")
+            );
+            let authorization = header("authorization").expect("authorization header");
+            assert!(
+                authorization.starts_with("AWS4-HMAC-SHA256 Credential=parent-access-sentinel/"),
+                "{authorization}"
+            );
+            assert!(
+                authorization.contains("/us-east-1/sts/aws4_request"),
+                "{authorization}"
+            );
+            assert!(
+                authorization
+                    .contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"),
+                "{authorization}"
+            );
+            assert!(!authorization.contains("parent-secret-sentinel"));
+            assert_eq!(
+                form_field(&request.body, "Action").as_deref(),
+                Some("AssumeRole")
+            );
+            assert_eq!(
+                form_field(&request.body, "Version").as_deref(),
+                Some("2011-06-15")
+            );
+            assert_eq!(
+                form_field(&request.body, "DurationSeconds").as_deref(),
+                Some("960")
+            );
+            assert_eq!(
+                form_field(&request.body, "RoleArn").as_deref(),
+                Some("arn:aws:iam::1:role/dependency-cache")
+            );
+            assert_eq!(
+                form_field(&request.body, "Policy").as_deref(),
+                Some(policy.as_str())
+            );
+        }
+        assert_ne!(read_policy, write_policy);
+
+        // Out-of-range durations and unusable policies are refused before any request.
+        assert!(
+            assume_role_with_policy(&client, &config, &read_policy, 899)
+                .await
+                .is_err()
+        );
+        assert!(
+            assume_role_with_policy(&client, &config, &read_policy, 604_801)
+                .await
+                .is_err()
+        );
+        assert!(
+            assume_role_with_policy(&client, &config, "", 900)
+                .await
+                .is_err()
+        );
+        assert!(
+            assume_role_with_policy(&client, &config, "not json", 900)
+                .await
+                .is_err()
+        );
+        let oversized = format!("{{\"x\":\"{}\"}}", "a".repeat(3000));
+        assert!(
+            assume_role_with_policy(&client, &config, &oversized, 900)
+                .await
+                .is_err()
+        );
+        assert_eq!(requests.lock().expect("requests").len(), 2);
+    }
+
+    /// @verify=R3.4: a rejected STS request reports only the HTTP status and a sanitized XML code,
+    /// never the response body, URL or a credential.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // reason: covers each STS rejection shape in one fixture.
+    async fn assume_role_with_policy_reports_status_and_code_without_body() {
+        let (endpoint, _requests) = sts_stub(
+            403,
+            "<Error><Code>AccessDenied</Code><Message>secret-body-sentinel</Message></Error>"
+                .to_owned(),
+        )
+        .await;
+        let config = StsConfig::new(
+            &endpoint,
+            "us-east-1",
+            "arn:aws:iam::1:role/x",
+            "parent-access",
+            "parent-secret-sentinel",
+        )
+        .expect("valid STS config");
+        let key = exact_key();
+        let policy =
+            session_policy_for(BUCKET, std::slice::from_ref(&key), &[]).expect("read policy");
+        let client = reqwest::Client::new();
+        let error = assume_role_with_policy(&client, &config, &policy, 900)
+            .await
+            .expect_err("rejected STS request");
+        assert!(error.contains("HTTP 403"), "{error}");
+        assert!(error.contains("AccessDenied"), "{error}");
+        assert!(!error.contains("secret-body-sentinel"), "{error}");
+        assert!(!error.contains("parent-secret-sentinel"), "{error}");
+        assert!(!error.contains("http://"), "{error}");
+
+        let (endpoint, _requests) = sts_stub(
+            403,
+            "<Error><Code>bad code with spaces</Code><Message>body-sentinel</Message></Error>"
+                .to_owned(),
+        )
+        .await;
+        let config = StsConfig::new(
+            &endpoint,
+            "us-east-1",
+            "arn:aws:iam::1:role/x",
+            "parent-access",
+            "parent-secret-sentinel",
+        )
+        .expect("valid STS config");
+        let error = assume_role_with_policy(&client, &config, &policy, 900)
+            .await
+            .expect_err("rejected STS request");
+        assert_eq!(error, "STS request was rejected (HTTP 403)");
+
+        let (endpoint, _requests) =
+            sts_stub(200, "<AssumeRoleResponse></AssumeRoleResponse>".to_owned()).await;
+        let config = StsConfig::new(
+            &endpoint,
+            "us-east-1",
+            "arn:aws:iam::1:role/x",
+            "parent-access",
+            "parent-secret-sentinel",
+        )
+        .expect("valid STS config");
+        let error = assume_role_with_policy(&client, &config, &policy, 900)
+            .await
+            .expect_err("unusable STS response");
+        assert!(!error.contains("AssumeRoleResponse"), "{error}");
+
+        let unreachable = StsConfig::new(
+            "http://127.0.0.1:1",
+            "us-east-1",
+            "arn:aws:iam::1:role/x",
+            "parent-access",
+            "parent-secret-sentinel",
+        )
+        .expect("valid STS config");
+        let error = assume_role_with_policy(&client, &unreachable, &policy, 900)
+            .await
+            .expect_err("unreachable STS endpoint");
+        assert_eq!(error, "STS request failed");
     }
 }

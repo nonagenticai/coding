@@ -29,6 +29,9 @@ use aws_lc_rs::hmac;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use crate::cache_sts::{
+    CacheSession, StsConfig, assume_role_with_policy, session_duration, session_policy_for,
+};
 use crate::domain::JobKind;
 use crate::error::AppError;
 use crate::sandbox::SCCACHE_BUCKET_ENV;
@@ -54,14 +57,19 @@ pub const MAX_ARCHIVE_BYTES_ENV: &str = "CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYT
 pub const TENANT_MAX_BYTES_ENV: &str = "CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES";
 /// The age after which an archive is removed.
 pub const RETENTION_SECONDS_ENV: &str = "CODING_DEPENDENCY_CACHE_RETENTION_SECONDS";
+/// The optional non-secret role ARN sent to `STS` `AssumeRole` for per-job sessions.
+pub const STS_ROLE_ENV: &str = "CODING_DEPENDENCY_CACHE_STS_ROLE";
 
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_KEY_PREFIX: &str = "deps/";
+const DEFAULT_STS_ROLE: &str = "arn:aws:iam::000000000000:role/coding-dependency-cache";
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 1536 * 1024 * 1024;
 const DEFAULT_TENANT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const DEFAULT_RETENTION_SECONDS: u64 = 14 * 24 * 60 * 60;
 /// How long a signed URL outlives the job's own timeout: the Pod's startup grace is not part of it.
 const URL_SLACK_SECONDS: u64 = 1800;
+/// Kept free between a signed URL's expiry and its session's expiry.
+const URL_SESSION_MARGIN_SECONDS: u64 = 60;
 /// The longest lifetime `SigV4` allows.
 const MAX_URL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// The lifetime of the URLs the sweep signs for itself.
@@ -70,8 +78,14 @@ const SWEEP_URL_SECONDS: u64 = 300;
 pub const SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 /// A bucket listing is at most 1000 keys a page; this bounds a sweep against an endless one.
 const MAX_LIST_PAGES: usize = 100;
-/// Room the offer needs inside the Pod's bounded spec.
+/// Room the offer needs inside the Pod's bounded spec: two presigned URLs carrying a realistic
+/// session token (a 694-character token, worst-case percent-encoded, keeps the offer under this)
+/// plus the object byte limit. The exact offer size is checked again before it is returned.
 const OFFER_SPEC_BYTES: usize = 8 * 1024;
+/// Timeout for connecting to the storage `STS` endpoint.
+const STS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total timeout for one storage `STS` `AssumeRole` call.
+const STS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where the archives live and how much they may take.
 #[derive(Clone, PartialEq, Eq)]
@@ -83,6 +97,8 @@ pub struct DependencyCache {
     prefix: String,
     access_key: String,
     secret_key: String,
+    /// Parent identity used only to mint per-job sessions; absent means no offers.
+    sts: Option<StsConfig>,
     max_archive_bytes: u64,
     tenant_max_bytes: u64,
     retention: Duration,
@@ -115,7 +131,15 @@ pub fn configured() -> Option<&'static DependencyCache> {
     CONFIGURED
         .get_or_init(
             || match DependencyCache::from_lookup(|name| std::env::var(name).ok()) {
-                Ok(cache) => cache,
+                Ok(Some(cache)) => {
+                    if cache.sts.is_none() {
+                        tracing::warn!(
+                            "dependency cache: STS session configuration unavailable; jobs run uncached"
+                        );
+                    }
+                    Some(cache)
+                }
+                Ok(None) => None,
                 Err(reason) => {
                     tracing::error!(%reason, "dependency cache: disabled by its configuration");
                     None
@@ -176,14 +200,29 @@ impl DependencyCache {
         if prefix == "/" {
             return Err(format!("{KEY_PREFIX_ENV} must not be the bucket root"));
         }
+        let region = get(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_owned());
+        let access_key = required(ACCESS_KEY_ENV)?;
+        let secret_key = required(SECRET_KEY_ENV)?;
+        let role = get(STS_ROLE_ENV).unwrap_or_else(|| DEFAULT_STS_ROLE.to_owned());
+        // STS shares the S3 origin. A malformed STS role or region leaves the cache configured
+        // for its sweep but makes every offer fall back to uncached; it never fails startup.
+        let sts = StsConfig::new(
+            &format!("{scheme}://{host}"),
+            &region,
+            &role,
+            &access_key,
+            &secret_key,
+        )
+        .ok();
         Ok(Some(Self {
             scheme,
             host,
             bucket,
-            region: get(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_owned()),
+            region,
             prefix,
-            access_key: required(ACCESS_KEY_ENV)?,
-            secret_key: required(SECRET_KEY_ENV)?,
+            access_key,
+            secret_key,
+            sts,
             max_archive_bytes: number(MAX_ARCHIVE_BYTES_ENV, DEFAULT_MAX_ARCHIVE_BYTES)?,
             tenant_max_bytes: number(TENANT_MAX_BYTES_ENV, DEFAULT_TENANT_MAX_BYTES)?,
             retention: Duration::from_secs(number(
@@ -222,12 +261,19 @@ impl DependencyCache {
         ))
     }
 
-    /// The offer placed in the runner spec: two URLs for this claim's one object.
+    /// The offer placed in the runner spec: two session-signed URLs for this claim's one object.
+    ///
+    /// Each cache-eligible job mints two short-lived storage sessions from the worker-only
+    /// parent identity: a read session that may only `GetObject` the exact object key and a
+    /// write session that may only `PutObject` it. The GET URL is signed with the read session
+    /// and the PUT URL with the write session, so the Pod holds URLs for one object and no
+    /// credential. Any `STS` failure, timeout or absent STS configuration logs a non-secret
+    /// warning and returns `None`: the job runs uncached and its verdict is unaffected.
     ///
     /// `spec_bytes` is the size of the spec so far. A spec near its cap goes without a cache
     /// rather than being refused because of one.
-    #[must_use]
-    pub fn offer(
+    #[allow(clippy::too_many_lines)] // reason: one session-minting and offer fallback flow.
+    pub async fn offer(
         &self,
         claim: &JobClaim,
         workspace_ref: Option<&str>,
@@ -237,16 +283,115 @@ impl DependencyCache {
             return None;
         }
         let key = self.key_for(claim, workspace_ref)?;
-        let lifetime = u64::try_from(claim.timeout_seconds)
-            .unwrap_or(0)
-            .saturating_add(URL_SLACK_SECONDS)
-            .min(MAX_URL_SECONDS);
+        let Some(sts) = self.sts.as_ref() else {
+            tracing::warn!(
+                job_id = %claim.id,
+                "dependency cache: no STS configuration; job runs uncached"
+            );
+            return None;
+        };
+        let deadline = u64::try_from(claim.timeout_seconds).unwrap_or(0);
+        let Some(session_seconds) = session_duration(Some(deadline)) else {
+            tracing::warn!(
+                job_id = %claim.id,
+                "dependency cache: job deadline exceeds the session ceiling; job runs uncached"
+            );
+            return None;
+        };
+        let read_policy = match session_policy_for(&self.bucket, std::slice::from_ref(&key), &[]) {
+            Ok(policy) => policy,
+            Err(reason) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    reason = %reason,
+                    "dependency cache: read session policy unavailable; job runs uncached"
+                );
+                return None;
+            }
+        };
+        let write_policy = match session_policy_for(&self.bucket, &[], std::slice::from_ref(&key)) {
+            Ok(policy) => policy,
+            Err(reason) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    reason = %reason,
+                    "dependency cache: write session policy unavailable; job runs uncached"
+                );
+                return None;
+            }
+        };
+        let client = match sts_client() {
+            Ok(client) => client,
+            Err(reason) => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    reason = %reason,
+                    "dependency cache: STS client unavailable; job runs uncached"
+                );
+                return None;
+            }
+        };
+        let read_session =
+            match assume_role_with_policy(client, sts, &read_policy, session_seconds).await {
+                Ok(session) => session,
+                Err(reason) => {
+                    tracing::warn!(
+                        job_id = %claim.id,
+                        reason = %reason,
+                        "dependency cache: read session unavailable; job runs uncached"
+                    );
+                    return None;
+                }
+            };
+        let write_session =
+            match assume_role_with_policy(client, sts, &write_policy, session_seconds).await {
+                Ok(session) => session,
+                Err(reason) => {
+                    tracing::warn!(
+                        job_id = %claim.id,
+                        reason = %reason,
+                        "dependency cache: write session unavailable; job runs uncached"
+                    );
+                    return None;
+                }
+            };
         let now = unix_now();
-        Some(json!({
-            "get_url": self.presign("GET", Some(&key), &[], lifetime, now),
-            "put_url": self.presign("PUT", Some(&key), &[], lifetime, now),
+        let lifetime = offer_url_lifetime(deadline, session_seconds);
+        if lifetime == 0 {
+            tracing::warn!(
+                job_id = %claim.id,
+                "dependency cache: no URL lifetime left inside the session; job runs uncached"
+            );
+            return None;
+        }
+        let offer = json!({
+            "get_url": self.presign_with(
+                "GET",
+                Some(&key),
+                &[],
+                lifetime,
+                now,
+                Some(&read_session)
+            ),
+            "put_url": self.presign_with(
+                "PUT",
+                Some(&key),
+                &[],
+                lifetime,
+                now,
+                Some(&write_session)
+            ),
             "max_bytes": self.max_archive_bytes,
-        }))
+        });
+        let offer_bytes = serde_json::to_string(&offer).map_or(usize::MAX, |text| text.len());
+        if spec_bytes.saturating_add(offer_bytes) > crate::sandbox::MAX_SPEC_BYTES {
+            tracing::warn!(
+                job_id = %claim.id,
+                "dependency cache: offer would exceed the job spec limit; job runs uncached"
+            );
+            return None;
+        }
+        Some(offer)
     }
 
     /// Sign one request into its URL (AWS Signature Version 4, query form, unsigned payload).
@@ -258,14 +403,37 @@ impl DependencyCache {
         lifetime: u64,
         now: u64,
     ) -> String {
+        self.presign_with(method, key, extra, lifetime, now, None)
+    }
+
+    /// Sign one request into its URL with the parent credential, or with a session credential
+    /// when one is given (its session token joins the canonical query).
+    fn presign_with(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        extra: &[(&str, &str)],
+        lifetime: u64,
+        now: u64,
+        session: Option<&CacheSession>,
+    ) -> String {
         let path = match key {
             Some(key) => format!("/{}/{}", encode(&self.bucket, false), encode(key, true)),
             None => format!("/{}", encode(&self.bucket, false)),
         };
+        let (access_key, secret_key, session_token) = match session {
+            Some(session) => (
+                session.access_key(),
+                session.secret_key(),
+                Some(session.session_token()),
+            ),
+            None => (self.access_key.as_str(), self.secret_key.as_str(), None),
+        };
         let signer = Signer {
-            access_key: &self.access_key,
-            secret_key: &self.secret_key,
+            access_key,
+            secret_key,
             region: &self.region,
+            session_token,
         };
         let query = signer.query(method, &self.host, &path, extra, lifetime, now);
         format!("{}://{}{path}?{query}", self.scheme, self.host)
@@ -307,6 +475,34 @@ impl DependencyCache {
         }
         Ok(deleted)
     }
+}
+
+/// How long a signed URL may live: the job deadline plus the startup slack, capped by the
+/// longest `SigV4` allows and by the session's remaining lifetime minus a small margin so a
+/// URL never outlives the session that signed it.
+fn offer_url_lifetime(deadline_seconds: u64, session_seconds: u64) -> u64 {
+    let wanted = deadline_seconds
+        .saturating_add(URL_SLACK_SECONDS)
+        .min(MAX_URL_SECONDS);
+    let ceiling = session_seconds.saturating_sub(URL_SESSION_MARGIN_SECONDS);
+    wanted.min(ceiling)
+}
+
+/// The worker's shared `STS` HTTP client: no redirects, bounded connect and total time so a
+/// stalled `STS` endpoint cannot hold a job worker for long.
+fn sts_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(STS_CONNECT_TIMEOUT)
+                .timeout(STS_REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.without_url().to_string())
+        })
+        .as_ref()
+        .map_err(ToString::to_string)
 }
 
 /// Sweep now and then every [`SWEEP_INTERVAL`]. Returns at once when no cache is configured.
@@ -508,11 +704,13 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     Some(text)
 }
 
-/// The credential and region one signature is made with.
+/// The credential and region one signature is made with. A session credential also carries its
+/// session token into the canonical query as `X-Amz-Security-Token`.
 struct Signer<'a> {
     access_key: &'a str,
     secret_key: &'a str,
     region: &'a str,
+    session_token: Option<&'a str>,
 }
 
 impl Signer<'_> {
@@ -543,6 +741,9 @@ impl Signer<'_> {
         .chain(extra)
         .map(|(name, value)| (encode(name, false), encode(value, false)))
         .collect();
+        if let Some(token) = self.session_token {
+            pairs.push((encode("X-Amz-Security-Token", false), encode(token, false)));
+        }
         pairs.sort();
         let query = pairs
             .iter()
@@ -620,6 +821,14 @@ fn timestamp(unix: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{Request, StatusCode};
+    use axum::response::Response;
+
     use super::*;
     use crate::store::LeaseOwner;
 
@@ -709,6 +918,7 @@ mod tests {
             access_key: "AKIAIOSFODNN7EXAMPLE",
             secret_key: &secret,
             region: "us-east-1",
+            session_token: None,
         };
         let query = signer.query(
             "GET",
@@ -891,24 +1101,576 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_offer_names_one_object_and_never_the_secret() {
-        let cache = cache();
-        let claim = claim("a", JobKind::Lint, workspace("w1"));
-        let key = cache.key_for(&claim, Some("main")).expect("cacheable");
-        let offer = cache.offer(&claim, Some("main"), 0).expect("offered");
-        for name in ["get_url", "put_url"] {
-            let url = offer[name].as_str().expect("a url");
-            assert!(url.starts_with(&format!("http://127.0.0.1:9000/cache/{key}?")));
-            assert!(url.contains("X-Amz-Expires=2700"), "{url}");
-            assert!(!url.contains("not-a-secret"));
+    #[derive(Clone, Debug)]
+    struct RecordedSts {
+        method: String,
+        uri: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    #[derive(Clone)]
+    struct DepsStubState {
+        status: u16,
+        read_response: String,
+        write_response: String,
+        list_body: String,
+        requests: Arc<Mutex<Vec<RecordedSts>>>,
+    }
+
+    async fn deps_stub_handler(
+        State(state): State<DepsStubState>,
+        request: Request<Body>,
+    ) -> Response {
+        let method = request.method().as_str().to_owned();
+        let uri = request.uri().to_string();
+        let headers = request
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let bytes = axum::body::to_bytes(request.into_body(), 1_048_576)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        state
+            .requests
+            .lock()
+            .expect("requests lock")
+            .push(RecordedSts {
+                method: method.clone(),
+                uri,
+                headers,
+                body: body.clone(),
+            });
+        let (status, text) = if method == "GET" {
+            (200, state.list_body.clone())
+        } else if method == "DELETE" {
+            (200, String::new())
+        } else if body.contains("%3AGetObject") {
+            (state.status, state.read_response.clone())
+        } else {
+            (state.status, state.write_response.clone())
+        };
+        let mut response = Response::new(Body::from(text));
+        *response.status_mut() =
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        response
+    }
+
+    async fn deps_stub(
+        status: u16,
+        read_response: String,
+        write_response: String,
+        list_body: String,
+    ) -> (String, Arc<Mutex<Vec<RecordedSts>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind storage stub");
+        let address = listener.local_addr().expect("storage stub address");
+        let app = Router::new()
+            .fallback(deps_stub_handler)
+            .with_state(DepsStubState {
+                status,
+                read_response,
+                write_response,
+                list_body,
+                requests: requests.clone(),
+            });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    fn session_xml(access_key: &str, secret_key: &str, session_token: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+             <AssumeRoleResult><Credentials>\
+             <AccessKeyId>{access_key}</AccessKeyId>\
+             <SecretAccessKey>{secret_key}</SecretAccessKey>\
+             <Expiration>2027-01-01T01:00:00Z</Expiration>\
+             <SessionToken>{session_token}</SessionToken>\
+             </Credentials></AssumeRoleResult>\
+             </AssumeRoleResponse>"
+        )
+    }
+
+    async fn ok_sts() -> (String, Arc<Mutex<Vec<RecordedSts>>>) {
+        deps_stub(
+            200,
+            session_xml("read-access", "read-secret-sentinel", "read-token-sentinel"),
+            session_xml(
+                "write-access",
+                "write-secret-sentinel",
+                "write-token-sentinel",
+            ),
+            "<ListBucketResult></ListBucketResult>".to_owned(),
+        )
+        .await
+    }
+
+    fn cache_with(endpoint: &str) -> DependencyCache {
+        DependencyCache::from_lookup(|name| match name {
+            BUCKET_ENV => Some("cache".to_owned()),
+            ENDPOINT_ENV => Some(endpoint.to_owned()),
+            ACCESS_KEY_ENV => Some("worker".to_owned()),
+            SECRET_KEY_ENV => Some("not-a-secret-sentinel".to_owned()),
+            _ => None,
+        })
+        .expect("valid")
+        .expect("enabled")
+    }
+
+    #[tokio::test]
+    async fn the_offer_names_one_object_and_never_the_secret() {
+        let (endpoint, requests) = ok_sts().await;
+        let cache = cache_with(&endpoint);
+        let job = claim("a", JobKind::Lint, workspace("w1"));
+        let key = cache.key_for(&job, Some("main")).expect("cacheable");
+        let offer = cache.offer(&job, Some("main"), 0).await.expect("offered");
+        let get_url = offer["get_url"].as_str().expect("get url");
+        let put_url = offer["put_url"].as_str().expect("put url");
+        for url in [get_url, put_url] {
+            assert!(
+                url.starts_with(&format!("{endpoint}/cache/{key}?")),
+                "{url}"
+            );
+            // timeout 900 -> session 1800 -> URL lifetime 1800 - 60 margin.
+            assert!(url.contains("X-Amz-Expires=1740"), "{url}");
+            assert!(!url.contains("not-a-secret-sentinel"), "{url}");
+            assert!(!url.contains("read-secret-sentinel"), "{url}");
+            assert!(!url.contains("write-secret-sentinel"), "{url}");
+            let parsed = reqwest::Url::parse(url).expect("url");
+            assert_eq!(parsed.path(), format!("/cache/{key}"));
         }
-        assert_ne!(offer["get_url"], offer["put_url"]);
-        // A spec near its cap is sent without a cache instead of being refused.
+        assert!(get_url.contains("X-Amz-Security-Token=read-token-sentinel"));
+        assert!(get_url.contains("X-Amz-Credential=read-access%2F"));
+        assert!(put_url.contains("X-Amz-Security-Token=write-token-sentinel"));
+        assert!(put_url.contains("X-Amz-Credential=write-access%2F"));
+        assert_ne!(get_url, put_url);
+        assert_eq!(offer["max_bytes"].as_u64(), Some(DEFAULT_MAX_ARCHIVE_BYTES));
+        let offer_text = serde_json::to_string(&offer).expect("offer json");
+        assert!(
+            offer_text.len() <= OFFER_SPEC_BYTES,
+            "offer is {} bytes",
+            offer_text.len()
+        );
+
+        let recorded = requests.lock().expect("requests").clone();
+        assert_eq!(recorded.len(), 2, "one read and one write STS call");
+        for request in &recorded {
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(
+                header("content-type"),
+                Some("application/x-www-form-urlencoded")
+            );
+            let authorization = header("authorization").expect("authorization header");
+            assert!(
+                authorization.starts_with("AWS4-HMAC-SHA256 Credential=worker/"),
+                "STS is signed with the parent identity: {authorization}"
+            );
+            assert!(!authorization.contains("not-a-secret-sentinel"));
+            assert!(!authorization.contains("read-access"));
+            assert!(!authorization.contains("write-access"));
+        }
+        assert!(
+            recorded[0].body.contains("%22s3%3AGetObject%22"),
+            "read session grants GetObject only"
+        );
+        assert!(!recorded[0].body.contains("%22s3%3APutObject%22"));
+        assert!(!recorded[0].body.contains("x-amz-copy-source"));
+        assert!(
+            recorded[1].body.contains("%22s3%3APutObject%22"),
+            "write session grants PutObject"
+        );
+        assert!(recorded[1].body.contains("s3%3Ax-amz-copy-source"));
+        assert!(!recorded[1].body.contains("%22s3%3AGetObject%22"));
+
+        // A spec near its cap is sent without a cache instead of being refused, before STS runs.
         assert_eq!(
-            cache.offer(&claim, Some("main"), crate::sandbox::MAX_SPEC_BYTES),
+            cache
+                .offer(&job, Some("main"), crate::sandbox::MAX_SPEC_BYTES)
+                .await,
             None
         );
+        assert_eq!(requests.lock().expect("requests").len(), 2);
+    }
+
+    /// @verify=R3.2: the session token joins the canonical query and is covered by the signature
+    /// (fixed reference vector computed independently of this implementation).
+    #[test]
+    #[allow(clippy::duration_suboptimal_units)] // reason: epoch-seconds test vector for a known date.
+    fn presigned_urls_carry_the_session_token() {
+        let now = 1_798_761_600;
+        let signer = Signer {
+            access_key: "ASIAEXAMPLEKEY",
+            secret_key: "test-session-secret-key",
+            region: "us-east-1",
+            session_token: Some("session+token/value="),
+        };
+        let query = signer.query(
+            "GET",
+            "storage.example:9000",
+            "/bucket/deps/v1/abc/lint.tar.gz",
+            &[],
+            900,
+            now,
+        );
+        assert!(
+            query.contains("X-Amz-Security-Token=session%2Btoken%2Fvalue%3D"),
+            "{query}"
+        );
+        let token_pos = query.find("X-Amz-Security-Token=").expect("token position");
+        let signed_headers_pos = query
+            .find("X-Amz-SignedHeaders=")
+            .expect("signed headers position");
+        assert!(
+            token_pos < signed_headers_pos,
+            "query parameters are sorted: {query}"
+        );
+        assert!(
+            query.ends_with(
+                "X-Amz-Signature=\
+                 ba520231f2f6b82560215fc001f9c0382bcbdea83d8239f99f46b5fb253b7006"
+            ),
+            "{query}"
+        );
+
+        let without = Signer {
+            access_key: "ASIAEXAMPLEKEY",
+            secret_key: "test-session-secret-key",
+            region: "us-east-1",
+            session_token: None,
+        }
+        .query(
+            "GET",
+            "storage.example:9000",
+            "/bucket/deps/v1/abc/lint.tar.gz",
+            &[],
+            900,
+            now,
+        );
+        assert!(!without.contains("X-Amz-Security-Token"));
+        assert!(
+            without.ends_with(
+                "X-Amz-Signature=\
+                 17463d84ecdd3f2e1c2b42e6aeaf744f02d7da39755d5ccaa3760be9b800a523"
+            ),
+            "{without}"
+        );
+        assert_ne!(query, without);
+    }
+
+    /// @verify=R3.2: a presigned URL never outlives its session, and still outlives the job.
+    #[tokio::test]
+    async fn offer_urls_are_bounded_by_session_expiry() {
+        let (endpoint, _requests) = ok_sts().await;
+        let cache = cache_with(&endpoint);
+        for timeout in [0_i64, 60, 900, 3600, 86_400, 603_900] {
+            let mut job = claim("a", JobKind::Lint, workspace("w1"));
+            job.timeout_seconds = timeout;
+            let deadline = u64::try_from(timeout).expect("non-negative");
+            let session = session_duration(Some(deadline)).expect("session fits");
+            let expected = offer_url_lifetime(deadline, session);
+            assert!(
+                expected > deadline,
+                "URL lifetime {expected} <= deadline {deadline}"
+            );
+            assert!(
+                expected <= session.saturating_sub(URL_SESSION_MARGIN_SECONDS),
+                "URL lifetime {expected} exceeds session {session}"
+            );
+            let offer = cache.offer(&job, Some("main"), 0).await.expect("offered");
+            for name in ["get_url", "put_url"] {
+                let url = offer[name].as_str().expect("url");
+                let expires: u64 = url
+                    .split("X-Amz-Expires=")
+                    .nth(1)
+                    .expect("expires parameter")
+                    .split('&')
+                    .next()
+                    .expect("expires value")
+                    .parse()
+                    .expect("expires number");
+                assert_eq!(expires, expected);
+                assert!(
+                    expires <= session,
+                    "URL lifetime {expires} outlives the session {session}"
+                );
+                assert!(expires > deadline, "URL must cover the job deadline");
+            }
+        }
+    }
+
+    /// @verify=R3.3: a job whose deadline exceeds the session ceiling gets no offer and no STS call.
+    #[tokio::test]
+    async fn a_job_beyond_the_session_maximum_gets_no_offer() {
+        let (endpoint, requests) = ok_sts().await;
+        let cache = cache_with(&endpoint);
+        for timeout in [603_901_i64, 604_800, 700_000] {
+            let mut job = claim("a", JobKind::Lint, workspace("w1"));
+            job.timeout_seconds = timeout;
+            assert_eq!(
+                cache.offer(&job, Some("main"), 0).await,
+                None,
+                "timeout {timeout}"
+            );
+        }
+        assert!(
+            requests.lock().expect("requests").is_empty(),
+            "no session is requested beyond the backend maximum"
+        );
+    }
+
+    /// @verify=R3.4: an STS rejection or unusable response yields no offer and the job is uncached.
+    #[tokio::test]
+    async fn sts_failure_returns_no_offer() {
+        let job = claim("a", JobKind::Lint, workspace("w1"));
+        let error_xml =
+            "<Error><Code>AccessDenied</Code><Message>secret-body-sentinel</Message></Error>"
+                .to_owned();
+        let (endpoint, requests) =
+            deps_stub(403, error_xml.clone(), error_xml, String::new()).await;
+        let cache = cache_with(&endpoint);
+        assert_eq!(cache.offer(&job, Some("main"), 0).await, None);
+        assert_eq!(
+            requests.lock().expect("requests").len(),
+            1,
+            "a failed read session stops before the write session"
+        );
+
+        let (endpoint, _requests) = deps_stub(
+            200,
+            "<AssumeRoleResponse></AssumeRoleResponse>".to_owned(),
+            "<AssumeRoleResponse></AssumeRoleResponse>".to_owned(),
+            String::new(),
+        )
+        .await;
+        let cache = cache_with(&endpoint);
+        assert_eq!(cache.offer(&job, Some("main"), 0).await, None);
+
+        let cache = cache_with("http://127.0.0.1:1");
+        assert_eq!(cache.offer(&job, Some("main"), 0).await, None);
+    }
+
+    /// @verify=R3.4: absent or invalid STS configuration leaves the cache configured (sweep) but
+    /// mints no session and offers nothing.
+    #[tokio::test]
+    async fn absent_sts_configuration_returns_no_offer() {
+        let cache = DependencyCache::from_lookup(|name| match name {
+            BUCKET_ENV => Some("cache".to_owned()),
+            ENDPOINT_ENV => Some("http://127.0.0.1:9000".to_owned()),
+            ACCESS_KEY_ENV => Some("worker".to_owned()),
+            SECRET_KEY_ENV => Some("not-a-secret-sentinel".to_owned()),
+            STS_ROLE_ENV => Some("not-an-arn".to_owned()),
+            _ => None,
+        })
+        .expect("valid cache")
+        .expect("still configured for its sweep");
+        assert!(cache.sts.is_none());
+        let job = claim("a", JobKind::Lint, workspace("w1"));
+        assert_eq!(cache.offer(&job, Some("main"), 0).await, None);
+
+        let (endpoint, _requests) = ok_sts().await;
+        let default_cache = cache_with(&endpoint);
+        assert!(
+            format!("{:?}", default_cache.sts)
+                .contains("arn:aws:iam::000000000000:role/coding-dependency-cache"),
+            "{:?}",
+            default_cache.sts
+        );
+        let custom = DependencyCache::from_lookup(|name| match name {
+            BUCKET_ENV => Some("cache".to_owned()),
+            ENDPOINT_ENV => Some(endpoint.clone()),
+            ACCESS_KEY_ENV => Some("worker".to_owned()),
+            SECRET_KEY_ENV => Some("not-a-secret-sentinel".to_owned()),
+            STS_ROLE_ENV => Some("arn:aws:iam::1:role/custom".to_owned()),
+            _ => None,
+        })
+        .expect("valid cache")
+        .expect("configured");
+        assert!(
+            format!("{:?}", custom.sts).contains("arn:aws:iam::1:role/custom"),
+            "{:?}",
+            custom.sts
+        );
+    }
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// @verify=R3.4: an STS failure logs a non-secret warning (status and code only).
+    #[tokio::test]
+    async fn offer_never_logs_secrets() {
+        let error_xml =
+            "<Error><Code>AccessDenied</Code><Message>secret-body-sentinel</Message></Error>"
+                .to_owned();
+        let (endpoint, _requests) =
+            deps_stub(403, error_xml.clone(), error_xml, String::new()).await;
+        let cache = cache_with(&endpoint);
+        let job = claim("a", JobKind::Lint, workspace("w1"));
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || CaptureWriter(sink.clone()))
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let offer = cache.offer(&job, Some("main"), 0).await;
+        drop(guard);
+        assert_eq!(offer, None);
+        let logged = String::from_utf8(captured.lock().expect("capture lock").clone())
+            .expect("captured log is utf8");
+        assert!(logged.contains("dependency cache:"), "{logged}");
+        assert!(logged.contains("HTTP 403"), "{logged}");
+        assert!(logged.contains("AccessDenied"), "{logged}");
+        for forbidden in [
+            "secret-body-sentinel",
+            "not-a-secret-sentinel",
+            "read-secret-sentinel",
+            "write-secret-sentinel",
+            "read-token-sentinel",
+            "write-token-sentinel",
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "127.0.0.1",
+        ] {
+            assert!(
+                !logged.contains(forbidden),
+                "log leaked {forbidden}: {logged}"
+            );
+        }
+    }
+
+    /// @verify=R3.5: the sweep still signs its list and delete requests with the parent static
+    /// credential, never a per-job session, and never calls STS.
+    #[tokio::test]
+    async fn sweep_uses_the_parent_credential() {
+        let list_body = "<ListBucketResult>\
+             <Contents>\
+             <Key>deps/v1/aaaa/bbbb/lint.tar.gz</Key>\
+             <LastModified>2020-01-01T00:00:00.000Z</LastModified>\
+             <Size>1</Size>\
+             </Contents>\
+             </ListBucketResult>"
+            .to_owned();
+        let (endpoint, requests) = deps_stub(
+            200,
+            session_xml("read-access", "read-secret-sentinel", "read-token-sentinel"),
+            session_xml(
+                "write-access",
+                "write-secret-sentinel",
+                "write-token-sentinel",
+            ),
+            list_body,
+        )
+        .await;
+        let cache = cache_with(&endpoint);
+        assert!(cache.sts.is_some(), "cache has STS configured");
+        let deleted = cache.sweep().await.expect("sweep");
+        assert_eq!(deleted, 1);
+        let recorded = requests.lock().expect("requests").clone();
+        assert_eq!(recorded.len(), 2, "one list and one delete request");
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[1].method, "DELETE");
+        assert!(
+            recorded[1]
+                .uri
+                .contains("/cache/deps/v1/aaaa/bbbb/lint.tar.gz")
+        );
+        for request in &recorded {
+            assert!(
+                request.uri.contains("X-Amz-Credential=worker%2F"),
+                "sweep signs with the parent credential: {}",
+                request.uri
+            );
+            assert!(
+                !request.uri.contains("X-Amz-Security-Token"),
+                "sweep must not use a per-job session token: {}",
+                request.uri
+            );
+        }
+        assert!(
+            recorded.iter().all(|request| request.method != "POST"),
+            "sweep must not mint per-job sessions"
+        );
+    }
+
+    /// @verify=R3.1: two URLs carrying a long (694-character) worst-case session token still fit
+    /// the 8 KiB offer estimate; a token too long for the remaining spec space yields no offer.
+    #[tokio::test]
+    async fn offer_fits_with_a_long_session_token() {
+        let long_token = "+".repeat(694);
+        let (endpoint, _requests) = deps_stub(
+            200,
+            session_xml("read-access", "read-secret-sentinel", &long_token),
+            session_xml("write-access", "write-secret-sentinel", &long_token),
+            String::new(),
+        )
+        .await;
+        let cache = cache_with(&endpoint);
+        let job = claim("a", JobKind::Lint, workspace("w1"));
+        let offer = cache.offer(&job, Some("main"), 0).await.expect("offered");
+        let offer_text = serde_json::to_string(&offer).expect("offer json");
+        assert!(
+            offer_text.len() <= OFFER_SPEC_BYTES,
+            "long-token offer is {} bytes, estimate {OFFER_SPEC_BYTES}",
+            offer_text.len()
+        );
+        for name in ["get_url", "put_url"] {
+            let url = offer[name].as_str().expect("url");
+            assert!(
+                url.contains(&format!("X-Amz-Security-Token={}", "%2B".repeat(694))),
+                "token is percent-encoded in the query"
+            );
+        }
+        // At the exact edge of the estimate the offer still fits.
+        let edge = crate::sandbox::MAX_SPEC_BYTES - OFFER_SPEC_BYTES;
+        assert!(cache.offer(&job, Some("main"), edge).await.is_some());
+
+        // A 4096-character token exceeds the fixed estimate; the exact check still refuses an
+        // offer that would push the spec over its cap rather than being refused by the Pod.
+        let huge_token = "+".repeat(4096);
+        let (endpoint, _requests) = deps_stub(
+            200,
+            session_xml("read-access", "read-secret-sentinel", &huge_token),
+            session_xml("write-access", "write-secret-sentinel", &huge_token),
+            String::new(),
+        )
+        .await;
+        let cache = cache_with(&endpoint);
+        let huge = cache
+            .offer(&job, Some("main"), 0)
+            .await
+            .expect("fits an empty spec");
+        let huge_text = serde_json::to_string(&huge).expect("offer json");
+        assert!(huge_text.len() > OFFER_SPEC_BYTES);
+        assert_eq!(cache.offer(&job, Some("main"), edge).await, None);
     }
 
     fn archive(key: &str, at: &str, bytes: u64) -> StoredArchive {

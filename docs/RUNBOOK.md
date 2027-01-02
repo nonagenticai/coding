@@ -190,8 +190,9 @@ both Dockerfiles and merge; both workflows rebuild and Flux rolls.
 | `CODING_CACHE_READY_TIMEOUT_MS` | runner | bounded readiness window for the proxy `/healthz` and cache server start; default 3000 ms, max 10000 ms |
 | `CODING_SCCACHE_DISABLED_TENANTS` | worker | comma-separated tenant ids/uuid strings whose job Pods get **no** cache environment, cache Secret reference or dependency-cache offer (see "No-cache job mode"). Unset leaves cache behaviour unchanged; a present but empty, blank, unreadable or malformed value disables the compilation and dependency caches for **every** tenant (fail-safe, never cache-on) and logs a warning at startup |
 | `CODING_DEPENDENCY_CACHE_BUCKET` | worker | unset/empty disables the dependency cache; a bucket of its own, never the sccache bucket (see "Dependency cache") |
-| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the credential stays in the worker and is confined to this bucket |
-| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `deps/` and `us-east-1` |
+| `CODING_DEPENDENCY_CACHE_ENDPOINT`, `CODING_DEPENDENCY_CACHE_ACCESS_KEY`, `CODING_DEPENDENCY_CACHE_SECRET_KEY` | worker | **required** with a bucket; the worker-only parent credential stays in the worker, is confined to this bucket, signs the hourly sweep and signs the STS `AssumeRole` requests that mint per-job sessions. STS shares the endpoint's origin. It is never placed in a job Pod |
+| `CODING_DEPENDENCY_CACHE_STS_ROLE` | worker | optional non-secret role ARN sent to STS `AssumeRole` for per-job sessions; default `arn:aws:iam::000000000000:role/coding-dependency-cache`. A malformed value leaves the cache configured for its sweep but mints no per-job session, so jobs run uncached |
+| `CODING_DEPENDENCY_CACHE_KEY_PREFIX`, `CODING_DEPENDENCY_CACHE_REGION` | worker | defaults `deps/` and `us-east-1`; the region signs both S3 and STS requests |
 | `CODING_DEPENDENCY_CACHE_MAX_ARCHIVE_BYTES` | worker | largest compressed archive (default 1.5 GiB) |
 | `CODING_DEPENDENCY_CACHE_TENANT_MAX_BYTES`, `CODING_DEPENDENCY_CACHE_RETENTION_SECONDS` | worker | hourly clean-up: at most 10 GiB per tenant, nothing older than 14 days |
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
@@ -753,8 +754,43 @@ of a workspace, so cargo finds them fresh and does none of that.
   job names; for a workspace it is the current branch plus the repositories and refs its files
   were fetched from. The first job of a new branch is therefore cold. Within one workspace and ref the
   jobs trust each other: use a separate workspace for code you do not trust.
-- **Isolation.** The worker signs a GET and a PUT URL for that one object. The Pod never holds the
-  bucket credential.
+- **Isolation and storage-side per-job scoping.** The worker derives the object key from the
+  authenticated claim only and, for each cache-eligible job, mints **two** short-lived storage
+  sessions through the storage backend's STS `AssumeRole` API using the worker-only parent
+  identity:
+  - a **read** session whose inline policy allows only `s3:GetObject` on the exact object key
+    resource (`arn:aws:s3:::<bucket>/<key>`, no wildcard), used to sign the GET URL;
+  - a **write** session whose inline policy allows only `s3:PutObject` on the same exact object
+    key resource, denies `PutObject` carrying `x-amz-copy-source`, and is used to sign the PUT URL.
+
+  Neither session policy grants list, delete, copy, multipart or bucket actions, and no job input
+  can influence the key or the policy. The session lifetime is the job deadline plus a 900 s
+  margin (minimum 900 s, capped at the backend maximum of seven days); a job whose deadline needs
+  a longer session gets no offer and runs uncached. Each presigned URL carries
+  `X-Amz-Security-Token` in its signed query string, and its lifetime is capped at the session's
+  remaining lifetime minus a small margin, so a URL never outlives its session. The Pod spec
+  carries only the two presigned URLs; no session credential, session key or parent credential is
+  written into the Pod, the spec or the logs.
+- **Required parent storage identity policy.** The worker's parent identity (from the worker-only
+  Secret `coding-dependency-cache` with `access_key` and `secret_key`) needs:
+  - bucket level on `arn:aws:s3:::<bucket>`: `s3:GetBucketLocation`, `s3:ListBucket`,
+    `s3:ListBucketMultipartUploads`;
+  - object level on `arn:aws:s3:::<bucket>/*`: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`,
+    `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`;
+  - a `Deny` on `s3:PutObject` with `Condition: {"Null": {"s3:x-amz-copy-source": ["false"]}}`
+    (defense in depth; it intersects session credentials too).
+
+  Do not add an `sts:AssumeRole` action to this policy: some storage backends reject that action
+  in an identity policy and do not require it for `AssumeRole`. The backend endpoint serves both
+  S3 and STS from the same origin (`CODING_DEPENDENCY_CACHE_ENDPOINT`).
+- **Failure fallback.** An STS HTTP error, timeout, rejected policy or unusable response, or an
+  absent/invalid STS configuration, logs a non-secret warning (HTTP status and XML error code
+  only; never a response body, URL, secret or session token) and returns no offer. The job runs
+  uncached and cache availability never decides the job verdict. The STS call is bounded (2 s
+  connect, 5 s total) so minting cannot block a job worker for long.
+- **Clean-up.** The hourly sweep (`sweep_loop`) still uses the parent static credential for its
+  list and delete requests; it never runs on a per-job session. Splitting the sweep onto its own
+  delete-only storage identity, never issued to job Pods, is a separate follow-up.
 - **⛔ A bucket of its own.** The sccache credentials are held by the runner process and its
   sccache server (never by a child's environment), and other clients may hold one for the whole
   sccache bucket, so no prefix there is safe. When
@@ -762,11 +798,13 @@ of a workspace, so cargo finds them fresh and does none of that.
   cache: disabled by its configuration` and runs without the cache. The worker cannot see bucket
   policies: check that no other identity reaches the new bucket.
 - **Never a verdict.** Workspace crates are never stored. Another toolchain or image, a damaged
-  archive, a missing bucket or a time limit means a build without the cache; a step that fails on
-  dependency files runs again without them.
+  archive, a missing bucket, an STS or session failure or a time limit means a build without the
+  cache; a step that fails on dependency files runs again without them.
 - **Switching it on.** Roll the runner image first: an older `coding-runner` refuses a spec with
-  the `dependency_cache` field. Then set the variables on the worker. The worker needs egress to
-  the endpoint for the clean-up; the run Pods need it for the archives.
+  the `dependency_cache` field. Then set the variables on the worker, enable the parent storage
+  identity with the policy above and point the worker Secret at its `access_key` / `secret_key`.
+  The worker needs egress to the endpoint for STS and the clean-up; the run Pods need it for the
+  archives.
 - **Verify.** The Pod log prints `== dependency cache: restored units=… ms=…`, `not restored (…)`,
   `saved …`, `unchanged` or `not saved (…)`.
 

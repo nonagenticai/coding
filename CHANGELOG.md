@@ -8,6 +8,30 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Storage-side per-job scoping for the dependency cache. For each cache-eligible job the worker
+  now mints two short-lived storage sessions through the storage backend's STS `AssumeRole` API
+  from the worker-only parent identity: a read session whose inline policy allows only
+  `s3:GetObject` on the exact object key resource (`arn:aws:s3:::<bucket>/<key>`, no wildcard)
+  and a write session whose inline policy allows only `s3:PutObject` on the same exact object
+  key and denies `PutObject` carrying `x-amz-copy-source`. Neither policy grants list, delete,
+  copy, multipart or bucket actions, and no job input can influence the key or the policy. The
+  signed GET URL uses the read session and the signed PUT URL the write session; each presigned
+  URL carries its session token as `X-Amz-Security-Token` in the canonical query and signature,
+  and its lifetime is capped at the session's remaining lifetime (minus a small margin) so it
+  never outlives its session. Session duration is the job deadline plus a 900 s margin (minimum
+  900 s, capped at the backend maximum of seven days); a job whose deadline needs a longer
+  session gets no offer and runs uncached. Any STS HTTP error, timeout, rejected policy or
+  unusable response, or an absent/invalid STS configuration, logs a non-secret warning (HTTP
+  status and XML error code only) and returns no offer: the job runs uncached and cache
+  availability never decides the job verdict. The hourly sweep stays on the parent static
+  credential and never runs on a per-job session. The new optional non-secret setting is
+  `CODING_DEPENDENCY_CACHE_STS_ROLE` (default
+  `arn:aws:iam::000000000000:role/coding-dependency-cache`); STS shares the
+  `CODING_DEPENDENCY_CACHE_ENDPOINT` origin, the region signs both S3 and STS, and the required
+  parent storage identity policy and worker Secret (`coding-dependency-cache`, `access_key` /
+  `secret_key`) are documented in the runbook. The `dependency_cache` spec offer
+  (`get_url`, `put_url`, `max_bytes`) and the runner are unchanged. Splitting the retention
+  sweep onto a dedicated delete-only storage identity remains a separate follow-up.
 - `POST /api/workspaces/archive` (`{id, revision?}`) downloads a workspace's whole working tree,
   or one recorded revision, as a streaming, reproducible `application/gzip` tar with
   `x-workspace-revision` and `x-workspace-files` headers — one request instead of tens of
