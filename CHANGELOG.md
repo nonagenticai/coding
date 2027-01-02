@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Size-aware dependency-cache time limits in the runner. Restore no longer stops at a fixed
+  90 s cap: once the GET response declares the archive size (its `Content-Length`, or the
+  offer's `max_bytes` when absent), the download, unpack and install share
+  `90 s + archive_size / 4 MiB/s` (about 244 s for a 616 MiB archive and about 474 s for the
+  1.5 GiB maximum), capped at 900 s and never past the job deadline; the request and headers
+  still wait at most 90 s. A save packs under the 180 s floor and then uploads within
+  `180 s + archive_size / 4 MiB/s` (capped at 900 s) sized from the compressed archive, still
+  stopping 45 s before the job deadline. A stalled or over-limit transfer remains
+  `not restored (time limit)` / `not saved (time limit)` and never changes the job verdict.
+
 ### Added
 
 - Storage-side per-job scoping for the dependency cache. For each cache-eligible job the worker

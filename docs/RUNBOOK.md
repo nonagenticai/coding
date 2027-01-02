@@ -800,6 +800,15 @@ of a workspace, so cargo finds them fresh and does none of that.
 - **Never a verdict.** Workspace crates are never stored. Another toolchain or image, a damaged
   archive, a missing bucket, an STS or session failure or a time limit means a build without the
   cache; a step that fails on dependency files runs again without them.
+- **Time limits.** The restore request and its headers wait at most 90 s. Once the GET response
+  declares the archive size, the download, unpack and install share an allowance of
+  `90 s + archive_size / 4 MiB/s` (about 244 s for a 616 MiB archive and about 474 s for the
+  1.5 GiB maximum; when `Content-Length` is absent the offer's `max_bytes` sizes it), capped at
+  900 s and never past the job deadline. A save packs under the 180 s floor and then uploads
+  within `180 s + archive_size / 4 MiB/s` (capped at 900 s) sized from the compressed archive,
+  always stopping 45 s before the job deadline so the result line is written. A transfer that
+  stalls or outlives its allowance ends as `not restored (time limit)` or
+  `not saved (time limit)` and the job goes on without the cache.
 - **Switching it on.** Roll the runner image first: an older `coding-runner` refuses a spec with
   the `dependency_cache` field. Then set the variables on the worker, enable the parent storage
   identity with the policy above and point the worker Secret at its `access_key` / `secret_key`.
